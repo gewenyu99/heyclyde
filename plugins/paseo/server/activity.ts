@@ -262,7 +262,18 @@ export function activity(server: PluginServerContext, rowFor: (id: string) => (R
     await respond(agent, run, key, text);
     return { ok: true };
   });
+  /** The markdown doc under review (latest passed stage artifact.doc), read from the daemon when the caller's run omits stages. */
+  async function docFor(run: Run): Promise<string | undefined> {
+    const local = [...(run.stages ?? [])].reverse().find((s) => s.status === "passed" && (s as { artifact?: unknown }).artifact !== undefined) as { artifact?: { doc?: unknown } } | undefined;
+    const full = local ?? await call<Run>("GET", "/runs/" + encodeURIComponent(run.id), undefined, { recover: false })
+      .then((r) => [...(r.stages ?? [])].reverse().find((s) => s.status === "passed" && (s as { artifact?: unknown }).artifact !== undefined) as { artifact?: { doc?: unknown } } | undefined)
+      .catch(() => undefined);
+    const doc = full?.artifact?.doc;
+    return typeof doc === "string" && doc.trim() ? doc : undefined;
+  }
   async function asks(run: Run, agent: string) {
+    const open = (run.asks ?? []).some((a) => a.answer === undefined) && !run.archivedAt;
+    const doc = open ? await docFor(run) : undefined;
     for (const ask of run.asks ?? []) {
       await append(agent, "ask-" + keyFor(run.id + "/" + ask.key), {
         kind: "approval",
@@ -271,6 +282,7 @@ export function activity(server: PluginServerContext, rowFor: (id: string) => (R
         title: run.title,
         question: ask.question,
         approve: offersApproval(ask),
+        ...(doc && ask.answer === undefined ? { doc } : {}),
         ...(ask.answer !== undefined ? { answer: ask.answer } : run.archivedAt ? { answer: "Task removed" } : {}),
       });
     }

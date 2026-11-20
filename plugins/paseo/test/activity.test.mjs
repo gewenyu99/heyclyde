@@ -128,6 +128,8 @@ test("recall, user feedback and approvals stay in the origin chat; double spawn 
     assert.equal(calls.filter((c) => c === "claim_quest").length, 1);
     await assert.rejects(invoke("respond", { agent: "other", run: first.id, key: "plan", text: "approved" }));
     runs.get(first.id).stages = [{ name: "design", status: "passed", artifact: { doc: "# The doc" } }];
+    await act.openForRun({ ...runs.get(first.id), stages: [] }, "owner", api, false);
+    assert.equal(timeline.findLast((t) => t.item.data.kind === "approval").item.data.doc, "# The doc", "the chat card carries the doc to render");
     const pendingAsks = await act.openAsks("owner");
     assert.deepEqual(pendingAsks.map((a) => [a.run, a.key, a.approve, a.doc]), [[first.id, "plan", true, "# The doc"]], "the chat agent can read the doc under review");
     assert.deepEqual(await act.openAsks("other"), [], "another chat never sees this task");

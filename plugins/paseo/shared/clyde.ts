@@ -184,7 +184,7 @@ export const activitySchema = z.discriminatedUnion("kind",[
   z.object({kind:z.literal("recall"),retrieval:z.string(),badge:badgeSchema.nullish(),page:z.string().optional(),degraded:z.string().nullish(),requested:z.boolean().optional(),used:z.array(z.string()).optional(),notes:z.array(noteSchema),rated:z.boolean(),native:z.boolean().optional(),query:z.string().optional(),receipt:z.string().optional(),choice:z.enum(["helpful","nothing_useful"]).optional(),pendingSync:z.boolean().optional()}),
   z.object({kind:z.literal("notice"),text:z.string()}),
   z.object({kind:z.literal("saved"),title:z.string()}),
-  z.object({kind:z.literal("approval"),run:z.string(),key:z.string(),title:z.string(),question:z.string(),approve:z.boolean(),answer:z.string().optional()}),
+  z.object({kind:z.literal("approval"),run:z.string(),key:z.string(),title:z.string(),question:z.string(),approve:z.boolean(),answer:z.string().optional(),doc:z.string().optional()}),
 ]);
 export type Activity = z.infer<typeof activitySchema>;
 export const feedbackRpc = defineRpc({name:"clyde.feedback",input:z.object({agent:z.string(),retrieval:z.string(),verdict:z.enum(["helpful","nothing_useful"]),receipt:z.string().optional()}),output:z.object({ok:z.boolean(),pendingSync:z.boolean()})});

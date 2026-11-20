@@ -4,10 +4,11 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { palette } from "./brand.generated";
 import { MIN_HIT_HEIGHT, scheme } from "./palette";
+import { escapeAngles } from "./markdown-text";
 
 /** A question a run asks Wen, rendered as markdown so bold, code and paragraphs read as written. */
 export function AskText({ text }: { text: string }) {
-  return <View style={{ flexShrink: 1 }}><Markdown>{text}</Markdown></View>;
+  return <View style={{ flexShrink: 1 }}><Markdown>{escapeAngles(text)}</Markdown></View>;
 }
 
 /** The doc under review (a design doc), collapsed behind a toggle and rendered as markdown when opened. */
@@ -21,7 +22,7 @@ export function ReviewDoc({ theme, doc, open: initial = false }: { theme: Plugin
       </Pressable>
       {open && (
         <View style={{ borderWidth: 1, borderColor: palette[scheme(theme)].edge, backgroundColor: theme.colors.surface1, borderRadius: 8, padding: 14 }}>
-          <Markdown>{doc}</Markdown>
+          <Markdown>{escapeAngles(doc)}</Markdown>
         </View>
       )}
     </View>
