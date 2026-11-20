@@ -233,14 +233,18 @@ export const DESIGN_ADVISORY = [
 
 export const DESIGN_RESULT_BLOCK = '```json\n{"status": "done", "summary": "...", "evidence": [{"criterion": "...", "evidence": "..."}]}\n```'
 
-export function designPrompt(intent: string, notes?: string): string {
+export const DESIGN_FEEDBACK_CRITERION = "Wen's feedback is applied. Each point in Wen's feedback on the last draft shows up in the revised doc, or the doc says in Open questions why it can't yet."
+
+export function designPrompt(intent: string, notes?: string, prior?: string): string {
   const parts = [
     `Write a design doc for this request: ${intent.trim()}`,
     "This is for discussion with Wen, not a build plan. Don't change any files. Read the code in your directory so the design fits what exists, and look for prior art.",
     'Give each question or deliverable in the request its own section. For each outside project you cite, say what to borrow or reject and why. Mark anything new as proposed. End with a section titled Open questions listing the decisions you need from Wen.',
     'Put the whole doc in one fenced markdown block (```markdown ... ```), then end your last message with the fenced json result block shown below.',
   ]
-  if (notes?.trim()) parts.push(`Wen's feedback on the last draft:\n\n${notes.trim()}\n\nRevise the doc with it.`)
+  // Without the last draft a revision round rewrites the doc from scratch and loses what Wen already accepted.
+  if (prior?.trim()) parts.push(`Your last draft, which Wen reviewed:\n\n\`\`\`\`markdown\n${prior.trim()}\n\`\`\`\`\n\nRevise this draft. Keep what Wen didn't object to.`)
+  if (notes?.trim()) parts.push(`Wen's feedback on the last draft:\n\n${notes.trim()}\n\nApply every point in it.`)
   return parts.join('\n\n')
 }
 

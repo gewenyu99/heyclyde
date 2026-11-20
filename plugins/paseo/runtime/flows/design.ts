@@ -1,5 +1,5 @@
 /** design: a design doc to discuss with Wen. One judged stage on checkable facts, then Wen reads it and approves or revises. Nothing is built. */
-import { DESIGN_ADVISORY, DESIGN_CRITERIA, DESIGN_RESULT_BLOCK, designPrompt, designQuestion, isApproval } from '../src/flow/prompts.ts'
+import { DESIGN_ADVISORY, DESIGN_CRITERIA, DESIGN_FEEDBACK_CRITERION, DESIGN_RESULT_BLOCK, designPrompt, designQuestion, isApproval } from '../src/flow/prompts.ts'
 import type { FlowCtx, FlowMeta, WorkerOutput } from '../src/flow/types.ts'
 
 export type DesignInput = { intent: string; notes?: string; cwd?: string }
@@ -36,11 +36,12 @@ export function extractDesign(out: WorkerOutput): Design {
 
 export async function run(ctx: FlowCtx, input: DesignInput) {
   let notes = input.notes ?? ''
+  let prior: string | undefined
   for (let round = 1; round <= MAX_DESIGN_ROUNDS; round++) {
     const stage = await ctx.stage({
       name: round === 1 ? 'design' : `design-${round}`, role: 'planner', route: 'planner',
-      prompt: designPrompt(input.intent, round === 1 ? input.notes : notes),
-      criteria: DESIGN_CRITERIA, advisory: DESIGN_ADVISORY, extract: extractDesign, resultTemplate: DESIGN_RESULT_BLOCK,
+      prompt: designPrompt(input.intent, round === 1 ? input.notes : notes, prior),
+      criteria: prior ? [...DESIGN_CRITERIA, DESIGN_FEEDBACK_CRITERION] : DESIGN_CRITERIA, advisory: DESIGN_ADVISORY, extract: extractDesign, resultTemplate: DESIGN_RESULT_BLOCK,
     })
     if (!stage.passed) throw new Error('the design stage did not pass, so there is no doc to discuss')
     const { doc } = stage.artifact as Design
@@ -52,6 +53,7 @@ export async function run(ctx: FlowCtx, input: DesignInput) {
     const answer = await ctx.ask(designQuestion(ctx.run, stage.summary, entry))
     if (isApproval(answer)) return { entry, doc }
     notes = answer
+    prior = doc
   }
   throw new Error(`Design exceeded the maximum of ${MAX_DESIGN_ROUNDS} rounds`)
 }
