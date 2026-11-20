@@ -8,6 +8,8 @@ export type Ask = {
   kind: "run" | "thread"; id: string; task: string; why: string; question: string; askedAt: string; approve: boolean;
   // For a plan approval: the plan's slices, so Wen can approve from the card.
   retryable?:boolean; fullAccess?:boolean; plan?: string[]; askKey?:string; blockedStage?:string;
+  // Markdown of the doc under review, like a design doc, so Wen reads it rendered on the card.
+  doc?: string;
 };
 
 /** One top-level task: a run the point man started, or a standalone point-man thread. */
@@ -55,7 +57,7 @@ export type TaskView = {
   retryable?:boolean; fullAccess?:boolean; askKey?:string; commitReview?:boolean; completionCriteria?: string[];
   routing?: string[]; auditedHead?: string; pullRequest?: string;
   kind: "run" | "thread"; id: string; name: string; status: Status; startedAt: string; summary: string;
-  question?: string; approve: boolean; planApproval?: "asking" | "passed" | "sent-back"; branch?: string;
+  question?: string; doc?: string; approve: boolean; planApproval?: "asking" | "passed" | "sent-back"; branch?: string;
   runActivity?: { headline: string; latestResult?: string; retryReason?: string; permissionAgentId?: string };
   savedPlanIntent?: string; goal: string; lastActivity?: string; diff?: Diff;
   steps: Step[]; attempts: Record<string, AttemptView[]>; selected?: string;

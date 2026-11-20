@@ -408,9 +408,13 @@ test("an ask that offers approval gets an Approve button, but only a plan approv
     id: "r-d", flow: "design", title: "Design", status: "asking", question: "The design doc for run r-d is ready. Answer approved to close the run, or say what to change.",
     plan: { intent: "x", slices: [{ id: "s1", title: "Old" }] },
     asks: [{ key: "ask:1", kind: "approve", question: "The design doc for run r-d is ready. Answer approved to close the run, or say what to change.", askedAt: "2026-11-18T00:01:00Z" }],
-    stages: [], createdAt: "2026-11-18T00:00:00Z", updatedAt: "2026-11-18T00:01:00Z",
+    stages: [{ name: "design", status: "passed", startedAt: "2026-11-18T00:00:00Z", attempts: [], artifact: { doc: "# Residents\n\n## Open questions" } }],
+    createdAt: "2026-11-18T00:00:00Z", updatedAt: "2026-11-18T00:01:00Z",
   };
   const h = home([], [run], {}, 1);
+  assert.equal(h.needsYou[0].doc, "# Residents\n\n## Open questions", "the card carries the design doc to render");
+  assert.equal(task(run, [], {}).doc, "# Residents\n\n## Open questions");
+  assert.equal(home([], [{ ...run, status: "done" }], {}, 1).needsYou.length, 0);
   assert.equal(h.needsYou[0].approve, true);
   assert.equal(h.needsYou[0].plan, undefined);
   assert.equal(task(run, [], {}).approve, true);

@@ -25,7 +25,7 @@ export type RawAttempt = {
 };
 export type RawStage = {
   name: string; status: string; attempts: RawAttempt[]; summary?: string; startedAt: string; endedAt?: string;
-  skill?: string; role?: string; entry?: string;
+  skill?: string; role?: string; entry?: string; artifact?: unknown;
 };
 export type RawAsk = { key?:string; kind: string; question: string; askedAt: string; answer?: string };
 export type RawSlice = { id: string; title?: string; acceptance?: string[] };
@@ -311,6 +311,13 @@ function threadAsk(t: RawThread, now: Date): Ask | null {
   return { kind: "thread", id: t.id, task: t.title, why: firstSentence(t.turns[0]?.prompt), question, askedAt: last.endedAt, approve: false };
 }
 
+/** The markdown doc an asking run wants reviewed: the latest passed stage's artifact.doc, like a design doc. */
+export function reviewDoc(r: RawRun): string | undefined {
+  if (r.status !== "asking") return;
+  const doc = (r.stages.findLast((s) => s.status === "passed" && s.artifact !== undefined)?.artifact as { doc?: unknown } | undefined)?.doc;
+  return typeof doc === "string" && doc.trim() ? doc : undefined;
+}
+
 /**
  * An approve-kind ask that offers approval (plan, design doc, escalation, final review) gets one Approve button. Flows
  * also ask open questions with the approve kind, like "Which format should the export use?", and those need words.
@@ -345,6 +352,7 @@ export function home(threads: RawThread[], runs: RawRun[], agents: Record<string
       kind: "run", id: r.id, task: r.title, why: firstSentence(r.input?.intent ?? r.input?.prompt),
       question, askedAt: open?.askedAt ?? r.updatedAt, approve,
       plan: isPlanApproval(open, question) ? r.plan?.slices?.map((s, i) => `S${i + 1} · ${s.title ?? s.id}`) : undefined,
+      doc: reviewDoc(r),
     });
   }
   const solo = threads.filter(standalone);
@@ -417,7 +425,7 @@ export function task(r: RawRun, threads: RawThread[], agents: Record<string, str
     savedPlanIntent: r.plan?.intent, runActivity: activity, planApproval: planApprovalStatus(r),
     goal: firstSentence(r.plan?.intent ?? r.input?.intent ?? r.input?.prompt, 220), summary: summary(r, all, activity),
     lastActivity: lastActivity(r, threads),
-    question: r.status === "asking" ? r.question ?? open?.question : undefined, approve: offersApproval(open, r.question), branch: r.branch,
+    question: r.status === "asking" ? r.question ?? open?.question : undefined, doc: reviewDoc(r), approve: offersApproval(open, r.question), branch: r.branch,
     steps: s, attempts, selected: (live ?? all.filter((p) => p.status !== "pending").slice(-1)[0] ?? all[0])?.id,
     passed: all.filter((p) => p.status === "passed").length, total: all.length,
     background: threads.filter((t) => !t.archivedAt && ids.has(t.id) && (t.status === "running" || t.status === "queued")).length,

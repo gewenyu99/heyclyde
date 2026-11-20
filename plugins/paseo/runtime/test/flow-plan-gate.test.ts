@@ -143,7 +143,7 @@ test('design flow judges facts, saves the doc, and asks Wen to approve or revise
   assert.deepEqual(specs[0].criteria, DESIGN_CRITERIA)
   assert.ok(specs[0].advisory?.length)
   assert.match(specs[1].prompt, /Compare OpenClaw too/)
-  assert.match(asked[0], /clyde notes get mem-1/)
+  assert.match(asked[0], /^\*\*The design doc for run r-d is ready\.\*\*\n\nTwo harnesses compared\.\n\nApprove[\s\S]*`mem-1`/)
   assert.equal((saved[0].blobs as { text: string }[])[0].text, doc)
   assert.deepEqual(out, { entry: 'mem-2', doc })
 })

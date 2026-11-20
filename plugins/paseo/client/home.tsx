@@ -7,6 +7,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
+import { AskText, ReviewDoc } from "./review-doc";
 import { answerRpc, type Ask, type Home, type TaskCard } from "../shared/clyde";
 import { ago, Eyebrow, hue, Pill } from "./nodes";
 import { formatRpcError, MIN_HIT_HEIGHT, safeHttpsUrl, STATUS_LABEL, tones } from "./palette";
@@ -62,7 +63,9 @@ function AskCard({ theme, ask, open, openAgent }: { theme: PluginTheme; ask: Ask
       </View>
       {ask.blockedStage ? <Text style={{ color: paper["ink-2"], marginTop: 6, fontSize: 12 }}>Blocked stage · {ask.blockedStage}</Text> : null}
       <View style={{ borderLeftWidth: 2, borderLeftColor: amber.ink, paddingLeft: 10, marginVertical: 12 }}>
-        <Text numberOfLines={fullQuestion || (ask.question.length <= 120 && !ask.question.includes("\n")) ? undefined : 3} style={{ color: paper.ink, fontWeight: "500", fontSize: 14 }}>{ask.question}</Text>
+        {fullQuestion || (ask.question.length <= 120 && !ask.question.includes("\n"))
+          ? <AskText text={ask.question} />
+          : <Text numberOfLines={3} style={{ color: paper.ink, fontWeight: "500", fontSize: 14 }}>{ask.question.replace(/\*\*|`/g, "")}</Text>}
         {(ask.question.length > 120 || ask.question.includes("\n")) && (
           <Pressable
             accessibilityRole="button"
@@ -74,6 +77,7 @@ function AskCard({ theme, ask, open, openAgent }: { theme: PluginTheme; ask: Ask
           </Pressable>
         )}
       </View>
+      <ReviewDoc theme={theme} doc={ask.doc} />
       {ask.plan?.length ? <View style={{ marginBottom: 8 }}>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: showPlan }} onPress={() => setShowPlan(!showPlan)} style={{ minHeight: MIN_HIT_HEIGHT, justifyContent: "center" }}>
           <Text style={{ color: t.blue.ink, fontSize: 13, fontWeight: "600" }}>{showPlan ? "Hide plan" : "View plan"}</Text>

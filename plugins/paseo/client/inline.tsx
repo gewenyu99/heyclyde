@@ -7,6 +7,7 @@ import { palette } from "./brand.generated";
 import { formatRpcError, MIN_HIT_HEIGHT, MIN_LOCKUP_WIDTH, scheme } from "./palette";
 import { useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
+import { AskText } from "./review-doc";
 import { type Activity, feedbackRpc, ratingRpc, readNoteRpc, respondRpc } from "../shared/clyde";
 
 export function InlineActivity({ agentId, item, theme }: PluginTimelineItemProps<Activity>) {
@@ -95,7 +96,7 @@ export function InlineActivity({ agentId, item, theme }: PluginTimelineItemProps
           <>
             <Lockup theme={theme} width={MIN_LOCKUP_WIDTH} />
             <Text style={{ color: c.foreground, fontWeight: "700", fontSize: 14 }}>{data.title}</Text>
-            <Text style={{ color: c.foreground, fontSize: 13 }}>{data.question}</Text>
+            <AskText text={data.question} />
             {data.answer ? <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>Answered · {data.answer}</Text> : (
               <>
                 <TextInput

@@ -168,6 +168,9 @@ test("client TSX components obey typography floor, accessible controls, dedicate
   assert.match(task, /Send reply/, "inline reply stays as the fallback without Paseo navigation");
   assert.match(home, /label="Discuss in chat ↗" primary/);
   assert.match(inline, /Request changes/);
+  for (const [name, source] of [["task", task], ["home", home], ["inline", inline]]) assert.match(source, /<AskText text=/, name + " renders questions as markdown");
+  assert.match(task, /<ReviewDoc theme=\{theme\} doc=\{view\.doc\}/);
+  assert.match(home, /<ReviewDoc theme=\{theme\} doc=\{ask\.doc\}/);
 
   const sidecar = fs.readFileSync(path.join(clientDir, "sidecar.tsx"), "utf8");
   assert.match(sidecar, /\buseLive\(\)/);

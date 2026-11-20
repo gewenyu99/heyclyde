@@ -8,6 +8,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, TextInput, Text, View } from "react-native";
+import { AskText, ReviewDoc } from "./review-doc";
 import { answerRpc, steerRpc, stopRpc, transcriptRpc, type AttemptView, type Status, type TaskView } from "../shared/clyde";
 import { palette } from "./brand.generated";
 import { ago, duration, formatRpcError, hue, MIN_HIT_HEIGHT, Pill, STATUS_LABEL, tones } from "./nodes";
@@ -831,7 +832,8 @@ export function TaskScreen({ theme, view, back, openAgent, embeddedSupervisor = 
       {/* Actionable questions / approvals sit directly above the DAG */}
       {view.question ? (
         <View style={{ borderLeftWidth: 3, borderLeftColor: t.amber.ink, backgroundColor: theme.colors.surface2, borderRadius: 8, padding: 12, gap: 8 }}>
-          <Text style={{ color: theme.colors.foreground, fontWeight: "600", fontSize: 14, lineHeight: 20 }}>{view.question}</Text>
+          <AskText text={view.question} />
+          <ReviewDoc theme={theme} doc={view.doc} />
           {view.retryable ? (
             <View style={{ flexDirection: "row", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
               {view.commitReview && view.agentId && openAgent && <Pressable accessibilityRole="button" onPress={() => openAgent(view.agentId!)} style={{ minHeight: MIN_HIT_HEIGHT, justifyContent: "center" }}>

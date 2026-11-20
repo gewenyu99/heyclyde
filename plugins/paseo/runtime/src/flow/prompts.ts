@@ -245,7 +245,11 @@ export function designPrompt(intent: string, notes?: string): string {
 }
 
 export function designQuestion(run: Run, summary: string, entry: string): string {
-  return `The design doc for run ${run.id} is ready. ${sentence(firstLines(summary) || 'No summary')} Read it with clyde notes get ${entry}. Answer approved to close the run, or say what to change and the designer revises it.`
+  return [
+    `**The design doc for run ${run.id} is ready.**`,
+    summary.trim() || 'No summary.',
+    `Approve to close the run, or request changes and the designer revises it. Saved as Clyde note \`${entry}\`.`,
+  ].join('\n\n')
 }
 
 export function escalationQuestion(run: Run, stage: string, rounds: number, notes: string): string {
