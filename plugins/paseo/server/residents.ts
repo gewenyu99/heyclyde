@@ -302,6 +302,30 @@ export function residents(server: PluginServerContext) {
       return { text: "Started " + run.id + ". Follow it in Clyde. The foreground conversation can continue." };
     },
   });
+  const openAsks = defineAgentTool({
+    name: "clyde_open_asks",
+    description:
+      "List Clyde tasks attached to this chat that are waiting on the user: the question, and the design doc or plan under review. Read this before discussing a task the user opened from the Clyde board.",
+    input: z.object({}),
+    async execute(_input, { agent, paseo }) {
+      api = paseo;
+      chat.bind(paseo);
+      const asks = await chat.openAsks(agent.id);
+      return { text: asks.length ? JSON.stringify(asks, null, 2) : "No Clyde task attached to this chat is waiting on the user." };
+    },
+  });
+  const answerAsk = defineAgentTool({
+    name: "clyde_answer_ask",
+    description:
+      "Answer a Clyde task's open question for the user, only after the user tells you their decision in this chat. text \"approved\" approves it. Any other text sends the task back with those changes, so write the user's requested changes plainly.",
+    input: z.object({ run: z.string().min(1), key: z.string().min(1).optional(), text: z.string().trim().min(1).max(4000) }),
+    async execute(input, { agent, paseo }) {
+      api = paseo;
+      chat.bind(paseo);
+      const run = await chat.respond(agent.id, input.run, input.key, input.text, "paseo-chat");
+      return { text: `Answered ${run.id}. It is now ${run.status}.` };
+    },
+  });
   server.addHook("agent.open.before", async ({ request }, context) => {
     api = context.paseo;
     if (!request.cwd || request.purpose === "history" || isTransientHelper(request)) return;
@@ -311,7 +335,7 @@ export function residents(server: PluginServerContext) {
       void agentCall(asAgent(row), "check_messages", {}).catch(() => {});
       return {
         ...request,
-        tools: [...request.tools, ...memory, suggest, delegate, preference],
+        tools: [...request.tools, ...memory, suggest, delegate, preference, openAsks, answerAsk],
         env: { ...request.env, CLYDE_PASEO_AGENT: row.id },
       };
     }

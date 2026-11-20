@@ -127,8 +127,15 @@ test("recall, user feedback and approvals stay in the origin chat; double spawn 
     assert.ok(timeline.some(t=>t.item.data.kind==="recall" && t.item.data.notes[0]?.body==="Visible evidence"));
     assert.equal(calls.filter((c) => c === "claim_quest").length, 1);
     await assert.rejects(invoke("respond", { agent: "other", run: first.id, key: "plan", text: "approved" }));
-    await invoke("respond", { agent: "owner", run: first.id, key: "plan", text: "approved" });
+    runs.get(first.id).stages = [{ name: "design", status: "passed", artifact: { doc: "# The doc" } }];
+    const pendingAsks = await act.openAsks("owner");
+    assert.deepEqual(pendingAsks.map((a) => [a.run, a.key, a.approve, a.doc]), [[first.id, "plan", true, "# The doc"]], "the chat agent can read the doc under review");
+    assert.deepEqual(await act.openAsks("other"), [], "another chat never sees this task");
+    await assert.rejects(act.respond("other", first.id, "plan", "approved"), /another chat/);
+    await act.respond("owner", first.id, "plan", "approved", "paseo-chat");
     assert.equal(timeline.at(-1).item.data.answer, "approved");
+    assert.equal(timeline.at(-1).item.data.approve, true);
+    assert.deepEqual(await act.openAsks("owner"), [], "an answered ask is no longer open");
   } finally {
     act.close();
     server.closeAllConnections();

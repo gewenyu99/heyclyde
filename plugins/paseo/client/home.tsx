@@ -103,6 +103,22 @@ function AskCard({ theme, ask, open, openAgent }: { theme: PluginTheme; ask: Ask
           </Pressable>
           <OpenChatButton theme={theme} kind={ask.kind} id={ask.id} openAgent={openAgent} onError={(error) => setState((s) => ({ ...s, error: error || undefined }))} />
         </View>
+      ) : openAgent ? (
+        // Decisions happen in the task's real chat, where Wen can talk it through and approve or send it back.
+        <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <OpenChatButton theme={theme} kind={ask.kind} id={ask.id} openAgent={openAgent} label="Discuss in chat ↗" primary onError={(error) => setState((s) => ({ ...s, error: error || undefined }))} />
+          {ask.approve ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ disabled: state.busy }}
+              disabled={state.busy}
+              onPress={() => submit("approved")}
+              style={{ borderWidth: 1, borderColor: paper.edge, backgroundColor: theme.colors.surface1, borderRadius: 6, minHeight: MIN_HIT_HEIGHT, justifyContent: "center", paddingHorizontal: 14 }}
+            >
+              <Text style={{ color: state.busy ? theme.colors.foregroundMuted : theme.colors.foreground, fontSize: 12, fontWeight: "700" }}>{state.busy ? "Sending…" : "Approve"}</Text>
+            </Pressable>
+          ) : null}
+        </View>
       ) : (
         <>
           <Eyebrow theme={theme}>Reply</Eyebrow>
@@ -132,7 +148,7 @@ function AskCard({ theme, ask, open, openAgent }: { theme: PluginTheme; ask: Ask
                   paddingHorizontal: 14,
                 }}
               >
-                <Text style={{ color: approveDisabled ? theme.colors.foregroundMuted : theme.colors.accentForeground, fontSize: 12, fontWeight: "700" }}>Approve plan</Text>
+                <Text style={{ color: approveDisabled ? theme.colors.foregroundMuted : theme.colors.accentForeground, fontSize: 12, fontWeight: "700" }}>Approve</Text>
               </Pressable>
             ) : null}
             <Pressable

@@ -388,19 +388,34 @@ test("shape exposes pullRequest, unifies isPlanApproval, and excludes archived b
     title: "Feature",
     status: "asking",
     pullRequest: "https://github.com/owner/repo/pull/42",
-    asks: [{ key: "audit:1", kind: "approve", question: "Resolve these audit findings", askedAt: "2026-11-18T00:01:00Z" }],
+    asks: [{ key: "audit:1", kind: "block", question: "Resolve these audit findings", askedAt: "2026-11-18T00:01:00Z" }],
     stages: [{ name: "task", status: "asking", startedAt: "2026-11-18T00:00:00Z", attempts: [{ n: 1, threadId: "t-bg-live", startedAt: "2026-11-18T00:00:00Z", rung: { backend: "codex" } }] }],
     createdAt: "2026-11-18T00:00:00Z",
     updatedAt: "2026-11-18T00:01:00Z",
   }];
   const h = home(threads, runs, {}, 1);
   assert.equal(h.tasks[0].pullRequest, "https://github.com/owner/repo/pull/42");
-  assert.equal(h.needsYou[0].approve, false, "non-plan approve ask is false in home");
+  assert.equal(h.needsYou[0].approve, false, "a block ask is not an approval in home");
   assert.equal(h.background, 1, "archived background thread excluded from home background");
   const tv = task(runs[0], threads, {});
   assert.equal(tv.pullRequest, "https://github.com/owner/repo/pull/42");
-  assert.equal(tv.approve, false, "non-plan approve ask matches home in task");
+  assert.equal(tv.approve, false, "a block ask matches home in task");
   assert.equal(tv.background, 1, "archived background thread excluded from task background");
+});
+
+test("an ask that offers approval gets an Approve button, but only a plan approval lists slices", () => {
+  const run = {
+    id: "r-d", flow: "design", title: "Design", status: "asking", question: "The design doc for run r-d is ready. Answer approved to close the run, or say what to change.",
+    plan: { intent: "x", slices: [{ id: "s1", title: "Old" }] },
+    asks: [{ key: "ask:1", kind: "approve", question: "The design doc for run r-d is ready. Answer approved to close the run, or say what to change.", askedAt: "2026-11-18T00:01:00Z" }],
+    stages: [], createdAt: "2026-11-18T00:00:00Z", updatedAt: "2026-11-18T00:01:00Z",
+  };
+  const h = home([], [run], {}, 1);
+  assert.equal(h.needsYou[0].approve, true);
+  assert.equal(h.needsYou[0].plan, undefined);
+  assert.equal(task(run, [], {}).approve, true);
+  const open = { ...run, question: "Which format should the export use?", asks: [{ ...run.asks[0], question: "Which format should the export use?" }] };
+  assert.equal(home([], [open], {}, 1).needsYou[0].approve, false, "an open question needs words, not an Approve button");
 });
 
 test("server RPCs paginate agents, return per-project chats, and encode daemon path parameters", async (t) => {

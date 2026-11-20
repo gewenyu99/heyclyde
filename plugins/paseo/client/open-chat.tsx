@@ -13,6 +13,7 @@ export function OpenChatButton({
   openAgent,
   label = "Open chat",
   onError,
+  primary = false,
 }: {
   theme: PluginTheme;
   kind: "run" | "thread";
@@ -20,6 +21,7 @@ export function OpenChatButton({
   openAgent?: (id: string) => void;
   label?: string;
   onError?: (error: string) => void;
+  primary?: boolean;
 }) {
   const openChat = useRpc(openChatRpc);
   const [busy, setBusy] = useState(false);
@@ -48,16 +50,16 @@ export function OpenChatButton({
       disabled={busy}
       onPress={() => void press()}
       style={{
-        borderWidth: 1,
+        borderWidth: primary && !busy ? 0 : 1,
         borderColor: palette[scheme(theme)].edge,
-        backgroundColor: theme.colors.surface1,
+        backgroundColor: primary && !busy ? theme.colors.accent : theme.colors.surface1,
         borderRadius: 6,
         minHeight: MIN_HIT_HEIGHT,
         justifyContent: "center",
         paddingHorizontal: 14,
       }}
     >
-      <Text style={{ color: busy ? theme.colors.foregroundMuted : theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+      <Text style={{ color: busy ? theme.colors.foregroundMuted : primary ? theme.colors.accentForeground : theme.colors.foreground, fontSize: 13, fontWeight: primary ? "700" : "600" }}>
         {busy ? "Opening chat…" : label}
       </Text>
     </Pressable>

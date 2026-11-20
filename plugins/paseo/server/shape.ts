@@ -311,6 +311,14 @@ function threadAsk(t: RawThread, now: Date): Ask | null {
   return { kind: "thread", id: t.id, task: t.title, why: firstSentence(t.turns[0]?.prompt), question, askedAt: last.endedAt, approve: false };
 }
 
+/**
+ * An approve-kind ask that offers approval (plan, design doc, escalation, final review) gets one Approve button. Flows
+ * also ask open questions with the approve kind, like "Which format should the export use?", and those need words.
+ */
+export function offersApproval(ask?: { kind?: string; question?: string }, question?: string): boolean {
+  return ask?.kind === "approve" && /\bapprov(?:e|ed)\b/i.test(question ?? ask.question ?? "");
+}
+
 function isPlanApproval(ask?: { kind?: string; question?: string }, question?: string): boolean {
   return ask?.kind === "approve" && /^approve\b[^?\n]*\bplan\b/i.test(question ?? ask.question ?? "");
 }
@@ -331,12 +339,12 @@ export function home(threads: RawThread[], runs: RawRun[], agents: Record<string
     if (r.status !== "asking") continue;
     const open = [...(r.asks ?? [])].reverse().find((a) => a.answer === undefined);
     const question = r.question ?? open?.question ?? "";
-    const approve = isPlanApproval(open, question);
+    const approve = offersApproval(open, question);
     needsYou.push({
       retryable:open?.kind==="provider"||open?.kind==="limit",fullAccess:open?.kind==="provider"&&question.includes("allow Antigravity full access for this run"),askKey:open?.key,blockedStage:r.stages.findLast(s=>s.status==="asking")?.name,
       kind: "run", id: r.id, task: r.title, why: firstSentence(r.input?.intent ?? r.input?.prompt),
       question, askedAt: open?.askedAt ?? r.updatedAt, approve,
-      plan: approve ? r.plan?.slices?.map((s, i) => `S${i + 1} · ${s.title ?? s.id}`) : undefined,
+      plan: isPlanApproval(open, question) ? r.plan?.slices?.map((s, i) => `S${i + 1} · ${s.title ?? s.id}`) : undefined,
     });
   }
   const solo = threads.filter(standalone);
@@ -409,7 +417,7 @@ export function task(r: RawRun, threads: RawThread[], agents: Record<string, str
     savedPlanIntent: r.plan?.intent, runActivity: activity, planApproval: planApprovalStatus(r),
     goal: firstSentence(r.plan?.intent ?? r.input?.intent ?? r.input?.prompt, 220), summary: summary(r, all, activity),
     lastActivity: lastActivity(r, threads),
-    question: r.status === "asking" ? r.question ?? open?.question : undefined, approve: isPlanApproval(open, r.question), branch: r.branch,
+    question: r.status === "asking" ? r.question ?? open?.question : undefined, approve: offersApproval(open, r.question), branch: r.branch,
     steps: s, attempts, selected: (live ?? all.filter((p) => p.status !== "pending").slice(-1)[0] ?? all[0])?.id,
     passed: all.filter((p) => p.status === "passed").length, total: all.length,
     background: threads.filter((t) => !t.archivedAt && ids.has(t.id) && (t.status === "running" || t.status === "queued")).length,

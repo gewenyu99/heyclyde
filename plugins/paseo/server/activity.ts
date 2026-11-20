@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { offersApproval } from "./shape.ts";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -228,15 +229,37 @@ export function activity(server: PluginServerContext, rowFor: (id: string) => (R
     if (votes[key] === v) await rated(agent, retrieval, verdict, v.pendingSync);
     return { ok: true, pendingSync: v.pendingSync };
   });
-  server.handle(respondRpc, async ({ agent, run, key, text }, { paseo }) => {
+  /** Answers a run's open ask from the chat it belongs to, then refreshes that chat's approval card. */
+  async function respond(agent: string, run: string, key: string | undefined, text: string, via = "paseo") {
     if (origins[run]?.agent !== agent) throw new Error("This question belongs to another chat");
-    api = paseo;
     const updated = await call<Run>("POST", "/runs/" + encodeURIComponent(run) + "/answer", {
       text,
-      askKey: key,
-      via: "paseo",
+      ...(key ? { askKey: key } : {}),
+      via,
     });
     await asks(updated, agent);
+    return updated;
+  }
+  /** The open asks of runs attached to this chat, with the doc or plan under review, so the chat agent can discuss them. */
+  async function openAsks(agent: string) {
+    const out: { run: string; title: string; key: string; question: string; approve: boolean; doc?: string; plan?: unknown }[] = [];
+    for (const [id, origin] of Object.entries(origins)) {
+      if (origin.agent !== agent) continue;
+      const run = await call<Run & { plan?: unknown; stages: { name?: string; status?: string; artifact?: unknown }[] }>("GET", "/runs/" + encodeURIComponent(id), undefined, { recover: false }).catch(() => null);
+      if (!run || run.archivedAt || run.status !== "asking") continue;
+      const open = [...(run.asks ?? [])].reverse().find((a) => a.answer === undefined);
+      if (!open) continue;
+      const artifact = [...run.stages].reverse().find((s) => s.status === "passed" && s.artifact !== undefined)?.artifact as { doc?: unknown } | undefined;
+      out.push({
+        run: run.id, title: run.title, key: open.key, question: open.question, approve: offersApproval(open),
+        ...(typeof artifact?.doc === "string" ? { doc: artifact.doc } : run.plan ? { plan: run.plan } : {}),
+      });
+    }
+    return out;
+  }
+  server.handle(respondRpc, async ({ agent, run, key, text }, { paseo }) => {
+    api = paseo;
+    await respond(agent, run, key, text);
     return { ok: true };
   });
   async function asks(run: Run, agent: string) {
@@ -247,7 +270,7 @@ export function activity(server: PluginServerContext, rowFor: (id: string) => (R
         key: ask.key,
         title: run.title,
         question: ask.question,
-        approve: ask.kind === "approve" && /^approve\b/i.test(ask.question),
+        approve: offersApproval(ask),
         ...(ask.answer !== undefined ? { answer: ask.answer } : run.archivedAt ? { answer: "Task removed" } : {}),
       });
     }
@@ -587,6 +610,8 @@ export function activity(server: PluginServerContext, rowFor: (id: string) => (R
     markAvailable: (agent: string) => { unavailableOrigins.delete(agent); },
     isQuestRun,
     openForRun,
+    openAsks,
+    respond,
     noteUsage,
     recall,
     notice: (agent: string, id: string, text: string) => append(agent, id, { kind: "notice", text }),

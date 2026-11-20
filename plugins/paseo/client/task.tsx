@@ -858,6 +858,27 @@ export function TaskScreen({ theme, view, back, openAgent, embeddedSupervisor = 
               </Pressable>
               {(!embeddedSupervisor || /originating Paseo (agent|workspace)/i.test(view.question)) && !activity?.permissionAgentId && <OpenChatButton theme={theme} kind={view.kind} id={view.id} openAgent={openAgent} onError={setRetryError} />}
             </View>
+          ) : openAgent && !activity?.permissionAgentId ? (
+            // Decisions happen in the task's real chat, where Wen can talk it through with the agent and approve or send it back.
+            <View style={{ gap: 6 }}>
+              <View style={{ flexDirection: "row", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                <OpenChatButton theme={theme} kind={view.kind} id={view.id} openAgent={openAgent} onError={setRetryError} label="Discuss in chat ↗" primary />
+                {view.approve && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: retrying }}
+                    disabled={retrying}
+                    onPress={() => void sendAnswer("approved")}
+                    style={{ borderWidth: 1, borderColor: edge, borderRadius: 6, paddingHorizontal: 14, minHeight: MIN_HIT_HEIGHT, justifyContent: "center" }}
+                  >
+                    <Text style={{ color: retrying ? theme.colors.foregroundMuted : theme.colors.foreground, fontWeight: "600", fontSize: 13 }}>{retrying ? "Sending…" : "Approve"}</Text>
+                  </Pressable>
+                )}
+              </View>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+                Opens the task's chat with this question. Talk it through there, then approve or request changes from the chat.
+              </Text>
+            </View>
           ) : (
             <View style={{ gap: 8 }}>
               <TextInput
@@ -898,7 +919,7 @@ export function TaskScreen({ theme, view, back, openAgent, embeddedSupervisor = 
                         justifyContent: "center",
                       }}
                     >
-                      <Text style={{ color: approveDisabled ? theme.colors.foregroundMuted : theme.colors.accentForeground, fontWeight: "700", fontSize: 13 }}>Approve plan</Text>
+                      <Text style={{ color: approveDisabled ? theme.colors.foregroundMuted : theme.colors.accentForeground, fontWeight: "700", fontSize: 13 }}>Approve</Text>
                     </Pressable>
                   );
                 })()}

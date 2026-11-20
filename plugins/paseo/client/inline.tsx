@@ -100,7 +100,7 @@ export function InlineActivity({ agentId, item, theme }: PluginTimelineItemProps
               <>
                 <TextInput
                   accessibilityLabel="Reply to Clyde"
-                  placeholder="Reply or request changes"
+                  placeholder={data.approve ? "What should change?" : "Reply"}
                   placeholderTextColor={c.foregroundMuted}
                   value={text}
                   onChangeText={setText}
@@ -122,16 +122,18 @@ export function InlineActivity({ agentId, item, theme }: PluginTimelineItemProps
                     true,
                     text.trim().length > 0,
                   )}
-                  {text.trim().length > 0 &&
-                    button(
-                      "Send reply",
-                      () =>
-                        void submit(async () => {
-                          await respond({ agent: agentId, run: data.run, key: data.key, text });
-                          setText("");
-                        }),
-                    )}
+                  {button(
+                    data.approve ? "Request changes" : "Send reply",
+                    () =>
+                      void submit(async () => {
+                        await respond({ agent: agentId, run: data.run, key: data.key, text: text.trim() });
+                        setText("");
+                      }),
+                    !data.approve,
+                    text.trim().length === 0,
+                  )}
                 </View>
+                <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>Or talk it through with the agent here. It can read this task and answer it for you.</Text>
               </>
             )}
           </>

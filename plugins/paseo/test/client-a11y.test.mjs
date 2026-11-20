@@ -160,17 +160,20 @@ test("client TSX components obey typography floor, accessible controls, dedicate
   assert.match(composer, /New chat in /);
 
   const task = fs.readFileSync(path.join(clientDir, "task.tsx"), "utf8");
+  const home = fs.readFileSync(path.join(clientDir, "home.tsx"), "utf8");
+  const inline = fs.readFileSync(path.join(clientDir, "inline.tsx"), "utf8");
   assert.equal(/Open decision on board/.test(task), false, "task.tsx must answer questions inline");
-  assert.match(task, /Approve plan/);
-  assert.match(task, /Send reply/);
+  assert.match(task, /label="Discuss in chat ↗" primary/, "questions open the task's real chat");
+  assert.match(task, /sendAnswer\("approved"\)/);
+  assert.match(task, /Send reply/, "inline reply stays as the fallback without Paseo navigation");
+  assert.match(home, /label="Discuss in chat ↗" primary/);
+  assert.match(inline, /Request changes/);
 
   const sidecar = fs.readFileSync(path.join(clientDir, "sidecar.tsx"), "utf8");
   assert.match(sidecar, /\buseLive\(\)/);
   assert.match(sidecar, /Runs \(\$\{needsCount\}\)/);
 
   const runEvidence = fs.readFileSync(path.join(clientDir, "run-evidence.tsx"), "utf8");
-  const home = fs.readFileSync(path.join(clientDir, "home.tsx"), "utf8");
-  const inline = fs.readFileSync(path.join(clientDir, "inline.tsx"), "utf8");
   const quests = fs.readFileSync(path.join(clientDir, "quests.tsx"), "utf8");
   const screen = fs.readFileSync(path.join(clientDir, "screen.tsx"), "utf8");
   const roster = fs.readFileSync(path.join(clientDir, "roster.tsx"), "utf8");
