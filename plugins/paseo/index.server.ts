@@ -336,7 +336,7 @@ export default function contribute(server: PluginServerContext) {
     const existing=await call<{id:string,repo:string,directory?:boolean}>("GET","/runs/"+encodeURIComponent("r-"+requestId)).catch(e=>{if(!String(e).includes("404"))throw e;return null;});
     if(existing){if(directory && (existing.directory!==true || canonicalPath(existing.repo)!==launchCwd))throw new Error("Task belongs to another project workspace.");const allowed=directory?[launchCwd]:[selected.projectRootPath,activeWorkspace?.workspaceDirectory].filter(Boolean);if(!allowed.includes(directory?canonicalPath(existing.repo):existing.repo))throw new Error("Task belongs to another project.");residentControl.track(existing.id,origin,paseo);return {id:existing.id};}
     const notes=await residentControl.context(origin,prompt,paseo);
-    const input=flow==="ship"
+    const input=flow==="ship"||flow==="design"
       ? {intent:prompt,criteria,notes:[criteria?.length ? "User completion criteria:\n"+criteria.join("\n") : "", notes].filter(Boolean).join("\n\n"),routing}
       : {prompt:prompt+notes,criteria:criteria?.length ? criteria : [prompt],routing};
     const run=await call<{id:string}>("POST","/runs",{flow,input:{...input,allowAntigravityFullAccess:worker==="neon"&&allowAntigravityFullAccess===true},cwd:launchCwd,assignment:requestId,paseoParentId:origin,...(directory?{directory:true}:{})});

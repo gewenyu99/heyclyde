@@ -2,7 +2,7 @@
 import { publishDraft } from '../src/flow/publish.ts'
 import { auditChange } from '../src/flow/audit.ts'
 import { parsePlan, type Plan } from '../src/flow/memory.ts'
-import { approvalQuestion, finalQuestion, isApproval, PLAN_CRITERIA, PLAN_RESULT_BLOCK, planPrompt, REVIEW_CRITERIA, reviewPrompt, slicePrompt } from '../src/flow/prompts.ts'
+import { approvalQuestion, finalQuestion, isApproval, PLAN_ADVISORY, PLAN_CRITERIA, PLAN_RESULT_BLOCK, planPrompt, REVIEW_CRITERIA, reviewPrompt, slicePrompt } from '../src/flow/prompts.ts'
 import type { FlowCtx, FlowMeta, WorkerOutput } from '../src/flow/types.ts'
 import { jsonBlocks } from '../src/flow/verdict.ts'
 
@@ -76,7 +76,7 @@ async function approvedPlan(ctx: FlowCtx, input: ShipInput): Promise<Plan> {
       : [planPrompt(input.intent), notes].filter(Boolean).join('\n\n')
     const stage = await ctx.stage({
       name: round === 1 ? 'plan' : `plan-${round}`, skill: 'plan', role: 'planner', route: 'planner', prompt,
-      criteria: PLAN_CRITERIA, extract: extractPlan, resultTemplate: PLAN_RESULT_BLOCK,
+      criteria: PLAN_CRITERIA, advisory: PLAN_ADVISORY, extract: extractPlan, resultTemplate: PLAN_RESULT_BLOCK,
     })
     if (!stage.passed) throw new Error('the plan stage was skipped, so there is nothing to build')
     let plan = stage.artifact as Plan
@@ -91,12 +91,14 @@ async function approvedPlan(ctx: FlowCtx, input: ShipInput): Promise<Plan> {
       if (findings.length) {
         const revision = await ctx.stage({ name:'plan-revision-' + round, skill:'plan', role:'planner', route:'planner',
           prompt:planPrompt(input.intent, 'Incorporate valid design feedback and retain prior constraints.\n' + JSON.stringify(plan) + reviewNotes),
-          criteria:PLAN_CRITERIA,extract:extractPlan,resultTemplate:PLAN_RESULT_BLOCK })
+          criteria:PLAN_CRITERIA,advisory:PLAN_ADVISORY,extract:extractPlan,resultTemplate:PLAN_RESULT_BLOCK })
         if (!revision.passed) throw new Error('The reviewed plan is incomplete')
         plan = revision.artifact as Plan
       }
     }
     const entry = await ctx.setPlan(plan)
+    // Wen already accepted this draft when the judge escalated it, so a second approval ask would repeat the question.
+    if (stage.acceptedByWen && plan === stage.artifact) return plan
     const answer = await ctx.ask(approvalQuestion(ctx.run, plan, entry) + reviewNotes)
     if (isApproval(answer)) return plan
     priorDraft = plan

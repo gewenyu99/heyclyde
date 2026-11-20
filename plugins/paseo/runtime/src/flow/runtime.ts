@@ -115,7 +115,7 @@ export class Runs {
       id, flow: flowName, title: titleOf(input, flowName), status: 'running', input, cwd: wt.path, repo: wt.repo, branch: wt.branch,
       ...(directory ? { directory: true } : {}),
       base: wt.base, stages: [], answers: [], asks: [], entries: [], plans: [], agents: {}, log: [], firstEvent: 0, createdAt: at, updatedAt: at,
-      ...((flowName === 'ship' || flowName === 'task') && ((input as { routing?: Routing }).routing || !existsSync(join(clydeHome(), 'roles.json'))) ? { routes: {} } : {}),
+      ...((flowName === 'ship' || flowName === 'task' || flowName === 'design') && ((input as { routing?: Routing }).routing || !existsSync(join(clydeHome(), 'roles.json'))) ? { routes: {} } : {}),
       ...(paseoParentId ? {paseoParentId} : {}),
       ...(parentThreadId ? { parentThreadId } : {}),
     }

@@ -8,7 +8,7 @@ import { rungLabel } from '../threads.ts'
 import type { Rung, Thread } from '../types.ts'
 import { skillPath } from './gate.ts'
 import { verdictEntry } from './memory.ts'
-import { memoryMaintenance,planning,blockQuestion, firstLine, judgePrompt, limitQuestion, workerPrompt } from './prompts.ts'
+import { memoryMaintenance,planning,blockQuestion, escalationQuestion, firstLine, isApproval, judgePrompt, limitQuestion, workerPrompt } from './prompts.ts'
 import type { Driver } from './runtime.ts'
 import { commitsSince, diffSince, headSha } from './shell.ts'
 import type { Attempt, Check, StageRecord, StageResult, StageSpec, Verdict, WorkerResult } from './types.ts'
@@ -48,6 +48,13 @@ export async function runStage(d: Driver, spec: StageSpec): Promise<StageResult>
   const workers = routed ? [] : ladder(rec.role)
   let notes = rec.attempts.at(-1)?.ok === false ? notesOf(rec.attempts.at(-1)!) : ''
   for (;;) {
+    // A planning stage that keeps failing the judge goes to Wen instead of looping toward the attempt cap. Checked at the
+    // top so a restart while the escalation waits asks it again instead of starting another attempt.
+    if (planning(spec) && judgedFails(rec).length >= planJudgeRounds()) {
+      const esc = await escalate(d, spec, rec)
+      if (esc?.accepted) return pass(d, rec, esc.accepted, true)
+      if (esc?.notes) notes = esc.notes
+    }
     const maxAttempts = maxStageAttempts()
     if (rec.attempts.length >= maxAttempts) {
       Object.assign(rec, { status: 'failed', endedAt: now() })
@@ -132,7 +139,7 @@ async function attempt(d: Driver, spec: StageSpec, rec: StageRecord, rung: Rung,
   const prompt = workerPrompt({ run, spec, attempt: n, notes, skillFile: spec.skill ? skillPath(spec.skill) : undefined, root: repoRoot(), bin: clydeBin() })
   // The worker starts from a list the runtime writes, one item per gate criterion, and adds its own steps under them.
   const representative = !run.directory && !run.parentThreadId && rec.attempts.length === 0 &&
-    ((run.flow === 'task' && spec.name === 'task') || (run.flow === 'ship' && spec.name === 'plan'))
+    ((run.flow === 'task' && spec.name === 'task') || (run.flow === 'ship' && spec.name === 'plan') || (run.flow === 'design' && spec.name === 'design'))
   const baseline = rec.baselineChecks?.map(c => `exit ${c.code}: ${c.cmd}`).join('\n')
   const worker = d.startThread({ title: `${run.id} ${spec.name} #${n} worker`, prompt: baseline ? prompt + "\nBefore this stage edited the worktree, the runtime observed:\n" + baseline : prompt, rung, stage: spec.name, ...(spec.readOnly ? { readOnly: true } : {}),
     ...(!run.directory && !spec.readOnly && !(planning(spec) && spec.extract) && (!run.paseoParentId || memoryMaintenance(run)) ? { list: [...spec.criteria, REPORT_ITEM] } : {}), ...(representative ? { mirrorTitle: run.title } : {}) })
@@ -198,6 +205,7 @@ async function gradeOutput(d: Driver, spec: StageSpec, rec: StageRecord, a: Atte
       return fail(d, a, (err as Error).message, { extractError: true })
     }
     if (artifact === undefined) return fail(d, a, "The worker's output doesn't hold what this stage makes.", { extractError: true })
+    a.artifact = artifact
   }
   const checks: Check[] = []
   for (const cmd of spec.checks ?? []) checks.push({ cmd, ...(await d.check(cmd)) })
@@ -289,6 +297,10 @@ async function judge(d: Driver, spec: StageSpec, rec: StageRecord, a: Attempt, o
     prompt += '\nThe runtime executed these checks before the first worker attempt. Compare them with the post-change checks above:\n' +
       rec.baselineChecks.map(c => `${c.cmd} exited ${c.code}\n${c.output.slice(-2000)}`).join('\n')
   }
+  // A fresh judge each round always finds something new to want, so a plan chases a moving target. Later rounds may only
+  // fail on what an earlier judge already raised, or on a fact that is wrong in the repo.
+  const prior = planning(spec) ? priorFinding(rec, a) : undefined
+  if (prior?.verdict) prompt += '\n' + ratchetNote(prior)
   if (d.run.paseoParentId && a.result && !planning(spec) && !memoryMaintenance(d.run)) {
     prompt += '\nWorker-reported evidence (verify against files, checks and the change):\n' + JSON.stringify({ current: a.result, earlier: rec.attempts.filter(attempt => attempt.n < a.n && attempt.result).slice(-2).map(attempt => ({ attempt: attempt.n, report: attempt.result, checks: attempt.checks })) }).slice(0, 12000)
   }
@@ -337,13 +349,13 @@ function notesOf(a: Attempt): string {
 }
 
 /** The verdict goes to memory before the stage counts as passed, so a restart while memory is down reruns the stage rather than losing it. */
-async function pass(d: Driver, rec: StageRecord, out: Extract<Outcome, { ok: true }>): Promise<StageResult> {
+async function pass(d: Driver, rec: StageRecord, out: Extract<Outcome, { ok: true }>, acceptedByWen = false): Promise<StageResult> {
   rec.entry = await d.remember(verdictEntry(d.run, rec, out.verdict, out.diff, out.checks))
-  Object.assign(rec, { status: 'passed', verdict: out.verdict, summary: out.summary, endedAt: now() })
+  Object.assign(rec, { status: 'passed', verdict: out.verdict, summary: out.summary, endedAt: now(), ...(acceptedByWen ? { acceptedByWen } : {}) })
   if (out.artifact !== undefined) rec.artifact = out.artifact
   d.save()
   const n = rec.attempts.length
-  d.emit('run.passed', `Run ${d.run.id} stage ${rec.name} passed on attempt ${n}.`, { stage: rec.name, attempts: n, entry: rec.entry })
+  d.emit('run.passed', `Run ${d.run.id} stage ${rec.name} ${acceptedByWen ? 'was accepted by Wen' : 'passed'} on attempt ${n}.`, { stage: rec.name, attempts: n, entry: rec.entry, ...(acceptedByWen ? { acceptedByWen } : {}) })
   return resultOf(rec)
 }
 
@@ -352,7 +364,57 @@ function resultOf(rec: StageRecord): StageResult {
   const verdict = rec.verdict ?? last ?? { verdict: 'fail', criteria: [], notes: rec.attempts.at(-1)?.reason ?? 'No attempt finished.' }
   const out: StageResult = { passed: rec.status === 'passed', attempts: rec.attempts.length, verdict, summary: rec.summary ?? '' }
   if (rec.artifact !== undefined) out.artifact = rec.artifact
+  if (rec.acceptedByWen) out.acceptedByWen = true
   return out
+}
+
+/** How many judged fails a planning stage takes before Wen decides. CLYDE_PLAN_JUDGE_ROUNDS overrides the default of 3. */
+export function planJudgeRounds(): number {
+  const raw = Number(process.env.CLYDE_PLAN_JUDGE_ROUNDS)
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 3
+}
+
+/** Attempts the judge graded and failed since Wen last answered an escalation. Launch and limit failures don't count. */
+export function judgedFails(rec: StageRecord): Attempt[] {
+  return rec.attempts.slice(rec.escalatedAt ?? 0).filter(a => a.ok === false && a.verdict?.verdict === 'fail' && !a.acceptedBlock && !a.reason?.startsWith('The judge rejected the block'))
+}
+
+async function escalate(d: Driver, spec: StageSpec, rec: StageRecord): Promise<{ accepted?: Extract<Outcome, { ok: true }>; notes?: string } | undefined> {
+  const fails = judgedFails(rec)
+  if (fails.length < planJudgeRounds()) return
+  const last = fails.at(-1)!
+  const findings = failureNotes(last.verdict!, [], '').trim()
+  const answer = await d.ask(`${spec.name}:escalate:${rec.attempts.length}`, 'approve', escalationQuestion(d.run, spec.name, fails.length, findings))
+  rec.escalatedAt = rec.attempts.length
+  rec.status = 'running'
+  d.save()
+  if (/^\s*stop\b/i.test(answer)) {
+    Object.assign(rec, { status: 'failed', endedAt: now() })
+    d.save()
+    throw d.stopped(`stage ${spec.name} stopped by the user`)
+  }
+  if (isApproval(answer) && last.artifact !== undefined) {
+    const verdict = { ...last.verdict!, notes: `Wen accepted this draft over the judge's findings. ${last.verdict!.notes}`.trim() }
+    return { accepted: { ok: true, verdict, summary: last.result?.summary ?? '', artifact: last.artifact, diff: '', checks: [] } }
+  }
+  return { notes: [notesOf(last), `Wen answered the escalation. Follow this over the judge's notes: ${answer}`].join('\n\n') }
+}
+
+function priorFinding(rec: StageRecord, a: Attempt): Attempt | undefined {
+  return judgedFails(rec).filter(p => p.n < a.n).at(-1)
+}
+
+function ratchetNote(prior: Attempt): string {
+  const failed = prior.verdict!.criteria.filter(c => !c.pass).map(c => `- ${c.criterion}\n  ${c.evidence}`).join('\n')
+  return [
+    '## Earlier findings',
+    '',
+    `An earlier judge failed attempt ${prior.n} for these:`,
+    failed || '- (no failed criteria listed)',
+    prior.verdict!.notes ? `Its notes: ${prior.verdict!.notes}` : '',
+    '',
+    "Fail this attempt only for an earlier finding that is still unresolved, or for a factual error you can point at in the repo: a path, function, argument, route or schema field the draft gets wrong, or a check that can't run. Don't raise new coverage, sizing or style demands. Put those in notes as advice.",
+  ].filter(line => line !== '').join('\n')
 }
 
 const FAST_MS = 30_000

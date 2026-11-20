@@ -41,7 +41,7 @@ export function mirrorName(t: Thread, home: string): string | null {
   if (!run || run.parentThreadId) return null
   if (t.mirrorTitle) return run.title
   const first = run.stages[0]
-  if (!first || ((run.flow !== 'task' || first.name !== 'task') && (run.flow !== 'ship' || first.name !== 'plan'))) return null
+  if (!first || ((run.flow !== 'task' || first.name !== 'task') && (run.flow !== 'ship' || first.name !== 'plan') && (run.flow !== 'design' || first.name !== 'design'))) return null
   return first.attempts[0]?.threadId === t.id ? run.title : null
 }
 

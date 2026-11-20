@@ -4,6 +4,8 @@ import type { Rung } from '../types.ts'
 
 export type StageSpec = {
   name: string; skill?: string; prompt: string; criteria: string[]; checks?: string[]; role?: string
+  // Judgment calls the judge comments on in notes. They never fail the stage.
+  advisory?: string[]
   route?: Stage
   readOnly?: boolean
   resultTemplate?: string
@@ -19,12 +21,14 @@ export type WorkerOutput = { text: string; result: WorkerResult | null }
 
 export type Check = { cmd: string; code: number; output: string }
 
-export type StageResult = { passed: boolean; attempts: number; verdict: Verdict; summary: string; artifact?: unknown }
+export type StageResult = { passed: boolean; attempts: number; verdict: Verdict; summary: string; artifact?: unknown; acceptedByWen?: boolean }
 
 export type Attempt = {
   n: number; round: number; rung: Rung; threadId: string; startedAt: string; endedAt?: string
   ok?: boolean; reason?: string; result?: WorkerResult; checks?: Check[]; judgeId?: string; judgeRung?: Rung; verdict?: Verdict
   providerError?:string; acceptedBlock?: string; limit?: string; extractError?: boolean
+  // The stage's product from this attempt, kept on failure so Wen can accept it over the judge.
+  artifact?: unknown
 }
 
 export type StageStatus = 'running' | 'asking' | 'passed' | 'skipped' | 'failed'
@@ -33,6 +37,8 @@ export type StageRecord = {
   baselineChecks?: Check[]
   name: string; skill?: string; role: string; status: StageStatus; base: string; round: number; attempts: Attempt[]
   verdict?: Verdict; summary?: string; artifact?: unknown; entry?: string; startedAt: string; endedAt?: string
+  // Attempt count when Wen last answered an escalation. Judged fails after it count toward the next one.
+  escalatedAt?: number; acceptedByWen?: boolean
 }
 
 export type AskKind = 'provider' | 'approve' | 'block' | 'limit' | 'memory'

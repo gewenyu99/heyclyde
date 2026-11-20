@@ -11,7 +11,7 @@ export const composerDraftSchema = z.preprocess(value=>{
   return value;
 },z.object({
   project:z.string().default(""),selectedWorkspace:z.string().default(""),chatId:z.string().default(""),text:z.string().default(""),
-  flow:z.enum(["task","ship"]).default("task"),worker:z.enum(workerModels).default("auto"),
+  flow:z.enum(["task","ship","design"]).default("task"),worker:z.enum(workerModels).default("auto"),
   doneWhen:z.string().default(""),showCriteria:z.boolean().default(false),allowNeon:z.boolean().default(false),
   mode:z.enum(["auto","manual"]).default("manual"),menu:z.enum(["project","workspace","chat","worker"]).nullable().default(null),routingNote:z.string().default(""),
   suggestion:z.object({projectId:z.string(),reason:z.string(),prompt:z.string(),revision:z.number(),catalogue:z.string()}).optional(),

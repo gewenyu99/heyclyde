@@ -261,9 +261,9 @@ export function residents(server: PluginServerContext) {
   const delegate = defineAgentTool({
     name: "clyde_delegate",
     description:
-      "Start background work in an isolated worktree and return immediately. Pass only explicit model overrides. Use ship for a substantial feature. Request draftPR only when the user authorizes publication.",
+      "Start background work in an isolated worktree and return immediately. Pass only explicit model overrides. Use ship for a substantial feature to build. Use design for research, prior art or a high-level design to discuss before anything is built. Request draftPR only when the user authorizes publication.",
     input: z.object({
-      flow: z.enum(["task", "ship"]),
+      flow: z.enum(["task", "ship", "design"]),
       intent: z.string().min(1),
       criteria: z.array(z.string().min(1)).min(1),
       complexity: z.enum(["routine", "complex"]),
@@ -289,7 +289,7 @@ export function residents(server: PluginServerContext) {
       };
       const row = discover(agent.id, agent.cwd, agent.provider);
       const notes = await handoff(row, input.intent, paseo, true);
-      const context = input.flow === "ship"
+      const context = input.flow === "ship" || input.flow === "design"
         ? { intent: input.intent, notes: input.criteria.join("\n") + notes }
         : { prompt: input.intent + notes, criteria: input.criteria };
       const run = await call<Run>("POST", "/runs", {

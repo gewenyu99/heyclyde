@@ -86,7 +86,7 @@ test('clyde flow refuses bad usage and a flow that does not exist', async () => 
     assert.match(bad.stderr, /^--input must be JSON or @file\.json, and \{nope isn't/)
     const missing = await clyde(['flow', 'run', 'nope', '--input', '{}'], s.repo)
     assert.equal(missing.code, 1)
-    assert.equal(missing.stderr, 'clyde flow run: no flow nope. Flows: ship, task\n')
+    assert.equal(missing.stderr, 'clyde flow run: no flow nope. Flows: design, ship, task\n')
     const input = join(s.state, 'input.json')
     writeFileSync(input, JSON.stringify({ prompt: 'x' }))
     const fromFile = await clyde(['flow', 'run', 'task', '--input', `@${input}`], s.repo)

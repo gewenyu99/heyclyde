@@ -39,7 +39,7 @@ export function Composer(
   function writeDraft(patch:Partial<ComposerDraft>){if((Object.keys(patch) as (keyof ComposerDraft)[]).every(key=>Object.is(formRef.current[key],patch[key])))return;const next={...formRef.current,...patch};formRef.current=next;setLocalDraft(next);onDraftStateChange?.(next);}
   const {project,chatId,text,flow,worker,menu,doneWhen,showCriteria,allowNeon,mode,routingNote,suggestion}=form;
   const setProject=(project:string)=>writeDraft({project}),setChatId=(chatId:string)=>writeDraft({chatId}),setText=(text:string)=>writeDraft({text});
-  const setFlow=(flow:"task"|"ship")=>writeDraft({flow}),setWorker=(worker:Worker)=>writeDraft({worker}),setMenu=(menu:ComposerDraft["menu"])=>writeDraft({menu});
+  const setFlow=(flow:"task"|"ship"|"design")=>writeDraft({flow}),setWorker=(worker:Worker)=>writeDraft({worker}),setMenu=(menu:ComposerDraft["menu"])=>writeDraft({menu});
   const setDoneWhen=(doneWhen:string)=>writeDraft({doneWhen}),setShowCriteria=(showCriteria:boolean)=>writeDraft({showCriteria}),setAllowNeon=(allowNeon:boolean)=>writeDraft({allowNeon});
   const setMode=(mode:"auto"|"manual")=>writeDraft({mode}),setRoutingNote=(routingNote:string)=>writeDraft({routingNote}),setSuggestion=(suggestion:ComposerDraft["suggestion"])=>writeDraft({suggestion});
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
@@ -197,6 +197,7 @@ export function Composer(
         <View style={{ flexDirection: "row", gap: 6 }}>
           {control("Quick task", () => setFlow("task"), flow === "task", { selected: flow === "task" })}
           {control("Plan a feature", () => setFlow("ship"), flow === "ship", { selected: flow === "ship" })}
+          {control("Discuss a design", () => setFlow("design"), flow === "design", { selected: flow === "design" })}
         </View>
       </View>
       <TextInput
@@ -207,6 +208,8 @@ export function Composer(
         editable={!busy}
         placeholder={flow === "ship"
           ? "Describe the feature you want to plan…"
+          : flow === "design"
+          ? "What should Clyde research and design with you?"
           : "What should Clyde do in this project?"}
         placeholderTextColor={c.foregroundMuted}
         style={{
@@ -265,7 +268,7 @@ export function Composer(
           }}
         >
           <Text style={{ color: inactive ? c.foregroundMuted : c.accentForeground, fontWeight: "700", fontSize: 13 }}>
-            {busy ? "Starting…" : routingBusy ? "Choosing project…" : needsRouting ? "Choose project" : flow === "ship" ? "Start planning" : "Start task"}
+            {busy ? "Starting…" : routingBusy ? "Choosing project…" : needsRouting ? "Choose project" : flow === "ship" ? "Start planning" : flow === "design" ? "Start design" : "Start task"}
           </Text>
         </Pressable>
       </View>

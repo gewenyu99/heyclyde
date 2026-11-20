@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { extractPlan, run as ship } from '../flows/ship.ts'
-import { PLAN_CRITERIA, PLAN_RESULT_BLOCK, planPrompt, workerPrompt } from '../src/flow/prompts.ts'
+import { PLAN_ADVISORY, PLAN_CRITERIA, PLAN_RESULT_BLOCK, planPrompt, workerPrompt } from '../src/flow/prompts.ts'
 import { runStage } from '../src/flow/stage.ts'
 import type { Driver } from '../src/flow/runtime.ts'
 import type { Run, StageSpec } from '../src/flow/types.ts'
@@ -20,12 +20,13 @@ test('plan worker returns one reviewable artifact without a second shell reporti
   assert.equal(prompt.split(PLAN_RESULT_BLOCK).length, 2)
 })
 
-test('plan gate tells planner and judge to decompose until cheap rungs can do every leaf with its own check', () => {
+test('plan gate tells the planner to decompose for cheap rungs, but leaves slice size to advice', () => {
   const prompt = planPrompt(plan.intent)
   assert.match(prompt, /cheap rung/i)
   assert.match(prompt, /decompos/i)
   assert.match(prompt, /each (piece|slice).*check/i)
-  assert.ok(PLAN_CRITERIA.some((c) => /cheap rung/i.test(c)))
+  assert.ok(!PLAN_CRITERIA.some((c) => /cheap rung/i.test(c)), 'slice size is taste, so it never fails a plan')
+  assert.ok(PLAN_ADVISORY.some((c) => /cheap rung/i.test(c)))
   assert.ok(PLAN_CRITERIA.some((c) => /each (piece|slice).*check/i.test(c)))
 })
 

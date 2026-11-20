@@ -267,8 +267,8 @@ test('the run routes refuse bad starts and answers, and /health counts runs', as
   const status = (p: Promise<unknown>) => p.then(() => 200, (e: { status: number; message: string }) => `${e.status} ${e.message}`)
   try {
     assert.deepEqual(await client.runs(), [])
-    assert.equal(await status(client.call('POST', '/runs', { flow: 'nope', input: TASK, cwd: s.repo })), '400 no flow nope. Flows: ship, task')
-    assert.equal(await status(client.call('POST', '/runs', { flow: '../task', input: TASK })), '400 no flow ../task. Flows: ship, task')
+    assert.equal(await status(client.call('POST', '/runs', { flow: 'nope', input: TASK, cwd: s.repo })), '400 no flow nope. Flows: design, ship, task')
+    assert.equal(await status(client.call('POST', '/runs', { flow: '../task', input: TASK })), '400 no flow ../task. Flows: design, ship, task')
     assert.equal(await status(client.call('POST', '/runs', { flow: 'task', input: { prompt: 'x' }, cwd: s.repo })), '400 bad input for flow task: criteria must be a non-empty list of strings')
     assert.equal(await status(client.call('POST', '/runs', { flow: 'ship', input: {}, cwd: s.repo })), '400 bad input for flow ship: intent must be a non-empty string')
     assert.match(String(await status(client.call('POST', '/runs', { flow: 'task', input: TASK, cwd: s.state }))), /^400 can't cut a worktree from /)

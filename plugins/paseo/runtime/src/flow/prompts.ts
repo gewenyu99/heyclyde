@@ -118,6 +118,9 @@ export function judgePrompt(o: JudgePromptInput): string {
     run.directory ? `This is a folder workflow restricted to ${run.cwd}. Start in this folder and inspect only files relevant to the requested work. Do not select another project, edit files or require unrequested commits. Acceptance commands run from this exact folder. Grade the requested criteria, relevant files and actual runtime checks. Requested work:\n${spec.prompt}` : planning(spec) ? `Requested change:\n${spec.prompt}\n\nClyde runs implementation, quality, cleanup, and review as separate gates. Grade the product slices against the requested change. Those built-in gates do not need separate plan slices. Grade each slice title and its acceptance array together. Commands already run at the repository root. Do not require the plan to repeat that location or command in the title.` : `Assigned work:\n${spec.prompt}`,
     `## The gate\n\n${numbered(spec.criteria)}`,
   ]
+  if (spec.advisory?.length) {
+    parts.push(`## Advice only\n\nThese call for judgment, so they never fail the stage. Don't grade them in criteria. Put any concrete advice on them in notes.\n\n${spec.advisory.map((c) => `- ${c}`).join('\n')}`)
+  }
   const shown = o.diff.length > DIFF_IN_PROMPT ? `${o.diff.slice(0, DIFF_IN_PROMPT)}\n[The diff is cut here at ${DIFF_IN_PROMPT} of ${o.diff.length} characters. Read the files for the rest.]` : o.diff
   parts.push([
     '## The change',
@@ -203,12 +206,57 @@ export function isApproval(answer: string): boolean {
 
 // ---------------------------------------------------------------- ship's stage prompts
 
+// Hard gate items are facts a judge can confirm by reading the plan and the repo. Taste (slice size, abstraction, how
+// thorough a check is) goes in PLAN_ADVISORY: the judge comments on it and never fails a plan for it. A judge grading taste
+// flipped between "combine slices" and "split slices" on consecutive attempts of the same plan.
 export const PLAN_CRITERIA = [
-  "Slices are the right size. Each one fits a cheap rung, Sonnet 5.5 or GPT-6.1 Sol at medium, in one judged stage, and no smaller: two neighbours a cheap rung could do together are one slice. Most plans have 5 to 30. They're in dependency order.",
-  'Acceptance is concrete. Each slice names its own check, a command run from the repo root, that would fail before the slice lands and pass after. The plan states the check, and nobody runs it until the slice is built.',
-  'The intent is covered. Every part of the intent lands in a slice, or the plan names it as left out and says why.',
-  'The plan fits the code. Every path, module and command it names exists in this repo, or the plan says a slice creates it.',
+  'The plan fits the code. Every path, module, function, route and schema field it names exists in this repo as named, with the arguments the plan uses, or the plan says which slice creates it.',
+  "Each slice has its own check. Each slice names at least one shell command, run from the repo root, that targets that slice's change (its new test file, test name, route or command) and would fail before the slice lands. The plan states the check, and nobody runs it until the slice is built.",
+  'The intent is mapped. Each distinct question or deliverable in the request maps to a named slice, or the plan names it as left out and says why.',
 ]
+
+export const PLAN_ADVISORY = [
+  'Slice size. Each slice fits a cheap rung, Sonnet 5.5 or GPT-6.1 Sol at medium, in one judged stage, and neighbours a cheap rung could do together are one slice. Slices are in dependency order.',
+  'Check depth. Each check covers the behavior its slice promises, not just that a file or name exists.',
+]
+
+export const DESIGN_CRITERIA = [
+  'Each question is answered. Every distinct question or deliverable in the request has its own section that answers it, or the section says what is still unknown and why.',
+  'Prior art is used. Every outside project, library or paper the doc names comes with what this design borrows from it or rejects, and why.',
+  'The doc fits the code. Every path, module, command and API in this repo the doc names exists as named, or the doc marks it as proposed.',
+  'Open questions are listed. The doc ends with the decisions it needs from Wen.',
+]
+
+export const DESIGN_ADVISORY = [
+  'Soundness. The design is simple, its parts have clear seams, and it reuses what the repo already has.',
+]
+
+export const DESIGN_RESULT_BLOCK = '```json\n{"status": "done", "summary": "...", "evidence": [{"criterion": "...", "evidence": "..."}]}\n```'
+
+export function designPrompt(intent: string, notes?: string): string {
+  const parts = [
+    `Write a design doc for this request: ${intent.trim()}`,
+    "This is for discussion with Wen, not a build plan. Don't change any files. Read the code in your directory so the design fits what exists, and look for prior art.",
+    'Give each question or deliverable in the request its own section. For each outside project you cite, say what to borrow or reject and why. Mark anything new as proposed. End with a section titled Open questions listing the decisions you need from Wen.',
+    'Put the whole doc in one fenced markdown block (```markdown ... ```), then end your last message with the fenced json result block shown below.',
+  ]
+  if (notes?.trim()) parts.push(`Wen's feedback on the last draft:\n\n${notes.trim()}\n\nRevise the doc with it.`)
+  return parts.join('\n\n')
+}
+
+export function designQuestion(run: Run, summary: string, entry: string): string {
+  return `The design doc for run ${run.id} is ready. ${sentence(firstLines(summary) || 'No summary')} Read it with clyde notes get ${entry}. Answer approved to close the run, or say what to change and the designer revises it.`
+}
+
+export function escalationQuestion(run: Run, stage: string, rounds: number, notes: string): string {
+  return [
+    `The judge failed stage ${stage} of run ${run.id} ${rounds} times in a row. Its remaining findings:`,
+    '',
+    notes.trim() || 'No notes.',
+    '',
+    'Answer approved to accept the last draft as it is, give direction for another round, or stop.',
+  ].join('\n')
+}
 
 export const REVIEW_CRITERIA = [
   'Pinned to commits. The review names the base and head it read, and the head is this branch.',
