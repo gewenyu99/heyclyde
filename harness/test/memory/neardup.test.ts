@@ -111,3 +111,17 @@ test('R16 the check stays quick with 2,000 recent notes in the project', { skip:
     sql(`delete from memory.link where src like 'nd-seed-%' or dst like 'nd-seed-%'; delete from memory.entry where id like 'nd-seed-%'`)
   }
 })
+
+test('R16 with the embedding budget spent, remember saves and names nothing', { skip: SKIP }, async () => {
+  const { a, b } = pair()
+  await remember({ body: a })
+  sql(`insert into memory.openai_usage (month, kind, tokens) values (date_trunc('month', now())::date, 'embed', 1000000000)
+    on conflict (month, kind) do update set tokens = excluded.tokens`)
+  try {
+    const r = await remember({ body: b })
+    assert.doesNotMatch(r.text, /Similar note/)
+    assert.equal(sql(`select count(*)::int as n from memory.entry where id = '${r.id}'`)[0].n, 1)
+  } finally {
+    sql(`delete from memory.openai_usage where kind = 'embed'`)
+  }
+})
