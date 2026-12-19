@@ -38,6 +38,25 @@ const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[
 
 export const MAX_CHARS: Record<string, number> = { title: 300, body: 4000, evidence: 20000 };
 export const BODY_SHORT = 500;
+
+/** R42 (amended 2026-12-19): text over `max` characters cut to at most `max`, ending in "…". The cut falls after the last
+ * sentence end (. ! or ? followed by whitespace) that keeps at least half the room, else at the last word boundary, else
+ * hard at max - 1 (never inside a surrogate pair). Text at or under `max` comes back unchanged. */
+export function trimAtBoundary(text: string, max = BODY_SHORT): string {
+  if (text.length <= max) return text;
+  const room = max - 1;
+  for (let i = room - 1; i >= Math.floor(max / 2); i--) {
+    if (/[.!?]/.test(text[i]) && /\s/.test(text[i + 1] ?? " ")) return text.slice(0, i + 1) + "…";
+  }
+  for (let i = room; i > 0; i--) {
+    if (/\s/.test(text[i])) {
+      const head = text.slice(0, i).trimEnd();
+      if (head) return head + "…";
+    }
+  }
+  const hard = /[\ud800-\udbff]/.test(text[room - 1]) ? room - 1 : room;
+  return text.slice(0, hard) + "…";
+}
 export const MAX_BLOBS = 16;
 export const MAX_BLOB_BYTES = 4 * 1024 * 1024;
 export const MAX_BLOBS_BYTES = 8 * 1024 * 1024;

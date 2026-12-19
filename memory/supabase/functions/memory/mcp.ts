@@ -194,7 +194,8 @@ export const TOOLS = [
       "the person or a reviewing agent reviews it.\n\n" +
       "pattern: projects, decisions, observations, preferences, recommendations, references or reactions.\n" +
       "title, body: a one-line title, and the summary recall ranks on. A note stays under 500 characters, with the details " +
-      "in artifacts. A body over 500 characters is refused unless long is true. 4000 is the most.\n" +
+      "in artifacts. A longer body keeps its first 500 characters, cut at a sentence or word, and its full text becomes the " +
+      "artifact <id>-detail.md, unless long is true. 4000 is the most.\n" +
       "evidence: what backs it.\n" +
       "kind: observation (default: an inference or summary), fact, wen or plan. A fact starts high only when its evidence " +
       "is a line from a tool's output that Clyde holds: evidence_event is the event id the hook printed, and evidence " +
@@ -301,7 +302,8 @@ export const TOOLS = [
     description: "Puts a task on the quest board for the person's other agents to claim, like a mission board. It's for work " +
       "another agent should pick up, not for telling one agent something (that's post_message).\n\n" +
       "title: up to 120 characters.\n" +
-      "brief: what to do and why, up to 500 characters. The details go in artifacts.\n" +
+      "brief: what to do and why, up to 500 characters. The details go in artifacts. A longer brief, up to 4000, keeps its " +
+      "first 500 characters and its full text becomes the quest's brief.md artifact.\n" +
       "done_when: one line any agent can check to tell the quest is finished, up to 300 characters.\n" +
       "tags: up to 8 lowercase words.\n" +
       "priority: urgent, high, normal (default) or low.\n" +
@@ -314,7 +316,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object", required: ["title", "brief", "done_when"],
       properties: {
-        title: str("Up to 120 characters"), brief: str("What to do and why, up to 500 characters"),
+        title: str("Up to 120 characters"), brief: str("What to do and why, up to 500 characters (up to 4000; past 500 the full brief becomes brief.md)"),
         done_when: str("How anyone can tell it's finished, up to 300 characters"),
         tags: { type: "array", items: { type: "string" }, description: "Up to 8 lowercase words" },
         priority: str("urgent, high, normal (default) or low"), context: str("work, home, hobby, personal or both. Default: the agent's own"),
@@ -713,9 +715,11 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       agent: me, context: c.agent?.context ?? null, session: c.session,
       profile: c.agent ? `${c.agent.name}, a ${c.agent.context} agent on ${c.agent.surface}` : null,
       computer: c.agent?.computer ?? null, projects: c.agent?.projects ?? [], repo: c.sessionRepo, agentScope: scopeOf(c),
+      overflow: !c.entitlement || c.entitlement.plan.artifacts !== false,
     });
     await limits.countBlobs(c.entitlement, r.blobs);
     return [`Remembered ${r.id}.`,
+      ...(r.trimmed ? [`Body trimmed to ${r.trimmed.chars} characters; the full text is in ${r.trimmed.artifact}.`] : []),
       ...r.blobs.map((b: { name: string; sha256: string; kind: string; size: number }) => `Blob ${b.name}: ${b.sha256} (${b.kind}, ${b.size} bytes)`),
       "Keyword search finds it now. Vector search finds it after the next embedding sync."].join("\n");
   },

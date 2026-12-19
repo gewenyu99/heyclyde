@@ -64,8 +64,14 @@ Deno.test('the instructions and the remember description say artifact and 500', 
 
 const base = { pattern: 'observations', title: 'A title', body: 'x'.repeat(501), evidence_kind: 'summary', evidence: 'seen', sensitivity: 'normal' }
 
-Deno.test('a body over 500 characters is refused for an agent unless long is true, and 4000 is the cap', async () => {
-  await assert.rejects(validate(base, 'agent'), (e: Error) => e instanceof Refused && /artifact/.test(e.message) && /500/.test(e.message))
+// R42, amended 2026-12-19 (like-vincent#46): past 500 an agent's body is trimmed and the full text becomes <id>-detail.md.
+// A plan without artifacts (overflow false) is refused as before.
+Deno.test('a body over 500 characters overflows to <id>-detail.md for an agent unless long is true, and 4000 is the cap', async () => {
+  const e = await validate(base, 'agent')
+  assert.ok(e.body.length <= 500 && e.body.endsWith('…'), e.body)
+  assert.deepEqual(e.blobs.map((b: { name: string }) => b.name), [`${e.id}-detail.md`])
+  assert.deepEqual(e.trimmed, { chars: e.body.length, artifact: `${e.id}-detail.md` })
+  await assert.rejects(validate(base, 'agent', 'agent', null, false), (e: Error) => e instanceof Refused && /artifact/.test(e.message) && /500/.test(e.message))
   assert.equal((await validate({ ...base, long: true }, 'agent')).body.length, 501)
   assert.equal((await validate({ ...base, body: 'x'.repeat(500) }, 'agent')).body.length, 500)
   await assert.rejects(validate({ ...base, body: 'x'.repeat(4001), long: true }, 'agent'), /limit is 4000/)
