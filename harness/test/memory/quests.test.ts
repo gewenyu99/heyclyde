@@ -138,7 +138,7 @@ test('R42 a long brief overflows to brief.md', { skip: SKIP }, async () => {
   assert.ok(claimed.text.includes('brief.md'), claimed.text)
   const read = await worker.send('get_blob', { sha256: blob.sha256 })
   assert.equal(read.error, false, read.text)
-  assert.ok(read.text.includes('Part 11 of the brief'), read.text)
+  assert.ok(read.text.includes(brief.slice(-60)), read.text)
 })
 
 test('R47 quests pass the judge', { skip: SKIP }, async () => {

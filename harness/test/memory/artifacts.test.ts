@@ -109,7 +109,8 @@ test('artifacts: hard cap still refuses, and long:true keeps a body whole', { sk
   assert.match(whole.text, /^Remembered/, whole.text)
   assert.equal(bodyOf(idOf(whole.text)), body)
   assert.equal(detailOf(idOf(whole.text)).length, 0)
-  const exact = await tool('remember', note(`exact ${nonce()}`, { body: words(500) }))
+  // words(500) ends in a space, which the store trims, so the 500-character body ends in a period instead.
+  const exact = await tool('remember', note(`exact ${nonce()}`, { body: words(499) + '.' }))
   assert.match(exact.text, /^Remembered/, exact.text)
   assert.equal(bodyOf(idOf(exact.text)).length, 500)
   assert.equal(exact.text.includes('-detail.md'), false, exact.text)
