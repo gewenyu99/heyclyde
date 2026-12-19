@@ -102,7 +102,7 @@ test('R47 post_quest refuses fields past their limits and writes nothing', { ski
   const s = await agent('r47-post2')
   const ok = { title: 'A quest', brief: 'A brief.', done_when: 'It is done.' }
   const bad: Record<string, unknown>[] = [
-    { title: 'x'.repeat(121) }, { brief: 'x'.repeat(501) }, { done_when: '' }, { done_when: 'x'.repeat(301) },
+    { title: 'x'.repeat(121) }, { brief: 'x'.repeat(4001) }, { done_when: '' }, { done_when: 'x'.repeat(301) },
     { priority: 'unrecognized' }, { context: 'invalid-realm' }, { tags: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] }, { for: 'Bad Name' },
   ]
   const before = countOf('quest', 'true')
@@ -114,6 +114,31 @@ test('R47 post_quest refuses fields past their limits and writes nothing', { ski
   const r = await s.send('post_quest', { ...ok, title: 't'.repeat(120), brief: 'b'.repeat(500) })
   assert.equal(r.error, false, r.text)
   assert.match(r.text, QUEST)
+})
+
+// R42, amended 2026-12-19 (like-vincent#46): a brief over 500 characters keeps its first 500 at a boundary, and the full
+// brief becomes the quest's brief.md artifact, which claim_quest lists and get_blob reads.
+test('R42 a long brief overflows to brief.md', { skip: SKIP }, async () => {
+  const s = await agent('r42-brief')
+  const brief = Array.from({ length: 12 }, (_, i) => `Part ${i} of the brief explains one more step to take. `).join('').trim().slice(0, 524)
+  assert.equal(brief.length, 524)
+  const r = await s.send('post_quest', { title: `Long brief ${nonce()}`, brief, done_when: 'The steps are done.' })
+  assert.equal(r.error, false, r.text)
+  assert.match(r.text, /^Posted quest #/)
+  const id = Number((QUEST.exec(r.text) ?? assert.fail(r.text))[1])
+  assert.ok(String(quest(id).brief).length <= 500, `${String(quest(id).brief).length}`)
+  assert.ok(r.text.includes('brief.md'), r.text)
+  const [blob] = sql(`select x.sha256, convert_from(b.content, 'UTF8') as text from memory.quest_blob x
+    join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256 where x.quest_id = ${id} and x.name = 'brief.md' and x.role = 'brief'`)
+  assert.ok(blob, 'brief.md is on the quest')
+  assert.equal(blob.text, brief)
+  const worker = await agent('r42-brief-worker')
+  const claimed = await worker.send('claim_quest', { id })
+  assert.equal(claimed.error, false, claimed.text)
+  assert.ok(claimed.text.includes('brief.md'), claimed.text)
+  const read = await worker.send('get_blob', { sha256: blob.sha256 })
+  assert.equal(read.error, false, read.text)
+  assert.ok(read.text.includes('Part 11 of the brief'), read.text)
 })
 
 test('R47 quests pass the judge', { skip: SKIP }, async () => {
