@@ -622,6 +622,8 @@ test('delete account', { skip: SKIP }, async () => {
       ('polar', 'cancel', 'sub-delacc'),
       ('polar', 'usage', '${delId}:2026-11-01:requests:2026-11-01T00');
     insert into memory.signup_attempt (client, email) values ('127.0.0.1', '${email}');
+    insert into memory.invite (code, label) values ('del-${delWait}', 'Delete test');
+    insert into memory.invite_redemption (code, owner_id, email) values ('del-${delWait}', '${delId}', '${email}');
     insert into memory.oauth_consent (authorization_id, code_verifier, pending_jwt, pending_user, decision_token, direct)
       values ('${delWait}', '', 'tok-del', '${JSON.stringify({ id: delId, email })}', 'dt.cb', true);`)
 
@@ -639,6 +641,8 @@ test('delete account', { skip: SKIP }, async () => {
   assert.equal(sql(`select count(*)::int as n from memory.signup_attempt where lower(email) = lower('${email}')`)[0].n, 0)
   assert.ok(sql(`select count(*)::int as n from memory.signup_attempt where client = '127.0.0.1' and email like 'deleted:%'`)[0].n >= 1)
   assert.equal(sql(`select count(*)::int as n from memory.oauth_consent where authorization_id = '${delWait}'`)[0].n, 0)
+  // An invite redemption holds the owner's id and email, so it goes too (R65 amended).
+  assert.equal(sql(`select count(*)::int as n from memory.invite_redemption where owner_id = '${delId}' or lower(email) = lower('${email}')`)[0].n, 0)
   assert.equal(sql(`select count(*)::int as n from storage.objects where bucket_id = 'memory-blobs' and name like '${delId}/%'`)[0].n, 0)
   const remainingObjects = [...(memory.storage?.objects.keys() ?? [])].filter((k) => k.startsWith(`${delId}/`) || k.startsWith(`incoming/${delId}/`))
   assert.equal(remainingObjects.length, 0, JSON.stringify(remainingObjects))

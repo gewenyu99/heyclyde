@@ -754,9 +754,11 @@ test('admin: plans and entitlements are readable, and a plan is changed by data'
   const admin = (method: string, path: string, body?: unknown) =>
     request(method, `${memory.url}/api/v1${path}`, { headers: bearer(memory.adminToken), body, timeoutMs: 30_000 })
   const plans = JSON.parse((await admin('GET', '/billing/plans')).text).plans as Record<string, any>[]
-  // Two paid plans (starter, clyde), a comp plan for Wen (owner), and the tightened free allocation.
-  // bench is this file's own plan for the timing tests.
-  assert.deepEqual(plans.map((p) => p.id).filter((id) => id !== 'bench').sort(), ['clyde', 'free', 'owner', 'starter'])
+  // Two paid plans (starter, clyde), a comp plan for Wen (owner), the unlisted comp plan partner invites grant (partner,
+  // R50 amended), and the tightened free allocation. bench is this file's own plan for the timing tests.
+  assert.deepEqual(plans.map((p) => p.id).filter((id) => id !== 'bench').sort(), ['clyde', 'free', 'owner', 'partner', 'starter'])
+  const partnerPlan = plans.find((p) => p.id === 'partner')!
+  assert.deepEqual([partnerPlan.open, partnerPlan.listed, partnerPlan.recalls_month, partnerPlan.remembers_month], [true, false, null, null])
   const owner = plans.find((p) => p.id === 'owner')!
   assert.deepEqual([owner.open, owner.recalls_month, owner.remembers_month, owner.openai_tokens_month, owner.burst_calls], [true, null, null, null, null])
   const freePlan = plans.find((p) => p.id === 'free')!
