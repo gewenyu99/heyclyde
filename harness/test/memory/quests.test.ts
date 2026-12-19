@@ -218,7 +218,8 @@ test('R86 any call by the holder renews its lease', { skip: SKIP }, async () => 
   assert.equal((await b.send('recall', { query: 'oolong temperature' })).error, false)
   assert.equal(leaseAt(id), pinned, "another agent's call leaves the lease alone")
   // The same name on another device renews nothing either: the claim is the name and the device.
-  const elsewhere = await agent('r86-a1', 'work', newDevice(`r86-dev-${nonce()}`))
+  // Registering the name there is refused (it is a's), so this session goes by the client name, which resolves to the same name.
+  const elsewhere = await open(newDevice(`r86-dev-${nonce()}`), 'r86-a1')
   assert.equal((await elsewhere.send('recall', { query: 'oolong temperature' })).error, false)
   assert.equal(leaseAt(id), pinned, 'the same name on another device leaves the lease alone')
   // The holder's own call, of a tool that isn't a quest tool, renews it to a full lease.
