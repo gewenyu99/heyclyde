@@ -167,11 +167,14 @@ export async function searchArchive(
     : db``;
   const beforeSql = args.before && DATE_RE.test(args.before) ? db`and e.created_at < (${args.before}::date + interval '1 day')` : db``;
   const afterSql = args.after && DATE_RE.test(args.after) ? db`and e.created_at >= ${args.after}::date` : db``;
-  const zhSql = terms.length ? db`or e.search_text like any(${terms}::text[])` : db``;
+  // tsv_en and search_text both hold the body and evidence, so they match only notes that aren't private. A private note
+  // matches on its id and title alone (R85), the same rule searchColdRecords keeps for archived notes.
+  const zhSql = terms.length ? db`or (e.sensitivity <> 'private' and e.search_text like any(${terms}::text[]))` : db``;
+  const zhTitleSql = terms.length ? db`or (e.sensitivity = 'private' and e.title like any(${terms}::text[]))` : db``;
 
   const rows = await db`select e.id, e.title, e.body, e.kind, e.pattern, e.scope, e.confidence, e.sensitivity,
       e.created_at, sup.src as superseded_by, x.entry_id is not null as has_embedding,
-      coalesce(ts_rank_cd(e.tsv_en, t.q), 0)
+      coalesce(ts_rank_cd(case when e.sensitivity = 'private' then to_tsvector('english'::regconfig, coalesce(e.title, '')) else e.tsv_en end, t.q), 0)
         + case when e.id ilike ${likePattern} then 2.0 else 0 end
         + case when e.title ilike ${likePattern} then 1.0 else 0 end as rank_score
     from memory.entry e
@@ -184,8 +187,10 @@ export async function searchArchive(
       order by se.created_at desc, l.src desc limit 1
     ) sup on true
     where (
-        (t.q is not null and e.tsv_en @@ t.q)
+        (t.q is not null and e.sensitivity <> 'private' and e.tsv_en @@ t.q)
+        or (t.q is not null and e.sensitivity = 'private' and to_tsvector('english'::regconfig, coalesce(e.title, '')) @@ t.q)
         ${zhSql}
+        ${zhTitleSql}
         or e.id ilike ${likePattern}
         or e.title ilike ${likePattern}
         or (e.sensitivity <> 'private' and (e.body ilike ${likePattern} or e.evidence ilike ${likePattern}))

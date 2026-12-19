@@ -62,7 +62,7 @@ export const TOOLS = [
     name: "register_agent",
     ...hints("Register agent", false, true),
     description: "Names or updates the agent for this token and app. Later sessions start registered, and the agent's notes and " +
-      "messages carry its name. Call it again with the same name to update nickname, type, harness, repos, projects, context or " +
+      "messages carry its name. Registering again with the same name updates nickname, type, harness, repos, projects, context or " +
       "description (the web UI is read-only). Until first registration, each reply carries a reminder.\n\n" +
       "name: a short lowercase handle, like clyde-work or journeymate-ios. An agent that has a name reuses it.\n" +
       "context: work, home, hobby, personal or both: the part of the person's life the agent works on.\n" +
@@ -128,19 +128,18 @@ export const TOOLS = [
   {
     name: "search_archive",
     ...hints("Search archive", true),
-    description: "Exhaustive full-text search across every memory in long-term storage, including cold entries evicted from " +
-      "vector search, dormant low-strength notes, superseded notes, and old run scratch. Uses zero embedding or LLM tokens.\n\n" +
+    description: "Exhaustive full-text search across every note Clyde keeps, including cold notes evicted from vector " +
+      "search, dormant low-strength notes, superseded notes, and old run scratch. Uses zero embedding or LLM tokens.\n\n" +
       "query: text or id fragment to find (English, 中文, or substring).\n" +
       "include: all (default), cold (outside vector search: unembedded, dormant or superseded), dormant, or superseded.\n" +
       "scope: optional exact scope or run:* for all run scratch.\n" +
       "category, context, project: optional filters.\n" +
-      "after, before: optional YYYY-MM-DD date bounds on created_at.\n" +
       "limit: 1 to 50 (default 20). offset: pagination offset (default 0).",
     inputSchema: {
       type: "object", required: ["query"],
       properties: {
         query: str("Text or id fragment to search across long-term storage"),
-        include: { type: "string", enum: ["all", "cold", "dormant", "superseded"], description: "Which memory tiers to search (default all)" },
+        include: { type: "string", enum: ["all", "cold", "dormant", "superseded"], description: "Which tiers to search (default all)" },
         scope: str("Optional scope filter (e.g. global, run:<id>, or run:*)"),
         category: str("Optional category filter"),
         context: str("Optional realm filter: general, work, home, hobby, personal or all"),
