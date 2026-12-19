@@ -43,7 +43,8 @@ export const INSTRUCTIONS = "Clyde keeps one set of notes for all of a person's 
   "each other messages: check_messages lists them with ids, ack_messages marks them handled, and post_message sends one. The quest " +
   "board hands work between agents: post_quest puts a task up with a title, a short brief, done_when (how anyone can tell it's " +
   "finished) and the details in artifacts. list_quests shows the open quests for a context and projects. claim_quest takes one " +
-  "under a 2-hour lease, so no other agent works on it. update_quest reports progress and renews the lease, and a lease that runs out " +
+  "under a 4-hour lease, so no other agent works on it. Any Clyde tool the claiming agent uses renews the lease, up to 8 hours past " +
+  "its last update_quest, and replies warn when under 15 minutes remain. update_quest reports progress, and a lease that runs out " +
   "puts the quest back on the board. complete_quest closes a quest with the evidence and the id of the note the work produced. " +
   "abandon_quest gives a claimed quest back, or withdraws a posted one. Done quests stay as history that recall finds.";
 
@@ -367,19 +368,20 @@ export const TOOLS = [
   {
     name: "claim_quest",
     ...hints("Claim quest", false, false),
-    description: "Takes a quest from the board, so no other agent works on it. The claim is a lease, 2 hours unless " +
-      "lease_minutes says otherwise: update_quest renews it, and if it runs out the quest goes back on the board. The reply " +
+    description: "Takes a quest from the board, so no other agent works on it. The claim is a lease, 4 hours unless " +
+      "lease_minutes says otherwise. Any Clyde tool this agent uses renews it, up to 8 hours past its last update_quest, and " +
+      "if it runs out the quest goes back on the board. The reply " +
       "has the brief, done_when, the artifacts and the latest notes. Only one agent can hold a quest.",
     inputSchema: {
       type: "object", required: ["id"],
-      properties: { id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 120") },
+      properties: { id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 240") },
     },
   },
   {
     name: "update_quest",
     ...hints("Update quest", false, false),
-    description: "Reports progress on a claimed quest. The note goes on the quest for every agent to read, and the lease " +
-      "starts over.",
+    description: "Reports progress on a claimed quest. The note goes on the quest for every agent to read, the lease " +
+      "starts over, and the 8-hour renewal window restarts.",
     inputSchema: {
       type: "object", required: ["id", "note"],
       properties: { id: int("The quest's id"), note: str("What was done and what's left, up to 1000 characters") },
@@ -901,6 +903,19 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
         }
       };
       const principal = who.device ?? who.role;
+      let held: quests.HeldLease[] = [], leaseHolder = "";
+      // R86: a holder whose lease has 15 minutes or fewer left hears so at the end of every reply, but dispatch_quest's,
+      // which a Paseo host parses as JSON.
+      const warn = async (text: string) => {
+        if (name === "dispatch_quest" || !held.some((h) => h.lease_until.getTime() - Date.now() <= quests.LEASE_WARN_MINUTES * 60_000)) return text;
+        try {
+          const lines = quests.leaseWarnings(await quests.heldLeases(leaseHolder, principal, held.map((h) => h.id)));
+          return lines.length ? `${text}\n${lines.join("\n")}` : text;
+        } catch (e) {
+          console.error(e);
+          return text;
+        }
+      };
       let nudge: { type: string; text: string }[] = [];
       let cards = false, badge: Badge | null = null, currentScope: AgentScope = null;
       try {
@@ -910,6 +925,13 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
         if (known.agent) {
           await sql`update memory.agent set last_seen = now()
             where owner_id = memory.owner_default() and name = ${known.agent.name} and last_seen < now() - interval '1 minute'`;
+        }
+        // R86: any call by the agent holding a claim renews its leases. A failure here never costs the call itself.
+        leaseHolder = nameOf({ agent: known.agent, client: known.client });
+        try {
+          held = await quests.renewLeases(leaseHolder, principal);
+        } catch (e) {
+          console.error(e);
         }
         cards = known.ui || requestWantsUi(msg.params, userAgent);
         badge = badgeOf(known);
@@ -927,14 +949,14 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
           currentScope = scopeOf({ agent: updated.agent, sessionRepo: updated.sessionRepo, principal });
         }
         const meta = cards ? await card({ tool: name, args, text, error: false, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope }) : null;
-        return result(id, { content: [{ type: "text", text: await remind(text) }, ...nudge], ...meta });
+        return result(id, { content: [{ type: "text", text: await warn(await remind(text)) }, ...nudge], ...meta });
       } catch (e) {
         if (!(e instanceof Refused)) console.error(e);
         const text = e instanceof Refused ? e.message : `Error: ${(e as Error).message}`;
         const meta = cards && badge
           ? await card({ tool: name, args: msg.params?.arguments ?? {}, text, error: true, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope })
           : null;
-        return result(id, { content: [{ type: "text", text }, ...nudge], isError: true, ...meta });
+        return result(id, { content: [{ type: "text", text: await warn(text) }, ...nudge], isError: true, ...meta });
       }
     }
     default:

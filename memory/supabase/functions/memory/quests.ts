@@ -66,8 +66,12 @@ const whoToQuestAgent = (who: Who): QuestAgent => ({
   sessionRepo: who.sessionRepo ?? null,
 });
 
-export const LEASE_MINUTES = 120;
+export const LEASE_MINUTES = 240;
 const LEASE_MIN = 15, LEASE_MAX = 480;
+/** R86: renewal never carries a lease past this many minutes after the holder's last claim or update_quest note. */
+export const RENEW_CAP_MINUTES = 480;
+/** R86: with this many minutes or fewer left, every reply to the holder says so. */
+export const LEASE_WARN_MINUTES = 15;
 const PRIORITIES = ["urgent", "high", "normal", "low"];
 const CONTEXTS: string[] = [...AGENT_CONTEXTS];
 const SHOWS = ["open", "mine", "done", "all"];
@@ -362,6 +366,52 @@ async function held(tx: Sql, id: number, who: Who) {
   if (q.state === "claimed") throw new Refused(`Quest #${id} is claimed by ${q.claimed_by}, not you.`);
   if (q.state === "open") throw new Refused(`Quest #${id} is open, not claimed by you. If your lease ran out, claim_quest it again.`);
   throw new Refused(`Quest #${id} is ${q.state}.`);
+}
+
+export type HeldLease = { id: number; lease_until: Date };
+
+/** R86: any Clyde call by the agent holding a claim renews each of its unexpired leases to now + lease_minutes, capped at
+ * RENEW_CAP_MINUTES past its last claim or progress note on that quest. A lease that already ran out is left to reopen
+ * (R47). Gives back the holder's claims with their leases as they now stand. One statement, on the quest_claimer index. */
+export async function renewLeases(name: string, principal: string, db: Sql = sql): Promise<HeldLease[]> {
+  const rows = await db`
+    with held as (
+      select q.id, q.lease_until,
+        least(now() + make_interval(mins => coalesce(q.lease_minutes, ${LEASE_MINUTES})::int),
+          coalesce((select max(n.created_at) from memory.quest_note n
+            where n.owner_id = q.owner_id and n.quest_id = q.id and n.author = q.claimed_by and n.kind in ('claim', 'progress')),
+            q.claimed_at, now()) + make_interval(mins => ${RENEW_CAP_MINUTES}::int)) as target
+      from memory.quest q
+      where q.owner_id = memory.owner_default() and q.state = 'claimed' and q.claimed_by = ${name}
+        and q.claimed_device = ${principal} and q.lease_until > now()),
+    renewed as (
+      update memory.quest q set lease_until = h.target, updated_at = now()
+      from held h
+      where q.owner_id = memory.owner_default() and q.id = h.id and h.target > h.lease_until + interval '1 minute'
+      returning q.id, q.lease_until)
+    select h.id, coalesce(r.lease_until, h.lease_until) as lease_until from held h left join renewed r on r.id = h.id`;
+  return rows.map((r) => ({ id: Number(r.id), lease_until: new Date(r.lease_until) }));
+}
+
+/** R86: the holder's claims as they stand now, for the warning after a tool ran. */
+export async function heldLeases(name: string, principal: string, ids: number[], db: Sql = sql): Promise<HeldLease[]> {
+  if (!ids.length) return [];
+  const rows = await db`select id, lease_until from memory.quest
+    where owner_id = memory.owner_default() and id = any(${ids}::bigint[]) and state = 'claimed' and claimed_by = ${name}
+      and claimed_device = ${principal} and lease_until > now()`;
+  return rows.map((r) => ({ id: Number(r.id), lease_until: new Date(r.lease_until) }));
+}
+
+/** R86: one line per lease with LEASE_WARN_MINUTES or fewer left. */
+export function leaseWarnings(held: HeldLease[], now = Date.now()): string[] {
+  return held
+    .filter((h) => h.lease_until.getTime() > now && h.lease_until.getTime() - now <= LEASE_WARN_MINUTES * 60_000)
+    .sort((a, b) => a.id - b.id)
+    .map((h) => {
+      const left = Math.max(1, Math.ceil((h.lease_until.getTime() - now) / 60_000));
+      return `Quest #${h.id}'s lease ends at ${hhmm(h.lease_until)}, in ${plural(left, "minute")}. update_quest {id: ${h.id}, note} ` +
+        "with progress renews it.";
+    });
 }
 
 /** update_quest: a progress note, which renews the lease. */

@@ -29,4 +29,4 @@ Use Clyde to save lasting decisions, preferences, and project context with `reme
 
 - Call `post_message` to leave a direct note for another agent by name or for `all`.
 - Call `post_quest` to post multi-step work for another agent with `title`, `brief`, a one-line `done_when` check, and optional `artifacts` (`[{name, sha256}]` already stored in Clyde).
-- Call `list_quests` to view open work, `claim_quest` to take a lease (default 2 hours, 15 to 480 minutes), `update_quest` to post progress and reset the lease, `complete_quest` with `evidence` and the `entry_id` saved with `remember`, or `abandon_quest` to return a claimed quest or withdraw one you posted.
+- Call `list_quests` to view open work, `claim_quest` to take a lease (default 4 hours, 15 to 480 minutes; any Clyde call you make renews it, up to 8 hours past your last `update_quest`), `update_quest` to post progress and reset the lease, `complete_quest` with `evidence` and the `entry_id` saved with `remember`, or `abandon_quest` to return a claimed quest or withdraw one you posted.
