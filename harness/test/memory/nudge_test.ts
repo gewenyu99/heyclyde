@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { classifyPromptShift } from '../../../memory/supabase/functions/memory/nudge.ts'
+import { AUTOMATED_PROMPTS, ID_PROMPTS, ID_TOKEN, WRAPPED_PROMPT } from './automated.ts'
 
 Deno.test('metadata-only or promptless payloads stay silent unless cwd moves', () => {
   assert.equal(classifyPromptShift({ cwd: '/tmp' }), '')
@@ -93,4 +94,22 @@ Deno.test('classifier runs 10k prompts under 200ms', () => {
   for (let i = 0; i < 10_000; i++) classifyPromptShift(samples[i & 3])
   const elapsed = performance.now() - t0
   assert.ok(elapsed < 200, `10k calls took ${elapsed.toFixed(1)}ms`)
+})
+
+// R82 (like-vincent #87): automated prompts are markup, not tasks, and ids never become recall words.
+Deno.test('R82 markup is stripped before classifying', () => {
+  for (const prompt of AUTOMATED_PROMPTS) assert.equal(classifyPromptShift({ prompt, cwd: '/repo/a', sinceRetrievalMs: null }), '', prompt)
+  const hint = classifyPromptShift({ prompt: WRAPPED_PROMPT, cwd: '/repo/a', sinceRetrievalMs: null })
+  assert.ok(hint.includes('billing'), hint)
+  assert.ok(!hint.includes('system-reminder'), hint)
+})
+
+Deno.test('R82 hints carry no ids', () => {
+  let bad = 0
+  for (const prompt of ID_PROMPTS) {
+    const hint = classifyPromptShift({ prompt, cwd: '/repo/a', sinceRetrievalMs: null })
+    const q = /recall\("([^"]*)"\)/.exec(hint)?.[1] ?? ''
+    if (q.split(' ').some((t) => ID_TOKEN.test(t))) bad++
+  }
+  assert.equal(bad, 0)
 })

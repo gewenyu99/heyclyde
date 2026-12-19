@@ -298,10 +298,15 @@ test('R47 list_quests shows all owner quests with advisory tags and honors expli
   assert.equal((await a.send('claim_quest', { id: d })).error, false)
   const evidence = `Checked ${nonce()} by hand.`
   assert.equal((await a.send('complete_quest', { id: d, evidence, entry_id: await entryBy(a) })).error, false)
+  // R84 (like-vincent #89): with no context, a work agent sees its own realm and is told how many it left out.
   const defaultList = await a.send('list_quests', {})
   const mine = listed(defaultList.text)
-  assert.ok(mine.has(w) && mine.has(b) && mine.has(p), [...mine].join(','))
+  assert.ok(mine.has(w) && mine.has(b) && !mine.has(p), [...mine].join(','))
   assert.ok(!mine.has(d), [...mine].join(','))
+  assert.match(defaultList.text.split('\n')[0], /[1-9]\d* more in other realms \(context: all\)\./)
+  const bothList = await poster.send('list_quests', {})
+  assert.ok(listed(bothList.text).has(w) && listed(bothList.text).has(p) && listed(bothList.text).has(b), bothList.text)
+  assert.equal(bothList.text.split('more in other realms').length - 1, 0)
   const workOnly = listed((await a.send('list_quests', { context: 'work' })).text)
   assert.ok(workOnly.has(w) && workOnly.has(b) && !workOnly.has(p), [...workOnly].join(','))
   const personalOnly = listed((await home.send('list_quests', { context: 'personal' })).text)
@@ -317,6 +322,14 @@ test('R47 list_quests shows all owner quests with advisory tags and honors expli
   const done = await a.send('list_quests', { show: 'done' })
   assert.ok(listed(done.text).has(d), done.text)
   assert.ok(done.text.includes(evidence), done.text)
+})
+
+test('R84 list_quests says its default is the caller\'s realm', { skip: SKIP }, async () => {
+  const s = await open()
+  const r = await bed.call('POST', '/mcp', { ...bearer(memory.token), 'mcp-session-id': s.id }, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} })
+  const tool = JSON.parse(r.text).result.tools.find((t: { name: string }) => t.name === 'list_quests')
+  assert.ok(tool.description.includes('Default: your own realm'), tool.description)
+  assert.equal(tool.description.split('Default: all').length - 1, 0)
 })
 
 test('R47 recall finds a completed quest', { skip: SKIP }, async () => {

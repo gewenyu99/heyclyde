@@ -9,6 +9,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { AUTOMATED_PROMPTS, ID_PROMPTS, ID_TOKEN, WRAPPED_PROMPT } from './automated.ts'
 import { ANTIGRAVITY_HOOKS_JSON, CLAUDE_HOOKS_JSON, CLYDE_HOOK_SH, CLYDE_VERIFY_SH, CODEX_HOOKS_JSON, GEMINI_HOOKS_JSON } from '../../../memory/proxy/hook.js'
 
 function makeEnv() {
@@ -520,3 +522,106 @@ Deno.test('Antigravity call_mcp_tool normalizes ServerName+ToolName for remember
   }
 })
 
+
+// R82 (like-vincent #87): prompts the app sends on its own owe nothing, markup around a real prompt is stripped, and ids never
+// reach a recall query.
+function stateOf(dir: string, client: string, sid: string): Record<string, unknown> {
+  const name = createHash('sha256').update(`${client}:${sid}`).digest('hex').slice(0, 24)
+  try {
+    return JSON.parse(readFileSync(join(dir, 'state', `${name}.json`), 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+Deno.test('R82 automated prompts owe nothing', () => {
+  const h = makeEnv()
+  try {
+    AUTOMATED_PROMPTS.forEach((prompt, i) => {
+      const sid = `auto-${i}`
+      assert.equal(h.run('claude', 'UserPromptSubmit', { session_id: sid, cwd: '/repo', prompt }, 100 + i), '', prompt)
+      const st = stateOf(h.dir, 'claude', sid)
+      assert.equal('debt' in st, false, JSON.stringify(st))
+      assert.notEqual(st.check_before_reply, true, JSON.stringify(st))
+    })
+    // A real turn that saved, then a background task finishes: nothing is refused and Stop holds nothing.
+    h.run('claude', 'UserPromptSubmit', { session_id: 'turn', cwd: '/repo', prompt: 'Add OAuth callback validation' }, 200)
+    h.run('claude', 'PostToolUse', { session_id: 'turn', cwd: '/repo', tool_name: 'mcp__clyde__recall', tool_input: { query: 'OAuth callback' } }, 201)
+    h.run('claude', 'PostToolUse', { session_id: 'turn', cwd: '/repo', tool_name: 'mcp__clyde__remember', tool_input: { title: 't' }, tool_response: {} }, 202)
+    assert.equal(h.run('claude', 'Stop', { session_id: 'turn', cwd: '/repo' }, 203), '')
+    assert.equal(h.run('claude', 'UserPromptSubmit', { session_id: 'turn', cwd: '/repo', prompt: AUTOMATED_PROMPTS[0] }, 300), '')
+    assert.equal(h.run('claude', 'PreToolUse', { session_id: 'turn', cwd: '/repo', tool_name: 'Bash', tool_input: { command: 'ls' } }, 301), '')
+    assert.ok(!h.run('claude', 'Stop', { session_id: 'turn', cwd: '/repo' }, 302).includes('decision'))
+    // An unclosed notice with 100,000 characters after it: still nothing, still quick.
+    const t0 = performance.now()
+    const huge = h.run('claude', 'UserPromptSubmit', { session_id: 'huge', cwd: '/repo', prompt: '<task-notification>\n' + 'x '.repeat(50_000) }, 400)
+    const took = performance.now() - t0
+    assert.equal(huge, '')
+    assert.ok(took <= 2_000, `took ${took.toFixed(0)} ms`)
+  } finally {
+    h.cleanup()
+  }
+})
+
+Deno.test('R82 markup is stripped and the real prompt still nudges', () => {
+  const h = makeEnv()
+  try {
+    const out = h.run('claude', 'UserPromptSubmit', { session_id: 'wrapped', cwd: '/repo', prompt: WRAPPED_PROMPT }, 100)
+    assert.match(out, /recall/)
+    const debt = stateOf(h.dir, 'claude', 'wrapped').debt as { query?: string } | undefined
+    assert.ok(debt?.query?.includes('billing'), JSON.stringify(debt))
+    assert.ok(!debt?.query?.includes('system-reminder'), JSON.stringify(debt))
+  } finally {
+    h.cleanup()
+  }
+})
+
+Deno.test('R82 debt queries carry no ids', () => {
+  const h = makeEnv()
+  try {
+    let bad = 0
+    ID_PROMPTS.forEach((prompt, i) => {
+      h.run('claude', 'UserPromptSubmit', { session_id: `ids-${i}`, cwd: '/repo', prompt }, 100 + i)
+      const q = String((stateOf(h.dir, 'claude', `ids-${i}`).debt as { query?: string } | undefined)?.query ?? '')
+      if (q.split(' ').some((t) => ID_TOKEN.test(t))) bad++
+    })
+    assert.equal(bad, 0)
+  } finally {
+    h.cleanup()
+  }
+})
+
+Deno.test('R82 automated prompts skip the network', async () => {
+  const h = makeEnv()
+  let hits = 0
+  const srv = createServer((_req, res) => {
+    hits++
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('') }, 5_000)
+  })
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const port = (srv.address() as { port: number }).port
+  try {
+    const t0 = performance.now()
+    const out = await new Promise<string>((resolve, reject) => {
+      const child = spawn(h.script, ['claude', 'UserPromptSubmit'], {
+        env: {
+          ...process.env, CLYDE_CONFIG_DIR: join(h.dir, 'cfg'), CLYDE_HOOK_STATE_DIR: join(h.dir, 'state'), CLYDE_HOOK_NOW: '500',
+          CLYDE_PASEO_AGENT: '', MEMORY_TOKEN: 'tok-test', MEMORY_URL: `http://127.0.0.1:${port}`, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+        },
+      })
+      let stdout = ''
+      child.stdout.on('data', (d) => { stdout += d })
+      child.on('error', reject)
+      child.on('close', (code) => code === 0 ? resolve(stdout) : reject(new Error(`exit ${code}`)))
+      child.stdin.end(JSON.stringify({ session_id: 'net', cwd: '/repo', prompt: AUTOMATED_PROMPTS[0] }))
+    })
+    const took = performance.now() - t0
+    assert.equal(out, '')
+    assert.equal(hits, 0)
+    assert.ok(took <= 1_500, `took ${took.toFixed(0)} ms`)
+  } finally {
+    srv.closeAllConnections?.()
+    srv.close()
+    h.cleanup()
+  }
+})
