@@ -145,6 +145,8 @@ test('overage at 2.3 times cost', { skip: SKIP }, async () => {
   const { user: u } = await paid()
   try {
     // Owner starts at $0.50 (500,000 micro-USD) of AI spend, settled in an earlier hour.
+    // R16's near-duplicate check embeds on remember. Its tokens report 0 here, so the amounts are the judge's alone.
+    memory.openai.options.embedTokens = 0
     memory.openai.options.tokens = 5_000_000
     assertRemembered(await remember(u.oauth))
     await reportHour('2026-11-18T01')
@@ -165,12 +167,15 @@ test('overage at 2.3 times cost', { skip: SKIP }, async () => {
     assert.equal(sent[0].metadata?.amount, 230_000)
   } finally {
     memory.openai.options.tokens = undefined
+    memory.openai.options.embedTokens = undefined
   }
 })
 
 test('ingest is idempotent', { skip: SKIP }, async () => {
   const { user: u } = await paid()
   try {
+    // R16's near-duplicate check embeds on remember. Its tokens report 0 here, so the amounts are the judge's alone.
+    memory.openai.options.embedTokens = 0
     memory.openai.options.tokens = 5_000_000
     assertRemembered(await remember(u.oauth))
     await reportHour('2026-11-18T03')
@@ -187,6 +192,7 @@ test('ingest is idempotent', { skip: SKIP }, async () => {
     assert.equal(held[0].metadata?.amount, 230_000)
   } finally {
     memory.openai.options.tokens = undefined
+    memory.openai.options.embedTokens = undefined
   }
 })
 
@@ -211,6 +217,7 @@ test('the spend limit stops metered calls', { skip: SKIP }, async () => {
     assert.equal(entries.status, 200, entries.text)
   } finally {
     memory.openai.options.tokens = undefined
+    memory.openai.options.embedTokens = undefined
   }
 })
 

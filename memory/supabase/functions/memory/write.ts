@@ -627,7 +627,10 @@ export function resolveEntryDefaults(
 export async function remember(payload: unknown, caller: string, agentName = "agent", principal = "anyone", origin: Origin | null = null) {
   const e = await validate(payload, caller, agentName, origin?.profile ?? null, origin?.overflow !== false);
   e.prov = { device: principal, agent: origin?.agent ?? agentName, context: origin?.context ?? null, session: origin?.session ?? null };
-  if (await landed(sql, e)) return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: null };
+  // R16: a resend answers as the first send did, near-duplicate line included.
+  const similarTo = () => caller === "agent" && !e.supersedes.length && origin?.nearDup !== false
+    ? nearDuplicate(e.id, origin?.agentScope ?? null) : Promise.resolve(null);
+  if (await landed(sql, e)) return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo() };
   let sessionRepo: string | null = origin?.repo ?? null;
   if (sessionRepo === null && origin?.session) {
     const [sess] = await sql`select repo from memory.mcp_session
@@ -725,7 +728,6 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   }
   if (e.links.length || e.supersedes.length || e.project) forgetGraph();
   // R16: an agent's note that nearly repeats a recent one is named in the reply. A note that already supersedes skips it.
-  const similar = caller === "agent" && !e.supersedes.length && origin?.nearDup !== false
-    ? await nearDuplicate(e.id, origin?.agentScope ?? null) : null;
+  const similar = await similarTo();
   return { id: e.id, blobs: e.blobs.map(SHAPE), embedded: false, trimmed: e.trimmed ?? null, similar };
 }
