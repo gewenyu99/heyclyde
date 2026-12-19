@@ -58,7 +58,13 @@ canon = CANON.get(event, "")
 DEBT_TTL = 1200
 INSTALL = "curl -fsSL https://heyclyde.me/install | sh"
 SCOPE = "Call Clyde recall before acting when the request changes scope or you need information that memory could supply, even after a recent recall. Skip it only when the same task continues unchanged."
-SAVE = "Before writing your final reply, call Clyde remember with the decisions and results of this turn and their evidence (Stop blocks the turn if you reply without saving)."
+SAVE = "A turn that edits files, commits, pushes, deploys or changes state elsewhere ends with Clyde remember: save its decisions and results with their evidence (Stop holds such a turn until it saves)."
+# R16: what makes a turn owe a note. File edits, and shell commands or MCP tools that commit, push, deploy or otherwise change state.
+WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "write_file", "replace", "write_to_file",
+    "replace_file_content", "multi_replace_file_content", "edit_file", "create_file")
+SHELL_TOOLS = ("Bash", "shell", "local_shell", "exec_command", "run_shell_command", "run_command", "container.exec")
+WORK_CMD = re.compile(r"\\bgit\\s+(?:-C\\s+\\S+\\s+)?(?:commit|push|merge|rebase|tag|cherry-pick|revert|am)\\b|\\bgh\\s+(?:pr\\s+(?:create|merge|close|edit)|release\\s+create|issue\\s+(?:create|edit|close|comment))\\b|\\bdeploy\\b|\\b(?:npm|pnpm|yarn|cargo)\\s+publish\\b|\\b(?:terraform|kubectl|pulumi)\\s+(?:apply|up|delete)\\b|\\bsupabase\\s+(?:db\\s+push|migration\\s+up)\\b")
+WORK_MCP = re.compile(r"(?:^|[_:.])(?:create|update|delete|remove|send|post|publish|merge|deploy|apply|write|edit|upload|move|trash|insert|set|add|close|comment|reply)(?:_[a-z0-9]+)*$", re.I)
 # Stop blocks a turn that ended without remember. Every client shows the pre-Stop reply on screen, so save and confirm without repeating.
 STOP_SAVE = "Clyde: this turn ended without Clyde remember. Your full reply is already on screen, so do not repeat or summarize it. Call Clyde remember now with the decisions and results of this turn and their evidence, then end with one short line (Saved to Clyde.) and nothing else."
 REGISTER = "register_agent (name, context, surface, description, computer, type, projects)"
@@ -207,6 +213,17 @@ def receipt(outcome):
     if re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", paseo_agent):
         save_json(sdir / ("paseo-" + paseo_agent + ".json"), {"at": now, "outcome": outcome})
 
+def mark_work():
+    """R16: only a turn that changed something owes a note. A refused tool never ran, so callers mark after the gates."""
+    if state.get("did_work") or is_clyde_tool(tname, *CLYDE_TOOLS):
+        return
+    cmd = " ".join(str(v if not isinstance(v, list) else " ".join(map(str, v))) for k, v in (tinput or {}).items()
+        if re.search(r"command|cmd", k, re.I) and isinstance(v, (str, list)))
+    if (is_tool(tname, *WRITE_TOOLS) or (is_tool(tname, *SHELL_TOOLS) and WORK_CMD.search(cmd))
+            or (re.match(r"mcp", tname, re.I) and WORK_MCP.search(tname))):
+        state["did_work"] = True
+        save_json(sfile, state)
+
 sub_file = sdir / "subagents.json"
 if canon == "PreToolUse":
     if tname == "invoke_subagent":
@@ -234,6 +251,7 @@ if canon == "PreToolUse":
         deny("Clyde is the only memory for this agent, so the memory files of this app are off. Save it with Clyde remember, and recall from Clyde.")
     # R82: a subagent (Claude Code sends agent_id) works for a parent whose debts are its own. Only the guard above binds it.
     if state.get("subagent") or str(data.get("agent_id") or "").strip():
+        mark_work()
         emit()
     if is_clyde_tool(tname, "register_agent"):
         mark_registered()
@@ -253,6 +271,7 @@ if canon == "PreToolUse":
         elif tname != "ToolSearch":
             q = str(debt.get("query") or "").strip() or "this task"
             deny(f"Clyde recall comes first on a new task. Call Clyde recall with query \\"{q}\\" (load it with ToolSearch if it is deferred), then carry on.")
+    mark_work()
     emit()
 
 if canon == "PostToolUse" and not is_clyde_tool(tname, *CLYDE_TOOLS):
@@ -371,6 +390,7 @@ elif canon == "PostToolUse":
         response = data.get("tool_response") or data.get("tool_result") or {}
         if not data.get("error") and not (isinstance(response, dict) and (response.get("isError") or response.get("error"))):
             state["check_before_reply"] = False
+            state.pop("did_work", None)
             receipt("saved")
     if is_clyde_tool(tname, "register_agent"):
         mark_registered()
@@ -496,8 +516,14 @@ if token and url.startswith(("https://", "http://127.0.0.1", "http://localhost")
         except Exception:
             pass
 
-if canon == "Stop" and state.pop("check_before_reply", False):
+# R16: Stop holds only a turn that changed something (did_work) and has not saved since.
+if canon == "Stop" and ("check_before_reply" in state or "did_work" in state):
+    owed_save = state.pop("check_before_reply", False) and state.pop("did_work", False)
+    state.pop("did_work", None)
     save_json(sfile, state)
+else:
+    owed_save = False
+if owed_save:
     if not down and not data.get("stop_hook_active") and not state.get("subagent"):
         decision = {"antigravity": "continue", "gemini": "deny"}.get(client, "block")
         receipt("held")
@@ -531,8 +557,6 @@ if local_msg and not down and not (server_msg and "recall" in server_msg and can
     parts.append(local_msg)
 elif owes_recall:
     parts.append("Clyde: other tools are refused until that call is made.")
-if canon == "UserPromptSubmit" and state.get("check_before_reply") and not down and not state.get("subagent"):
-    parts.append(SAVE)
 if status == "expired" and failed_file.exists() and pinned and canon in ("SessionStart", "UserPromptSubmit"):
     parts.append(f"Clyde: the Clyde client on this computer is out of date. Rerun \`{INSTALL}\`, which needs no new sign-in.")
 if inbox_msg:

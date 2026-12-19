@@ -1,6 +1,7 @@
 // MCP over streamable HTTP, stateless, JSON responses only. initialize mints an Mcp-Session-Id and records the client's
 // name, so a later call in any isolate knows claude from codex and keeps the arm its session drew. GET gets 405, which
 // the spec allows a server that offers no stream.
+import { nearDupLine } from "./neardup.ts";
 import type { Principal } from "./auth.ts";
 import type { Verdict } from "./billing/entitlement.ts";
 import * as limits from "./billing/limits.ts";
@@ -191,7 +192,8 @@ export const TOOLS = [
     ...hints("Remember a note", false, true),
     description: "Writes one note, links notes, or replaces an older note via supersedes (the web UI is read-only, so edits and " +
       "corrections happen here). Every other agent can recall it at once, labelled by its kind and marked unreviewed until " +
-      "the person or a reviewing agent reviews it.\n\n" +
+      "the person or a reviewing agent reviews it. When the new note nearly repeats one from the same project in the past 7 " +
+      "days, the reply names that note so a later write can replace it via supersedes; the new note is saved either way.\n\n" +
       "pattern: projects, decisions, observations, preferences, recommendations, references or reactions.\n" +
       "title, body: a one-line title, and the summary recall ranks on. A note stays under 500 characters, with the details " +
       "in artifacts. A longer body keeps its first 500 characters, cut at a sentence or word, and its full text becomes the " +
@@ -720,6 +722,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
     await limits.countBlobs(c.entitlement, r.blobs);
     return [`Remembered ${r.id}.`,
       ...(r.trimmed ? [`Body trimmed to ${r.trimmed.chars} characters; the full text is in ${r.trimmed.artifact}.`] : []),
+      ...(r.similar ? [nearDupLine(r.similar)] : []),
       ...r.blobs.map((b: { name: string; sha256: string; kind: string; size: number }) => `Blob ${b.name}: ${b.sha256} (${b.kind}, ${b.size} bytes)`),
       "Keyword search finds it now. Vector search finds it after the next embedding sync."].join("\n");
   },
