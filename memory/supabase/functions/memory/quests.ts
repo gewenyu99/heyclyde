@@ -7,6 +7,8 @@ import { type Row, type Sql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
 import { redactText } from "./redact.ts";
 import { agentName, claimMessages, messageLine } from "./service.ts";
+import { sha256 } from "./embed.ts";
+import { BODY_SHORT, trimAtBoundary } from "./core/write-rules.ts";
 import { Refused, remember } from "./write.ts";
 import {
   AGENT_CONTEXTS,
@@ -164,7 +166,9 @@ export async function reopenExpired(db: Sql = sql) {
 export async function postQuest(who: Who, args: Record<string, unknown>) {
   const errs: string[] = [];
   const title = oneLine(field(errs, args.title, "title", 120));
-  const brief = field(errs, args.brief, "brief", 500);
+  // R42 (amended 2026-12-19): a brief over 500 characters, up to 4,000, keeps its first 500 at a boundary, and the whole
+  // brief becomes the quest's brief.md artifact.
+  const brief = field(errs, args.brief, "brief", 4000);
   const doneWhen = field(errs, args.done_when, "done_when", 300);
   const priority = s(args.priority).trim().toLowerCase() || "normal";
   if (!PRIORITIES.includes(priority)) errs.push("priority must be urgent, high, normal or low.");
@@ -201,8 +205,12 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   }
   const files = await artifacts(errs, args.artifacts, whoToScope(who));
   if (errs.length) throw new Refused(errs.join("\n"));
-  const [t, b, d] = [title, brief, doneWhen].map((x) => redactText(x)[0]);
-  await judged([t, b, d].join("\n\n"), "posted");
+  const [t, fullBrief, d] = [title, brief, doneWhen].map((x) => redactText(x)[0]);
+  await judged([t, fullBrief, d].join("\n\n"), "posted");
+  const b = trimAtBoundary(fullBrief, BODY_SHORT);
+  const briefName = b === fullBrief ? null : files.some((f) => f.name === "brief.md") ? "brief-full.md" : "brief.md";
+  const briefBytes = briefName ? new TextEncoder().encode(fullBrief) : null;
+  const briefSha = briefBytes ? await sha256(briefBytes) : null;
   const id = await sql.begin(async (tx) => {
     const [q] = await tx`insert into memory.quest (title, brief, done_when, tags, priority, context, assignee, project, computer, agent_type,
         target, posted_by, posted_device, posted_session)
@@ -211,10 +219,16 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
       returning id`;
     await tx`insert into memory.quest_note (quest_id, author, device, kind) values (${q.id}, ${who.name}, ${who.principal}, 'post')`;
     for (const f of files) await tx`insert into memory.quest_blob (quest_id, name, sha256, role) values (${q.id}, ${f.name}, ${f.sha256}, 'brief')`;
+    if (briefName && briefBytes && briefSha) {
+      await tx`insert into memory.blob (sha256, media_type, size, content, stored)
+        values (${briefSha}, 'text/markdown', ${briefBytes.length}, ${briefBytes}, 'db') on conflict (owner_id, sha256) do nothing`;
+      await tx`insert into memory.quest_blob (quest_id, name, sha256, role) values (${q.id}, ${briefName}, ${briefSha}, 'brief')`;
+    }
     return Number(q.id);
   });
   return `Posted quest #${id}: ${t}. It's open on the board for ${assignee === "any" ? "any agent" : assignee} (${context}, ${priority}). ` +
-    "Agents see it when their session starts and in list_quests. You'll find its progress there too.";
+    "Agents see it when their session starts and in list_quests. You'll find its progress there too." +
+    (briefName ? ` The brief was trimmed to ${b.length} characters; the full brief is the quest's ${briefName} artifact.` : "");
 }
 
 /** One quest as a list line. Non-matching quests stay visible with an advisory tag showing why they are likely for another agent. */

@@ -21,7 +21,7 @@ Use Clyde to save lasting decisions, preferences, and project context with `reme
 ## Write notes
 
 - Before replying, save new decisions and results with `remember`. Call it with `pattern` (`projects`, `decisions`, `observations`, `preferences`, `recommendations`, `references`, or `reactions`), `title`, `body`, and `evidence`.
-- Keep `body` under 500 characters unless you pass `long: true` (max 4,000). Put longer specs, logs, or binaries in `artifacts` (`[{name, kind, text | base64 | sha256}]`).
+- Keep `body` under 500 characters. A longer one (max 4,000) is cut at a sentence and its full text kept as the artifact `<id>-detail.md`, unless you pass `long: true`. Put longer specs, logs, or binaries in `artifacts` (`[{name, kind, text | base64 | sha256}]`).
 - Send `base64` inline up to 4 MiB, or upload larger files (up to 500 MB) with `upload_blob` first and pass the returned `sha256`.
 - Call `get_entry` to read a full note and `get_blob` to page through text artifacts or fetch a 10-minute download link for binaries.
 

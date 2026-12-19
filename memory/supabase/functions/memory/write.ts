@@ -22,6 +22,7 @@ import {
   AUTHORITY,
   BODY_SHORT,
   canonical,
+  trimAtBoundary,
   DEFAULT_CATEGORY,
   digestPayload,
   EVIDENCE_KINDS,
@@ -77,7 +78,13 @@ const isDate = (v: unknown) =>
 
 // ---------------------------------------------------------------- checks that need no database
 /** Every check that needs no database. Returns the entry with its defaults filled in, or throws Refused. */
-export async function validate(payload: unknown, caller: string, agentName = "agent", profile: string | null = null): Promise<Row> {
+export async function validate(
+  payload: unknown,
+  caller: string,
+  agentName = "agent",
+  profile: string | null = null,
+  overflow = true,
+): Promise<Row> {
   if (!(caller in CALLERS)) throw new Error(`caller ${caller} must be agent or runtime`);
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Refused("An entry is a JSON object.");
   const raw = payload as Row;
@@ -101,9 +108,20 @@ export async function validate(payload: unknown, caller: string, agentName = "ag
       errs.push(`${field} is ${e[field].length} characters. The limit is ${cap}, so put long material in an artifact.`);
     }
   }
+  // R42 (amended 2026-12-19): an agent's long body keeps its first 500 characters, cut at a boundary, and the full text,
+  // redacted first so a cut never splits a secret, becomes artifact <id>-detail.md below. A plan without artifacts is
+  // refused as before.
   if (agent && e.body && e.body.length > BODY_SHORT && e.body.length <= MAX_CHARS.body && p.long !== true) {
-    errs.push(`body is ${e.body.length} characters. Keep a memory under ${BODY_SHORT} characters and put the detail in an artifact ` +
-      `(artifacts: [{name, kind, text}]), or pass long: true.`);
+    if (overflow) {
+      const full = redactText(e.body)[0];
+      if (full.length > BODY_SHORT) {
+        e.overflow = full;
+        e.body = trimAtBoundary(full);
+      } else e.body = full;
+    } else {
+      errs.push(`body is ${e.body.length} characters. Keep a memory under ${BODY_SHORT} characters and put the detail in an artifact ` +
+        `(artifacts: [{name, kind, text}]), or pass long: true.`);
+    }
   }
   if (!oneOf(e.authority, AUTHORITY)) errs.push("authority must be draft, observed or approved.");
   else if (RANK[e.authority] > RANK[maxAuthority]) {
@@ -183,6 +201,18 @@ export async function validate(payload: unknown, caller: string, agentName = "ag
   e.id = explicitId && !agent ? p.id : makeId(raw, e.digest);
   if (!(typeof e.id === "string" && ID_RE.test(e.id))) {
     errs.push("id must be letters, digits, '.', '_' and '-', starting with a letter or digit.");
+  }
+  if (e.overflow && typeof e.id === "string") {
+    const name = `${e.id}-detail.md`;
+    if (e.blobs.some((b: Row) => b.name === name)) {
+      // The agent sent its own detail artifact under that name: it stands.
+    } else if (e.blobs.length >= MAX_BLOBS) {
+      errs.push(`body is ${e.overflow.length} characters and the entry already has ${MAX_BLOBS} artifacts. Keep the body under ` +
+        `${BODY_SHORT} characters, or pass long: true.`);
+    } else {
+      e.blobs.push(...await artifacts([{ name, kind: "document", media_type: "text/markdown", text: e.overflow }], errs));
+    }
+    e.trimmed = { chars: e.body.length, artifact: name };
   }
   if (e.project !== null && e.project === e.id) errs.push("An entry can't be part of itself.");
   if (e.links.some(([, to]: string[]) => to === e.id)) errs.push("An entry can't link to itself.");
@@ -543,6 +573,8 @@ export type Origin = {
   projects?: string[];
   repo?: string | null;
   agentScope?: AgentScope;
+  /** R42: false when the owner's plan has no artifacts, so a long body is refused rather than moved to one. */
+  overflow?: boolean;
 };
 
 /** Resolve R70 category, context, transferability, project_slug, and computer without mutating the pre-digest payload. */
@@ -590,9 +622,9 @@ export function resolveEntryDefaults(
 }
 
 export async function remember(payload: unknown, caller: string, agentName = "agent", principal = "anyone", origin: Origin | null = null) {
-  const e = await validate(payload, caller, agentName, origin?.profile ?? null);
+  const e = await validate(payload, caller, agentName, origin?.profile ?? null, origin?.overflow !== false);
   e.prov = { device: principal, agent: origin?.agent ?? agentName, context: origin?.context ?? null, session: origin?.session ?? null };
-  if (await landed(sql, e)) return { id: e.id, blobs: await blobsOf(e.id), embedded: false };
+  if (await landed(sql, e)) return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null };
   let sessionRepo: string | null = origin?.repo ?? null;
   if (sessionRepo === null && origin?.session) {
     const [sess] = await sql`select repo from memory.mcp_session
@@ -689,5 +721,5 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
     if (b.existing) await store.remove(b.sha256, "incoming").catch(() => {});
   }
   if (e.links.length || e.supersedes.length || e.project) forgetGraph();
-  return { id: e.id, blobs: e.blobs.map(SHAPE), embedded: false };
+  return { id: e.id, blobs: e.blobs.map(SHAPE), embedded: false, trimmed: e.trimmed ?? null };
 }

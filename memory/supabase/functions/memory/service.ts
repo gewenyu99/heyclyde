@@ -381,6 +381,11 @@ export async function readBlob(sha: string, agentScope: AgentScope = null): Prom
     join memory.entry e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}`;
   const nonPrivate = entries.filter((e) => e.sensitivity !== "private");
+  // R42: a quest's brief.md, which post_quest made from a long brief, is on no entry. Every agent of the owner can read the
+  // quest, so it can read the brief too. A blob some entry holds keeps the entry rule.
+  const [briefOnly] = entries.length ? [] : await sql`select 1 from memory.quest_blob
+    where owner_id = ${blob.owner_id} and sha256 = ${clean} and role = 'brief' and name in ('brief.md', 'brief-full.md') limit 1`;
+  if (briefOnly) return { ...blob, public: true, permitted: true, deniedReason: null };
   const isPublic = nonPrivate.length > 0;
   const [questRef] = isPublic
     ? await sql`select 1 from memory.quest_blob where owner_id = ${blob.owner_id} and sha256 = ${clean} limit 1`
