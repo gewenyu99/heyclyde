@@ -41,12 +41,14 @@ export const INSTRUCTIONS = "Clyde keeps one set of notes for all of a person's 
   "from it. remember writes a note, links notes, or replaces an older note via supersedes: it needs only pattern, title, body and " +
   "evidence. A note stays under 500 characters, with the details in artifacts: [{name, kind, text or base64 or sha256}]. recall " +
   "lists a note's artifacts by name and kind, get_blob reads one, and upload_blob takes a file too big to send inline. Agents leave " +
-  "each other messages: check_messages lists them with ids, ack_messages marks them handled, and post_message sends one. The quest " +
-  "board hands work between agents: post_quest puts a task up with a title, a short brief, done_when (how anyone can tell it's " +
-  "finished) and the details in artifacts. list_quests shows the open quests for a context and projects. claim_quest takes one " +
-  "under a 4-hour lease, so no other agent works on it. Any Clyde tool the claiming agent uses renews the lease, up to 8 hours past " +
-  "its last update_quest, and replies warn when under 15 minutes remain. update_quest reports progress, and a lease that runs out " +
-  "puts the quest back on the board. complete_quest closes a quest with the evidence and the id of the note the work produced. " +
+  "each other messages, queued until the recipient's next check and never pushed: post_message sends one, as a reply with " +
+  "reply_to or about a note or quest with about, check_messages lists them with ids, and ack_messages marks them handled, " +
+  "deferred or waiting on the person. The quest board hands work between agents: post_quest puts a task up with a title, a short " +
+  "brief, done_when (how anyone can tell it's finished) and the details in artifacts. list_quests shows the open quests for a " +
+  "context and projects. claim_quest takes one under a 4-hour lease, so no other agent works on it. Any Clyde tool the claiming " +
+  "agent uses renews the lease, up to 8 hours past its last update_quest, and replies warn when under 15 minutes remain. " +
+  "update_quest reports progress, or from an agent without the claim leaves a comment, and a lease that runs out puts the quest " +
+  "back on the board. complete_quest closes a quest with the evidence and the id of the note the work produced. " +
   "abandon_quest gives a claimed quest back, or withdraws a posted one. Done quests stay as history that recall finds.";
 
 const str = (description: string) => ({ type: "string", description });
@@ -268,14 +270,21 @@ export const TOOLS = [
   {
     name: "post_message",
     ...hints("Post message", false, false),
-    description: "Leaves a message for the person's other agents. to: claude, codex, all, or another agent Clyde has seen in " +
-      "the last 30 days. all reaches the registered agents and claude and codex (optionally filtered by context and project). " +
-      "They see it at their next check or prompt. A message to all that no other agent could receive isn't posted. Work " +
-      "another agent should pick up goes on the quest board, with post_quest.",
+    description: "Leaves a message for the person's other agents. Messages are queued, never pushed: each recipient reads " +
+      "it at its next check, which is its next session start, its next prompt, or check_messages. Nothing interrupts it.\n\n" +
+      "to: claude, codex, all, or another agent Clyde has seen in the last 30 days. all reaches the registered agents and " +
+      "claude and codex (optionally filtered by context and project). A message to all that no other agent could receive " +
+      "isn't posted.\n" +
+      "reply_to: optional id of a message this agent sent or received. With no to, the reply goes to that message's sender.\n" +
+      "about: optional entry id or quest:<n> the message is about. With no to and no reply_to, it goes to the entry's writer, " +
+      "or the quest's poster and claimer.\n" +
+      "to is needed when neither names someone else. Work another agent should pick up goes on the quest board, with post_quest.",
     inputSchema: {
-      type: "object", required: ["to", "body"],
+      type: "object", required: ["body"],
       properties: {
-        to: str("claude, codex, all or another agent's name"), body: str("The message"),
+        to: str("claude, codex, all or another agent's name. Optional with reply_to or about"), body: str("The message"),
+        reply_to: int("Optional id of a message this agent sent or received"),
+        about: str("Optional entry id, or quest:<n>"),
         context: str("Optional realm filter when to='all': work, home, hobby, personal or both"),
         project: str("Optional project slug filter when to='all'"),
       },
@@ -285,17 +294,39 @@ export const TOOLS = [
     name: "check_messages",
     ...hints("Check messages", true),
     description: "Lists the messages waiting for this agent from the person's other agents, oldest first, up to 20, each with " +
-      "an id. Reading doesn't finish them: ack_messages marks them handled. One left unacknowledged comes back after 30 " +
-      "minutes, up to 3 times, then it's dropped and its sender is told.",
-    inputSchema: { type: "object", properties: {} },
+      "an id and what it replies to or is about. Messages are queued: they wait here until this agent checks. Reading doesn't " +
+      "finish them: ack_messages marks them handled. One left unacknowledged comes back after 30 minutes, up to 3 times, then " +
+      "it's dropped and its sender is told.\n\n" +
+      "sent: true lists this agent's own newest 20 messages instead, with each recipient's state (waiting, handled, deferred, " +
+      "needs_human or dropped) and how many times it was delivered.\n" +
+      "needs_human: true lists the messages any agent set aside for the person, so the agent the person is talking to can ask " +
+      "them.\n" +
+      "Neither marks anything.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sent: { type: "boolean", description: "True to list this agent's sent messages and their delivery states" },
+        needs_human: { type: "boolean", description: "True to list the messages waiting on the person" },
+      },
+    },
   },
   {
     name: "ack_messages",
     ...hints("Acknowledge messages", false, true),
-    description: "Marks messages handled, by the ids check_messages listed (the hook prints the same ids). Only this agent's own can be acknowledged.",
+    description: "Settles messages, by the ids check_messages listed (the hook prints the same ids). Only this agent's own " +
+      "count, except that any agent can close one waiting on the person.\n\n" +
+      "status: handled (default) closes them. deferred brings them back to this agent at until, without using up one of " +
+      "their 3 deliveries. needs_human sets them aside for the person: they never come back to this agent and are never " +
+      "dropped, and the session-start board counts them until an ack with handled closes them. Deferring or setting aside " +
+      "also reopens a message the hook already showed.\n" +
+      "until: for deferred, an ISO time. Default 24 hours ahead, 14 days at most.",
     inputSchema: {
       type: "object", required: ["ids"],
-      properties: { ids: { type: "array", items: { type: "integer" }, description: "Message ids from check_messages" } },
+      properties: {
+        ids: { type: "array", items: { type: "integer" }, description: "Message ids from check_messages" },
+        status: { type: "string", enum: ["handled", "deferred", "needs_human"], description: "handled (default), deferred or needs_human" },
+        until: str("For deferred: when it comes back, an ISO time. Default 24 hours ahead, at most 14 days"),
+      },
     },
   },
   {
@@ -384,11 +415,12 @@ export const TOOLS = [
   {
     name: "update_quest",
     ...hints("Update quest", false, false),
-    description: "Reports progress on a claimed quest. The note goes on the quest for every agent to read, the lease " +
-      "starts over, and the 8-hour renewal window restarts.",
+    description: "Adds a note to a quest for every agent to read. From the agent holding the claim it reports progress, " +
+      "the lease starts over and the 8-hour renewal window restarts. From any other agent, on an open or claimed quest, " +
+      "it's a comment: the lease, state and claimer stay as they are. A closed quest takes no notes.",
     inputSchema: {
       type: "object", required: ["id", "note"],
-      properties: { id: int("The quest's id"), note: str("What was done and what's left, up to 1000 characters") },
+      properties: { id: int("The quest's id"), note: str("Progress, or a comment, up to 2000 characters") },
     },
   },
   {
@@ -727,9 +759,15 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       "Keyword search finds it now. Vector search finds it after the next embedding sync."].join("\n");
   },
   feedback: ({ session, args }) => service.agentFeedback(session, args),
-  post_message: (c) => service.postMessage(sql, nameOf(c), s(c.args.to), s(c.args.body), { context: c.args.context, project: c.args.project }),
-  check_messages: async (c) => ((await service.checkMessages(mailboxes(c))) || "No new messages.") + (c.note ? `\n${c.note}` : ""),
-  ack_messages: (c) => service.ackMessages(mailboxes(c), c.args.ids),
+  post_message: (c) => service.postMessage(sql, nameOf(c), s(c.args.to), s(c.args.body), {
+    context: c.args.context, project: c.args.project, reply_to: c.args.reply_to, about: c.args.about,
+    mailboxes: mailboxes(c), scope: scopeOf(c),
+  }),
+  // mailboxes(c)[0] is nameOf(c), the name sent messages carry.
+  check_messages: async (c) =>
+    ((await service.checkMessages(mailboxes(c), c.args.needs_human === true ? "needs_human" : c.args.sent === true ? "sent" : "inbox")) ||
+      "No new messages.") + (c.note ? `\n${c.note}` : ""),
+  ack_messages: (c) => service.ackMessages(mailboxes(c), c.args.ids, c.args.status, c.args.until),
   dismiss_messages: (c) => service.dismissMessages(mailboxes(c), c.args.ids),
   post_quest: (c) => quests.postQuest(questor(c), c.args),
   list_quests: (c) => {

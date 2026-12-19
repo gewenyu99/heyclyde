@@ -219,9 +219,11 @@ test('R47 an expired lease reopens the quest', { skip: SKIP }, async () => {
   assert.equal(q.claimed_by, null)
   assert.equal(notes(id, 'reopen'), 1)
   assert.equal((await b.send('claim_quest', { id })).error, false)
+  // The old claimer's note is only a comment now, and says who holds the claim.
   const upd = await a.send('update_quest', { id, note: 'Still on it.' })
-  assert.equal(upd.error, true, upd.text)
-  assert.ok(upd.text.includes('r47-b4'), upd.text)
+  assert.equal(upd.error, false, upd.text)
+  assert.ok(upd.text.includes('comment') && upd.text.includes('r47-b4'), upd.text)
+  assert.equal(quest(id).claimed_by, 'r47-b4')
   const done = await a.send('complete_quest', { id, evidence: 'Done.', entry_id: await entryBy(a) })
   assert.equal(done.error, true, done.text)
   assert.ok(done.text.includes('r47-b4'), done.text)
@@ -343,12 +345,17 @@ test('R47 only the claimer updates or completes a quest', { skip: SKIP }, async 
   const id = await post(poster)
   assert.equal((await a.send('claim_quest', { id })).error, false)
   const before = countOf('quest_note', `quest_id = ${id}`)
-  for (const r of [await b.send('update_quest', { id, note: 'Mine now.' }),
-    await b.send('complete_quest', { id, evidence: 'Done.', entry_id: await entryBy(b) })]) {
-    assert.equal(r.error, true, r.text)
-    assert.ok(r.text.includes('claimed by r47-a5'), r.text)
-  }
-  assert.equal(countOf('quest_note', `quest_id = ${id}`), before)
+  const lease = quest(id).lease_until
+  // Another agent's update is a comment: the claim and lease stay.
+  const comment = await b.send('update_quest', { id, note: 'Mine now.' })
+  assert.equal(comment.error, false, comment.text)
+  assert.ok(comment.text.includes('claimed by r47-a5'), comment.text)
+  assert.deepEqual(quest(id).lease_until, lease)
+  const r = await b.send('complete_quest', { id, evidence: 'Done.', entry_id: await entryBy(b) })
+  assert.equal(r.error, true, r.text)
+  assert.ok(r.text.includes('claimed by r47-a5'), r.text)
+  assert.equal(countOf('quest_note', `quest_id = ${id}`), before + 1)
+  assert.equal(notes(id, 'comment'), 1)
   assert.equal(quest(id).state, 'claimed')
   assert.equal(quest(id).claimed_by, 'r47-a5')
 })
@@ -561,7 +568,7 @@ test('R47 tools/list includes Paseo dispatch and the quest tools and the instruc
   const before: Record<string, string[]> = {
     register_agent: ['name', 'context', 'surface', 'description'], recall: ['query'], recall_more: ['retrieval_id'], get_entry: ['id'],
     get_blob: ['sha256'], upload_blob: ['sha256', 'size'], remember: ['pattern', 'title', 'body', 'evidence'], feedback: ['retrieval_id'],
-    post_message: ['to', 'body'], check_messages: [], ack_messages: ['ids'], dismiss_messages: [],
+    post_message: ['body'], check_messages: [], ack_messages: ['ids'], dismiss_messages: [],
   }
   for (const [name, req] of Object.entries(before)) assert.deepEqual(required(name), req, name)
   assert.deepEqual(required('dispatch_quest'), ['action'])

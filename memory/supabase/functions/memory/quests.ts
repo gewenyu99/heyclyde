@@ -3,7 +3,7 @@
 // about X". board() is the at-most-5-line summary the SessionStart hook and the hook inbox print.
 import { OverBudget } from "./budget.ts";
 import { SHA_RE } from "./blobs.ts";
-import { type Row, type Sql, sql } from "./db.ts";
+import { attempt, type Row, type Sql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
 import { redactText } from "./redact.ts";
 import { agentName, claimMessages, messageLine } from "./service.ts";
@@ -428,21 +428,38 @@ export function leaseWarnings(held: HeldLease[], now = Date.now()): string[] {
     });
 }
 
-/** update_quest: a progress note, which renews the lease. */
+/** The quest, locked, and whether this agent's note is progress (it holds the claim) or a comment (it doesn't, and the
+ * quest is open or claimed). A closed quest takes no notes. */
+async function noting(tx: Sql, id: number, who: Who) {
+  const [q] = await tx`select * from memory.quest where id = ${id} for update`;
+  if (!q) throw new Refused(`No quest #${id}.`);
+  if (q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal) return { q, kind: "progress" };
+  if (q.state === "open" || q.state === "claimed") return { q, kind: "comment" };
+  throw new Refused(`Quest #${id} is ${q.state}.`);
+}
+
+/** update_quest: from the claimer, a progress note, which renews the lease. From any other agent, a comment that leaves the
+ * lease, state and claimer alone, so an agent can add what it knows without taking the quest. */
 export async function updateQuest(who: Who, args: Record<string, unknown>) {
   const id = questId(args.id);
   const errs: string[] = [];
-  const note = redactText(field(errs, args.note, "note", 1000))[0];
+  // The column holds 2000.
+  const note = redactText(field(errs, args.note, "note", 2000))[0];
   if (errs.length) throw new Refused(errs.join("\n"));
   await reopenExpired();
-  await sql.begin(async (tx) => await held(tx, id, who));
+  await sql.begin(async (tx) => await noting(tx, id, who));
   await judged(note, "added");
   return await sql.begin(async (tx) => {
-    await held(tx, id, who);
-    const [q] = await tx`update memory.quest set lease_until = now() + make_interval(mins => lease_minutes), updated_at = now()
+    const { q, kind } = await noting(tx, id, who);
+    await tx`insert into memory.quest_note (quest_id, author, device, kind, body) values (${id}, ${who.name}, ${who.principal}, ${kind}, ${note})`;
+    if (kind === "comment") {
+      return `Added as a comment on quest #${id}, since you don't hold its claim: it's ${q.state === "claimed"
+        ? `claimed by ${q.claimed_by} until ${hhmm(q.lease_until)}` : "open"}, and the lease, state and claimer are unchanged. ` +
+        "claim_quest takes it if it's open.";
+    }
+    const [l] = await tx`update memory.quest set lease_until = now() + make_interval(mins => lease_minutes), updated_at = now()
       where id = ${id} returning lease_until`;
-    await tx`insert into memory.quest_note (quest_id, author, device, kind, body) values (${id}, ${who.name}, ${who.principal}, 'progress', ${note})`;
-    return `Noted on quest #${id}. Your lease now runs until ${hhmm(q.lease_until)}.`;
+    return `Noted on quest #${id}. Your lease now runs until ${hhmm(l.lease_until)}.`;
   });
 }
 
@@ -585,23 +602,38 @@ export async function board(principal: string, agent: string, mode: "start" | "p
     order by array_position(array['urgent', 'high', 'normal', 'low'], q.priority), q.id desc limit 100`;
   const matchedQuests = rawQuests.filter((q) => questMatches(matcher, q, { checkAssignee: true }).ok);
   const quests = matchedQuests.slice(0, BOARD_LINES);
-  const [{ n }] = await sql`select count(*)::int as n from memory.message_delivery d
+  // The mailboxes check_messages reads: the registered agent's own name, and the family the hook speaks for.
+  const boxes = [...new Set([scope?.name ?? agent, agent])];
+  const [{ n }] = await sql`select count(distinct d.message_id)::int as n from memory.message_delivery d
     join memory.message m on m.owner_id = d.owner_id and m.id = d.message_id
-    where d.recipient = ${agent} and d.acked_at is null and d.dropped_at is null and d.visible_after <= now() and m.expires_at > now()`;
-  const M = Number(n), Q = matchedQuests.length;
+    where d.recipient = any(${boxes}::text[]) and d.acked_at is null and d.dropped_at is null and d.visible_after <= now()
+      and m.expires_at > now()`;
+  // Messages any agent set aside for the person, on the start board only. A database the replies migration hasn't reached
+  // has none, and the board goes on without them.
+  const [{ h }] = mode === "start"
+    ? await attempt((db) => db`select count(distinct d.message_id)::int as h from memory.message_delivery d
+        where d.state = 'needs_human' and d.acked_at is null and d.dropped_at is null`).catch(() => [{ h: 0 }])
+    : [{ h: 0 }];
+  const M = Number(n), Q = matchedQuests.length, H = Number(h);
   const [{ top }] = await sql`select coalesce(max(id), 0) as top from memory.quest`;
   await sql`insert into memory.board_seen (principal, agent, last_quest) values (${principal}, ${agent}, ${top})
     on conflict (owner_id, principal, agent) do update set last_quest = greatest(memory.board_seen.last_quest, excluded.last_quest), seen_at = now()`;
-  if (!M && !Q) return "";
+  if (!M && !Q && !H) return "";
+  const human = H ? [`- ${plural(H, "message")} ${H === 1 ? "waits" : "wait"} on the person: check_messages {needs_human: true} ` +
+    "lists them, so you can ask."] : [];
   // Headers first, then items, messages before quests, and a last line for what didn't fit.
-  const headers = mode === "start" ? 1 : (M ? 1 : 0) + (Q ? 1 : 0);
+  const headers = (mode === "start" ? 1 : (M ? 1 : 0) + (Q ? 1 : 0)) + human.length;
   let slots = BOARD_LINES - headers, sm = M, sq = Q;
   if (M + Q > slots) {
     slots -= 1;
     sm = Math.min(M, Q ? slots - 1 : slots);
     sq = Math.min(Q, slots - sm);
   }
-  const msgs = sm ? await claimMessages(agent, true, sm) : [];
+  // A message in both mailboxes is acknowledged in both and printed once.
+  const seenIds = new Set<string>();
+  const msgs = (sm ? await claimMessages(boxes, true, sm) : []).filter((r: Row) =>
+    !seenIds.has(String(r.message_id)) && seenIds.add(String(r.message_id))
+  );
   const more = M - msgs.length + Q - sq;
   const mLines = msgs.map((r: Row) => messageLine({ ...r, body: oneLine(r.body) }, r.message_id));
   const qLines = quests.slice(0, sq).map((q) =>
@@ -611,7 +643,7 @@ export async function board(principal: string, agent: string, mode: "start" | "p
   const tail = more > 0 ? [`- and ${more} more: check_messages reads your messages, list_quests shows the board.`] : [];
   if (mode === "start") {
     return [`memory board: ${plural(M, "unread message")}, ${plural(Q, "open quest")} for you${ctx ? ` (${ctx})` : ""}. ` +
-      "claim_quest takes a quest.", ...mLines, ...qLines, ...tail].join("\n") + "\n";
+      "claim_quest takes a quest.", ...human, ...mLines, ...qLines, ...tail].join("\n") + "\n";
   }
   return [
     ...(mLines.length || M ? ["Messages from your other agents (reply with post_message):", ...mLines] : []),
