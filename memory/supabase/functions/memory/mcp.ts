@@ -340,10 +340,10 @@ export const TOOLS = [
   {
     name: "list_quests",
     ...hints("List quests", true),
-    description: "Reads the quest board. Shows all of your open quests by default, matching quests for this agent first and tagging other quests so you can tell whether a quest is likely for you.\n\n" +
+    description: "Reads the quest board. Shows the open quests in your realm by default, matching quests for this agent first and tagging other quests so you can tell whether a quest is likely for you.\n\n" +
       "show: open (default), mine (quests this agent posted or claimed), done (finished, with their evidence and entries) or all.\n" +
       "tag: only quests with this tag.\n" +
-      "context: work, home, hobby, personal, both or all. Default: all.\n" +
+      "context: work, home, hobby, personal, both or all. Default: your own realm; the first line says how many open quests other realms hold.\n" +
       "project: optional project slug filter.\n" +
       "limit: how many, 1 to 50, default 20.",
     inputSchema: {
@@ -490,7 +490,7 @@ async function register({ session, client, principal, args }: Call) {
     AGENT_NAME.test(name) ? "" : "name must be 2 to 40 lowercase letters, digits and dashes, starting with a letter or digit.",
     CONTEXTS.includes(context) ? "" : "context must be work, home, hobby, personal or both.",
     surface ? "" : "surface is required: where you run, like claude-code or claude.ai.",
-    description ? "" : "description is required: what you do for Wen.",
+    description ? "" : "description is required: what you do for the owner.",
     RESERVED.includes(name) ? `${name} is reserved. Pick a name of your own.` : "",
   ].filter(Boolean);
 
@@ -887,10 +887,11 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
       if (name === "get_blob" || name === "upload_blob") await limits.assertArtifacts(who.entitlement);
       if (QUEST_TOOLS.has(name)) await limits.assertQuests(who.entitlement);
       const sid = session ?? `anon-${crypto.randomUUID()}`;
-      // Every reply, errors included, ends with a reminder while a recall in this MCP session has no feedback. A call with no
-      // session header has no recalls of its own to be reminded of.
+      // A recall or remember reply ends with a reminder while a recall in this MCP session that delivered something has no
+      // feedback. Each recall is named once and only within 30 minutes, never on a feedback reply or an error (R33, amended
+      // 2026-12-19). A call with no session header has no recalls of its own to be reminded of.
       const remind = async (text: string) => {
-        if (!session) return text;
+        if (!session || (name !== "recall" && name !== "remember")) return text;
         try {
           const own = name === "recall" || name === "recall_more" ? RID.exec(text)?.[1] ?? null : null;
           const line = await service.reminder(session, own);
@@ -934,7 +935,7 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
         const meta = cards && badge
           ? await card({ tool: name, args: msg.params?.arguments ?? {}, text, error: true, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope })
           : null;
-        return result(id, { content: [{ type: "text", text: await remind(text) }, ...nudge], isError: true, ...meta });
+        return result(id, { content: [{ type: "text", text }, ...nudge], isError: true, ...meta });
       }
     }
     default:

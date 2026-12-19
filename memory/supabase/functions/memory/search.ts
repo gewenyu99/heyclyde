@@ -492,19 +492,19 @@ export async function fetchEntries(db: Sql, ids: string[], agentScope: AgentScop
 
 /** Private entries never leave the server unredacted: the agent sees the title and the id only. */
 export function redact(row: Row): Row {
-  return redactEntry(row, "Wen");
+  return redactEntry(row);
 }
 
 export function renderItem(n: number, row: Row, itemChars?: number) {
-  return coreRenderItem(n, row, itemChars, "Wen");
+  return coreRenderItem(n, row, itemChars);
 }
 
 /** Fill the packet in rank order up to the item and token budgets. The first item always goes in, cut to the budget
  * when it's bigger, so one huge entry can't fill an agent's context. */
 export function pack(ranked: Ranked[], rows: Record<string, Row>, p: Params): [string[], string[]] {
-  return packEntries(ranked, rows, p as CoreParams, "Wen");
+  return packEntries(ranked, rows, p as CoreParams);
 }
 
 export function renderEntry(row: Row, links: Row[], blobs: Row[] = []) {
-  return coreRenderEntry(row, links, blobs, "Wen");
+  return coreRenderEntry(row, links, blobs);
 }

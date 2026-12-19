@@ -75,9 +75,11 @@ export function numbersIn(code: string): number[] {
 // The numbers each file may still hold. They are structure, not knobs: array positions, 1 as a neutral weight or an
 // offset, halving a range, a character count per token, a cache size and lifetime, a page size, a timestamp's width, and
 // the message queue's agent-name length (40) and redelivery minutes (30), and bytes per KB (1024) in an artifact's size.
+// service.ts's 3 is how many weak matches an emptied packet lists (R29, 2026-12-19): a display count like a page size, which
+// changes no ranking, and its 30 is also the reminder window in minutes (R33).
 const ALLOWED: Record<string, number[]> = {
   'search.ts': [0, 1, 2, 4, 512, 1024, 60000],
-  'service.ts': [0, 1, 16, 30, 40, 20000, 100000],
+  'service.ts': [0, 1, 3, 16, 30, 40, 20000, 100000],
 }
 // The names of the knobs that used to be constants or config, and the env vars that used to set them.
 const KNOBS = [

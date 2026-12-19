@@ -8,5 +8,5 @@ export { TRIAL_CHANCES, TRIAL_ITEM_CHARS };
 /** The n-th item of the On trial list, in at most TRIAL_ITEM_CHARS characters. `chancesLeft` is what the entry has after this
  * showing spent one, so the chance it is on is TRIAL_CHANCES less that. */
 export function renderTrialItem(n: number, row: Row, chancesLeft: number) {
-  return renderCoreTrialItem(n, row, chancesLeft, "Wen");
+  return renderCoreTrialItem(n, row, chancesLeft);
 }

@@ -34,7 +34,7 @@ import {
 
 const RID = /retrieval ([0-9a-f-]{36})/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const PRIVATE_BLOB = "[private blob: ask Wen]";
+export const PRIVATE_BLOB = "[private blob: ask the owner]";
 const PAGE_MAX = 100_000;
 
 /** The arm's ranking with dormant entries dropped and every candidate given its final score under the set's score form
@@ -147,8 +147,16 @@ export async function rankAndPack(
   candidates = candidates.map(([id, score, line]): Ranked => line !== null && tagged.has(id) ? [id, score, `${line} · ${tagged.get(id)}`] : [id, score, line]);
   const [delivered, chunks] = pack(candidates, rows, p);
   const degraded = [armDegraded, filterDegraded, failed].filter(Boolean).join("; ") || null;
+  // When the judge rejected every candidate (and nothing waits on trial), the best few it rejected go out as index lines
+  // under a line that says they are below the bar, rather than "Nothing in memory matches". Its judgments are already made,
+  // so this asks no judge. They are not delivered: the retrieval logs them as context.weak.
+  const weak = !delivered.length && !trial.length ? rejected.slice(0, WEAK_MAX) : [];
+  const weakLines = weak.map((id) => {
+    const [, , line] = ranked.find(([r]) => r === id) ?? [id, 0, null];
+    return line ?? `- \`${id}\` ${redactPrivate(rows[id]).title}`;
+  });
   return {
-    ranked, degraded, delivered, chunks, lines, rejected, trial, rows, frontier, cNow, judgments, judgeVersion,
+    ranked, degraded, delivered, chunks, lines, rejected, trial, rows, frontier, cNow, judgments, judgeVersion, weak, weakLines,
     features: features(ranked, trace, confidence, judged, rel, clock),
   };
 }
@@ -159,12 +167,19 @@ function degradedLine(degraded: string) {
   return `Degraded: ${degraded}; results are ${how.filter(Boolean).join(" and ") || "partial"}.`;
 }
 
+/** How many rejected candidates an otherwise empty packet shows as weak matches (R29, 2026-12-19). */
+export const WEAK_MAX = 3;
+export const WEAK_HEAD = "Weak matches (below the relevance bar). Open any with get_entry(id).";
+/** What an empty packet says. It names no one: the agent decides by best practice when memory has nothing (R83). */
+export const EMPTY_PACKET =
+  "Nothing in memory matches. Call recall_more with this retrieval id to dig deeper, or decide by common best practice and remember the decision.";
+
 /** What the agent reads under the retrieval id. The console's preview shows the same text. Entries on trial come last, under
- * a line that is exactly "On trial". */
-export function packetText(chunks: string[], lines: boolean, degraded: string | null = null, trial: string[] = []) {
+ * a line that is exactly "On trial". A packet the judge emptied shows its weak matches instead of nothing. */
+export function packetText(chunks: string[], lines: boolean, degraded: string | null = null, trial: string[] = [], weak: string[] = []) {
   const head = degraded ? degradedLine(degraded) + "\n\n" : "";
   if (!chunks.length && !trial.length) {
-    return head + "Nothing in memory matches. Call recall_more with this retrieval id to dig deeper, then ask Wen rather than guessing.";
+    return head + (weak.length ? WEAK_HEAD + "\n" + weak.join("\n") : EMPTY_PACKET);
   }
   const main = !chunks.length ? "" : lines ? "Index lines that match. Open any with get_entry(id).\n" + chunks.join("\n") : chunks.join("\n\n");
   if (!trial.length) return head + main;
@@ -230,7 +245,7 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
   const { set, propensity } = await sessionSet(sql, session, unit, client);
   const mcp = client !== "http";
   const viewer = { device: principal, agent };
-  const { ranked, degraded, delivered: packed, chunks, lines, rejected, trial, rows, frontier, features: logged, cNow, judgments, judgeVersion } =
+  const { ranked, degraded, delivered: packed, chunks, lines, rejected, trial, rows, frontier, features: logged, cNow, judgments, judgeVersion, weak, weakLines } =
     await rankAndPack(sql, set, query, task, scope, true, mcp && !scope, viewer, { agentScope, entryFilter });
   let delivered = packed, deeper = "";
   const rid = crypto.randomUUID();
@@ -251,7 +266,9 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
           returning id, chances_left`).map((r) => [r.id as string, r.chances_left as number]))
       : new Map<string, number>();
     const shown = trial.filter((id) => left.has(id));
-    const packet = packetText(chunks, lines, degraded, shown.map((id, i) => renderTrialItem(i + 1, rows[id], left.get(id)!))) + deeper;
+    // Weak matches go out only when nothing else does, and the trial lane can drop an entry here, so they are decided here too.
+    const weakShown = shown.length ? [] : weak, weakText = shown.length ? [] : weakLines;
+    const packet = packetText(chunks, lines, degraded, shown.map((id, i) => renderTrialItem(i + 1, rows[id], left.get(id)!)), weakText) + deeper;
     const text = mcp ? `${packet}\n${feedbackFooter(rid)}` : packet;
     // c_now is the clock reading every feature is as of, so a replay rebuilds them from events alone.
     const context: Row = { param_set: set.id, c_now: cNow, candidates: logged };
@@ -259,6 +276,7 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
     // Best-first spreading's frontier (R44), for recall_more to resume the same queue from.
     if (frontier?.length) context.frontier = frontier.map(([id, strength]) => ({ id, strength }));
     if (shown.length) context.trial = shown.map((id) => ({ id, chance: TRIAL_CHANCES - left.get(id)! }));
+    if (weakShown.length) context.weak = weakShown;
     await tx`insert into memory.retrieval (id, mcp_session, arm, query, task, scope, candidates, delivered, rejected, on_trial, latency_ms,
         degraded, packet, param_set, propensity, seq, context, depth, openai_tokens, unit_hash)
       values (${rid}, ${session}, ${set.arm}, ${query}, ${task || null}, ${scope || null},
@@ -471,9 +489,10 @@ export async function agentFeedback(session: string, args: Record<string, unknow
       return "Logged.";
     });
   }
-  const [r] = await sql`select delivered, on_trial from memory.retrieval where id = ${id} and mcp_session = ${session}`;
+  const [r] = await sql`select delivered, on_trial, context->'weak' as weak from memory.retrieval where id = ${id} and mcp_session = ${session}`;
   if (!r) return `No retrieval ${id}.`;
-  const checked = checkFeedback(args, [...(r.delivered ?? []), ...(r.on_trial ?? [])]);
+  // Weak matches (R29) were shown, so feedback may name them too.
+  const checked = checkFeedback(args, [...(r.delivered ?? []), ...(r.on_trial ?? []), ...(Array.isArray(r.weak) ? r.weak : [])]);
   return await sql.begin(async (tx) => {
     // One call at a time per retrieval, so two at once can't both log.
     await tx`select pg_advisory_xact_lock(hashtext(${id}))`;
@@ -488,13 +507,28 @@ export async function agentFeedback(session: string, args: Record<string, unknow
   });
 }
 
-/** The line that ends a tool reply while this session has recalls with no agent feedback, naming the newest few, or "". It
- * reads the database, so it holds across isolates. `exclude` is the recall this reply is for. */
+/** A reminder lapses this long after its recall: by then the agent has moved on (R33, amended 2026-12-19). */
+export const REMIND_WINDOW_MINUTES = 30;
+
+/** The line that ends a recall or remember reply while this session has recalls with no agent feedback, naming the newest
+ * few, or "". Each recall is named once: naming it stamps context.reminded_at in the same statement, so two replies at once
+ * can't both name it. A recall that delivered nothing and put nothing on trial owes nothing, and one older than
+ * REMIND_WINDOW_MINUTES is left alone. It reads the database, so it holds across isolates. `exclude` is the recall this reply
+ * is for. */
 export async function reminder(session: string, exclude: string | null) {
-  const rows = await sql`select retrieval_id from memory.unanswered_recall
-    where mcp_session = ${session} and retrieval_id is distinct from ${exclude}::uuid
-    order by created_at desc limit ${REMIND_MAX}`;
-  return rows.length ? reminderLine(rows.map((r) => r.retrieval_id as string)) : "";
+  const rows = await sql`update memory.retrieval r
+    set context = coalesce(r.context, '{}'::jsonb) || jsonb_build_object('reminded_at', now())
+    where r.id in (
+      select u.retrieval_id from memory.unanswered_recall u
+      join memory.retrieval x on x.id = u.retrieval_id
+      where u.mcp_session = ${session} and u.retrieval_id is distinct from ${exclude}::uuid
+        and u.created_at > now() - make_interval(mins => ${REMIND_WINDOW_MINUTES}::int)
+        and (x.delivered <> '[]'::jsonb or coalesce(x.on_trial, '[]'::jsonb) <> '[]'::jsonb)
+        and x.context->>'reminded_at' is null
+      order by u.created_at desc limit ${REMIND_MAX})
+    returning r.id, r.created_at`;
+  rows.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  return rows.length ? reminderLine(rows.map((r) => r.id as string)) : "";
 }
 
 /** Postgres text and jsonb refuse NUL, and one in a prompt or tool output would lose the whole event. Drop them. */

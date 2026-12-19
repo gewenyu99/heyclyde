@@ -6,7 +6,8 @@
 #   - A new task, folder switch or 20m+ idle gap owes a recall. Until the agent calls Clyde recall, every other tool is
 #     refused (ToolSearch stays open, to load it).
 #   - A debt expires after 20 minutes, so an outage never locks a session.
-# Quick follow-ups, mid-turn Antigravity steps and subagents stay quiet. Always exits 0.
+# Quick follow-ups, mid-turn Antigravity steps and subagents stay quiet. A prompt that is only what the app sent on its own
+# (a background task finishing, a system reminder) owes nothing, and a subagent's tool calls are never held. Always exits 0.
 client=${1:-claude}
 event=${2:-}
 fallback() {
@@ -133,6 +134,13 @@ m_req = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", prompt, re.S)
 if m_req:
     prompt = m_req.group(1)
 prompt = re.sub(r"^\s*Use the agent-bound clyde_recall tool on every new task[^\n]*Respect explicit stage choices\.\s*", "", prompt)
+# R82: what the app sends on its own (a background task finishing, a system reminder, a side-session event, a shell escape)
+# is markup, not a task, so it comes out first. A prompt that was only markup owes nothing and calls no one.
+AUTOMATED = re.compile(r"<(task-notification|system-reminder|side-sessions-event|bash-[a-z-]+|local-command-[a-z-]+)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.S | re.I)
+typed = prompt.strip()
+prompt = re.sub(r"(?si)^\s*\[SYSTEM NOTIFICATION.*", "", AUTOMATED.sub(" ", prompt)).strip()
+if typed and not prompt and canon == "UserPromptSubmit":
+    emit()
 
 def unq(v):
     if isinstance(v, str) and len(v) >= 2 and v[0] in (chr(34), "{", "["):
@@ -211,7 +219,8 @@ if canon == "PreToolUse":
             r"/\.claude/projects/[^ ]*/memory/|/\.claude/memory/|MEMORY\.md|/\.codex/memories|/\.gemini/antigravity/knowledge/",
             " ".join(seen)):
         deny("Clyde is the only memory for this agent, so the memory files of this app are off. Save it with Clyde remember, and recall from Clyde.")
-    if state.get("subagent"):
+    # R82: a subagent (Claude Code sends agent_id) works for a parent whose debts are its own. Only the guard above binds it.
+    if state.get("subagent") or str(data.get("agent_id") or "").strip():
         emit()
     if is_clyde_tool(tname, "register_agent"):
         mark_registered()
@@ -271,10 +280,13 @@ TWEAK_RE = re.compile(r"(?:fix line \d+(?: and show me a screenshot)?|show me a 
 GREET_RE = re.compile(r"^(hi|hello|hey|yo|sup|good morning|good afternoon|good evening)[!.?]*$", re.I)
 SHIFT_RE = re.compile(r"\b(new task|new goal|switch to|switching to|different repo|another repo|another project|unrelated|moving on to)\b", re.I)
 
+# R82: ids are never recall words: hex runs of 8 or more, tool-use ids, uuids, and long runs of letters and digits.
+IDLIKE = re.compile(r"[0-9a-f]{8,}|toolu_.*|[0-9a-f]{8}-[0-9a-f-]{27,}|(?=[a-z_-]*[0-9])[a-z0-9_-]{20,}")
+
 def words(text):
     out = []
     for w in re.findall(r"[a-z0-9][a-z0-9_-]{2,}", text.lower()):
-        if w not in STOP and w not in out:
+        if w not in STOP and w not in out and not IDLIKE.fullmatch(w):
             out.append(w)
     return out[:24]
 

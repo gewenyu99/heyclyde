@@ -17,6 +17,17 @@ const MAX_NUDGE_LEN = 200;
 // deno-lint-ignore no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]+/g;
 const WORD = /[a-z0-9][a-z0-9_./-]{1,39}/g;
+// R82: what an app sends on its own (a background task finishing, a system reminder, a side-session event, a shell escape)
+// is markup, not a task. An unclosed block runs to the end of the prompt.
+const AUTOMATED = /<(task-notification|system-reminder|side-sessions-event|bash-[a-z-]+|local-command-[a-z-]+)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+const SYSTEM_NOTICE = /^\s*\[SYSTEM NOTIFICATION[\s\S]*$/i;
+// R82: ids are never recall words: hex runs of 8 or more, tool-use ids, uuids, and long runs of letters and digits.
+const ID_LIKE = /^(?:[0-9a-f]{8,}|toolu_.*|[0-9a-f]{8}-[0-9a-f-]{27,})$|^(?=[a-z_./-]*\d)[a-z0-9_./-]{20,}$/;
+
+/** The prompt with automated markup taken out, trimmed. "" when the prompt was only markup. */
+export function stripAutomated(text: string): string {
+  return text.replace(AUTOMATED, " ").replace(SYSTEM_NOTICE, "").trim();
+}
 
 const STOP = new Set([
   "the", "and", "for", "with", "that", "this", "from", "into", "onto", "over", "under", "after", "before", "about",
@@ -36,7 +47,7 @@ function tokensOf(text: string): string[] {
   const lower = text.toLowerCase();
   for (const m of lower.matchAll(WORD)) {
     const w = m[0].replace(/^[./_-]+|[./_-]+$/g, "");
-    if (w.length >= 3 && !STOP.has(w) && !/^\d+$/.test(w)) out.push(w);
+    if (w.length >= 3 && !STOP.has(w) && !/^\d+$/.test(w) && !ID_LIKE.test(w)) out.push(w);
   }
   return out;
 }
@@ -69,7 +80,10 @@ function formatNudge(tokens: string[], metadataOnly: boolean): string {
  * resumes after an idle gap, and "" on promptless payloads or quick follow-ups to the active task. */
 export function classifyPromptShift(input: PromptShiftInput): string {
   const metadataOnly = input.hooksMode === "metadata";
-  const raw = metadataOnly || typeof input.prompt !== "string" ? "" : input.prompt.replace(CONTROL, " ").replace(/\s+/g, " ").trim();
+  const typed = metadataOnly || typeof input.prompt !== "string" ? "" : input.prompt.replace(CONTROL, " ").replace(/\s+/g, " ").trim();
+  const raw = stripAutomated(typed);
+  // A prompt that was only automated markup is no one's new task, wherever it arrived from.
+  if (typed && !raw) return "";
   const curCwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : null;
   const prevCwd = typeof input.prevCwd === "string" && input.prevCwd.trim() ? input.prevCwd.trim() : null;
   const cwdChanged = Boolean(curCwd && prevCwd && curCwd !== prevCwd);

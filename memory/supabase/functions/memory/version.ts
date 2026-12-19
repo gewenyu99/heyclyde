@@ -12,8 +12,8 @@
 // Each is pinned to the hash of its surface: version.test.ts fails unless the surface on disk hashes to the entry for the
 // current version, no two versions share a hash, and no entry that main already has changed. After a bump, add an entry
 // with the hash the failing test prints. deploy.sh runs that guard before it deploys.
-export const CLIENT_VERSION = "20261123.1";
-export const SERVER_VERSION = "20261126.2";
+export const CLIENT_VERSION = "20261219.1";
+export const SERVER_VERSION = "20261219.1";
 
 /** Every client version that was released, oldest first, with the day it was. A client is expired only when it is behind
  * a version released more than the cutoff ago, so a new release can never expire a client on the day it ships.
@@ -32,10 +32,12 @@ export const CLIENT_RELEASES: { version: string; released: string }[] = [
   { version: "20261122.1", released: "2026-11-22" },
   { version: "20261122.2", released: "2026-11-22" },
   { version: "20261123.1", released: "2026-11-23" },
+  { version: "20261219.1", released: "2026-12-19" },
 ];
 
 /** SHA-256 of the client files at each client version: `{ "20261102.1": "<hash>" }`. Entries are never edited or removed. */
 export const CLIENT_SURFACE_HASHES: Record<string, string> = {
+  "20261219.1": "b66371732aee721bba3d7e8a1b5adc09b8a2d2bec3d4b0901ac5316e699f3ecd",
   "20261123.1": "27df932790a4307f1ca15329bdd942c0245dcc2142ae661eb915bf2e59c4a642",
   "20261122.2": "ff3ad485dbb8cc79a194c6a145103102909759b4ad35184b6578cc7583126323",
   "20261122.1": "6b0a1c5b805ad4a528c5fc70ca3daa5f88dfcb235c43e9de9f40d6b64f691bd9",
@@ -53,6 +55,7 @@ export const CLIENT_SURFACE_HASHES: Record<string, string> = {
 
 /** SHA-256 of the MCP tools and server instructions at each server version. Entries are never edited or removed. */
 export const SERVER_SURFACE_HASHES: Record<string, string> = {
+  "20261219.1": "949ef821ec8f5d31a3cc57096f6b970ee943cf1a6207d16cdd02f3b7e7dc937b",
   "20261126.2": "d407eeda5a1176f8a7f9c6d038d9fff6ca618ce52148ce2cab9cceb621d92229",
   "20261126.1": "9d2d3959ef58c9f05e9c8d492ae3a0c40c48fd04199e05f93f038ef6c7a35740",
   "20261123.4": "ba0a9631cdd68a365f0dfc434a0b88fabc739a129239a9d8cb81178101fb1423",

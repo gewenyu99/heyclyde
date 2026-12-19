@@ -330,7 +330,7 @@ Newest first. Each item has `id`, `retrieval_id`, `source`, `verdict`, `entry_id
 
 Body `{"retrieval_id", "verdict", "entry_id"?, "note"?}`, with a verdict of helpful, used, irrelevant, wrong or nothing_useful. It goes through the same path as the agent's one-verdict call, with source `wen`. Returns 201 `{"ok": true}`, or 422 with the tool's own message, like `Not logged: verdict must be helpful, used, irrelevant, wrong or nothing_useful.`
 
-The agent's `feedback` tool takes `retrieval_id` and then `entries: [{"entry_id", "verdict": "used"|"irrelevant"|"wrong"}]` (`items` is the same list), or `nothing_useful: true`, plus an optional overall `verdict` and a `note` of up to 4,000 characters. A call is all or nothing, comes only from the MCP session that made the recall, and each recall takes one. Every MCP packet ends with the line asking for it, and the next tool reply in the session carries a reminder while it's missing.
+The agent's `feedback` tool takes `retrieval_id` and then `entries: [{"entry_id", "verdict": "used"|"irrelevant"|"wrong"}]` (`items` is the same list), or `nothing_useful: true`, plus an optional overall `verdict` and a `note` of up to 4,000 characters. A call is all or nothing, comes only from the MCP session that made the recall, and each recall takes one. Every MCP packet ends with the line asking for it. While it's missing, the session's next recall or remember reply names the retrieval once; a recall that delivered nothing owes nothing, feedback replies carry no reminder, and a reminder lapses 30 minutes after its recall.
 
 ## Messages
 
