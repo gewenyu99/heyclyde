@@ -17,6 +17,7 @@ import {
   TRANSFERABILITIES,
 } from "./permissions.ts";
 import { forgetGraph } from "./search.ts";
+import { nearDuplicate } from "./neardup.ts";
 import {
   AGENT_NAME,
   AUTHORITY,
@@ -575,6 +576,8 @@ export type Origin = {
   agentScope?: AgentScope;
   /** R42: false when the owner's plan has no artifacts, so a long body is refused rather than moved to one. */
   overflow?: boolean;
+  /** R16: false skips the near-duplicate check. */
+  nearDup?: boolean;
 };
 
 /** Resolve R70 category, context, transferability, project_slug, and computer without mutating the pre-digest payload. */
@@ -624,7 +627,10 @@ export function resolveEntryDefaults(
 export async function remember(payload: unknown, caller: string, agentName = "agent", principal = "anyone", origin: Origin | null = null) {
   const e = await validate(payload, caller, agentName, origin?.profile ?? null, origin?.overflow !== false);
   e.prov = { device: principal, agent: origin?.agent ?? agentName, context: origin?.context ?? null, session: origin?.session ?? null };
-  if (await landed(sql, e)) return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null };
+  // R16: a resend answers as the first send did, near-duplicate line included.
+  const similarTo = () => caller === "agent" && !e.supersedes.length && origin?.nearDup !== false
+    ? nearDuplicate(e.id, origin?.agentScope ?? null) : Promise.resolve(null);
+  if (await landed(sql, e)) return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo() };
   let sessionRepo: string | null = origin?.repo ?? null;
   if (sessionRepo === null && origin?.session) {
     const [sess] = await sql`select repo from memory.mcp_session
@@ -721,5 +727,7 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
     if (b.existing) await store.remove(b.sha256, "incoming").catch(() => {});
   }
   if (e.links.length || e.supersedes.length || e.project) forgetGraph();
-  return { id: e.id, blobs: e.blobs.map(SHAPE), embedded: false, trimmed: e.trimmed ?? null };
+  // R16: an agent's note that nearly repeats a recent one is named in the reply. A note that already supersedes skips it.
+  const similar = await similarTo();
+  return { id: e.id, blobs: e.blobs.map(SHAPE), embedded: false, trimmed: e.trimmed ?? null, similar };
 }
