@@ -36,7 +36,7 @@ export type { Page };
 
 /** One page item: "[n] <id>: <title>", its label, where it came from, the body and its artifacts. A private body never shows. */
 export function renderDeepItem(n: number, row: Row, p: Params) {
-  return renderCoreDeepItem(n, row, p as CoreParams, "Wen");
+  return renderCoreDeepItem(n, row, p as CoreParams);
 }
 
 /** Entries recall hides that match the query's words: dormant ones and superseded ones, best keyword match first. */

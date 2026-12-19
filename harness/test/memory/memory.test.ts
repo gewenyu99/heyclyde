@@ -565,6 +565,20 @@ test('hooks tell a client where it stands, and an older client keeps working', {
   assert.equal(await status(null), null, 'a hook that sends no version gets no status')
 })
 
+// R82 (like-vincent #87): a prompt that is only automated markup gets no nudge from the server, for clients older than the
+// release that stops sending it.
+test('R82 the hook route answers an automated prompt with nothing', { skip: SKIP }, async () => {
+  const post = (session_id: string, prompt: string) =>
+    call('POST', '/hooks/UserPromptSubmit?agent=claude', bearer(memory.token), { session_id, cwd: '/repo/r82', prompt })
+  const notice = '<task-notification>\n<task-id>a908f3b7c1</task-id>\n<tool-use-id>toolu_01abc</tool-use-id>\n<status>completed</status>\n</task-notification>'
+  const auto = await post(`r82-${randomUUID()}`, notice)
+  assert.equal(auto.status, 200, auto.text)
+  assert.equal(auto.text, '')
+  // The same route still nudges a real first task, so the empty answer above is the markup's doing.
+  const real = await post(`r82-${randomUUID()}`, 'Refactor the billing guard so owners see overage')
+  assert.match(real.text, /recall/)
+})
+
 // R31 fix 5 and 8.
 test('a hook with no version gets the installer note in its inbox; one that sends a version does not', { skip: SKIP }, async () => {
   const token = newDevice('old-hook')

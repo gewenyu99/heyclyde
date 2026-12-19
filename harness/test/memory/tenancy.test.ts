@@ -184,6 +184,8 @@ test("R49: no route returns another owner's rows", { skip: SKIP }, async () => {
     complete_quest: { id: Number(bQid), evidence: 'A says so.', entry_id: aId },
     abandon_quest: { id: Number(bQid), reason: 'A gives up.' },
     dispatch_quest: { action: 'peek', areas: ['isolation'] },
+    search_archive: { query: `${MB} B first` },
+    blame: { id: b1 },
   }
   const list = JSON.parse((await bed.call('POST', '/mcp', bearer(A.token), { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })).text)
   const tools: string[] = list.result.tools.map((t: { name: string }) => t.name)
@@ -199,6 +201,8 @@ test("R49: no route returns another owner's rows", { skip: SKIP }, async () => {
   assert.equal(claimRes.text, 'null')
   texts.push({ text: `paseo_peek: ${peekRes.text}`, sent: '' }, { text: `paseo_claim: ${claimRes.text}`, sent: bQid })
   texts.push({ text: (await a.tool('get_entry', { id: 'shared-note' })).text, sent: '' })
+  // R84: list_quests defaults to the caller's realm; every realm must still be only A's.
+  texts.push({ text: `list_quests_all: ${(await a.tool('list_quests', { context: 'all' })).text}`, sent: '' })
   for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse']) {
     texts.push({ text: (await http('POST', `/hooks/${event}?agent=claude`, A.token, { session_id: `ra-${nonce()}`, prompt: 'hello', tool_name: 'Read' })).text, sent: '' })
   }

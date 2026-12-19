@@ -269,8 +269,11 @@ export async function listQuests(who: Who, args: Record<string, unknown>) {
     projectFilter = normalizeProjectSlug(args.project);
     if (!projectFilter) throw new Refused("project must be a valid project slug like clyde or owner/repo.");
   }
-  const ctx = !ctxArg || ctxArg === "all" || ctxArg === "both" ? null : ctxArg;
-  const contexts = show === "mine" || !ctx ? CONTEXTS : contextsFor(ctx);
+  // R84: with no context, the caller's own realm (an agent of both, or none, sees every realm). all and both list every realm.
+  const own = !ctxArg && show !== "mine" && allowedRealms(who.context) !== null ? (who.context ?? "").trim().toLowerCase() : "";
+  const ctx = own || (!ctxArg || ctxArg === "all" || ctxArg === "both" ? null : ctxArg);
+  const contexts = show === "mine" || !ctx || own ? CONTEXTS : contextsFor(ctx);
+  const inRealm = new Set(own ? contextsFor(own) : CONTEXTS);
   const tag = s(args.tag).trim().toLowerCase();
   const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 50);
   await reopenExpired();
@@ -283,13 +286,15 @@ export async function listQuests(who: Who, args: Record<string, unknown>) {
       coalesce(q.closed_at, q.updated_at) desc, q.id desc
     limit 500`;
   const viewer = whoToQuestAgent(who);
-  const annotated = annotateQuestsForViewer(rawRows, viewer, { show, projectFilter });
+  const elsewhere = rawRows.filter((q) => !inRealm.has(String(q.context))).length;
+  const annotated = annotateQuestsForViewer(rawRows.filter((q) => inRealm.has(String(q.context))), viewer, { show, projectFilter });
   const rows = annotated.slice(0, limit);
-  if (!rows.length) return show === "open" ? "No open quests on the board. post_quest puts one on the board." : "No quests match.";
+  const more = elsewhere ? ` ${elsewhere} more in other realms (context: all).` : "";
+  if (!rows.length) return (show === "open" ? "No open quests on the board. post_quest puts one on the board." : "No quests match.") + more;
   const total = annotated.length;
   const where = show === "mine" ? "" : ` (${ctx ?? "every"} context${tag ? `, tag ${tag}` : ""})`;
   const head = `${plural(total, show === "open" ? "open quest" : show === "done" ? "done quest" : "quest")}${show === "mine" ? " you posted or claimed" : ""}${where}` +
-    (total > rows.length ? `, newest ${rows.length} shown` : "") + ".";
+    (total > rows.length ? `, newest ${rows.length} shown` : "") + "." + more;
   const next = show === "open" ? " claim_quest {id} takes one. Its done_when says when it's finished." : "";
   return [head + next, ...rows.map(({ row, match }) => questLine(row, match))].join("\n");
 }

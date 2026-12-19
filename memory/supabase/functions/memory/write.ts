@@ -126,7 +126,7 @@ export async function validate(payload: unknown, caller: string, agentName = "ag
     errs.push(`evidence_kind must be one of ${[...EVIDENCE_KINDS].sort().join(", ")}.`);
   }
   if (!e.evidence) errs.push("evidence is required and can't be empty.");
-  if (e.evidence_kind === "quote" && e.authority === "draft") errs.push("A quote of Wen can't back a draft.");
+  if (e.evidence_kind === "quote" && e.authority === "draft") errs.push("A quote of the owner can't back a draft.");
 
   if ("valid_from" in p && !isDate(p.valid_from)) errs.push(`valid_from ${JSON.stringify(p.valid_from)} must be a YYYY-MM-DD date.`);
   e.valid_from = "valid_from" in p ? p.valid_from : today();

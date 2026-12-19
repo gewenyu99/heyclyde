@@ -174,10 +174,10 @@ test('R67 cards redact private entries as the text does', { skip: SKIP }, async 
   const r = await s.send('recall', { query: `${m} ledger` })
   const item = r._meta[KEY].items.find((i: any) => i.id === p)
   assert.ok(item, textOf(r))
-  assert.deepEqual([item.private, item.body, item.quote, item.artifacts.length], [true, '[private entry: ask Wen]', null, 0])
+  assert.deepEqual([item.private, item.body, item.quote, item.artifacts.length], [true, '[private entry: ask the owner]', null, 0])
   const g = await s.send('get_entry', { id: p })
   assert.equal(g._meta[KEY].entry.artifacts.length, 0)
-  assert.equal(g._meta[KEY].entry.body, '[private entry: ask Wen]')
+  assert.equal(g._meta[KEY].entry.body, '[private entry: ask the owner]')
 })
 
 test('R67 errors render as error cards and missing data adds no card', { skip: SKIP }, async () => {

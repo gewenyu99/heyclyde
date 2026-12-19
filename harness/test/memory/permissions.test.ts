@@ -506,7 +506,10 @@ test('R70 quests and broadcasts respect agent realm and project permissions', { 
   const qPenny = await post(personalPenny, { title: `Penny task ${tag}`, brief: 'Tune whistle.', done_when: 'In tune.', context: 'personal', project: 'pennywhistle', tags: [tag] })
   const qAcme = await post(workAcme, { title: `Acme task ${tag}`, brief: 'Ship billing.', done_when: 'Paid.', context: 'work', project: 'acme', tags: [tag] })
 
-  const list = await hobbyClyde.send('list_quests', { tag })
+  // R84 (like-vincent #89): by default a hobby agent sees its own realm only; context all shows the rest, tagged.
+  const own = await hobbyClyde.send('list_quests', { tag })
+  assert.ok(own.text.includes(`#${qClyde}`) && !own.text.includes(`#${qPenny}`) && !own.text.includes(`#${qAcme}`), own.text)
+  const list = await hobbyClyde.send('list_quests', { tag, context: 'all' })
   assert.ok(list.text.includes(`#${qClyde}`) && list.text.includes(`#${qPenny}`) && list.text.includes(`#${qAcme}`), list.text)
   assert.ok(list.text.indexOf(`#${qClyde}`) < list.text.indexOf(`#${qPenny}`), list.text)
   assert.ok(list.text.includes('other:'), list.text)

@@ -79,6 +79,23 @@ test('R78 a new task is blocked before recall and allowed after', () => {
   assert.equal(g.decide('gemini', 'run_shell_command', { command: 'ls' }, 'g1', T0 + 3), 'allow')
 })
 
+// R82 (like-vincent #87): a subagent's tool calls (Claude Code sends agent_id) are never held for the parent's recall debt,
+// while the memory-file guard still binds them.
+test('R82 subagents are never gated', () => {
+  const g = env()
+  g.decide('claude', 'mcp__clyde__register_agent', {}, 's0', T0)
+  assert.match(g.run('claude', 'UserPromptSubmit', { session_id: 's1', prompt: 'plan the billing webhook retry work for stripe' }, T0), /recall comes first/)
+  const sub = (tool: string, input: Record<string, unknown>, now: number) => {
+    const out = g.run('claude', 'PreToolUse', { session_id: 's1', agent_id: 'sub-1', agent_type: 'Explore', tool_name: tool, tool_input: input }, now)
+    if (!out) return 'allow'
+    return JSON.parse(out).hookSpecificOutput?.permissionDecision ?? 'allow'
+  }
+  const calls: [string, Record<string, unknown>][] = [['Bash', { command: 'ls' }], ['Read', { file_path: '/tmp/x' }], ['WebFetch', { url: 'https://example.com' }]]
+  assert.deepEqual(calls.map(([t, i], k) => sub(t, i, T0 + 1 + k)), ['allow', 'allow', 'allow'])
+  assert.deepEqual(calls.map(([t, i], k) => g.decide('claude', t, i, 's1', T0 + 10 + k)), ['deny', 'deny', 'deny'])
+  assert.equal(sub('Write', { file_path: '/Users/x/.claude/projects/p/memory/MEMORY.md', content: 'x' }, T0 + 20), 'deny')
+})
+
 test('R78 a debt expires after 20 minutes', () => {
   const g = env()
   g.decide('claude', 'mcp__clyde__register_agent', {}, 's0', T0)
