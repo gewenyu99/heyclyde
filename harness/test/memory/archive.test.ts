@@ -99,7 +99,14 @@ test('cold archive end-to-end: sweep, multi-hop blame, get_entry fallback, priva
   const searchOut = await mcp.tool('search_archive', { query: `First version body ${tag}`, include: 'cold' })
   assert.match(searchOut.text, new RegExp(id1))
   const searchPrivBody = await mcp.tool('search_archive', { query: `SECRET_DORMANT_BODY_${tag}`, include: 'all' })
-  assert.match(searchPrivBody.text, /No archive matches/)
+  // Other notes share this query's words (the tag, "body"), so the page need not be empty. What it must never hold is the
+  // private note, its body, or a private note that matched only on its body or evidence (tea-supplier's evidence says
+  // "secret"). R85, like-vincent#90.
+  // The first line echoes the query, so only the results below it are checked.
+  const privPage = searchPrivBody.text.split('\n').slice(1).join('\n')
+  assert.equal(privPage.includes(idPriv), false, 'a private note never matches on its body')
+  assert.equal(privPage.includes(`SECRET_DORMANT_BODY_`), false, 'a private body never appears in search_archive')
+  assert.equal(privPage.includes('tea-supplier'), false, 'a private note never matches on its evidence')
 
   // Verify nightly GET /export?table=blob carries the lossless cold-archive blob (including private body for owner restore)!
   const exp = await request('GET', `${memory.url}/export?table=blob&offset=0`, { headers: bearer(BACKUP), timeoutMs: 30_000 })

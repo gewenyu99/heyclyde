@@ -880,8 +880,8 @@ test('queue: the tool surface only grows, and the console API, export and import
     JSON.parse((await call('POST', '/mcp', { ...bearer(memory.token), 'mcp-session-id': session }, { jsonrpc: '2.0', id, method, params })).text).result
   const tools: Record<string, any> = Object.fromEntries((await rpc(2, 'tools/list')).tools.map((t: any) => [t.name, t]))
   assert.deepEqual(Object.keys(tools).sort(),
-    ['abandon_quest', 'ack_messages', 'check_messages', 'claim_quest', 'complete_quest', 'dismiss_messages', 'dispatch_quest', 'feedback', 'get_blob', 'get_entry',
-      'list_quests', 'post_message', 'post_quest', 'recall', 'recall_more', 'register_agent', 'remember', 'update_quest', 'upload_blob'])
+    ['abandon_quest', 'ack_messages', 'blame', 'check_messages', 'claim_quest', 'complete_quest', 'dismiss_messages', 'dispatch_quest', 'feedback', 'get_blob', 'get_entry',
+      'list_quests', 'post_message', 'post_quest', 'recall', 'recall_more', 'register_agent', 'remember', 'search_archive', 'update_quest', 'upload_blob'])
   assert.deepEqual(tools.post_message.inputSchema.required, ['to', 'body'])
   assert.deepEqual(tools.recall.inputSchema.required, ['query'])
   assert.deepEqual(tools.check_messages.inputSchema.required ?? [], [])
@@ -1065,7 +1065,8 @@ async function surfaceOf() {
   return { init: JSON.parse(init.text).result, tools: JSON.parse(list.text).result.tools as any[] }
 }
 
-const READ_ONLY = ['check_messages', 'get_blob', 'get_entry', 'list_quests', 'recall', 'recall_more']
+// blame and search_archive (R85, like-vincent#90) only read.
+const READ_ONLY = ['blame', 'check_messages', 'get_blob', 'get_entry', 'list_quests', 'recall', 'recall_more', 'search_archive']
 const DESTRUCTIVE = ['abandon_quest', 'ack_messages', 'dismiss_messages', 'register_agent', 'remember']
 
 test('R53 every tool is annotated', { skip: SKIP }, async () => {

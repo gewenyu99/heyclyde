@@ -1,6 +1,6 @@
 /**
  * Tier 3: R48 (#53), Clyde's tables get an owner, and Wen's notes become tenant one. Against schema memory rebuilt from the
- * migrations: 31 owned tables carry owner_id under forced row-level security for role memory_tenant, the 16 global ones
+ * migrations: 31 owned tables carry owner_id under forced row-level security for role memory_tenant, the 18 global ones
  * don't, and the tenancy migration gives every row that existed before it to Wen's Supabase Auth user.
  *
  * R49 (#54): every request runs as its tenant, against the real memory function. Owners A and B each hold notes, a blob, a
@@ -70,7 +70,7 @@ test('R48: every owned table has owner_id and forced RLS', { skip: SKIP }, () =>
 
 test("R48: memory_tenant can't touch the allowlist, settings or entitlements", { skip: SKIP }, () => {
   const privs = sql(`select t, p, has_table_privilege('memory_tenant', 'memory.' || t, p) as has
-    from unnest(array['allowed_email', 'setting', 'entitlement']) t, unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) p`)
+    from unnest(array['allowed_email', 'setting', 'entitlement', 'invite', 'invite_redemption']) t, unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) p`)
   const held = privs.filter((r) => r.has).map((r) => `${r.t}:${r.p}`)
   assert.deepEqual(held, ['entitlement:SELECT'])
 })

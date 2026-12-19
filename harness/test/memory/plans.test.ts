@@ -63,8 +63,12 @@ const remember = async (token: string) => {
 
 test('R50: plan rows', { skip: SKIP }, () => {
   const rows = sql(`select * from memory.plan order by id`)
-  assert.deepEqual(rows.map((r) => r.id), ['clyde', 'free', 'owner', 'starter'])
+  // partner: the unlisted comp plan that partner invites grant (migration 20261122020000_partner_invites.sql, R50 amended).
+  assert.deepEqual(rows.map((r) => r.id), ['clyde', 'free', 'owner', 'partner', 'starter'])
   const by = Object.fromEntries(rows.map((r) => [r.id, r]))
+  const partner = by.partner
+  assert.deepEqual([partner.open, partner.listed, Number(partner.price_micro_usd_month), partner.overage, partner.artifacts, partner.quests],
+    [true, false, 0, false, true, true])
   const free = by.free, starter = by.starter, clyde = by.clyde, own = by.owner
   assert.deepEqual([free.seats, free.recalls_month, free.remembers_month, Number(free.blob_bytes_total), Number(free.openai_tokens_month), free.artifacts, free.quests, free.connected_agents, free.overage, free.entries_total],
     [1000, 50, 15, 0, 50000, false, false, 2, false, 25])
@@ -76,6 +80,7 @@ test('R50: plan rows', { skip: SKIP }, () => {
   const limits = ['recalls_month', 'remembers_month', 'blob_bytes_total', 'openai_tokens_month', 'connected_agents', 'burst_calls',
     'burst_seconds', 'overage_ceiling_micro_usd_month', 'seats', 'entries_total']
   assert.deepEqual(limits.filter((k) => own[k] !== null), [])
+  assert.deepEqual(limits.filter((k) => partner[k] !== null), [])
 })
 
 test('R50: the allowlist and comp move together', { skip: SKIP }, async () => {
