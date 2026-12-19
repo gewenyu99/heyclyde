@@ -9,6 +9,7 @@ import { redactText } from "./redact.ts";
 import { agentName, claimMessages, messageLine } from "./service.ts";
 import { sha256 } from "./embed.ts";
 import { BODY_SHORT, trimAtBoundary } from "./core/write-rules.ts";
+import { accessOf, readersNote, resolveReaders } from "./access.ts";
 import { Refused, remember } from "./write.ts";
 import {
   AGENT_CONTEXTS,
@@ -16,8 +17,10 @@ import {
   type AgentScope,
   allowedRealms,
   canReadEntry,
+  entryReadable,
   normalizeComputer,
   normalizeProjectSlug,
+  questReadable,
 } from "./permissions.ts";
 import { parseQuestTarget, type QuestAgent, questMatches } from "./quest.ts";
 
@@ -38,19 +41,28 @@ export type Who = {
   deviceId?: number | null;
   strictProjects?: boolean;
   sessionRepo?: string | null;
+  /** Access groups: the groups it is in and the restricted entries it wrote. None when left out. */
+  groups?: string[];
+  authored?: Set<string>;
 };
 
-const whoToScope = (who: Who): AgentScope =>
-  who.context === null ? null : {
-    name: who.name,
-    context: who.context,
-    computer: who.computer ?? null,
-    projects: who.repos?.length ? [...new Set([...who.repos, ...(who.projects ?? [])])] : (who.projects ?? []),
-    agentType: who.agentType ?? "other",
-    strictProjects: Boolean(who.strictProjects),
-    sessionRepo: who.sessionRepo ?? null,
-    principal: who.principal,
-  };
+const whoToScope = (who: Who): AgentScope => ({
+  name: who.name,
+  context: who.context ?? "both",
+  computer: who.computer ?? null,
+  projects: who.repos?.length ? [...new Set([...who.repos, ...(who.projects ?? [])])] : (who.projects ?? []),
+  agentType: who.agentType ?? "other",
+  strictProjects: Boolean(who.strictProjects),
+  sessionRepo: who.sessionRepo ?? null,
+  principal: who.principal,
+  groups: who.groups ?? [],
+  authored: who.authored ?? new Set(),
+  // An unregistered agent is held to the readers rule alone, as before R70 held it to nothing.
+  ...(who.context === null ? { unregistered: true } : {}),
+});
+
+/** Whether this agent may see a quest at all (access groups). A quest it can't is answered as one that doesn't exist. */
+const reads = (who: Pick<Who, "name" | "principal" | "groups">, q: Row) => questReadable(who, q);
 
 const whoToQuestAgent = (who: Who): QuestAgent => ({
   name: who.name,
@@ -141,7 +153,7 @@ async function artifacts(errs: string[], raw: unknown, agentScope: AgentScope = 
     out.push({ name, sha256: sha });
   }
   // A private entry's blob can't be cited by hash: that would tell anyone who guessed the file that memory has it.
-  const rows = await sql`select x.sha256, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+  const rows = await sql`select x.sha256, e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
     from memory.entry_blob x join memory.entry e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = memory.owner_default() and x.sha256 = any(${out.map((o) => o.sha256)}::text[]) and e.sensitivity <> 'private'`;
   const held = new Set(rows.filter((r) => canReadEntry(agentScope, r)).map((r) => r.sha256 as string));
@@ -205,6 +217,8 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   }
   const files = await artifacts(errs, args.artifacts, whoToScope(who));
   if (errs.length) throw new Refused(errs.join("\n"));
+  const asked = await resolveReaders(sql, args.readers, args.audience);
+  const readers = asked.readers ?? null;
   const [t, fullBrief, d] = [title, brief, doneWhen].map((x) => redactText(x)[0]);
   await judged([t, fullBrief, d].join("\n\n"), "posted");
   const b = trimAtBoundary(fullBrief, BODY_SHORT);
@@ -213,9 +227,9 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   const briefSha = briefBytes ? await sha256(briefBytes) : null;
   const id = await sql.begin(async (tx) => {
     const [q] = await tx`insert into memory.quest (title, brief, done_when, tags, priority, context, assignee, project, computer, agent_type,
-        target, posted_by, posted_device, posted_session)
+        target, posted_by, posted_device, posted_session, readers)
       values (${t}, ${b}, ${d}, ${tags}::text[], ${priority}, ${context}, ${assignee}, ${project}, ${computer}, ${agentType},
-        ${tx.json(target)}, ${who.name}, ${who.principal}, ${who.session})
+        ${tx.json(target)}, ${who.name}, ${who.principal}, ${who.session}, ${readers})
       returning id`;
     await tx`insert into memory.quest_note (quest_id, author, device, kind) values (${q.id}, ${who.name}, ${who.principal}, 'post')`;
     for (const f of files) await tx`insert into memory.quest_blob (quest_id, name, sha256, role) values (${q.id}, ${f.name}, ${f.sha256}, 'brief')`;
@@ -228,7 +242,8 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   });
   return `Posted quest #${id}: ${t}. It's open on the board for ${assignee === "any" ? "any agent" : assignee} (${context}, ${priority}). ` +
     "Agents see it when their session starts and in list_quests. You'll find its progress there too." +
-    (briefName ? ` The brief was trimmed to ${b.length} characters; the full brief is the quest's ${briefName} artifact.` : "");
+    (briefName ? ` The brief was trimmed to ${b.length} characters; the full brief is the quest's ${briefName} artifact.` : "") + "\n" +
+    await readersNote(sql, { ...asked, readers }, who.name, { quest: id });
 }
 
 /** One quest as a list line. Non-matching quests stay visible with an advisory tag showing why they are likely for another agent. */
@@ -296,13 +311,22 @@ export async function listQuests(who: Who, args: Record<string, unknown>) {
   const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 50);
   await reopenExpired();
   const states = show === "open" ? ["open"] : show === "done" ? ["done"] : ["open", "claimed", "done", "abandoned"];
-  const rawRows = await sql`select q.* from memory.quest q
+  const listed = await sql`select q.*, re.readers as result_readers, he.readers as history_readers from memory.quest q
+    left join memory.entry re on re.owner_id = q.owner_id and re.id = q.result_entry
+    left join memory.entry he on he.owner_id = q.owner_id and he.id = q.history_entry
     where q.state = any(${states}::text[]) and q.context = any(${contexts}::text[])
       and (${tag}::text = '' or q.tags @> array[${tag}::text])
       and (${show}::text <> 'mine' or q.claimed_by = ${who.name}::text or q.posted_by = ${who.name}::text)
     order by case when ${show}::text = 'open' then array_position(array['urgent', 'high', 'normal', 'low'], q.priority) else 0 end,
       coalesce(q.closed_at, q.updated_at) desc, q.id desc
     limit 500`;
+  // Access groups: a quest this agent can't read isn't listed or counted, and a note it can't read is named as gone.
+  const scope = whoToScope(who);
+  const rawRows: Row[] = listed.filter((q) => reads(who, q)).map((q) => ({
+    ...q,
+    result_entry: q.result_entry && entryReadable(scope, { id: q.result_entry, readers: q.result_readers }) ? q.result_entry : null,
+    history_entry: q.history_entry && entryReadable(scope, { id: q.history_entry, readers: q.history_readers }) ? q.history_entry : null,
+  }));
   const viewer = whoToQuestAgent(who);
   const elsewhere = rawRows.filter((q) => !inRealm.has(String(q.context))).length;
   const annotated = annotateQuestsForViewer(rawRows.filter((q) => inRealm.has(String(q.context))), viewer, { show, projectFilter });
@@ -344,9 +368,9 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
       await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${who.name}))`;
     }
     const [q] = await tx`select * from memory.quest where id = ${id} for update skip locked`;
-    if (!q) {
-      const [there] = await tx`select id from memory.quest where id = ${id}`;
-      throw new Refused(there ? `Quest #${id} is being claimed by another agent right now.` : `No quest #${id}.`);
+    if (!q || !reads(who, q)) {
+      const [there] = q ? [] : await tx`select id, readers, posted_by, posted_device from memory.quest where id = ${id}`;
+      throw new Refused(there && reads(who, there) ? `Quest #${id} is being claimed by another agent right now.` : `No quest #${id}.`);
     }
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${id} is ${q.state}, so it can't be claimed.`);
     const mine = q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal;
@@ -375,7 +399,7 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
 /** The quest, locked, when this agent holds its claim. Otherwise a refusal that says who does. */
 async function held(tx: Sql, id: number, who: Who) {
   const [q] = await tx`select * from memory.quest where id = ${id} for update`;
-  if (!q) throw new Refused(`No quest #${id}.`);
+  if (!q || !reads(who, q)) throw new Refused(`No quest #${id}.`);
   if (q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal) return q;
   if (q.state === "claimed") throw new Refused(`Quest #${id} is claimed by ${q.claimed_by}, not you.`);
   if (q.state === "open") throw new Refused(`Quest #${id} is open, not claimed by you. If your lease ran out, claim_quest it again.`);
@@ -432,7 +456,7 @@ export function leaseWarnings(held: HeldLease[], now = Date.now()): string[] {
  * quest is open or claimed). A closed quest takes no notes. */
 async function noting(tx: Sql, id: number, who: Who) {
   const [q] = await tx`select * from memory.quest where id = ${id} for update`;
-  if (!q) throw new Refused(`No quest #${id}.`);
+  if (!q || !reads(who, q)) throw new Refused(`No quest #${id}.`);
   if (q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal) return { q, kind: "progress" };
   if (q.state === "open" || q.state === "claimed") return { q, kind: "comment" };
   throw new Refused(`Quest #${id} is ${q.state}.`);
@@ -472,9 +496,9 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
   const scope = whoToScope(who);
   const files = await artifacts(errs, args.artifacts, scope);
   if (entry) {
-    const [entryRow] = await sql`select sensitivity, category, context, transferability, project_slug, computer, pattern, scope
+    const [entryRow] = await sql`select id, readers, sensitivity, category, context, transferability, project_slug, computer, pattern, scope
       from memory.entry where owner_id = memory.owner_default() and id = ${entry}`;
-    if (!entryRow) {
+    if (!entryRow || !entryReadable(scope, entryRow)) {
       errs.push(`No entry ${entry}. Remember what the work produced, then pass that entry's id.`);
     } else if (!canReadEntry(scope, entryRow)) {
       errs.push(`Entry ${entry} is outside your permissions.`);
@@ -497,6 +521,8 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
     }, "agent", who.name, who.principal, {
       agent: who.name, context: who.context, session: who.session, profile: who.profile,
       computer: who.computer, projects: who.projects, repo: who.sessionRepo, agentScope: scope,
+      // The history of a restricted quest is read by the same agents as the quest.
+      ...(q.readers ? { readers: q.readers } : {}),
     });
     history = wrote.id;
   } catch (err) {
@@ -526,7 +552,7 @@ export async function abandonQuest(who: Who, args: Record<string, unknown>) {
   await reopenExpired();
   const role = async (tx: Sql) => {
     const [q] = await tx`select * from memory.quest where id = ${id} for update`;
-    if (!q) throw new Refused(`No quest #${id}.`);
+    if (!q || !reads(who, q)) throw new Refused(`No quest #${id}.`);
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${id} is already ${q.state}.`);
     if (q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal) return { q, release: true };
     if (q.posted_by === who.name && q.posted_device === who.principal) return { q, release: false };
@@ -600,7 +626,11 @@ export async function board(principal: string, agent: string, mode: "start" | "p
   const rawQuests = await sql`select q.* from memory.quest q
     where q.state = 'open' and q.id > ${after} and q.context = any(${contextsFor(ctx)}::text[]) and q.assignee = any(${assignees}::text[])
     order by array_position(array['urgent', 'high', 'normal', 'low'], q.priority), q.id desc limit 100`;
-  const matchedQuests = rawQuests.filter((q) => questMatches(matcher, q, { checkAssignee: true }).ok);
+  // Access groups: the board shows only quests this agent can read, and counts no others.
+  const { groups } = await accessOf(sql, scope
+    ? { name: who.name, type: scope.type, harness: scope.harness, deviceId: scope.deviceId, registered: true }
+    : { name: who.name, registered: false }, principal);
+  const matchedQuests = rawQuests.filter((q) => reads({ name: who.name, principal, groups }, q) && questMatches(matcher, q, { checkAssignee: true }).ok);
   const quests = matchedQuests.slice(0, BOARD_LINES);
   // The mailboxes check_messages reads: the registered agent's own name, and the family the hook speaks for.
   const boxes = [...new Set([scope?.name ?? agent, agent])];
@@ -682,7 +712,7 @@ export async function dispatchQuest(who: Who, args: Record<string, unknown>) {
       and (assignee = ${who.name} or tags && ${areas}::text[])
       and not (id = any(${passed}::bigint[]) and priority in ('normal','low'))
       order by array_position(array['urgent','high','normal','low'], priority), id`;
-    const candidate = rows.find(q => mayClaim(q, who) && questMatches(whoToQuestAgent(who), q, { checkAssignee: true }).ok);
+    const candidate = rows.find(q => reads(who, q) && mayClaim(q, who) && questMatches(whoToQuestAgent(who), q, { checkAssignee: true }).ok);
     if (!candidate || action === "peek") return candidate ? describe(candidate) : "null";
     if (Number(candidate.id) !== questId(args.id)) throw new Refused("Offer changed. Refresh the board.");
     const [claimed] = await tx`update memory.quest set state = 'claimed', claimed_by = ${who.name}, claimed_device = ${who.principal},

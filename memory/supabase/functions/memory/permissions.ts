@@ -12,6 +12,7 @@ import {
   CATEGORY_RE,
   canReadEntry,
   ENTRY_CONTEXTS,
+  entryReadable,
   type EntryFilter,
   type EntryMeta,
   hasFilter,
@@ -21,6 +22,7 @@ import {
   PROJECT_SLUG_RE,
   projectMatches,
   type QuestMeta,
+  questReadable,
   accessDeniedReason,
   TRANSFERABILITIES,
 } from "./core/permissions.ts";
@@ -36,6 +38,7 @@ export {
   canReadEntry,
   CATEGORY_RE,
   ENTRY_CONTEXTS,
+  entryReadable,
   hasFilter,
   messageAgentMatches,
   normalizeComputer,
@@ -43,6 +46,7 @@ export {
   PROJECT_SLUG_RE,
   projectMatches,
   questPermitted,
+  questReadable,
   TRANSFERABILITIES,
 };
 export type { AgentScope, EntryFilter, EntryMeta, QuestMeta };
@@ -60,8 +64,22 @@ function orAll(db: Sql, parts: any[]) {
   return parts.slice(1).reduce((acc, p) => db`${acc} or ${p}`, parts[0]);
 }
 
+/** The readers rule (entryReadable) as SQL on an entry alias, or null for the owner, who reads everything. */
+export function readersSql(db: Sql, alias: string, agent: AgentScope) {
+  if (!agent) return null;
+  if (!/^([a-z][a-z0-9_]*)?$/.test(alias)) throw new Error(`Invalid SQL alias ${alias}`);
+  const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
+  return db`(${col("readers")} is null or ${col("readers")} = any(${agent.groups ?? []}::text[]) or ${col("id")} = any(${[...(agent.authored ?? [])]}::text[]))`;
+}
+
+/** `and <readers rule>`, or nothing for the owner. */
+export function andReadersSql(db: Sql, alias: string, agent: AgentScope) {
+  const r = readersSql(db, alias, agent);
+  return r ? db`and ${r}` : db``;
+}
+
 /** Parameterized SQL filter predicates matching canReadEntry(agent, entry, filter) 1-for-1. */
-export function entryWhereClauses(db: Sql, alias: string, agent: AgentScope, filter?: EntryFilter): any[] {
+export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, filter?: EntryFilter): any[] {
   if (!/^([a-z][a-z0-9_]*)?$/.test(alias)) throw new Error(`Invalid SQL alias ${alias}`);
   const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
   const clauses: any[] = [];
@@ -87,6 +105,12 @@ export function entryWhereClauses(db: Sql, alias: string, agent: AgentScope, fil
     }
   }
 
+  if (scope) {
+    const readers = readersSql(db, alias, scope);
+    if (readers) clauses.push(readers);
+  }
+  // An unregistered caller has no realm, projects or computer to hold it to.
+  const agent = scope?.unregistered ? null : scope;
   if (agent) {
     const realms = allowedRealms(agent.context);
     if (realms !== null) {

@@ -11,6 +11,7 @@ import {
   type AgentScope,
   canReadEntry,
   CATEGORY_RE,
+  entryReadable,
   ENTRY_CONTEXTS,
   normalizeComputer,
   normalizeProjectSlug,
@@ -363,9 +364,12 @@ async function artifacts(value: unknown, errs: string[]): Promise<Row[]> {
  * entry from anyone who could see it before. */
 async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
   const targets = [...new Set([e.project, ...e.links.map(([, to]: string[]) => to), ...e.supersedes].filter(Boolean))];
+  // A note this agent can't read (access groups) is no note to it: it can't link to, file under or supersede it, and the
+  // refusal reads the same as for an id that doesn't exist.
   const known: Record<string, Row> = Object.fromEntries(
-    (await db`select id, pattern, authority, scope, category, context, transferability, project_slug, computer
-      from memory.entry where owner_id = memory.owner_default() and id = any(${targets}::text[])`).map((r) => [r.id, r]),
+    (await db`select id, readers, pattern, authority, scope, category, context, transferability, project_slug, computer
+      from memory.entry where owner_id = memory.owner_default() and id = any(${targets}::text[])`)
+      .filter((r) => entryReadable(agentScope, r)).map((r) => [r.id, r]),
   );
   const errs: string[] = [];
   const p = e.project;
@@ -396,6 +400,12 @@ async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
       errs.push(`A ${e.scope} entry can only supersede entries in ${e.scope}, and ${old} is in ${o.scope}.`);
     }
   }
+  // A replacement never widens who can read: with no readers of its own it keeps the restricted note's.
+  if (!e.readersGiven) {
+    const kept = [...new Set(e.supersedes.map((old: string) => known[old]?.readers).filter(Boolean))];
+    if (kept.length > 1) errs.push(`The notes this supersedes have different readers (${kept.join(", ")}). Pass readers.`);
+    else if (kept.length) e.readers = kept[0];
+  }
   const s = e.source;
   if (!(s.kind && s.title) && !(await db`select 1 from memory.source where owner_id = memory.owner_default() and id = ${s.id}`).length) {
     errs.push(`Source ${s.id} is new, so it needs a kind and a title.`);
@@ -405,9 +415,10 @@ async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
 
 /** True when this payload already landed. Refused when its id holds an entry with different content. */
 async function landed(db: Sql, e: Row) {
-  const [row] = await db`select payload_sha256 from memory.entry where owner_id = memory.owner_default() and id = ${e.id}`;
+  const [row] = await db`select payload_sha256, readers from memory.entry where owner_id = memory.owner_default() and id = ${e.id}`;
   if (!row) return false;
   if (row.payload_sha256 !== e.digest) throw new Refused(`Entry ${e.id} already exists. Write a new entry that supersedes it.`);
+  e.readers = row.readers ?? null;
   return true;
 }
 
@@ -458,11 +469,11 @@ async function insert(db: Sql, e: Row) {
   }
   const inserted = await db`insert into memory.entry (id, pattern, title, body, authority, scope, sensitivity, lang, valid_from,
       source_id, evidence_kind, evidence, evidence_sha256, project, origin, payload_sha256, kind, confidence, chances_left,
-      evidence_event, verified, category, context, transferability, project_slug, computer)
+      evidence_event, verified, category, context, transferability, project_slug, computer, readers)
     values (${e.id}, ${e.pattern}, ${e.title}, ${e.body}, ${e.authority}, ${e.scope}, ${e.sensitivity}, ${e.lang},
       ${e.valid_from}, ${s.id}, ${e.evidence_kind}, ${e.evidence}, ${await sha256(e.evidence)}, ${e.project ?? e.id},
       'runtime', ${e.digest}, ${e.kind}, ${e.confidence}, ${e.chances}, ${e.evidence_event}, ${e.verified},
-      ${e.category}, ${e.context}, ${e.transferability}, ${e.project_slug ?? null}, ${e.computer ?? null})
+      ${e.category}, ${e.context}, ${e.transferability}, ${e.project_slug ?? null}, ${e.computer ?? null}, ${e.readers ?? null})
     on conflict (owner_id, id) do nothing returning id`;
   if (!inserted.length) return false;
   const all: [string, string][] = [
@@ -505,7 +516,7 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
   const waiting = new Map((await sql`select sha256, size, media_type from memory.upload
     where principal = ${principal} and sha256 = any(${shas}::text[])`).map((r) => [r.sha256 as string, r]));
   const blobRows = await sql`select b.sha256, b.size, b.media_type, b.stored,
-      n.sensitivity, n.category, n.context, n.transferability, n.project_slug, n.computer, n.pattern, n.scope
+      n.id, n.readers, n.sensitivity, n.category, n.context, n.transferability, n.project_slug, n.computer, n.pattern, n.scope
     from memory.blob b
     left join memory.entry_blob x on x.owner_id = b.owner_id and x.sha256 = b.sha256
     left join memory.entry n on n.owner_id = x.owner_id and n.id = x.entry_id
@@ -578,6 +589,9 @@ export type Origin = {
   overflow?: boolean;
   /** R16: false skips the near-duplicate check. */
   nearDup?: boolean;
+  /** Access groups: who may read the note (a group, @author, or null for all), when the writer said. Left out, the note is
+   * open, or keeps the readers of a restricted note it supersedes. */
+  readers?: string | null;
 };
 
 /** Resolve R70 category, context, transferability, project_slug, and computer without mutating the pre-digest payload. */
@@ -627,10 +641,14 @@ export function resolveEntryDefaults(
 export async function remember(payload: unknown, caller: string, agentName = "agent", principal = "anyone", origin: Origin | null = null) {
   const e = await validate(payload, caller, agentName, origin?.profile ?? null, origin?.overflow !== false);
   e.prov = { device: principal, agent: origin?.agent ?? agentName, context: origin?.context ?? null, session: origin?.session ?? null };
+  e.readersGiven = origin?.readers !== undefined;
+  e.readers = origin?.readers ?? null;
   // R16: a resend answers as the first send did, near-duplicate line included.
   const similarTo = () => caller === "agent" && !e.supersedes.length && origin?.nearDup !== false
     ? nearDuplicate(e.id, origin?.agentScope ?? null) : Promise.resolve(null);
-  if (await landed(sql, e)) return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo() };
+  if (await landed(sql, e)) {
+    return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo(), readers: e.readers as string | null };
+  }
   let sessionRepo: string | null = origin?.repo ?? null;
   if (sessionRepo === null && origin?.session) {
     const [sess] = await sql`select repo from memory.mcp_session
@@ -729,5 +747,5 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   if (e.links.length || e.supersedes.length || e.project) forgetGraph();
   // R16: an agent's note that nearly repeats a recent one is named in the reply. A note that already supersedes skips it.
   const similar = await similarTo();
-  return { id: e.id, blobs: e.blobs.map(SHAPE), embedded: false, trimmed: e.trimmed ?? null, similar };
+  return { id: e.id, blobs: e.blobs.map(SHAPE), embedded: false, trimmed: e.trimmed ?? null, similar, readers: e.readers as string | null };
 }

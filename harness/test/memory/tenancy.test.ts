@@ -17,7 +17,7 @@ import { request } from '../../src/request.ts'
 import { waitFor } from '../helpers.ts'
 import { bearer, bedFor, idOf, marker, nonce, sha256 } from './bed.ts'
 import { apply, asTenant, exec, resetDatabase, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
-import { countsBy, GLOBAL_TABLES, OWNED_TABLES, seedEveryTable, VIEWS, WEN_ID } from './tenants.ts'
+import { AFTER_TENANCY, countsBy, GLOBAL_TABLES, OWNED_TABLES, seedEveryTable, VIEWS, WEN_ID } from './tenants.ts'
 
 const TENANCY = '20261116000000_tenancy.sql'
 const A = randomUUID()
@@ -57,7 +57,7 @@ test('R48: every owned table has owner_id and forced RLS', { skip: SKIP }, () =>
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'memory' and c.relkind in ('r', 'p') order by 1`)
   const owned = tables.filter((r) => !GLOBAL_TABLES.includes(r.t))
-  assert.deepEqual(owned.map((r) => r.t).sort(), [...OWNED_TABLES].sort(), 'the owned tables are exactly the 31')
+  assert.deepEqual(owned.map((r) => r.t).sort(), [...OWNED_TABLES].sort(), 'the owned tables are exactly the 32: the 31 of R48 and access_group')
   const lacking = owned.filter((r) => !(r.rls && r.forced && r.owner_id && r.policy))
   assert.deepEqual(lacking, [], 'every owned table has owner_id uuid not null, RLS, forced RLS and a memory_tenant policy')
   const views = sql(`select c.relname as v, coalesce(c.reloptions, '{}') as options from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -186,6 +186,7 @@ test("R49: no route returns another owner's rows", { skip: SKIP }, async () => {
     dispatch_quest: { action: 'peek', areas: ['isolation'] },
     search_archive: { query: `${MB} B first` },
     blame: { id: b1 },
+    access_group: { action: 'apply', name: 'open', entries: [b1] },
   }
   const list = JSON.parse((await bed.call('POST', '/mcp', bearer(A.token), { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })).text)
   const tools: string[] = list.result.tools.map((t: { name: string }) => t.name)
@@ -342,10 +343,11 @@ test('R48: the backfill keeps every row and gives it to Wen', { skip: SKIP }, ()
     asOwner(wen, seedEveryTable('wen'))
     // A device from before R38, which no one claimed.
     exec(`insert into memory.device (name, token_sha256) values ('old-laptop', md5(random()::text));`)
-    const before = new Map(sql(countsBy('', '', false)).map((r) => [r.t, r.n]))
+    const backfilled = OWNED_TABLES.filter((t) => !AFTER_TENANCY.includes(t))
+    const before = new Map(sql(countsBy('', '', false, backfilled)).map((r) => [r.t, r.n]))
     assert.deepEqual([...before].filter(([, n]) => n < 1), [], 'every owned table holds a row before the migration')
     apply(TENANCY)
-    const afterRows = sql(countsBy(wen))
+    const afterRows = sql(countsBy(wen, '', true, backfilled))
     assert.deepEqual(afterRows.filter((r) => r.n !== before.get(r.t)).map((r) => [r.t, before.get(r.t), r.n]), [], 'every count is unchanged')
     assert.deepEqual(afterRows.filter((r) => r.nulls !== 0).map((r) => r.t), [], 'no row lacks an owner')
     assert.deepEqual(afterRows.filter((r) => r.owners !== 1 || r.owner !== wen).map((r) => [r.t, r.owners, r.owner]), [], 'every row is Wen\'s')

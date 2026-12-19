@@ -9,6 +9,7 @@ import { config } from "./config.ts";
 import { sql } from "./db.ts";
 import * as quests from "./quests.ts";
 import { blameEntry } from "./archive.ts";
+import * as access from "./access.ts";
 import * as deep from "./deep.ts";
 import * as service from "./service.ts";
 import { CARD_KEY as CARD, readUiResource, requestWantsUi, UI_EXTENSION, uiResources, uiTools, wantsUi } from "./ui/apps.ts";
@@ -49,7 +50,11 @@ export const INSTRUCTIONS = "Clyde keeps one set of notes for all of a person's 
   "agent uses renews the lease, up to 8 hours past its last update_quest, and replies warn when under 15 minutes remain. " +
   "update_quest reports progress, or from an agent without the claim leaves a comment, and a lease that runs out puts the quest " +
   "back on the board. complete_quest closes a quest with the evidence and the id of the note the work produced. " +
-  "abandon_quest gives a claimed quest back, or withdraws a posted one. Done quests stay as history that recall finds.";
+  "abandon_quest gives a claimed quest back, or withdraws a posted one. Done quests stay as history that recall finds. " +
+  "Notes and quests are open to all of the person's agents by default. One that some agents should not read (evaluator-only " +
+  "material, an independent review, anything the person said to keep from a worker) takes readers in remember or post_quest: " +
+  "an access group, or @author. When unsure who should see it, readers \"ask\" with an audience tag saves it for its writer " +
+  "alone, and the agent asks the person, proposing a grouping with access_group.";
 
 const str = (description: string) => ({ type: "string", description });
 const int = (description: string) => ({ type: "integer", description });
@@ -218,7 +223,11 @@ export const TOOLS = [
       "it when it's left out. Recall lists a note's artifacts by name, kind and size, never their content. blobs still works " +
       "as the same field.\n" +
       "long: true lets a body past 500 characters through.\n" +
-      "Returns the entry's id and each artifact's sha256.",
+      "readers: optional. A note is open to all the person's agents. When some shouldn't read it (evaluator-only material, an " +
+      "independent review, anything the person said to keep from a worker), pass an access group's name, or @author for this " +
+      "agent alone. When unsure, pass \"ask\" with audience, a short topic tag, and ask the person who should see it, " +
+      "proposing a grouping (access_group). A replacement keeps the readers of the note it supersedes unless it passes its own.\n" +
+      "Returns the entry's id, each artifact's sha256, and who can read it.",
     inputSchema: {
       type: "object", required: ["pattern", "title", "body", "evidence"],
       properties: {
@@ -237,6 +246,8 @@ export const TOOLS = [
         transferability: str("Optional transferability: general, context, project or computer"),
         project_slug: str("Optional project slug (e.g. clyde or owner/repo)"),
         computer: str("Optional computer name (1-64 characters)"),
+        readers: str("Optional: an access group's name, @author, ask (with audience) or open. Default open to all your agents"),
+        audience: str("With readers ask: a short lowercase topic tag, like evals"),
       },
     },
   },
@@ -345,7 +356,9 @@ export const TOOLS = [
       "project, computer, agent_type: optional routing tags showing which agent this quest is likely for (all of your agents can still see and claim it).\n" +
       "target: optional routing object {types, harness, device_id, device, repo, context}.\n" +
       "artifacts: [{name, sha256}] of files Clyde already holds, like a plan saved with remember. get_entry lists them.\n" +
-      "Returns the quest's id. Every agent sees it at session start and in list_quests.",
+      "readers, audience: optional, as in remember. A quest some agents shouldn't see names an access group or @author, or " +
+      "\"ask\" with audience when unsure. Agents outside it don't see, claim or hear about the quest.\n" +
+      "Returns the quest's id, and who can read it. Every agent it's visible to sees it at session start and in list_quests.",
     inputSchema: {
       type: "object", required: ["title", "brief", "done_when"],
       properties: {
@@ -369,6 +382,8 @@ export const TOOLS = [
           },
         },
         artifacts: { type: "array", items: { type: "object" }, description: HELD },
+        readers: str("Optional: an access group's name, @author, ask (with audience) or open. Default open to all your agents"),
+        audience: str("With readers ask: a short lowercase topic tag, like evals"),
       },
     },
   },
@@ -450,6 +465,31 @@ export const TOOLS = [
     },
   },
   {
+    name: "access_group",
+    ...hints("Access groups", false, true),
+    description: "Groups of the person's agents that may read a restricted note or quest. A group restricts what agents read, " +
+      "never which tools they use.\n\n" +
+      "list: each group with its members, whether the person confirmed it, its topics, and which registered agents it lets in.\n" +
+      "propose {name, members, topic_tags, reason}: drafts a group and returns the question to put to the person word for word: " +
+      "who would be in, who out. members are selectors: agent:<name>, type:<type>, harness:<harness>, device:<id> or " +
+      "prefix:<name start>. A group the person decided is never replaced by a proposal.\n" +
+      "accept {name, members, topic_tags}: records the person's answer, with their changes. An agent uses it only once the " +
+      "person has answered in the conversation.\n" +
+      "apply {name, entries, quests}: sets readers on notes and quests this agent wrote: a group, @author, or open.",
+    inputSchema: {
+      type: "object", required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["list", "propose", "accept", "apply"], description: "list, propose, accept or apply" },
+        name: str("The group: 1 to 40 lowercase letters, digits and dashes. For apply, also @author or open"),
+        members: { type: "array", items: { type: "string" }, description: "Up to 50 selectors, like agent:eval-bot or type:review" },
+        topic_tags: { type: "array", items: { type: "string" }, description: "Up to 8 topics the person's answer covers, like evals" },
+        reason: str("Why these agents, in a sentence the person reads"),
+        entries: { type: "array", items: { type: "string" }, description: "For apply: ids of notes this agent wrote" },
+        quests: { type: "array", items: { type: "integer" }, description: "For apply: ids of quests this agent posted" },
+      },
+    },
+  },
+  {
     name: "dismiss_messages",
     ...hints("Dismiss messages", false, true),
     description: "Clears messages without handling them: ids from check_messages, or \"all\" for everything waiting.",
@@ -490,10 +530,15 @@ type Profile = {
 type Call = {
   session: string; client: string | null; agent: Profile | null; sessionRepo: string | null;
   principal: string; physicalDevice:boolean; args: Record<string, any>; note: string; entitlement?: Verdict;
+  /** What this caller may read: its R70 scope and its access groups (callerScope). */
+  scope: AgentScope;
 };
 const s = (v: unknown, fallback = "") => typeof v === "string" ? v : fallback;
-const scopeOf = (c: Pick<Call, "agent" | "sessionRepo" | "principal">): AgentScope =>
-  c.agent ? {
+/** The caller's scope: its registered profile's R70 rules and the access groups it is in. An agent that never registered is
+ * held to the readers rule alone, under its client's name. */
+async function callerScope(c: Pick<Call, "agent" | "sessionRepo" | "principal" | "client">): Promise<AgentScope> {
+  if (!c.agent) return await access.unregisteredScope(sql, service.agentName(c.client), c.principal, c.sessionRepo);
+  return {
     name: c.agent.name,
     context: c.agent.context,
     computer: c.agent.computer,
@@ -502,7 +547,11 @@ const scopeOf = (c: Pick<Call, "agent" | "sessionRepo" | "principal">): AgentSco
     strictProjects: c.agent.strict_projects,
     sessionRepo: c.sessionRepo,
     principal: c.principal,
-  } : null;
+    ...await access.accessOf(sql, {
+      name: c.agent.name, type: c.agent.type, harness: c.agent.harness, deviceId: c.agent.device_id, registered: true,
+    }, c.principal),
+  };
+}
 
 /** The one line every reply of an unregistered session ends with, as a content block of its own so the tool's text is never
  * changed. Registration is gentle: nothing is refused for lack of it. */
@@ -684,6 +733,7 @@ const questor = (c: Call): quests.Who => ({
   agentType: c.agent?.type ?? c.agent?.agent_type ?? (c.agent ? "other" : null),
   harness: c.agent?.harness ?? c.client ?? null, deviceId: c.agent?.device_id ?? null,
   strictProjects: c.agent?.strict_projects ?? false, sessionRepo: c.sessionRepo,
+  groups: c.scope?.groups ?? [], authored: c.scope?.authored ?? new Set(),
 });
 
 function recallFilter(args: Record<string, unknown>): EntryFilter {
@@ -700,8 +750,8 @@ function recallFilter(args: Record<string, unknown>): EntryFilter {
 const RUN: Record<string, (c: Call) => Promise<string>> = {
   register_agent: register,
   recall: (c) => service.recall(c.session, s(c.args.query), s(c.args.task), c.client, s(c.args.scope) || null, c.principal, nameOf(c),
-    c.args.depth ?? "packet", scopeOf(c), recallFilter(c.args)),
-  recall_more: (c) => service.recallMore(c.session, s(c.args.retrieval_id), { device: c.principal, agent: nameOf(c) }, scopeOf(c)),
+    c.args.depth ?? "packet", c.scope, recallFilter(c.args)),
+  recall_more: (c) => service.recallMore(c.session, s(c.args.retrieval_id), { device: c.principal, agent: nameOf(c) }, c.scope),
   search_archive: (c) => {
     const query = s(c.args.query).trim();
     if (!query) throw new Refused("query is required.");
@@ -717,16 +767,15 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       before: s(c.args.before).trim() || undefined,
       limit: c.args.limit !== undefined ? Number(c.args.limit) : undefined,
       offset: c.args.offset !== undefined ? Number(c.args.offset) : undefined,
-    }, scopeOf(c), recallFilter(c.args));
+    }, c.scope, recallFilter(c.args));
   },
-  get_entry: async (c) => (await service.getEntry(c.session, s(c.args.id), { device: c.principal, agent: nameOf(c) }, scopeOf(c))) ?? `No entry ${s(c.args.id)}.`,
+  get_entry: async (c) => (await service.getEntry(c.session, s(c.args.id), { device: c.principal, agent: nameOf(c) }, c.scope)) ?? `No entry ${s(c.args.id)}.`,
   blame: (c) => {
     const id = s(c.args.id).trim();
     if (!id) throw new Refused("id is required.");
-    return blameEntry(sql, id, scopeOf(c));
+    return blameEntry(sql, id, c.scope);
   },
-  get_blob: ({ args, agent, sessionRepo, principal }) =>
-    service.getBlob(s(args.sha256), Number(args.offset ?? 0), Number(args.limit ?? 20000), scopeOf({ agent, sessionRepo, principal })),
+  get_blob: ({ args, scope }) => service.getBlob(s(args.sha256), Number(args.offset ?? 0), Number(args.limit ?? 20000), scope),
   upload_blob: ({ principal, args }) => service.uploadBlob(principal, args),
   remember: async (c) => {
     const { args } = c;
@@ -745,23 +794,27 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       ...(args.computer !== undefined && args.computer !== null ? { computer: args.computer } : {}),
     };
     const me = nameOf(c);
+    const asked = await access.resolveReaders(sql, args.readers, args.audience);
     const r = await remember(payload, "agent", me, c.principal, {
       agent: me, context: c.agent?.context ?? null, session: c.session,
       profile: c.agent ? `${c.agent.name}, a ${c.agent.context} agent on ${c.agent.surface}` : null,
-      computer: c.agent?.computer ?? null, projects: c.agent?.projects ?? [], repo: c.sessionRepo, agentScope: scopeOf(c),
+      computer: c.agent?.computer ?? null, projects: c.agent?.projects ?? [], repo: c.sessionRepo, agentScope: c.scope,
       overflow: !c.entitlement || c.entitlement.plan.artifacts !== false,
+      ...(asked.readers !== undefined ? { readers: asked.readers } : {}),
     });
     await limits.countBlobs(c.entitlement, r.blobs);
     return [`Remembered ${r.id}.`,
       ...(r.trimmed ? [`Body trimmed to ${r.trimmed.chars} characters; the full text is in ${r.trimmed.artifact}.`] : []),
       ...(r.similar ? [nearDupLine(r.similar)] : []),
       ...r.blobs.map((b: { name: string; sha256: string; kind: string; size: number }) => `Blob ${b.name}: ${b.sha256} (${b.kind}, ${b.size} bytes)`),
-      "Keyword search finds it now. Vector search finds it after the next embedding sync."].join("\n");
+      "Keyword search finds it now. Vector search finds it after the next embedding sync.",
+      await access.readersNote(sql, { ...asked, readers: r.readers, asked: asked.asked && r.readers === access.AUTHOR_ONLY }, me, { entry: r.id }),
+    ].join("\n");
   },
   feedback: ({ session, args }) => service.agentFeedback(session, args),
   post_message: (c) => service.postMessage(sql, nameOf(c), s(c.args.to), s(c.args.body), {
     context: c.args.context, project: c.args.project, reply_to: c.args.reply_to, about: c.args.about,
-    mailboxes: mailboxes(c), scope: scopeOf(c),
+    mailboxes: mailboxes(c), scope: c.scope,
   }),
   // mailboxes(c)[0] is nameOf(c), the name sent messages carry.
   check_messages: async (c) =>
@@ -780,6 +833,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   update_quest: (c) => quests.updateQuest(questor(c), c.args),
   complete_quest: (c) => quests.completeQuest(questor(c), c.args),
   abandon_quest: (c) => quests.abandonQuest(questor(c), c.args),
+  access_group: (c) => access.accessGroup({ name: nameOf(c), principal: c.principal }, c.args),
 };
 
 type RpcMessage = { jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
@@ -980,18 +1034,19 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
         }
         cards = known.ui || requestWantsUi(msg.params, userAgent);
         badge = badgeOf(known);
-        currentScope = scopeOf({ agent: known.agent, sessionRepo: known.sessionRepo, principal });
+        currentScope = await callerScope({ agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client });
         const args = msg.params?.arguments ?? {};
         const text = await run({
           session: sid, client: known.client, agent: known.agent, sessionRepo: known.sessionRepo,
           principal, physicalDevice:who.role==="device" && !!who.device && !who.device.startsWith("oauth:"), args, note: installNote(who), entitlement: who.entitlement,
+          scope: currentScope,
         });
         // R67: the text is what it always was. A card-rendering client also gets the card's data, in _meta, which the
         // model never reads. A registration's card shows the agent it just became.
         if (cards && name === "register_agent") {
           const updated = await sessionOf(session, principal);
           badge = badgeOf(updated);
-          currentScope = scopeOf({ agent: updated.agent, sessionRepo: updated.sessionRepo, principal });
+          currentScope = await callerScope({ agent: updated.agent, sessionRepo: updated.sessionRepo, principal, client: updated.client });
         }
         const meta = cards ? await card({ tool: name, args, text, error: false, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope }) : null;
         return result(id, { content: [{ type: "text", text: await warn(await remind(text)) }, ...nudge], ...meta });

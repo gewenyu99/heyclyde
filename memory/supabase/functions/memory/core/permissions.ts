@@ -19,9 +19,19 @@ export type AgentScope = {
   strictProjects: boolean;
   sessionRepo?: string | null;
   principal?: string | null;
+  /** Access groups: the groups this caller is in, and the restricted entries it wrote (by provenance). Absent means none:
+   * a scope reads restricted items only through these. The owner's console has no scope and reads everything. */
+  groups?: string[];
+  authored?: Set<string>;
+  /** An agent that never registered: the realm, project and computer rules don't bind it, the readers rule does. */
+  unregistered?: boolean;
 } | null;
 
 export type EntryMeta = {
+  id?: string | null;
+  readers?: string | null;
+  /** A cold record's provenance object. A live row's is a rendered line and never counts here. */
+  provenance?: unknown;
   category?: string | null;
   context?: string | null;
   transferability?: string | null;
@@ -39,6 +49,9 @@ export type EntryFilter = {
 };
 
 export type QuestMeta = {
+  readers?: string | null;
+  posted_by?: string | null;
+  posted_device?: string | null;
   context?: string | null;
   project?: string | null;
   computer?: string | null;
@@ -95,9 +108,29 @@ export function agentProjectsOf(agent: AgentScope): string[] {
   return [...new Set(repos.filter(Boolean))];
 }
 
+/** The access-group rule for an entry: open (readers null), or the caller wrote it or is in the group it names. Every query
+ * whose rows reach this must select readers: a row without it reads as open, like a cold record archived before groups. */
+export function entryReadable(agent: AgentScope, entry: EntryMeta): boolean {
+  if (!agent || entry.readers === null || entry.readers === undefined) return true;
+  if (agent.groups?.includes(entry.readers)) return true;
+  if (entry.id && agent.authored?.has(String(entry.id))) return true;
+  const p = entry.provenance as { agent?: string | null; device?: string | null } | null | undefined;
+  return typeof p === "object" && p !== null && p.agent === agent.name && Boolean(p.device) && p.device === agent.principal;
+}
+
+/** The access-group rule for a quest: open, or the caller posted it or is in the group it names. */
+export function questReadable(agent: { name: string; principal?: string | null; groups?: string[] } | null, quest: QuestMeta): boolean {
+  if (!agent || quest.readers === null || quest.readers === undefined) return true;
+  if (agent.groups?.includes(quest.readers)) return true;
+  return quest.posted_by === agent.name && Boolean(quest.posted_device) && quest.posted_device === agent.principal;
+}
+
 /** Whether an agent may read an entry under optional explicit recall filters.
- * Explicit filters never bypass hard realm, strict_projects, or computer ceilings. */
-export function canReadEntry(agent: AgentScope, entry: EntryMeta, explicitFilter?: EntryFilter): boolean {
+ * Explicit filters never bypass hard realm, strict_projects, or computer ceilings, nor the readers rule. */
+export function canReadEntry(scope: AgentScope, entry: EntryMeta, explicitFilter?: EntryFilter): boolean {
+  if (!entryReadable(scope, entry)) return false;
+  // An unregistered caller has no realm, projects or computer to hold it to.
+  const agent = scope?.unregistered ? null : scope;
   // 1. Explicit filters (narrowing only).
   if (explicitFilter) {
     const fc = explicitFilter.category?.trim().toLowerCase();

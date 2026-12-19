@@ -15,6 +15,7 @@ import * as me from "./me.ts";
 import * as oauth from "./oauth.ts";
 import * as service from "./service.ts";
 import * as quests from "./quests.ts";
+import { unregisteredScope } from "./access.ts";
 import * as store from "./blobs.ts";
 import { CLIENT_VERSION, clientStatus, fromClydeHook, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
@@ -31,7 +32,7 @@ const MAX_HOOK_BODY = 2_000_000;
 const MAX_ENTRY_BODY = 12 * 1024 * 1024;
 const WRITE_DEADLINE_MS = 1500;
 // Tables the export carries, parents first, so a restore can load them in order. Embeddings are rebuilt, not kept.
-const EXPORT = ["source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "mcp_session",
+const EXPORT = ["source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "access_group", "mcp_session",
   "mcp_client", "retrieval",
   "event", "feedback", "message", "message_delivery", "admin_audit", "link_type_weight", "embed_usage", "param_set", "allocation",
   "openai_usage", "quest", "quest_note", "quest_blob"];
@@ -114,7 +115,7 @@ async function httpRemember(req: Request, who: Principal) {
       return json({ error: "write temporarily unavailable; retry the same entry" }, 503);
     }
     await limits.countBlobs(who.entitlement, result.blobs ?? []);
-    return json(result);
+    return json({ id: result.id, blobs: result.blobs, embedded: result.embedded });
   } catch (e) {
     if (e instanceof Refused) return json({ error: e.message }, 400);
     throw e;
@@ -141,7 +142,9 @@ async function httpRecall(req: Request, who: Principal) {
   await limits.charge(who.entitlement, "recalls_month");
   try {
     // Each scope is its own session, so a run draws one arm and keeps it.
-    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, "http", "packet", null, filter));
+    // An HTTP caller is no registered agent: the readers rule (access groups) holds it, under the name its writes carry.
+    const reader = await unregisteredScope(sql, "http", who.device ?? who.role);
+    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, "http", "packet", reader, filter));
   } catch (e) {
     if (e instanceof Refused) return json({ error: e.message }, 400);
     throw e;
@@ -152,7 +155,7 @@ async function httpRecall(req: Request, who: Principal) {
 const ORDER: Record<string, string> = {
   source: "owner_id, id", entry: "owner_id, id", link: "owner_id, src, dst, type", co_use: "owner_id, src, dst", question: "id",
   qrel: "question_id, entry_id", blob: "owner_id, sha256", entry_blob: "owner_id, entry_id, name", entry_provenance: "owner_id, entry_id",
-  agent: "owner_id, name", agent_binding: "owner_id, principal, client", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
+  agent: "owner_id, name", agent_binding: "owner_id, principal, client", access_group: "owner_id, name", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
   retrieval: "created_at, id", event: "id",
   feedback: "id", message: "id", message_delivery: "id", quest: "id", quest_note: "id", quest_blob: "quest_id, name", admin_audit: "id", link_type_weight: "src_pattern, link_type, dst_pattern", device: "id",
   embed_usage: "month", param_set: "id", allocation: "param_set", openai_usage: "month, kind",
@@ -377,12 +380,12 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
   }
   if (m === "POST" && path === "/entries") return httpRemember(req, who);
   if (m === "GET" && (match = /^\/entries\/([^/]+)$/.exec(path))) {
-    const entry = await service.getEntry("http", decodeURIComponent(match[1]));
+    const entry = await service.getEntry("http", decodeURIComponent(match[1]), null, await unregisteredScope(sql, "http", who.device ?? who.role));
     return entry === null ? json({ error: "no such entry" }, 404) : text(entry);
   }
   if (m === "GET" && (match = /^\/blobs\/([^/]+)$/.exec(path))) {
     await limits.assertArtifacts(who.entitlement);
-    const blob = await service.readBlob(match[1]);
+    const blob = await service.readBlob(match[1], await unregisteredScope(sql, "http", who.device ?? who.role));
     if (!blob) return json({ error: "no such blob" }, 404);
     if (!blob.public) return json({ error: service.PRIVATE_BLOB }, 403);
     if (blob.stored === "storage") {

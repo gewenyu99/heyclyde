@@ -318,7 +318,8 @@ async function graph(db: Sql): Promise<Graph> {
   if (hit && Date.now() - hit.at < 60_000) return hit;
   const links = await db`select l.src, l.dst, l.type, coalesce(l.weight, 1) as weight,
          s.pattern as sp, s.scope as ss, s.category as sc, s.context as sctx, s.transferability as str, s.project_slug as sps, s.computer as scomp,
-         d.pattern as dp, d.scope as ds, d.category as dc, d.context as dctx, d.transferability as dtr, d.project_slug as dps, d.computer as dcomp
+         d.pattern as dp, d.scope as ds, d.category as dc, d.context as dctx, d.transferability as dtr, d.project_slug as dps, d.computer as dcomp,
+         s.readers as sr, d.readers as dr
        from memory.link l join memory.entry s on s.owner_id = l.owner_id and s.id = l.src join memory.entry d on d.owner_id = l.owner_id and d.id = l.dst
        where l.owner_id = memory.owner_default()
          and (l.type <> 'co_used' or exists (select 1 from memory.co_use c
@@ -326,10 +327,10 @@ async function graph(db: Sql): Promise<Graph> {
   const nodes = new Map<string, EntryMeta>();
   for (const l of links) {
     if (!nodes.has(l.src)) {
-      nodes.set(l.src, { pattern: l.sp, scope: l.ss, category: l.sc, context: l.sctx, transferability: l.str, project_slug: l.sps, computer: l.scomp });
+      nodes.set(l.src, { id: l.src, readers: l.sr, pattern: l.sp, scope: l.ss, category: l.sc, context: l.sctx, transferability: l.str, project_slug: l.sps, computer: l.scomp });
     }
     if (!nodes.has(l.dst)) {
-      nodes.set(l.dst, { pattern: l.dp, scope: l.ds, category: l.dc, context: l.dctx, transferability: l.dtr, project_slug: l.dps, computer: l.dcomp });
+      nodes.set(l.dst, { id: l.dst, readers: l.dr, pattern: l.dp, scope: l.ds, category: l.dc, context: l.dctx, transferability: l.dtr, project_slug: l.dps, computer: l.dcomp });
     }
   }
   const fresh: Graph = {

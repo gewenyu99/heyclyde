@@ -2,10 +2,10 @@
 // recall and the pages before it showed, in the order the recall ranked them, then what recall hides: for best-first spreading the
 // nodes past the frontier it logged, and the dormant and superseded entries that match the query's words. Each item is labelled
 // with its kind, strength and state. A page asks no judge and embeds nothing, and it spends no trial chance.
-import { searchColdStorage } from "./archive.ts";
+import { searchColdStorage, unreadable } from "./archive.ts";
 import type { Row, Sql } from "./db.ts";
 import type { Params } from "./params.ts";
-import { type AgentScope, canReadEntry, type EntryFilter, entryWhereSql } from "./permissions.ts";
+import { type AgentScope, andReadersSql, canReadEntry, type EntryFilter, entryWhereSql } from "./permissions.ts";
 import {
   capLine,
   closingLine,
@@ -183,7 +183,7 @@ export async function searchArchive(
     left join lateral (
       select l.src from memory.link l
       join memory.entry se on se.owner_id = l.owner_id and se.id = l.src
-      where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes'
+      where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes' ${andReadersSql(db, "se", agentScope)}
       order by se.created_at desc, l.src desc limit 1
     ) sup on true
     where (
@@ -211,6 +211,8 @@ export async function searchArchive(
     before: args.before,
     after: args.after,
   }, agentScope, filter);
+  // An archived note names what replaced it, and that may be a note this agent can't read (access groups).
+  const hiddenBy = await unreadable(db, [], coldMatches.map(({ record: c }) => c.superseded_by ?? "").filter(Boolean), agentScope);
   const combined: Row[] = [
     ...rows,
     ...coldMatches
@@ -225,7 +227,7 @@ export async function searchArchive(
         confidence: c.confidence,
         sensitivity: c.sensitivity,
         created_at: c.created_at,
-        superseded_by: c.superseded_by ?? null,
+        superseded_by: c.superseded_by && !hiddenBy.has(c.superseded_by) ? c.superseded_by : null,
         has_embedding: false,
         in_cold_storage: true,
         archive_reason: c.reason,

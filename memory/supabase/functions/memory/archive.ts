@@ -21,7 +21,7 @@
 import * as store from "./blobs.ts";
 import { asTenant, root, type Row, type Sql, sql } from "./db.ts";
 import { sha256 } from "./embed.ts";
-import { accessDeniedReason, type AgentScope, canReadEntry, type EntryFilter } from "./permissions.ts";
+import { accessDeniedReason, type AgentScope, canReadEntry, type EntryFilter, entryReadable } from "./permissions.ts";
 import { provenanceLine, type Viewer } from "./provenance.ts";
 import { clip, forgetGraph, redact, renderEntry } from "./search.ts";
 import { Refused } from "./write.ts";
@@ -76,6 +76,8 @@ export type ColdRecord = {
   context: string;
   transferability: string;
   computer: string | null;
+  /** Access groups (readers on the live entry). A record archived before groups has none: it was open. */
+  readers?: string | null;
   confidence: number;
   miss_streak: number;
   payload_sha256: string | null;
@@ -265,6 +267,7 @@ function toLosslessColdRecord(
     context: r.context ? String(r.context) : "general",
     transferability: r.transferability ? String(r.transferability) : "general",
     computer: r.computer ? String(r.computer) : null,
+    readers: r.readers ? String(r.readers) : null,
     confidence: Number(r.confidence ?? 0),
     miss_streak: Number(r.miss_streak ?? 0),
     payload_sha256: r.payload_sha256 ? String(r.payload_sha256) : null,
@@ -296,7 +299,7 @@ export async function loadRecentColdRecords(
       bytes = await backend.getBlob(String(b.sha256), String(b.owner_id));
     }
     if (!bytes) continue;
-    out.push(...parseNdjson(dec.decode(bytes)));
+    out.push(...parseNdjson(dec.decode(bytes)).map((r) => ({ ...r, readers: r.readers ?? null })));
   }
   return out;
 }
@@ -554,6 +557,14 @@ export async function searchColdStorage(
   return searchColdRecords(records, filter, agentScope, entryFilter);
 }
 
+/** Of these ids, the notes this agent can't read (access groups), live or archived, so a cold record names none of them. */
+export async function unreadable(db: Sql, records: ColdRecord[], ids: string[], agentScope: AgentScope): Promise<Set<string>> {
+  if (!agentScope || !ids.length) return new Set();
+  const live = await db`select e.id, e.readers from memory.entry e where e.id = any(${ids}::text[])`;
+  const hidden = [...live, ...records.filter((r) => ids.includes(r.id))].filter((r) => !entryReadable(agentScope, r as unknown as Row));
+  return new Set(hidden.map((r) => String(r.id)));
+}
+
 /** Open a single cold-archived note by id when get_entry misses live memory.entry, enforcing R70 permissions & redaction. */
 export async function getColdEntry(
   db: Sql,
@@ -565,7 +576,8 @@ export async function getColdEntry(
   if (!ENTRY_ID_RE.test(id)) return null;
   const records = await loadRecentColdRecords(db, backend);
   const found = records.find((r) => r.id === id);
-  if (!found) return null;
+  // A record this agent can't read (access groups) is no record to it, the same as one that doesn't exist.
+  if (!found || !entryReadable(agentScope, found as unknown as Row)) return null;
   const asRow: Row = { ...found };
   if (!canReadEntry(agentScope, asRow)) throw new Refused(accessDeniedReason(agentScope, asRow));
   if (found.provenance && found.provenance.agent) {
@@ -576,14 +588,16 @@ export async function getColdEntry(
       repo: found.provenance.repo,
     }, viewer);
   }
-  const links = (found.links ?? []).map((l) => ({
+  const hidden = await unreadable(db, records, (found.links ?? []).map((l) => l.other).concat(found.superseded_by ?? []), agentScope);
+  const links = (found.links ?? []).filter((l) => !hidden.has(l.other)).map((l) => ({
     dir: l.dir,
     type: l.type,
     other: l.other,
     title: "(archived link)",
   }));
   const rendered = renderEntry(asRow, links, []);
-  return `[cold storage · archived (${found.reason}) on ${found.archived_at.slice(0, 10)}${found.superseded_by ? ` · superseded by ${found.superseded_by}` : ""}]\n${rendered}`;
+  const by = found.superseded_by && !hidden.has(found.superseded_by) ? ` · superseded by ${found.superseded_by}` : "";
+  return `[cold storage · archived (${found.reason}) on ${found.archived_at.slice(0, 10)}${by}]\n${rendered}`;
 }
 
 /** Show the blame / revision history of a note across both live Postgres and cold Storage, enforcing R70 & redaction. */
@@ -594,9 +608,12 @@ export async function blameEntry(
   backend: ColdBlobBackend = defaultBackend,
 ): Promise<string> {
   if (!ENTRY_ID_RE.test(id)) throw new Refused("That isn't a valid entry id.");
-  const [cur] = await db`select id, title, confidence, created_at, sensitivity, category, context,
+  const nothing = `No entry or blame history found for ${id}.`;
+  const [cur] = await db`select id, readers, title, confidence, created_at, sensitivity, category, context,
       transferability, project_slug, computer, pattern, scope
     from memory.entry where id = ${id}`;
+  // A note this agent can't read (access groups) has no history for it either: the answer for an id that doesn't exist.
+  if (cur && !entryReadable(agentScope, cur)) return nothing;
   if (cur && !canReadEntry(agentScope, cur)) throw new Refused(accessDeniedReason(agentScope, cur));
 
   // Walk live supersedes chain (up to 20 hops).
@@ -623,6 +640,7 @@ export async function blameEntry(
   // Also walk cold records whose superseded_by points to `id` or any transitive predecessor.
   const allCold = await loadRecentColdRecords(db, backend);
   const coldHeadNote = !cur ? allCold.find((r) => r.id === id) : null;
+  if (coldHeadNote && !entryReadable(agentScope, coldHeadNote as unknown as Row)) return nothing;
   if (coldHeadNote && !canReadEntry(agentScope, coldHeadNote as unknown as Row)) {
     throw new Refused(accessDeniedReason(agentScope, coldHeadNote as unknown as Row));
   }
@@ -644,7 +662,7 @@ export async function blameEntry(
   }
 
   const history = mergeBlame(coldMatches, liveRecords);
-  if (!cur && !coldHeadNote && !history.length) return `No entry or blame history found for ${id}.`;
+  if (!cur && !coldHeadNote && !history.length) return nothing;
 
   const headRow = cur ? redact(cur) : coldHeadNote ? redact(coldHeadNote as unknown as Row) : null;
   const head = headRow

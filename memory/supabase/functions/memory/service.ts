@@ -26,9 +26,11 @@ import {
   CATEGORY_RE,
   ENTRY_CONTEXTS,
   type EntryFilter,
+  entryReadable,
   hasFilter,
   messageAgentMatches,
   normalizeProjectSlug,
+  questReadable,
   TRANSFERABILITIES,
 } from "./permissions.ts";
 
@@ -344,6 +346,8 @@ export async function recallMore(session: string, retrievalId: string, viewer: V
 /** The entry rendered for an agent, with its links and blobs. null when there is no such entry. */
 export async function getEntry(session: string, id: string, viewer: Viewer = null, agentScope: AgentScope = null): Promise<string | null> {
   const rows = await fetchEntries(sql, [id], agentScope);
+  // A note this agent can't read (access groups) is no note to it: the same answer as an id that doesn't exist.
+  if (id in rows && !entryReadable(agentScope, rows[id])) delete rows[id];
   if (!(id in rows)) {
     const cold = await getColdEntry(sql, id, viewer, agentScope);
     if (cold) {
@@ -354,11 +358,11 @@ export async function getEntry(session: string, id: string, viewer: Viewer = nul
   if (!canReadEntry(agentScope, rows[id])) throw new Refused(accessDeniedReason(agentScope, rows[id]));
   const provenance = (await provenanceLines(sql, [id], viewer)).get(id);
   if (provenance) rows[id].provenance = provenance;
-  const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title,
+  const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
       from memory.link l
       join memory.entry e on e.owner_id = l.owner_id and e.id = l.dst where l.src = ${id}
-    union all select 'from', l.type, l.src, e.title,
+    union all select 'from', l.type, l.src, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
       from memory.link l join memory.entry e on e.owner_id = l.owner_id and e.id = l.src where l.dst = ${id}
     order by 1, 2, 3`;
@@ -376,10 +380,18 @@ export async function readBlob(sha: string, agentScope: AgentScope = null): Prom
   const [blob] = await sql`select owner_id, sha256, media_type, size, content, stored
     from memory.blob where owner_id = memory.owner_default() and sha256 = ${clean}`;
   if (!blob) return null;
-  const entries = await sql`select e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+  const attached = await sql`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
     from memory.entry_blob x
     join memory.entry e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}`;
+  const onQuests = await sql`select q.readers, q.posted_by, q.posted_device from memory.quest_blob x
+    join memory.quest q on q.owner_id = x.owner_id and q.id = x.quest_id
+    where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}`;
+  // Access groups: a blob reaches this agent only through the notes and quests it can read. One that hangs only on others'
+  // restricted items is no blob to it.
+  const entries = attached.filter((e) => entryReadable(agentScope, e));
+  const quests = onQuests.filter((q) => questReadable(agentScope, q));
+  if ((attached.length || onQuests.length) && !entries.length && !quests.length) return null;
   const nonPrivate = entries.filter((e) => e.sensitivity !== "private");
   // R42: a quest's brief.md, which post_quest made from a long brief, is on no entry. Every agent of the owner can read the
   // quest, so it can read the brief too. A blob some entry holds keeps the entry rule.
@@ -387,9 +399,7 @@ export async function readBlob(sha: string, agentScope: AgentScope = null): Prom
     where owner_id = ${blob.owner_id} and sha256 = ${clean} and role = 'brief' and name in ('brief.md', 'brief-full.md') limit 1`;
   if (briefOnly) return { ...blob, public: true, permitted: true, deniedReason: null };
   const isPublic = nonPrivate.length > 0;
-  const [questRef] = isPublic
-    ? await sql`select 1 from memory.quest_blob where owner_id = ${blob.owner_id} and sha256 = ${clean} limit 1`
-    : [];
+  const questRef = isPublic && quests.length > 0;
   const permitted = isPublic && (Boolean(questRef) || nonPrivate.some((e) => canReadEntry(agentScope, e)));
   return {
     ...blob,
@@ -758,12 +768,12 @@ async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw
     const quest = /^quest:#?(\d{1,15})$/i.exec(a);
     let found: string[] = [];
     if (quest) {
-      const [q] = await db`select id, posted_by, claimed_by, state from memory.quest where id = ${Number(quest[1])}`;
-      if (!q) throw new Refused(`No quest #${quest[1]}.`);
+      const [q] = await db`select id, posted_by, posted_device, claimed_by, state, readers from memory.quest where id = ${Number(quest[1])}`;
+      if (!q || !questReadable(scope, q)) throw new Refused(`No quest #${quest[1]}.`);
       about = `quest:${q.id}`;
       found = [q.posted_by, ...(q.state === "claimed" && q.claimed_by ? [q.claimed_by] : [])];
     } else {
-      const [e] = !a ? [] : await db`select e.sensitivity, e.category, e.context, e.transferability,
+      const [e] = !a ? [] : await db`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability,
           e.project_slug, e.computer, e.pattern, e.scope, p.agent
         from memory.entry e left join memory.entry_provenance p on p.owner_id = e.owner_id and p.entry_id = e.id
         where e.owner_id = memory.owner_default() and e.id = ${a}`;
