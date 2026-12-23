@@ -376,6 +376,18 @@ for (const [tool, input, passes] of TOOLS) {
   test(`${passes ? "allowed" : "denied"}: ${tool} ${JSON.stringify(input)}`, () => assert.equal(judge(tool, input, ctx) === null, passes));
 }
 
+// The desk's own folder and most orca commands are closed to agents, which left the bot unable to do its job.
+for (const [command, passes] of [
+  ["./desk offers", true], ["./desk brief daily", true], ["./desk start 96", true], ["orca bot item list", true], ["orca bot memory forget --fact 'x'", true],
+  ["./desk setup", false], ["./desk start 96 && git push", false], ["./desk offers; ./other", true], ["orca bot tools add https://x.io", false], ["orca bot reply hi", false],
+  ["orca orchestration worker-start --spec x", false], ["orca automations create --bot Clyde", false], ["git push", false],
+] as const) test(`the bot, ${passes ? "allowed" : "denied"}: ${command}`, () => assert.equal(judgeCommand(command, { ...ctx, bot: true }) === null, passes));
+test("only the bot gets those, and it can't rewrite its own command", () => {
+  assert.ok(judgeCommand("orca bot item list", ctx));
+  assert.ok(judge("Write", { file_path: "/w/desk" }, { ...ctx, bot: true }));
+  assert.equal(judge("Write", { file_path: "/w/desk" }, ctx), null);
+});
+
 test("the same tool input always gives the same text", () => {
   assert.equal(toolText("t", { b: 1, a: { d: 1, c: [2] } }), toolText("t", { a: { c: [2], d: 1 }, b: 1 }));
 });

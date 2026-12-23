@@ -39,6 +39,18 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 
 An agent writes its sheet to `.clyde/quest-<number>.clyde` in its workspace. [SHEET.md](SHEET.md) has the format. Your answers go to the chat as messages. **SENT** means Orca said the chat took it. If Orca's answer is lost, the desk asks again about the same message and never sends it twice.
 
+## The bot
+
+Clyde can also be a bot in Orca. It offers the urgent quests this computer can start, starts one when you say yes, and gives you a brief on weekday mornings. Make a bot called Clyde in Orca's Bots, then run this once:
+
+```sh
+ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca ~/.clyde/orca/app/core/bot.ts setup Clyde
+```
+
+It writes the bot's `SOUL.md` ([bot/SOUL.md](bot/SOUL.md)), puts the guard below in its folder, sets its model, and makes two automations: a check every 10 minutes that wakes the bot only for a new urgent quest, and the brief at 09:00. Change any of them in Orca. While pickup is on, urgent quests start by themselves and the bot offers none.
+
+The bot starts a quest only after your yes in its chat. That is its instruction, and the guard can't check it. What it starts still can't send anything out without your click.
+
 ## Nothing leaves without your click
 
 Before a chat starts, the plugin puts a guard in the workspace's `.claude/settings.local.json`. Claude Code runs it before every tool call. It refuses:

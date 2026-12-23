@@ -14,7 +14,9 @@ export type Pickup = {
   refusals: number;
   last?: { at: string; reason: string };
 };
-export type State = { pickup: Pickup; launches: Record<string, Launch> };
+/** The bot in Orca: urgent quests it already offered, when it last gave the daily brief, and a hash of the SOUL.md it was given. */
+export type Bot = { offered: number[]; briefed?: string; soul?: string };
+export type State = { pickup: Pickup; launches: Record<string, Launch>; bot?: Bot };
 
 export type Home = ReturnType<typeof openHome>;
 export const homeDir = () => join(process.env.CLYDE_HOME || join(homedir(), ".clyde"), "orca");
@@ -29,10 +31,10 @@ function alive(pid: number): boolean {
   }
 }
 
-export function writeWhole(file: string, text: string) {
+export function writeWhole(file: string, text: string, mode = 0o600) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}`;
-  writeFileSync(tmp, text, { mode: 0o600 });
+  writeFileSync(tmp, text, { mode });
   renameSync(tmp, file);
 }
 
@@ -90,7 +92,7 @@ export function openHome(dir = homeDir()) {
 
 /** Copies the scripts to a path that stays the same when Orca updates or moves the plugin. Workspaces and the automation name
  * that path. A guard that starts between the two renames finds nothing, fails, and so refuses that one call. */
-export function installScripts(plugin: string, app: string, parts = ["core", "guard", "SHEET.md", "package.json"]) {
+export function installScripts(plugin: string, app: string, parts = ["bot", "core", "guard", "SHEET.md", "package.json"]) {
   if (plugin === app) return;
   const fresh = `${app}.${process.pid}`;
   rmSync(fresh, { recursive: true, force: true });

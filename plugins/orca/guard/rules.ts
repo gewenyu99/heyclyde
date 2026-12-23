@@ -9,6 +9,8 @@ export type Context = {
   desk: string;
   /** The text of a file, or null when there's none. */
   read: (path: string) => string | null;
+  /** Clyde's bot, in its own folder. It may run its desk command and keep its notes in Orca. */
+  bot?: boolean;
 };
 /** Why a call must wait for the person, or null when it may run. */
 export type Verdict = string | null;
@@ -64,6 +66,8 @@ const AGENTS = words("claude codex gemini opencode cursor-agent paseo grok amp d
 /** Common shell aliases for git push. The guard can't see other aliases. */
 const PUSH_ALIAS = /^(gp|gpf!?|gpsup|gpsupf|gpd|gpoat|gpod|gpu|gpv|ggp|ggpush|ggf|ggfl|ggpnp|gpush)$/;
 const ORCA_READS = /^(status|search|agent-context|file open|agent (list|show|read|wait|installed|models)|worktree (list|show|current|ps)|repo list|skills (list|get|installed)|automations (list|show|runs))\b/;
+
+const BOT_DESK = /^(offers|brief( daily)?|start \d+)$/, BOT_NOTES = /^bot (list|chats|asks|item|work|memory|look-around|new-chat|connectors)\b/;
 
 const SENDING_NAME = /(^|[:._/-])(deploy|publish|release|push|ship|upload)([:._/-]|$)/i;
 /** Signs of a write in code passed inline to node, python and the like. */
@@ -156,6 +160,9 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   const deep = (script: string, more: Partial<Run> = {}) => judgeScript(script, { ...run, depth: run.depth + 1, ...more });
   const unclear = (what: string) => (run.file ? null : `the guard can't tell ${what}. Write it out in full`);
 
+  if (run.ctx.bot && head.text === "./desk" && run.cwd === run.ctx.workspace) {
+    return BOT_DESK.test(args.map((w) => w.text).join(" ")) ? null : "the bot can only use ./desk offers, ./desk brief and ./desk start with a number";
+  }
   if (SHELLS.has(name) || name === "source" || name === "." || name === "eval") {
     if (name === "eval") return args.some((w) => w.open) ? unclear("what eval runs") : deep(args.map((w) => w.text).join(" "));
     const at = SHELLS.has(name) ? args.findIndex((w) => /^-[a-z]*c[a-z]*$/i.test(w.text)) : -1;
@@ -196,7 +203,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   if (REMOTE.has(name)) return !args.length || helps(args) ? null : `${name} reaches outside this computer`;
   if (AGENTS.has(name)) return helps(args) || /^(mcp list|config|doctor)\b/.test(verb(args)) ? null : `${name} would start another agent, and that one wouldn't have this guard`;
   if (name === "orca" || name === "orca-dev" || name === "orca-ide") {
-    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
+    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && BOT_NOTES.test(verb(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
   }
   if (Object.hasOwn(HOSTS, name)) {
     if (helps(args) || args.some((w) => w.text === "--help" || w.text === "--dry-run")) return null;
@@ -394,6 +401,7 @@ export function judge(tool: string, input: Record<string, unknown>, ctx: Context
   if (FILE_TOOLS.has(tool)) {
     const path = resolve(ctx.cwd, String(input.file_path ?? input.notebook_path ?? "").replace(/^~(?=\/)/, process.env.HOME ?? "~"));
     if (path.toLowerCase().startsWith(ctx.desk.toLowerCase()) || /\/\.claude\/settings[^/]*\.json$/i.test(path)) return "it changes the guard's own settings or the desk's folder. Only the person changes those";
+    if (ctx.bot && path === join(ctx.workspace, "desk")) return "it changes the command the bot talks to the desk with";
     return null;
   }
   if (tool.startsWith("mcp__")) {

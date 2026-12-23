@@ -1,4 +1,5 @@
 // Claude Code runs this before every tool call of a chat the desk started: guard.ts <workspace> <the desk's folder>, with the call on stdin.
+// Clyde's bot has it too, with "bot" as a third word.
 // Exit 0 lets the call go on to the person's own permission rules. Exit 2 refuses it and tells the agent why. Claude Code
 // treats any other exit as harmless, so the command in settings.local.json ends in `|| exit 2`.
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
@@ -34,12 +35,12 @@ function wasRefused(transcript: string | undefined, id: string): boolean {
 setTimeout(() => refuse("Clyde's guard took too long, so it refused this call. Try again."), 20_000).unref();
 
 try {
-  const workspace = realpathSync(process.argv[2]), desk = realpathSync(process.argv[3]);
+  const workspace = realpathSync(process.argv[2]), desk = realpathSync(process.argv[3]), bot = process.argv[4] === "bot";
   const call = JSON.parse(readFileSync(0, "utf8")) as { tool_name: string; tool_input?: Record<string, unknown>; tool_use_id?: string; transcript_path?: string; cwd?: string };
   if (!call.tool_name) throw new Error("the call has no tool name");
   const cwd = realpathSync(call.cwd ?? workspace), input = call.tool_input ?? {};
   const why = judge(call.tool_name, input, {
-    cwd, workspace, desk,
+    cwd, workspace, desk, bot,
     read: (path) => {
       try {
         return statSync(path).size > 200_000 ? null : readFileSync(path, "utf8");
@@ -49,6 +50,7 @@ try {
     },
   });
   if (why) {
+    if (bot) refuse(`Clyde's guard stopped this: ${why}. Don't look for another way. Tell the person what you need, or post it as a quest.`);
     const mcp = call.tool_name.startsWith("mcp__"), command = typeof input.command === "string" && !mcp;
     const text = command ? String(input.command).trim() : toolText(call.tool_name, input);
     // The same words in another folder are another action, so an approval counts in the workspace's own folder.
