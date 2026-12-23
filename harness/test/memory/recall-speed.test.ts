@@ -1,0 +1,206 @@
+/**
+ * Tier 3: R87 (like-vincent #92) against the real memory function. A recall logs where its time went without asking the database
+ * anything more, and an embedding sync with nothing to do reads no note's text yet still catches every change. A proxy between
+ * the function and Postgres counts the statements one way and the bytes the other, so the checks don't depend on how the code
+ * words its SQL.
+ */
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import net from 'node:net'
+import { after, before, test } from 'node:test'
+import { request } from '../../src/request.ts'
+import { waitFor } from '../helpers.ts'
+import { bearer, bedFor, marker } from './bed.ts'
+import { DATABASE_URL, exec, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
+
+const STAGES = ['setup', 'embed', 'keyword', 'title', 'embed_wait', 'vector', 'graph', 'features', 'entries', 'judge', 'provenance', 'before_write']
+const MODEL = 'text-embedding-3-large'
+/** What one warm recall in the test below sends to Postgres on the commit before R87. */
+const STATEMENTS_BEFORE = 0
+
+let memory: RealMemory
+
+before(async () => {
+  if (!SKIP) memory = await startRealMemory()
+})
+
+after(async () => {
+  await memory?.close()
+})
+
+/** Every new session is served this set. */
+async function serve(paramSet: string) {
+  const all = sql('select id from memory.param_set').map((r) => ({ param_set: r.id, role: r.id === paramSet ? 'default' : 'off', weight: r.id === paramSet ? 1000 : 0 }))
+  const r = await request('PUT', `${memory.url}/api/v1/allocation`, { headers: bearer(memory.adminToken), body: { rows: all, by: 'wen' }, timeoutMs: 30_000 })
+  assert.equal(r.status, 200, r.text)
+}
+
+const retrieval = (reply: string) =>
+  sql(`select latency_ms, degraded, context from memory.retrieval where id = '${/^retrieval ([0-9a-f-]{36})/.exec(reply)![1]}'`)[0]
+
+/** One embedding sync, to its end. */
+async function sync(url = memory.url) {
+  sql(`delete from memory.setting where name = 'embed_sync_status'`)
+  const r = await request('POST', `${url}/embeddings/sync`, { headers: bearer(memory.cronSecret), timeoutMs: 30_000 })
+  assert.equal(r.status, 202, r.text)
+  const done = await waitFor(() => {
+    const [s] = sql(`select value from memory.setting where name = 'embed_sync_status'`)
+    const v = s && JSON.parse(s.value)
+    return v && !v.running ? v : null
+  }, 60_000, 'the embedding sync')
+  assert.equal(done.error, null, done.error)
+  return done.embedded as number
+}
+
+/** A TCP proxy to the test database. `statements` counts the Parse and simple Query messages clients send, and `bytes` what
+ * Postgres sends back. */
+async function countingProxy() {
+  const target = new URL(DATABASE_URL)
+  const seen = { statements: 0, bytes: 0 }
+  const server = net.createServer((client) => {
+    const db = net.connect(Number(target.port || 5432), target.hostname)
+    let pending = Buffer.alloc(0), started = false
+    client.on('data', (chunk) => {
+      db.write(chunk)
+      pending = Buffer.concat([pending, chunk])
+      for (;;) {
+        // The startup message has a length and no type. Every later one has a type byte, then its length.
+        const at = started ? 1 : 0
+        if (pending.length < at + 4) break
+        const size = at + pending.readInt32BE(at)
+        if (pending.length < size) break
+        if (started && (pending[0] === 0x50 || pending[0] === 0x51)) seen.statements++
+        started = true
+        pending = pending.subarray(size)
+      }
+    })
+    db.on('data', (chunk) => {
+      seen.bytes += chunk.length
+      client.write(chunk)
+    })
+    for (const [a, b] of [[client, db], [db, client]] as const) {
+      a.on('close', () => b.destroy())
+      a.on('error', () => b.destroy())
+    }
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const url = new URL(DATABASE_URL)
+  url.hostname = '127.0.0.1'
+  url.port = String((server.address() as net.AddressInfo).port)
+  return { url: String(url), seen, close: () => new Promise<void>((r) => { server.close(() => r()); (server as any).closeAllConnections?.(); r() }) }
+}
+
+test('R87 a recall logs its stage times', { skip: SKIP }, async () => {
+  await sync()
+  await serve('spreading.v1')
+  Object.assign(memory.openai.options, { embedDelayMs: 300, delayMs: 200 })
+  try {
+    const { tool } = await bedFor(memory).mcp()
+    const secret = marker()
+    const first = retrieval((await tool('recall', { query: `oolong water temperature ${secret}` })).text)
+    const second = retrieval((await tool('recall', { query: `brew oolong at 90C ${secret}` })).text)
+    for (const row of [first, second]) {
+      const t = row.context.timing
+      assert.ok(t, 'the row has context.timing')
+      assert.equal(row.degraded, null)
+      for (const name of STAGES) assert.equal(typeof t[name], 'number', `${name} in ${JSON.stringify(t)}`)
+      assert.ok(t.embed_http >= 299 && t.embed >= t.embed_http, JSON.stringify(t))
+      assert.ok(t.judge_http >= 199 && t.judge >= t.judge_http, JSON.stringify(t))
+      assert.ok(t.before_write >= 499 && t.before_write <= row.latency_ms, `${JSON.stringify(t)} in ${row.latency_ms} ms`)
+      for (const [k, v] of Object.entries(t)) assert.ok(typeof v === 'number' || typeof v === 'boolean', `${k} is ${typeof v}`)
+      assert.ok(!JSON.stringify(t).includes(secret))
+    }
+    assert.equal(first.context.timing.warm, false, 'the first recall this function serves')
+    assert.equal(second.context.timing.warm, true)
+    assert.ok(second.context.timing.up > first.context.timing.up)
+  } finally {
+    Object.assign(memory.openai.options, { embedDelayMs: undefined, delayMs: undefined })
+  }
+})
+
+test('R87 timing adds no statement to a recall', { skip: SKIP }, async () => {
+  await serve('spreading.v1')
+  const proxy = await countingProxy()
+  const sibling = await startSibling(memory, { SUPABASE_DB_URL: proxy.url })
+  try {
+    const { tool } = await bedFor({ ...memory, url: sibling.url }).mcp()
+    const counts: number[] = []
+    for (let i = 0; i < 4; i++) {
+      const from = proxy.seen.statements
+      const r = await tool('recall', { query: 'oolong water temperature' })
+      assert.equal(r.error, false, r.text)
+      counts.push(proxy.seen.statements - from)
+    }
+    console.log(`statements per recall: ${counts.join(', ')}`)
+    assert.ok(counts[2] > 0, 'the proxy sees the recall')
+    assert.ok(counts[2] <= STATEMENTS_BEFORE, `the third recall sent ${counts[2]} statements, and ${STATEMENTS_BEFORE} before R87`)
+  } finally {
+    await sibling.close()
+    await proxy.close()
+  }
+})
+
+test('R87 a sync with nothing changed reads no note text', { skip: SKIP }, async () => {
+  exec(`insert into memory.entry (id, pattern, title, body, authority, scope, sensitivity, lang, valid_from, source_id, evidence_kind, evidence, evidence_sha256, project)
+    select 'bulk-' || i, 'observations', 'Bulk note ' || i, (select left(string_agg(md5(i || '-' || j), ' '), 2000) from generate_series(1, 64) j),
+      'approved', 'global', 'normal', 'en', '2026-09-01', 'src-a', 'quote', 'bulk', 'x', 'proj-tea' from generate_series(1, 500) i`)
+  try {
+    const text = Number(sql(`select sum(octet_length(body) + octet_length(search_text))::int as n from memory.entry`)[0].n)
+    assert.ok(text > 2_000_000, `${text} bytes of text`)
+    assert.equal(await sync(), 500)
+    const proxy = await countingProxy()
+    const sibling = await startSibling(memory, { SUPABASE_DB_URL: proxy.url })
+    try {
+      const from = memory.openai.calls.length, bytes = proxy.seen.bytes
+      assert.equal(await sync(sibling.url), 0)
+      const read = proxy.seen.bytes - bytes
+      console.log(`a sync over 500 unchanged notes read ${read} bytes`)
+      assert.equal(memory.openai.calls.slice(from).filter((c) => c.path === '/embeddings').length, 0)
+      assert.ok(read > 0 && read <= 250_000, `the sync read ${read} bytes`)
+    } finally {
+      await sibling.close()
+      await proxy.close()
+    }
+  } finally {
+    exec(`delete from memory.entry where id like 'bulk-%'`)
+  }
+})
+
+test('R87 the sync still catches every change', { skip: SKIP }, async () => {
+  const add = (id: string, title: string, body: string, sensitivity = 'normal') =>
+    exec(`insert into memory.entry (id, pattern, title, body, authority, scope, sensitivity, lang, valid_from, source_id, evidence_kind, evidence, evidence_sha256, project)
+      values ('${id}', 'observations', '${title}', '${body}', 'draft', 'global', '${sensitivity}', 'en', '2026-09-01', 'src-a', 'quote', 'evidence of ${id}', 'x', 'proj-tea')`)
+  for (const id of ['body', 'private', 'model', 'replaced', 'run', 'same']) add(`s-${id}`, `Sync ${id}`, `The ${id} note.`)
+  add('s-hidden', 'Sync hidden', 'Nobody reads this body.', 'private')
+  add('s-zh', '乌龙茶 同步', '偏好乌龙茶，不加糖。')
+  add('s-emoji', 'Sync 🫖 emoji', 'Tea 🍵 é ß.')
+  add('s-empty', 'Sync empty', 'No search text.')
+  exec(`update memory.entry set search_text = '' where id = 's-empty'`)
+  assert.equal(await sync(), 10)
+
+  // The stored hash is the one embed.ts makes of the same row: the model, a newline, and the text the provider was sent.
+  const text = (r: Record<string, any>) => r.sensitivity === 'private' ? r.title : r.search_text || [r.title, r.body, r.evidence].filter(Boolean).join('\n')
+  const stored = sql(`select e.id, e.title, e.body, e.evidence, e.search_text, e.sensitivity, x.content_sha256 from memory.entry e
+    join memory.entry_embedding x on x.owner_id = e.owner_id and x.entry_id = e.id where e.id like 's-%'`)
+  assert.equal(stored.length, 10)
+  for (const r of stored) assert.equal(r.content_sha256, createHash('sha256').update(`${MODEL}\n${text(r)}`).digest('hex'), r.id)
+  assert.equal(await sync(), 0, 'nothing changed')
+
+  const stamp = () => sql(`select updated_at from memory.entry_embedding where entry_id = 's-same'`)[0].updated_at
+  const untouched = stamp()
+  exec(`update memory.entry set body = 'The body note, rewritten.' where id = 's-body';
+    update memory.entry set sensitivity = 'private' where id = 's-private';
+    update memory.entry_embedding set model = 'an-older-model' where entry_id = 's-model';
+    insert into memory.link (src, dst, type) values ('s-same', 's-replaced', 'supersedes');
+    update memory.entry set scope = 'run:old', confidence = 0.5, created_at = now() - interval '15 days' where id = 's-run'`)
+  const from = memory.openai.calls.length
+  assert.equal(await sync(), 3)
+  const sent = memory.openai.calls.slice(from).filter((c) => c.path === '/embeddings').flatMap((c) => c.body.input as string[])
+  assert.equal(sent.length, 3)
+  assert.ok(sent.includes('Sync private'), 'a private note goes by its title alone')
+  assert.ok(sent.some((t) => t.includes('The body note, rewritten.')))
+  assert.ok(sent.some((t) => t.includes('The model note.')))
+  assert.equal(sql(`select count(*)::int as n from memory.entry_embedding where entry_id in ('s-replaced', 's-run')`)[0].n, 0, 'cold notes lose their vectors')
+  assert.equal(stamp(), untouched)
+  assert.equal(await sync(), 0, 'and the next sync has nothing to do')
+})
