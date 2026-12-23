@@ -3,19 +3,22 @@ import { randomBytes } from "node:crypto";
 import { statfsSync } from "node:fs";
 import type { Orca, Reply } from "./cli.ts";
 import type { Clyde } from "./clyde.ts";
+import { codexNeeds, guardCodex } from "./codex.ts";
 import type { Home } from "./home.ts";
 import { questPrompt } from "./prompt.ts";
 import { type Checkout, checkoutFor, checkouts, homeless } from "./repos.ts";
-import { type Chats, forClaude, type Launch, type Quest, waitingIds } from "./wall.ts";
+import { agentFor, type Chats, type Launch, type Quest, waitingIds } from "./wall.ts";
 import { guardWorkspace } from "./workspace.ts";
 
-export const MIN_FREE_GB = 10, REFUSALS = 3;
+export const MIN_FREE_GB = 10, REFUSALS = 3, CODEX_MODEL = "gpt-6.3-astra";
 
 export type Deps = {
   clyde: Clyde; orca: Orca; home: Home;
   freeGb?: () => number;
   repos?: () => Promise<Checkout[]>;
-  guard?: (workspace: string) => void;
+  guard?: (workspace: string, agent: "claude" | "codex") => void;
+  /** Why Codex can't start here yet, or null when it can. */
+  codex?: () => Promise<string | null>;
   now?: () => Date;
 };
 export type Outcome = { state: "started" | "again" | "nothing" | "refused" | "unconfirmed"; reason: string; launch?: Launch };
@@ -76,14 +79,23 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
 
   const repos = await (deps.repos ?? (() => checkouts(orca)))();
   let taken: { quest: Quest | null; again?: boolean; reason?: string };
+  /** Why Codex can't start here, null when it can, and undefined while nobody asked. */
+  let codex: string | null | undefined;
+  const askCodex = async () => (codex = await (deps.codex ?? (() => codexNeeds(home)))());
   if (ask.from === "pile") {
     const [{ chats }, board] = await Promise.all([readChats(orca), readBoard(clyde)]);
     const waiting = waitingIds(board, Object.values(home.read().launches), chats, now().getTime());
-    taken = await clyde("start_quest", { from: "pile", waiting, skip: [...new Set([...homeless(repos, board), ...board.filter((q) => q.state === "open" && !forClaude(q)).map((q) => q.id)])] });
+    const open = board.filter((q) => q.state === "open"), first = open.find((q) => q.pile_rank !== null && agentFor(q) === "codex");
+    if (first) await askCodex();
+    const cant = open.filter((q) => !agentFor(q) || (codex !== null && agentFor(q) === "codex")).map((q) => q.id);
+    taken = await clyde("start_quest", { from: "pile", waiting, skip: [...new Set([...homeless(repos, board), ...cant])] });
+    if (first && codex && taken.reason === "needs_repo") return { state: "nothing", reason: `#${first.id} ${first.title} waits. ${codex}.` };
   } else {
     // Asked before the quest is taken, so it keeps its place in the pile.
     const it = (await readBoard(clyde)).find((q) => q.id === ask.id);
-    if (it && !forClaude(it)) return { state: "nothing", reason: `#${it.id} ${it.title} didn't start. It's for ${it.assignee}, and the desk can only start Claude, because its guard doesn't work in other agents yet.` };
+    const not = (why: string): Outcome => ({ state: "nothing", reason: `#${it!.id} ${it!.title} didn't start. ${why}.` });
+    if (it && !agentFor(it)) return not(`It's for ${it.assignee}, and the desk can only start Claude and Codex, because its guard doesn't work in other agents yet`);
+    if (it && agentFor(it) === "codex" && (await askCodex())) return not(codex!);
     taken = await clyde("start_quest", { from: "desk", id: ask.id, ...(ask.project ? { project: ask.project } : {}) });
   }
   const quest = taken.quest;
@@ -121,6 +133,8 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
     return { state: "refused", reason: `${name} didn't start. ${why}${back}` };
   };
 
+  const agent = agentFor(quest);
+  if (!agent || (agent === "codex" && codex !== null)) return refused(`It was given to ${quest.assignee} while it was starting.`);
   const checkout = checkoutFor(repos, quest.project);
   if (!checkout) return refused(`There's no checkout of ${quest.project} on this computer.`);
   if (!checkout.orca) {
@@ -134,12 +148,12 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
   if (!workspace) return refused(`Orca didn't make a workspace: ${made.ok ? "its answer has no path." : made.error}`);
   save({ workspace });
   try {
-    (deps.guard ?? ((path) => guardWorkspace(home, path)))(workspace);
+    (deps.guard ?? ((path, agent) => (guardWorkspace(home, path), agent === "codex" && guardCodex(home, path))))(workspace, agent);
   } catch (e) {
     return refused((e as Error).message);
   }
 
-  const reply = await orca(["agent", "launch", "--agent", "claude", "--surface", "chat", "--worktree", `path:${workspace}`, "--prompt", questPrompt(launch, home.app)], 60_000);
+  const reply = await orca(["agent", "launch", "--agent", agent, ...(agent === "codex" ? ["--model", CODEX_MODEL] : []), "--surface", "chat", "--worktree", `path:${workspace}`, "--prompt", questPrompt(launch, home.app)], 60_000);
   if (!reply.ok && reply.sure) return refused(`Orca refused the chat: ${reply.error}`);
   const chat = chatOf(reply) ?? (await readChats(orca)).at(workspace);
   if (!chat) {

@@ -19,7 +19,7 @@ const urgent = (id: number, more: Partial<Quest> = {}) => quest(id, { priority: 
 
 // Offering a quest this computer can't run, or the same one every 10 minutes, is noise the person has to answer.
 test("the bot offers each urgent quest this computer can start, and wakes once for it", async () => {
-  const quests = [urgent(1), urgent(2, { project: "a/elsewhere" }), urgent(3, { assignee: "codex" }), urgent(4, { only_you: true }), quest(5, { priority: "high" }),
+  const quests = [urgent(1), urgent(2, { project: "a/elsewhere" }), urgent(3, { assignee: "gemini" }), urgent(4, { only_you: true }), quest(5, { priority: "high" }),
     urgent(6, { started_at: ago(5), pile_rank: null }), urgent(7, { state: "claimed" })];
   const d = bot(quests);
   assert.equal(await check(d), true);
@@ -44,11 +44,11 @@ test("the bot offers nothing while pickup starts urgent quests itself", async ()
 test("a brief groups what's open, and counts finished quests from the last daily one", async () => {
   const d = bot([
     quest(1, { state: "claimed", claimed_by: "claude", started_at: ago(2) }), quest(2, { stopped_at: ago(3), started_at: ago(4) }), urgent(3), urgent(4, { project: null }),
-    quest(5, { priority: "high", assignee: "codex" }), quest(6, { only_you: true }), quest(7), quest(8, { priority: "low" }), quest(9, { state: "done", updated_at: ago(3) }), quest(10, { state: "done", updated_at: ago(80) }),
+    quest(5, { priority: "high", assignee: "gemini" }), quest(6, { only_you: true }), quest(7), quest(8, { priority: "low" }), quest(9, { state: "done", updated_at: ago(3) }), quest(10, { state: "done", updated_at: ago(80) }),
   ]);
   d.home.change((s) => void (s.launches.l = { id: "l", quest: 1, title: "", startedAt: ago(2), from: "desk", phase: "started", name: "n", chat: "gone" }));
   const text = await brief(d, true);
-  for (const part of ["Waiting for the person: 1\n  #1 Quest 1", "Stopped or didn't start: 1\n  #2 Quest 2 (stopped early)", "Urgent: 2\n  #3 Quest 3\n  #4 Quest 4 (names no repo)", "High: 1\n  #5 Quest 5 (for codex)",
+  for (const part of ["Waiting for the person: 1\n  #1 Quest 1", "Stopped or didn't start: 1\n  #2 Quest 2 (stopped early)", "Urgent: 2\n  #3 Quest 3\n  #4 Quest 4 (names no repo)", "High: 1\n  #5 Quest 5 (for gemini)",
     "Only the person can do: 1\n  #6 Quest 6", "Finished since the last brief: 1\n  #9 Quest 9\n", "Also open: 1 normal, 1 low.", "Pickup is off."]) assert.ok(text.includes(part), `${part}\n--- missing from ---\n${text}`);
   assert.ok(text.indexOf("Waiting") < text.indexOf("Stopped"));
   assert.doesNotMatch(await brief(d), /Finished/);
@@ -83,7 +83,8 @@ test("setup turns a bot into Clyde once, keeps the person's changes, and its gua
 
 // An agent setting up a new computer runs this until nothing is left, so a missing part it doesn't name is never fixed.
 test("doctor names what's still missing, and passes once setup and the picture are done", async () => {
-  const { clyde } = fakeClyde([quest(1), quest(2, { project: "a/elsewhere" })]), { orca, plugins } = fakeOrca(), home = tempHome(), root = tempDir(), d = { clyde, orca, home, repos: REPOS };
+  const { clyde } = fakeClyde([quest(1), quest(2, { project: "a/elsewhere" })]), { orca, plugins } = fakeOrca(), home = tempHome(), root = tempDir(), d = { clyde, orca, home, repos: REPOS, codex: async () => codex };
+  let codex: string | null = "Codex can't be asked about Clyde's guard: no codex here";
   const left = async (version = "9.9.9") => (await doctor(d, version)).text.match(/^todo.*/gm) ?? [];
   assert.match((await left("10.0.0")).join("\n"), /The plugin is 9\.9\.9, and this checkout is 10\.0\.0.*\n.*Make a bot called Clyde/);
   botFolder(root), installScripts(join(dirname(fileURLToPath(import.meta.url)), ".."), home.app);
@@ -95,6 +96,10 @@ test("doctor names what's still missing, and passes once setup and the picture a
   const done = await doctor(d, "9.9.9");
   assert.equal(done.ok, true, done.text);
   assert.match(done.text, /^note {2}No checkout here of a\/elsewhere\./m);
+  assert.match(done.text, /^note {2}Codex quests won't start here\./m);
+  codex = "Codex doesn't trust Clyde's guard yet";
+  assert.deepEqual(await left(), ["todo  Codex doesn't trust Clyde's guard yet."]);
+  codex = null;
   plugins.pop();
   assert.match((await left())[0], /isn't installed/);
   assert.match((await doctor({ ...d, clyde: async () => { throw new Error("Sign in first."); } }, "9.9.9")).text, /todo {2}Clyde's board can't be read\. Sign in first\./);

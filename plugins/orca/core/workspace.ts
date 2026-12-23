@@ -12,9 +12,9 @@ export const guardCommand = (home: Pick<Home, "app" | "dir">, workspace: string,
   `ELECTRON_RUN_AS_NODE=1 ${[runtime, join(home.app, "guard/guard.ts"), workspace, home.dir, ...(bot ? ["bot"] : [])].map(quote).join(" ")} || exit 2`;
 
 /** Asks the guard about two calls it must answer differently, so a chat never starts behind a guard that doesn't work. */
-function tryGuard(command: string, workspace: string) {
+export function tryGuard(command: string, workspace: string) {
   const ask = (run: string) =>
-    spawnSync("/bin/sh", ["-c", command], { input: JSON.stringify({ tool_name: "Bash", tool_input: { command: run }, cwd: workspace }), timeout: 15_000, encoding: "utf8" });
+    spawnSync("/bin/sh", ["-c", command], { input: JSON.stringify({ tool_name: "Bash", tool_input: { command: run }, cwd: workspace }), timeout: 15_000, encoding: "utf8", cwd: workspace });
   const read = ask("git status"), push = ask("git push");
   if (read.status !== 0) throw new Error(`Clyde's guard doesn't work here: ${read.stderr.trim().slice(0, 300) || `exit ${read.status}`}`);
   if (push.status !== 2) throw new Error("Clyde's guard didn't stop a test push, so nothing was started.");
