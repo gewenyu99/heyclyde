@@ -388,6 +388,28 @@ test("only the bot gets those, and it can't rewrite its own command", () => {
   assert.equal(judge("Write", { file_path: "/w/desk" }, ctx), null);
 });
 
+// Codex can type into a program that's already running, and no hook sees what it types. One open shell would get round every rule above.
+const TYPED: [string, boolean][] = [
+  ["bash", false], ["zsh -l", false], ["env bash -i", false], ["python3", false], ["node -i", false], ["python3 -iu", false],
+  ["bash scripts/quiet.sh", true], ["bash --version", true], ["bash <<'E'\nnpm test\nE", true], ["python3 -c 'print(1)'", true], ["node --test", true], ["python3 -m http.server", true],
+];
+for (const [command, passes] of TYPED) test(`Codex, ${passes ? "allowed" : "denied"}: ${command}`, () => {
+  assert.equal(judge("Bash", { command }, { ...ctx, codex: true }) === null, passes);
+  assert.equal(judge("Bash", { command }, ctx), null, "Claude can't type into it");
+});
+
+// A patch arrives under the name a shell command has. Read as one, every edit in Codex would be refused.
+test("Codex may patch any file but the guard's own settings", () => {
+  const patch = (...lines: string[]) => judge("apply_patch", { command: ["*** Begin Patch", ...lines, "*** End Patch"].join("\n") }, { ...ctx, codex: true });
+  assert.equal(patch("*** Add File: notes.md", "+git push `now` $(", "*** Update File: src/a.ts", "@@", "-a", "+b"), null);
+  for (const path of ["/home/me/.clyde/orca/codex-folders", ".claude/settings.local.json", "/home/me/.codex/hooks.json", "/home/me/.codex/config.toml"]) {
+    assert.ok(patch("*** Update File: src/a.ts", "@@", "+b", `*** Update File: ${path}`, "@@", "+x"), path);
+    assert.ok(patch("*** Update File: x", `*** Move to: ${path}`), `moved to ${path}`);
+  }
+  assert.ok(judgeCommand("echo '{}' > ~/.codex/hooks.json", ctx));
+  assert.equal(judgeCommand("cat ~/.codex/config.toml", ctx), null);
+});
+
 test("the same tool input always gives the same text", () => {
   assert.equal(toolText("t", { b: 1, a: { d: 1, c: [2] } }), toolText("t", { a: { c: [2], d: 1 }, b: 1 }));
 });

@@ -11,18 +11,20 @@ import { fakeClyde, fakeOrca, quest, REPOS, tempHome } from "./fakes.ts";
 const REFUSED: Reply = { ok: false, sure: true, error: "No chat for this agent." };
 const LOST: Reply = { ok: false, sure: false, error: "Orca could not confirm the launch outcome.", data: { launchOutcome: "unknown" } };
 
-function desk(quests = [quest(1)], answers: Parameters<typeof fakeOrca>[0] = {}, more: { freeGb?: number } = {}) {
+function desk(quests = [quest(1)], answers: Parameters<typeof fakeOrca>[0] = {}, more: { freeGb?: number; codex?: string | null } = {}) {
   let time = Date.parse("2026-12-23T10:00:00.000Z");
   const clock = { now: () => time, pass: (minutes: number) => void (time += minutes * 60_000) };
-  const clyde = fakeClyde(quests, clock.now), orca = fakeOrca(answers), home = tempHome(), guarded: string[] = [];
+  const clyde = fakeClyde(quests, clock.now), orca = fakeOrca(answers), home = tempHome(), guarded: string[] = [], agents: string[] = [];
   const deps = {
     clyde: clyde.clyde, orca: orca.orca, home, repos: REPOS, now: () => new Date(time), freeGb: () => more.freeGb ?? 100,
-    guard: (path: string) => {
+    codex: async () => (more.codex === undefined ? null : more.codex),
+    guard: (path: string, agent: string) => {
+      agents.push(agent);
       assert.equal(orca.count("agent launch"), guarded.length, "the guard goes in before the chat starts");
       guarded.push(path);
     },
   };
-  return { deps, clyde, orca, home, guarded, clock, launches: () => Object.values(home.read().launches) as Launch[] };
+  return { deps, clyde, orca, home, guarded, agents, clock, launches: () => Object.values(home.read().launches) as Launch[] };
 }
 
 test("a start makes one guarded workspace with one chat, and remembers both", async () => {
@@ -173,10 +175,31 @@ test("starting it by hand says there's no checkout", async () => {
 });
 
 // It once opened Claude on a quest meant for Codex, and the wrong agent did the work.
-test("a quest for another agent never opens Claude, by hand or from the pile, and keeps its place there", async () => {
-  const d = desk([quest(1, { assignee: "codex", pile_rank: 1 }), quest(2, { pile_rank: 2 })]);
+for (const from of ["desk", "pile"] as const) {
+  test(`a quest for Codex opens Codex on Astra from the ${from}, behind Codex's guard, and any other opens Claude`, async () => {
+    const d = desk([quest(1, { assignee: "codex", pile_rank: 1 }), quest(2, { pile_rank: 2 }), quest(3, { assignee: "claude-code", pile_rank: 3 })]);
+    for (const id of [1, 2]) assert.equal((await start(d.deps, from === "pile" ? { from } : { from, id })).state, "started");
+    const opened = d.orca.calls.filter((a) => a[1] === "launch").map((a) => [a[a.indexOf("--agent") + 1], a.includes("--model") ? a[a.indexOf("--model") + 1] : null]);
+    assert.deepEqual(opened, [["codex", "gpt-6.3-astra"], ["claude", null]]);
+    assert.deepEqual(d.agents, ["codex", "claude"]);
+  });
+}
+
+// Codex skips a hook nobody trusted, so a start here would run with no guard at all.
+test("Codex without a trusted guard starts nothing, says what to do, and doesn't hold up the rest of the pile", async () => {
+  const d = desk([quest(1, { assignee: "codex", pile_rank: 1 }), quest(2, { pile_rank: 2 })], {}, { codex: "Codex doesn't trust Clyde's guard yet" });
   d.home.change((s) => void (s.pickup.automation = "a"));
-  assert.match((await start(d.deps, { from: "desk", id: 1 })).reason, /^#1 Quest 1 didn't start\. It's for codex/);
+  assert.equal((await start(d.deps, { from: "desk", id: 1 })).reason, "#1 Quest 1 didn't start. Codex doesn't trust Clyde's guard yet.");
+  assert.deepEqual([d.orca.count("worktree create"), d.launches().length, d.clyde.by(1).pile_rank], [0, 0, 1]);
+  assert.match(await pickup(d.deps), /^Started #2/);
+  assert.equal(await pickup(d.deps), "#1 Quest 1 waits. Codex doesn't trust Clyde's guard yet.");
+  assert.equal(d.home.read().pickup.refusals, 0, "waiting for the person never pauses pickup");
+});
+
+test("a quest for an agent without a guard never opens another one, by hand or from the pile, and keeps its place there", async () => {
+  const d = desk([quest(1, { assignee: "gemini", pile_rank: 1 }), quest(2, { pile_rank: 2 })]);
+  d.home.change((s) => void (s.pickup.automation = "a"));
+  assert.match((await start(d.deps, { from: "desk", id: 1 })).reason, /^#1 Quest 1 didn't start\. It's for gemini/);
   assert.deepEqual([d.orca.count("worktree create"), d.orca.count("agent launch"), d.launches().length], [0, 0, 0]);
   assert.deepEqual([d.clyde.by(1).started_at, d.clyde.by(1).pile_rank], [null, 1]);
   assert.match(await pickup(d.deps), /^Started #2/);

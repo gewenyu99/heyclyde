@@ -98,6 +98,9 @@ export function onlyJson<T>(value: T, at = "it"): T {
   return value;
 }
 
+// Codex's settings are the person's own. No test may ever reach the real ones.
+process.env.CODEX_HOME = join(tmpdir(), "clyde-orca-no-codex");
+
 const homes: string[] = [];
 process.on("exit", () => homes.forEach((d) => rmSync(d, { recursive: true, force: true })));
 export function tempDir(): string {
