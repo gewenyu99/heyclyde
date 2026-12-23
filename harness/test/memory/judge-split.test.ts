@@ -43,7 +43,6 @@ before(async () => {
   await admin('POST', '/param-sets', { id: SET, parent: 'hybrid.v1', params: trial, note: 'tier 3 R88' }, 201)
   await admin('POST', '/param-sets', { id: SHADOW, parent: 'hybrid.v1', params: { vecWeight: 1 }, note: 'tier 3 R88' }, 201)
   seed(WORD, 24)
-  seed(DOWN, 24, FAKE_DOWN)
   await allocate()
 })
 
@@ -85,6 +84,7 @@ test('R88 each MCP recall draws an arm, logs it and meters both calls', { skip: 
   const split = rows.slice(2).filter((r) => r.context.judge_split === 2).length
   assert.ok(split >= 8 && split <= 32, `${split} of 40 split`)
   for (const r of rows) {
+    assert.equal(r.degraded, null)
     const c = r.context, judged = c.candidates.filter((x: any) => typeof x.judge === 'number')
     assert.equal(r.judge.length, c.judge_split, 'the arm is the number of calls')
     assert.ok(c.judge_items > 20)
@@ -115,6 +115,8 @@ test('R88 HTTP recalls and shadows keep one call', { skip: SKIP }, async () => {
 })
 
 test('R88 one failed call serves the ranking unfiltered', { skip: SKIP }, async () => {
+  // Seeded here, since the note that takes the judge down could rank in for the other tests' queries.
+  seed(DOWN, 24, FAKE_DOWN)
   const one = await recall(memory.url, DOWN), two = await recall(always.url, DOWN)
   assert.deepEqual([one.judge.length, two.judge.length], [1, 2])
   assert.equal(two.judge.filter((c: any) => c.tokens > 0).length, 1, 'one of the two calls answered')
