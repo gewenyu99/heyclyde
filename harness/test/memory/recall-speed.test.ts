@@ -15,8 +15,8 @@ import { DATABASE_URL, exec, SKIP, sql, startRealMemory, startSibling, type Real
 
 const STAGES = ['setup', 'embed', 'keyword', 'title', 'embed_wait', 'vector', 'graph', 'features', 'entries', 'judge', 'provenance', 'before_write']
 const MODEL = 'text-embedding-3-large'
-/** What one warm recall in the test below sends to Postgres on the commit before R87. */
-const STATEMENTS_BEFORE = 0
+/** What the third recall in the test below sent to Postgres before R87 (CI run 51426823589). */
+const STATEMENTS_BEFORE = 33
 
 let memory: RealMemory
 
@@ -105,7 +105,7 @@ test('R87 a recall logs its stage times', { skip: SKIP }, async () => {
       assert.equal(row.degraded, null)
       for (const name of STAGES) assert.equal(typeof t[name], 'number', `${name} in ${JSON.stringify(t)}`)
       assert.ok(t.embed_http >= 299 && t.embed >= t.embed_http, JSON.stringify(t))
-      assert.ok(t.judge_http >= 199 && t.judge >= t.judge_http, JSON.stringify(t))
+      assert.ok(t.judge - t.judge_budget - t.judge_meter >= 199, JSON.stringify(t))
       assert.ok(t.before_write >= 499 && t.before_write <= row.latency_ms, `${JSON.stringify(t)} in ${row.latency_ms} ms`)
       for (const [k, v] of Object.entries(t)) assert.ok(typeof v === 'number' || typeof v === 'boolean', `${k} is ${typeof v}`)
       assert.ok(!JSON.stringify(t).includes(secret))
@@ -168,8 +168,8 @@ test('R87 a sync with nothing changed reads no note text', { skip: SKIP }, async
 
 test('R87 the sync still catches every change', { skip: SKIP }, async () => {
   const add = (id: string, title: string, body: string, sensitivity = 'normal') =>
-    exec(`insert into memory.entry (id, pattern, title, body, authority, scope, sensitivity, lang, valid_from, source_id, evidence_kind, evidence, evidence_sha256, project)
-      values ('${id}', 'observations', '${title}', '${body}', 'draft', 'global', '${sensitivity}', 'en', '2026-09-01', 'src-a', 'quote', 'evidence of ${id}', 'x', 'proj-tea')`)
+    exec(`insert into memory.entry (id, pattern, title, body, authority, scope, sensitivity, lang, valid_from, source_id, evidence_kind, evidence, evidence_sha256, project, origin)
+      values ('${id}', 'observations', '${title}', '${body}', 'draft', 'global', '${sensitivity}', 'en', '2026-09-01', 'src-a', 'quote', 'evidence of ${id}', 'x', 'proj-tea', 'agent')`)
   for (const id of ['body', 'private', 'model', 'replaced', 'run', 'same']) add(`s-${id}`, `Sync ${id}`, `The ${id} note.`)
   add('s-hidden', 'Sync hidden', 'Nobody reads this body.', 'private')
   add('s-zh', '乌龙茶 同步', '偏好乌龙茶，不加糖。')
