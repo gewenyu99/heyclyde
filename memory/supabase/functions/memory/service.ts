@@ -17,6 +17,7 @@ import { relevanceWithVersion, screen } from "./judge.ts";
 import { BAD_VERDICT, checkFeedback, feedbackFooter, REMIND_MAX, reminderLine, VERDICTS, verifyCardVoteReceipt } from "./feedback.ts";
 import { renderTrialItem, TRIAL_CHANCES } from "./trial.ts";
 import { provenanceLines, type Viewer } from "./provenance.ts";
+import { stage, staged } from "./stages.ts";
 import { classifyPromptShift } from "./nudge.ts";
 import {
   accessDeniedReason,
@@ -105,13 +106,13 @@ export async function rankAndPack(
   const entryFilter = opts.entryFilter;
   const request = task ? `${task}\n${query}`.trim() : query;
   const [armRanked, armDegraded, trace, frontier] = await ARMS[set.arm](db, request, scope || null, p, agentScope, entryFilter, query);
-  const { tilted: ranked, conf: confidence, chances, relevance: rel, clock, cNow, failed } = await tilt(db, armRanked, p, opts.asOf ?? null);
+  const { tilted: ranked, conf: confidence, chances, relevance: rel, clock, cNow, failed } = await stage("features", () => tilt(db, armRanked, p, opts.asOf ?? null));
   const split = lane && (p.trialItems ?? 0) > 0 && set.arm !== "index";
   const onTrial = ([id]: Ranked) => split && (chances.get(id) ?? 0) > 0;
   const settled = ranked.filter((r) => !onTrial(r)), waiting = ranked.filter(onTrial);
   const lines = ranked.every(([, , line]) => line !== null);
   const window = (list: Ranked[]) => list.slice(0, p.rowWindow).map(([id]) => id);
-  const fetched = lines ? {} : await fetchEntries(db, [...window(settled), ...window(waiting)], agentScope);
+  const fetched = lines ? {} : await stage("entries", () => fetchEntries(db, [...window(settled), ...window(waiting)], agentScope));
   const rows: Record<string, Row> = {};
   for (const [id, row] of Object.entries(fetched)) {
     if (canReadEntry(agentScope, row, entryFilter)) rows[id] = row;
@@ -128,7 +129,7 @@ export async function rankAndPack(
       if (opts.judge) {
         odds = await opts.judge(request, items);
       } else {
-        const res = await relevanceWithVersion(request, items.map((i) => i.text));
+        const res = await stage("judge", () => relevanceWithVersion(request, items.map((i) => i.text)));
         odds = res.scores;
         judgeVersion = res.judgeVersion;
       }
@@ -144,7 +145,7 @@ export async function rankAndPack(
     }
   }
   // R41: each item says where it came from. Nothing is filtered by it. An index line is its own item, so the line goes on its end.
-  const tagged = await provenanceLines(db, [...candidates.map(([id]) => id), ...trial], viewer);
+  const tagged = await stage("provenance", () => provenanceLines(db, [...candidates.map(([id]) => id), ...trial], viewer));
   for (const [id, line] of tagged) if (id in rows) rows[id] = { ...rows[id], provenance: line };
   candidates = candidates.map(([id, score, line]): Ranked => line !== null && tagged.has(id) ? [id, score, `${line} · ${tagged.get(id)}`] : [id, score, line]);
   const [delivered, chunks] = pack(candidates, rows, p);
@@ -229,11 +230,16 @@ function cleanFilter(raw?: EntryFilter): EntryFilter | undefined {
 export function recall(session: string, query: string, task = "", client: string | null = null,
   scope: string | null = null, principal = "anyone", agent: string = agentName(client), depth: unknown = "packet",
   agentScope: AgentScope = null, entryFilter?: EntryFilter) {
-  // The retrieval row logs what the recall spent at OpenAI and which unit it was, for the guardrails (R34).
-  return tallied((spent) => recallOnce(spent, session, query, task, client, scope, principal, agent, depth, agentScope, entryFilter));
+  // The retrieval row logs what the recall spent at OpenAI and which unit it was, for the guardrails (R34), and where its time
+  // went (R87).
+  return tallied((spent) => staged((times) => recallOnce(spent, times, session, query, task, client, scope, principal, agent, depth, agentScope, entryFilter)));
 }
 
-async function recallOnce(spent: { tokens: number }, session: string, query: string, task: string, client: string | null,
+// How cold this isolate is (R87): when it loaded, and whether it has finished a recall, which leaves its caches and connections open.
+const loaded = performance.now();
+let warm = false;
+
+async function recallOnce(spent: { tokens: number }, times: () => Record<string, number>, session: string, query: string, task: string, client: string | null,
   scope: string | null, principal: string, agent: string, depth: unknown, agentScope: AgentScope = null, rawFilter?: EntryFilter) {
   if (scope && !SCOPE_RE.test(scope)) throw new Refused(`scope ${JSON.stringify(scope)} must look like run:<id>, or be left out.`);
   if (typeof depth !== "string" || !DEPTHS.includes(depth)) {
@@ -242,9 +248,9 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
   const entryFilter = cleanFilter(rawFilter);
   query = redactText(query)[0];
   task = redactText(task)[0];
-  const started = performance.now();
+  const started = performance.now(), cold = { warm, up: Math.round(started - loaded) };
   const unit = unitOf(scope, principal, client), unitHash = await sha256(unit);
-  const { set, propensity } = await sessionSet(sql, session, unit, client);
+  const { set, propensity } = await stage("setup", () => sessionSet(sql, session, unit, client));
   const mcp = client !== "http";
   const viewer = { device: principal, agent };
   const { ranked, degraded, delivered: packed, chunks, lines, rejected, trial, rows, frontier, features: logged, cNow, judgments, judgeVersion, weak, weakLines } =
@@ -261,6 +267,7 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
   }
   // Only a whole recall ticks the clock, so a degraded one takes no seq.
   const seq = degraded ? null : sql`nextval('memory.retrieval_seq')`;
+  const beforeWrite = Math.round(performance.now() - started);
   const text = await sql.begin(async (tx) => {
     const left = trial.length
       ? new Map((await tx`update memory.entry set chances_left = chances_left - 1
@@ -273,7 +280,7 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
     const packet = packetText(chunks, lines, degraded, shown.map((id, i) => renderTrialItem(i + 1, rows[id], left.get(id)!)), weakText) + deeper;
     const text = mcp ? `${packet}\n${feedbackFooter(rid)}` : packet;
     // c_now is the clock reading every feature is as of, so a replay rebuilds them from events alone.
-    const context: Row = { param_set: set.id, c_now: cNow, candidates: logged };
+    const context: Row = { param_set: set.id, c_now: cNow, candidates: logged, timing: { ...times(), before_write: beforeWrite, ...cold } };
     if (entryFilter) context.filter = entryFilter;
     // Best-first spreading's frontier (R44), for recall_more to resume the same queue from.
     if (frontier?.length) context.frontier = frontier.map(([id, strength]) => ({ id, strength }));
@@ -290,6 +297,7 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
   // Shadow sets (R34) rank the same request after the response is out, as of the same clock reading. They never tick the
   // clock and never change this packet.
   later(() => runShadows({ retrieval: rid, query, task, scope, cNow, set: set.id, judgments, judgeVersion, viewer, agentScope, entryFilter }));
+  warm = true;
   return `retrieval ${rid}\n\n${text}`;
 }
 

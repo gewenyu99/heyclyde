@@ -8,6 +8,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import postgres from "npm:postgres@3.4.7";
 import { config } from "./config.ts";
+import { stage } from "./stages.ts";
 
 export type Sql = postgres.Sql | postgres.TransactionSql;
 export type Row = Record<string, any>;
@@ -131,7 +132,7 @@ const TTL_MS = 60_000;
 async function cached(key: string, read: () => Promise<string>) {
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
-  const value = await read();
+  const value = await stage("settings", read);
   cache.set(key, { value, at: Date.now() });
   return value;
 }
