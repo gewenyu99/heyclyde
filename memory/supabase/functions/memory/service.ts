@@ -13,7 +13,9 @@ import { getColdEntry } from "./archive.ts";
 import * as store from "./blobs.ts";
 import { MEDIA_TYPE_RE, Refused, SCOPE_RE } from "./write.ts";
 import { redact, redactText } from "./redact.ts";
-import { relevanceWithVersion, screen } from "./judge.ts";
+import { screen } from "./judge.ts";
+import { drawSplit, judgeSplit, type Split, underVersion } from "./judge-split.ts";
+import { config } from "./config.ts";
 import { BAD_VERDICT, checkFeedback, feedbackFooter, REMIND_MAX, reminderLine, VERDICTS, verifyCardVoteReceipt } from "./feedback.ts";
 import { renderTrialItem, TRIAL_CHANCES } from "./trial.ts";
 import { provenanceLines, type Viewer } from "./provenance.ts";
@@ -89,7 +91,10 @@ function itemText(line: string | null, row: Row | undefined) {
  *
  * With `lane` and a set whose trialItems is above 0, entries that still have chances left leave the main list. The best
  * trialItems of them that the judge rates at or above trialFloor come back in `trial`, ranked by the same arm, for recall
- * to spend a chance on. Previews and the eval pass no lane, so they spend nothing and rank every entry in one list. */
+ * to spend a chance on. Previews and the eval pass no lane, so they spend nothing and rank every entry in one list.
+ *
+ * `split` 2 asks the judge in two parallel calls (R88). `judgeItems` is how many items it was asked about, and `judgePassed` how
+ * many reached filterThreshold, null when it didn't answer. */
 export async function rankAndPack(
   db: Sql,
   set: ParamSet,
@@ -99,7 +104,7 @@ export async function rankAndPack(
   filter = true,
   lane = false,
   viewer: Viewer = null,
-  opts: { asOf?: number | null; judge?: Judge; agentScope?: AgentScope; entryFilter?: EntryFilter } = {},
+  opts: { asOf?: number | null; judge?: Judge; split?: Split; agentScope?: AgentScope; entryFilter?: EntryFilter } = {},
 ) {
   const p = set.params;
   const agentScope = opts.agentScope ?? null;
@@ -118,25 +123,26 @@ export async function rankAndPack(
     if (canReadEntry(agentScope, row, entryFilter)) rows[id] = row;
   }
   let candidates = settled, rejected: string[] = [], filterDegraded: string | null = null, trial: string[] = [];
-  let judgeVersion: string | undefined;
-  const judged = new Map<string, number>(), judgments: { id: string; text: string; p: number }[] = [];
+  let judgeVersion: string | undefined, judgeItems = 0, judgePassed: number | null = null;
+  const judged = new Map<string, number>(), judgments: { id: string; text: string; p: number; version?: string }[] = [];
   if (filter && ranked.length) {
     const loaded = ([id, , line]: Ranked) => line !== null || id in rows;
     const top = settled.filter(loaded).slice(0, p.filterK), trialTop = waiting.filter(loaded).slice(0, p.filterK);
     try {
       const items = [...top, ...trialTop].map(([id, , line]) => ({ id, text: itemText(line, rows[id]) }));
-      let odds: number[];
+      judgeItems = items.length;
+      let odds: number[], versions: string[] = [];
       if (opts.judge) {
         odds = await opts.judge(request, items);
       } else {
-        const res = await stage("judge", () => relevanceWithVersion(request, items.map((i) => i.text)));
-        odds = res.scores;
-        judgeVersion = res.judgeVersion;
+        const res = await stage("judge", () => judgeSplit(request, items.map((i) => i.text), opts.split ?? 1));
+        ({ scores: odds, judgeVersion, versions } = res);
       }
       items.forEach((it, i) => {
         judged.set(it.id, odds[i]);
-        judgments.push({ ...it, p: odds[i] });
+        judgments.push({ ...it, p: odds[i], version: versions[i] });
       });
+      judgePassed = odds.filter((o) => o >= p.filterThreshold).length;
       candidates = top.filter(([id]) => judged.get(id)! >= p.filterThreshold);
       rejected = top.filter(([id]) => judged.get(id)! < p.filterThreshold).map(([id]) => id);
       trial = trialTop.filter(([id]) => judged.get(id)! >= (p.trialFloor ?? p.filterThreshold)).slice(0, p.trialItems).map(([id]) => id);
@@ -159,7 +165,7 @@ export async function rankAndPack(
     return line ?? `- \`${id}\` ${redactPrivate(rows[id]).title}`;
   });
   return {
-    ranked, degraded, delivered, chunks, lines, rejected, trial, rows, frontier, cNow, judgments, judgeVersion, weak, weakLines,
+    ranked, degraded, delivered, chunks, lines, rejected, trial, rows, frontier, cNow, judgments, judgeVersion, judgeItems, judgePassed, weak, weakLines,
     features: features(ranked, trace, confidence, judged, rel, clock),
   };
 }
@@ -253,8 +259,10 @@ async function recallOnce(spent: { tokens: number }, times: () => Record<string,
   const { set, propensity } = await stage("setup", () => sessionSet(sql, session, unit, client));
   const mcp = client !== "http";
   const viewer = { device: principal, agent };
-  const { ranked, degraded, delivered: packed, chunks, lines, rejected, trial, rows, frontier, features: logged, cNow, judgments, judgeVersion, weak, weakLines } =
-    await rankAndPack(sql, set, query, task, scope, true, mcp && !scope, viewer, { agentScope, entryFilter });
+  // R88's live test: an MCP recall draws whether its judge is asked in one call or two, and its row says which.
+  const split = mcp ? drawSplit(config.judgeSplitShare) : undefined;
+  const { ranked, degraded, delivered: packed, chunks, lines, rejected, trial, rows, frontier, features: logged, cNow, judgments, judgeVersion, judgeItems,
+    judgePassed, weak, weakLines } = await rankAndPack(sql, set, query, task, scope, true, mcp && !scope, viewer, { split, agentScope, entryFilter });
   let delivered = packed, deeper = "";
   const rid = crypto.randomUUID();
   if (depth === "deep") {
@@ -281,6 +289,7 @@ async function recallOnce(spent: { tokens: number }, times: () => Record<string,
     const text = mcp ? `${packet}\n${feedbackFooter(rid)}` : packet;
     // c_now is the clock reading every feature is as of, so a replay rebuilds them from events alone.
     const context: Row = { param_set: set.id, c_now: cNow, candidates: logged, timing: { ...times(), before_write: beforeWrite, ...cold } };
+    if (split) Object.assign(context, { judge_split: split, judge_items: judgeItems }, judgePassed === null ? {} : { judge_passed: judgePassed });
     if (entryFilter) context.filter = entryFilter;
     // Best-first spreading's frontier (R44), for recall_more to resume the same queue from.
     if (frontier?.length) context.frontier = frontier.map(([id, strength]) => ({ id, strength }));
@@ -296,7 +305,7 @@ async function recallOnce(spent: { tokens: number }, times: () => Record<string,
   });
   // Shadow sets (R34) rank the same request after the response is out, as of the same clock reading. They never tick the
   // clock and never change this packet.
-  later(() => runShadows({ retrieval: rid, query, task, scope, cNow, set: set.id, judgments, judgeVersion, viewer, agentScope, entryFilter }));
+  later(() => runShadows({ retrieval: rid, query, task, scope, cNow, set: set.id, judgments: underVersion(judgments, judgeVersion), judgeVersion, viewer, agentScope, entryFilter }));
   warm = true;
   return `retrieval ${rid}\n\n${text}`;
 }
