@@ -17,7 +17,7 @@ export type Deps = {
   freeGb?: () => number;
   repos?: () => Promise<Checkout[]>;
   guard?: (workspace: string, agent: "claude" | "codex") => void;
-  /** Why Codex can't start here yet, or null when it can. */
+  /** Why a Codex chat would run without the guard, or null when it has it. */
   codex?: () => Promise<string | null>;
   now?: () => Date;
 };
@@ -79,23 +79,16 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
 
   const repos = await (deps.repos ?? (() => checkouts(orca)))();
   let taken: { quest: Quest | null; again?: boolean; reason?: string };
-  /** Why Codex can't start here, null when it can, and undefined while nobody asked. */
-  let codex: string | null | undefined;
-  const askCodex = async () => (codex = await (deps.codex ?? (() => codexNeeds(home)))());
   if (ask.from === "pile") {
     const [{ chats }, board] = await Promise.all([readChats(orca), readBoard(clyde)]);
     const waiting = waitingIds(board, Object.values(home.read().launches), chats, now().getTime());
-    const open = board.filter((q) => q.state === "open"), first = open.find((q) => q.pile_rank !== null && agentFor(q) === "codex");
-    if (first) await askCodex();
-    const cant = open.filter((q) => !agentFor(q) || (codex !== null && agentFor(q) === "codex")).map((q) => q.id);
+    const cant = board.filter((q) => q.state === "open" && !agentFor(q)).map((q) => q.id);
     taken = await clyde("start_quest", { from: "pile", waiting, skip: [...new Set([...homeless(repos, board), ...cant])] });
-    if (first && codex && taken.reason === "needs_repo") return { state: "nothing", reason: `#${first.id} ${first.title} waits. ${codex}.` };
   } else {
     // Asked before the quest is taken, so it keeps its place in the pile.
     const it = (await readBoard(clyde)).find((q) => q.id === ask.id);
     const not = (why: string): Outcome => ({ state: "nothing", reason: `#${it!.id} ${it!.title} didn't start. ${why}.` });
     if (it && !agentFor(it)) return not(`It's for ${it.assignee}, and the desk can only start Claude and Codex, because its guard doesn't work in other agents yet`);
-    if (it && agentFor(it) === "codex" && (await askCodex())) return not(codex!);
     taken = await clyde("start_quest", { from: "desk", id: ask.id, ...(ask.project ? { project: ask.project } : {}) });
   }
   const quest = taken.quest;
@@ -134,7 +127,7 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
   };
 
   const agent = agentFor(quest);
-  if (!agent || (agent === "codex" && codex !== null)) return refused(`It was given to ${quest.assignee} while it was starting.`);
+  if (!agent) return refused(`It was given to ${quest.assignee} while it was starting.`);
   const checkout = checkoutFor(repos, quest.project);
   if (!checkout) return refused(`There's no checkout of ${quest.project} on this computer.`);
   if (!checkout.orca) {
@@ -153,7 +146,9 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
     return refused((e as Error).message);
   }
 
-  const reply = await orca(["agent", "launch", "--agent", agent, ...(agent === "codex" ? ["--model", CODEX_MODEL] : []), "--surface", "chat", "--worktree", `path:${workspace}`, "--prompt", questPrompt(launch, home.app)], 60_000);
+  // Codex skips a hook the person hasn't trusted. The chat starts anyway, and is told to hold the rule itself.
+  const guarded = agent !== "codex" || (await (deps.codex ?? (() => codexNeeds(home)))()) === null;
+  const reply = await orca(["agent", "launch", "--agent", agent, ...(agent === "codex" ? ["--model", CODEX_MODEL] : []), "--surface", "chat", "--worktree", `path:${workspace}`, "--prompt", questPrompt(launch, home.app, guarded)], 60_000);
   if (!reply.ok && reply.sure) return refused(`Orca refused the chat: ${reply.error}`);
   const chat = chatOf(reply) ?? (await readChats(orca)).at(workspace);
   if (!chat) {
@@ -162,7 +157,7 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
   }
   save({ phase: "started", chat });
   home.change((s) => void (s.pickup.refusals = 0));
-  return { state: "started", reason: `Started ${name}.`, launch };
+  return { state: "started", reason: `Started ${name}.${guarded ? "" : " This chat runs without Clyde's guard."}`, launch };
 }
 
 const chatOf = (reply: Reply): string | undefined => {

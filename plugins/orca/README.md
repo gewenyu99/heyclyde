@@ -42,7 +42,7 @@ A quest for Codex opens Codex on GPT-6.3-Astra. Every other quest opens Claude, 
 
 ### Codex, once per computer
 
-Codex only runs hooks you trust, and skips the rest without a word. So the desk asks Codex about its guard before every start, and starts nothing until you've done this once:
+Codex only runs hooks you trust, and skips the rest without a word. A Codex quest starts either way. Until you've done this once, its start says the chat runs without Clyde's guard, and the chat is told not to push, post, publish or deploy without your yes:
 
 1. Start a Codex quest from the wall, or run the `doctor` above. Either one adds the guard to `~/.codex/hooks.json`.
 2. In a terminal, run `codex`. It says hooks need review.

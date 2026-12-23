@@ -96,8 +96,8 @@ export async function doctor({ clyde, orca, home, repos, codex }: Deps, version:
       say(/^upload:/.test(JSON.parse(readFileSync(join(bot!.folder, "bot.json"), "utf8")).avatar ?? ""), "Clyde has a picture of its own.", "Click the bot's picture in Orca, press Upload, and pick plugins/orca/bot/clyde.png");
   }
   const needs = await (codex ?? (() => codexNeeds(home)))();
-  // A computer without Codex is fine. It only can't run Codex's quests.
-  if (needs?.startsWith("Codex can't")) notes.push(`note  Codex quests won't start here. ${needs}.`);
+  // A computer without Codex is fine.
+  if (needs?.startsWith("Codex can't")) notes.push(`note  Codex chats start without Clyde's guard here. ${needs}.`);
   else say(!needs, "Codex trusts Clyde's guard.", `${needs}.`);
   const quests = await readBoard(clyde).catch((e: Error) => e);
   if (say(Array.isArray(quests), "Clyde's board answers.", `Clyde's board can't be read. ${(quests as Error).message}`)) {
