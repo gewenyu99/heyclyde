@@ -45,8 +45,8 @@ A quest for Codex opens Codex on GPT-6.3-Astra. Every other quest opens Claude, 
 Codex only runs hooks you trust, and skips the rest without a word. So the desk asks Codex about its guard before every start, and starts nothing until you've done this once:
 
 1. Start a Codex quest from the wall, or run the `doctor` above. Either one adds the guard to `~/.codex/hooks.json`.
-2. In a terminal, run `codex` and type `/hooks`.
-3. Trust "Clyde's guard".
+2. In a terminal, run `codex`. It says hooks need review.
+3. Pick **Review hooks** and trust "Clyde's guard". Typing `/hooks` later opens the same list.
 
 The hook runs in all your Codex chats and does nothing in the ones Clyde didn't start.
 
