@@ -570,7 +570,7 @@ export async function sweepAllColdArchives(
           backend,
           SWEEP_BATCH_LIMIT,
           qrelIds,
-          (fn) => asTenant(owner_id, () => fn(sql)),
+          (fn) => asTenant(owner_id, () => fn(sql), { background: true }),
         );
         archived += res.archived;
       } catch (e) {
