@@ -14,8 +14,8 @@ export type Pickup = {
   refusals: number;
   last?: { at: string; reason: string };
 };
-/** The bot in Orca: urgent quests it already offered, when it last gave the daily brief, and a hash of the SOUL.md it was given. */
-export type Bot = { offered: number[]; briefed?: string; soul?: string };
+/** The bot in Orca: its name and folder, urgent quests it already offered, when it last gave the daily brief, and a hash of the SOUL.md it was given. */
+export type Bot = { name?: string; folder?: string; offered: number[]; briefed?: string; soul?: string };
 export type State = { pickup: Pickup; launches: Record<string, Launch>; bot?: Bot };
 
 export type Home = ReturnType<typeof openHome>;

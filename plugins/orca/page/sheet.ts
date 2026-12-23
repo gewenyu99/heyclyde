@@ -1,7 +1,7 @@
 // A sheet: the work on one quest, drawn from the file its agent writes, and answered by clicking.
 import { type Answer, answerKey, type Answers, type Block, hides, type Line, readFile, type Sheet, visible } from "../core/sheet.ts";
 import type { SheetData } from "../worker.ts";
-import { ask, h, svg } from "./dom.ts";
+import { ask, face, h, svg } from "./dom.ts";
 
 type Code = Extract<Block, { type: "code" }>;
 type Strips = Extract<Block, { type: "strips" }>;
@@ -225,7 +225,7 @@ export function showSheet(root: HTMLElement, first: string) {
 
   function draw() {
     const focus = document.activeElement?.getAttribute("data-focus");
-    const top = h("div", { class: "top" }, h("span", { class: "word" }, "clyde"), sheet?.quest ? h("span", { class: "num" }, `#${sheet.quest}`) : null, data.stamp ? stamp(data.stamp, data.stamp === "DONE" ? "ok" : data.stamp === "WAITING FOR YOU" ? "" : "dim") : null);
+    const top = h("div", { class: "top" }, face(), sheet?.quest ? h("span", { class: "num" }, `#${sheet.quest}`) : null, data.stamp ? stamp(data.stamp, data.stamp === "DONE" ? "ok" : data.stamp === "WAITING FOR YOU" ? "" : "dim") : null);
     if (!sheet) return root.replaceChildren(top, h("h1", null, "This sheet can't be read."), h("p", { class: "says" }, broken), h("pre", { class: "snip", style: "max-width:none" }, raw));
     const main: HTMLElement[] = [], call: HTMLElement[] = [];
     sheet.blocks.forEach((b, n) => {

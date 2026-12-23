@@ -1,21 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Reply } from "../core/cli.ts";
 import type { Answers } from "../core/sheet.ts";
 import type { Launch, Quest } from "../core/wall.ts";
 import { desk } from "../worker.ts";
-import { fakeClyde, fakeOrca, onlyJson, quest, tempHome } from "./fakes.ts";
+import { botFolder, fakeClyde, fakeOrca, onlyJson, quest, tempDir, tempHome } from "./fakes.ts";
 
 function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {}) {
-  const stored = new Map<string, any>(), posts: { launch: string; answers: Answers }[] = [];
+  const stored = new Map<string, any>(), posts: { launch: string; answers: Answers }[] = [], bar: any[] = [];
   const host = {
     storage: {
       get: async (k: string) => structuredClone(stored.get(k) ?? null),
       set: async (k: string, v: unknown) => void stored.set(k, structuredClone(onlyJson(v))),
       delete: async (k: string) => void stored.delete(k),
     },
+    host: { call: async (_: string, p: any) => void bar.push(onlyJson(p)) },
     panels: { post: (_: string, p: any) => void posts.push(structuredClone(onlyJson(p))) },
   };
   const started_at = "2026-12-23T10:00:00.000Z", home = tempHome(), orca = fakeOrca(answers);
@@ -23,7 +24,7 @@ function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {})
   const launch: Launch = { id: "abc", quest: 7, title: "Quest 7", startedAt: started_at, from: "pile", phase: "started", name: "n", workspace: mkdtempSync(join(home.dir, "ws-")), chat: "chat-1" };
   home.change((s) => void (s.launches.abc = launch));
   orca.agents.push({ orcaSessionId: "chat-1", kind: "chat", state: "done", worktreeId: "r::/ws/n" });
-  return { ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home }), stored, posts, orca, home, clyde };
+  return { ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home }), stored, posts, bar, orca, home, clyde };
 }
 const click = { launch: "abc", key: "k", said: "Leave it", message: "\"Who owns it?\" My answer: Leave it." };
 
@@ -135,4 +136,31 @@ test("clearing away removes the workspace and the answers, and only after Orca a
   assert.equal(d.orca.count("worktree rm"), 1);
   assert.equal(d.stored.size, 0);
   assert.equal(d.home.read().launches.abc.cleared, true);
+});
+
+// A bar that kept its last count while Clyde can't be reached would say nothing needs you when nobody knows.
+test("the status bar follows every read of the board, and says when there was none", async () => {
+  const d = mount();
+  await d["wall.read"]();
+  assert.deepEqual([d.bar.at(-1).id, d.bar.at(-1).text, d.bar.at(-1).tone], ["clyde", "Clyde: 1 waits for you", "accent"]);
+  const lost = desk({ storage: {}, panels: {}, host: { call: async (_: string, p: any) => void d.bar.push(p) } } as any, { clyde: async () => { throw new Error("Clyde answered with HTTP 503."); }, orca: d.orca.orca, home: d.home });
+  await assert.rejects(lost["wall.read"](), /503/);
+  assert.deepEqual([d.bar.at(-1).text, d.bar.at(-1).tooltip], ["Clyde: can't be reached", "Clyde answered with HTTP 503."]);
+});
+
+// A file outside every workspace makes Orca add a project for its folder. In the bot's folder the wall is a tab beside its chat.
+test("the wall opens in the bot's own folder, and still opens once the bot is gone", async () => {
+  const d = mount(), folder = botFolder(tempDir()), opened = () => d.orca.calls.filter((a) => a[1] === "open" && a[0] === "plugin").at(-1)!;
+  await assert.rejects(d["bot.chat"](), /isn't a bot here yet/);
+  assert.equal((await d["wall.read"]()).bot, false);
+  d.home.change((s) => void (s.bot = { offered: [], name: "Clyde", folder }));
+  assert.equal((await d["wall.read"]()).bot, true);
+  await d["wall.show"]();
+  assert.deepEqual(opened(), ["plugin", "open", "someone.clyde", "--editor", join(folder, "wall.clyde")]);
+  assert.ok(existsSync(join(folder, "wall.clyde")));
+  await d["bot.chat"]();
+  assert.deepEqual(d.orca.calls.at(-1), ["bot", "chats", "open", "main", "--bot", "Clyde", "--focus"]);
+  rmSync(folder, { recursive: true });
+  await d["wall.show"]();
+  assert.equal(opened()[4], join(d.home.dir, "Clyde/wall.clyde"));
 });

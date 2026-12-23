@@ -80,6 +80,20 @@ export function wallOf(quests: Quest[], launches: Launch[], chats: Chats, now: n
   return wall;
 }
 
+/** What Clyde says about the board. The wall's header and Orca's status bar both use it, so they always agree. */
+export type News = { short: string; lead: string; rest: string; tone: "neutral" | "accent" | "warning" };
+export function newsOf({ bins, busy }: Wall): News {
+  const open = Object.values(bins).flat(), n = (count: number, one: string, more: string) => (count ? `${count} ${count === 1 ? one : more}` : "");
+  const waits = busy.filter((x) => x.stamp === "WAITING FOR YOU").length, stuck = open.filter((x) => x.stamp).length;
+  const urgent = open.filter((x) => x.urgent && !x.stamp).length;
+  const parts = [n(waits, "quest waits for you", "quests wait for you"), n(stuck, "stopped or didn't start", "stopped or didn't start"), n(urgent, "is urgent", "are urgent"), n(busy.length - waits, "is being worked on", "are being worked on")].filter(Boolean);
+  const total = `${n(open.length, "quest is", "quests are")} on the wall`;
+  if (!parts.length) return { short: "Clyde", lead: open.length ? "Nothing needs you." : "No quests. Enjoy it.", rest: open.length ? `${total}.` : "", tone: "neutral" };
+  const [lead, ...rest] = open.length ? [...parts, total] : parts;
+  const short = waits ? n(waits, "waits for you", "wait for you") : stuck ? `${stuck} stopped` : urgent ? `${urgent} urgent` : `${busy.length} working`;
+  return { short: `Clyde: ${short}`, lead: `${lead}.`, rest: rest.map((x) => `${x}.`).join(" "), tone: waits ? "accent" : stuck ? "warning" : "neutral" };
+}
+
 /** The board as it will look once Clyde has taken a move, so a dropped note stays where it was dropped. */
 export function moved(quests: Quest[], id: number, to: Bin | "wall" | "trash", before?: number, project?: string): Quest[] {
   const it = quests.find((q) => q.id === id);

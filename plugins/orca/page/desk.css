@@ -20,9 +20,15 @@ body { margin: 0 }
 }
 :where(.desk button) { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left }
 .desk :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px }
-.top { display: flex; align-items: baseline; gap: 18px; padding: 14px 0 10px; border-bottom: 1px solid var(--rules); margin-bottom: clamp(20px, 2.6vw, 32px) }
-.word { font: 800 21px/1 var(--disp); letter-spacing: -.04em }
-.top .age { margin-left: auto; color: var(--ink3); font-size: 13px }
+.top { display: flex; align-items: center; gap: 14px; padding: 12px 0 11px; border-bottom: 1px solid var(--rules); margin-bottom: clamp(20px, 2.6vw, 32px) }
+.face { flex: none; width: 50px; height: 50px; margin-left: -3px }
+.face .p { fill: var(--p1) } .face .s { fill: var(--sty) } .face .i { fill: var(--ink) } .face .c { fill: var(--blue) }
+.news b { display: block; font: 700 19px/1.2 var(--disp); letter-spacing: -.02em; text-wrap: balance } .news span { display: block; margin-top: 1px; color: var(--ink2); font-size: 13px }
+.side { flex: none; margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px }
+/* The brand's button: it lies on its own blue copy, and pressing it puts it back down. */
+.lift { padding: 5px 12px; font-weight: 600; font-size: 13px; background: var(--p1); border: 1.5px solid var(--ink); border-radius: 7px; box-shadow: 3px 3px 0 var(--copy); transition: transform .09s, box-shadow .09s }
+.lift:hover { transform: translate(-1px, -1px); box-shadow: 4px 4px 0 var(--copy) } .lift:active { transform: translate(3px, 3px); box-shadow: none } .lift[disabled] { opacity: .5; cursor: default }
+.top .age { color: var(--ink3); font-size: 12px }
 .top .age.old { color: var(--bad) }
 .top .num { font: 13px var(--mono); color: var(--ink2) }
 h1 { font: 700 clamp(24px, 3vw, 36px)/1.12 var(--disp); letter-spacing: -.025em; margin: 0 0 20px; text-wrap: balance }

@@ -5,10 +5,10 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { brief, BRIEF, check, offers, setup, URGENT } from "../core/bot.ts";
+import { brief, BRIEF, check, doctor, offers, setup, URGENT } from "../core/bot.ts";
 import { installScripts } from "../core/home.ts";
 import type { Quest } from "../core/wall.ts";
-import { fakeClyde, fakeOrca, quest, REPOS, tempDir, tempHome } from "./fakes.ts";
+import { botFolder, fakeClyde, fakeOrca, quest, REPOS, tempDir, tempHome } from "./fakes.ts";
 
 const NOW = "2026-12-23T09:00:00.000Z", ago = (hours: number) => new Date(Date.parse(NOW) - hours * 3_600_000).toISOString();
 function bot(quests: Quest[]) {
@@ -78,4 +78,23 @@ test("setup turns a bot into Clyde once, keeps the person's changes, and its gua
   const worker = run("orca orchestration worker-start --worktree new-child --repo x --agent claude --spec y");
   assert.equal(worker.status, 2);
   assert.doesNotMatch(worker.stderr, /sheet/, "the bot has none");
+});
+
+// An agent setting up a new computer runs this until nothing is left, so a missing part it doesn't name is never fixed.
+test("doctor names what's still missing, and passes once setup and the picture are done", async () => {
+  const { clyde } = fakeClyde([quest(1), quest(2, { project: "a/elsewhere" })]), { orca, plugins } = fakeOrca(), home = tempHome(), root = tempDir(), d = { clyde, orca, home, repos: REPOS };
+  const left = async (version = "9.9.9") => (await doctor(d, version)).text.match(/^todo.*/gm) ?? [];
+  assert.match((await left("10.0.0")).join("\n"), /The plugin is 9\.9\.9, and this checkout is 10\.0\.0.*\n.*Make a bot called Clyde/);
+  botFolder(root), installScripts(join(dirname(fileURLToPath(import.meta.url)), ".."), home.app);
+  await setup({ orca, home }, "Clyde", root, process.execPath);
+  const [picture, ...more] = await left();
+  assert.match(picture, /press Upload/);
+  assert.deepEqual(more, []);
+  botFolder(root, "upload:1");
+  const done = await doctor(d, "9.9.9");
+  assert.equal(done.ok, true, done.text);
+  assert.match(done.text, /^note {2}No checkout here of a\/elsewhere\./m);
+  plugins.pop();
+  assert.match((await left())[0], /isn't installed/);
+  assert.match((await doctor({ ...d, clyde: async () => { throw new Error("Sign in first."); } }, "9.9.9")).text, /todo {2}Clyde's board can't be read\. Sign in first\./);
 });

@@ -1,8 +1,8 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
-import { type Bin, Board, moved, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
+import { type Bin, Board, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
 import type { WallData } from "../worker.ts";
 import { basket, spikeFoot, spikeTip } from "./doodles.ts";
-import { ask, clock, day, h, svg } from "./dom.ts";
+import { ask, clock, day, face, h, svg } from "./dom.ts";
 
 const TITLES: Record<Exclude<Bin, "pile">, string> = { high: "High", normal: "Normal", low: "Low", you: "Only you" };
 const BAD: Stamp[] = ["DIDN'T START", "COULDN'T CONFIRM"];
@@ -17,7 +17,8 @@ const START_MS = 120_000;
 
 export function showWall(root: HTMLElement): () => void {
   const age = h("span", { class: "age" }), says = h("div", { role: "status" }), body = h("div", { class: "wall" });
-  root.replaceChildren(h("div", { class: "top" }, h("span", { class: "word" }, "clyde"), age), says, body);
+  const news = h("div", { class: "news" }), talk = h("button", { class: "lift", hidden: true, onclick: () => (board.value?.bot ? act("bot.chat", {})() : makeBot()) });
+  root.replaceChildren(h("div", { class: "top" }, face(), news, h("div", { class: "side" }, talk, age)), says, body);
 
   let open: number | null = null, dragging = false;
   /** Whether the trash shows what's in it, and the last quest thrown there, until something else moves. */
@@ -66,6 +67,11 @@ export function showWall(root: HTMLElement): () => void {
       .finally(() => (starting.delete(id), board.refresh()));
   }
   const act = (name: string, input: object) => () => (tell(), ask(name, input, START_MS).then(() => board.refresh(), fail));
+  /** Turns the bot called Clyde into Clyde. Only the person can make the bot itself, in Orca's Bots. */
+  function makeBot() {
+    talk.setAttribute("disabled", "");
+    ask<{ said: string }>("bot.setup", {}, START_MS).then(({ said }) => (tell(said), board.refresh()), fail).finally(() => talk.removeAttribute("disabled"));
+  }
   const button = (text: string, onclick: () => void) => h("button", { onclick: (e: Event) => (e.stopPropagation(), onclick()) }, text);
 
   /** The quest under this one in the pile, so it can keep its place. */
@@ -209,8 +215,10 @@ export function showWall(root: HTMLElement): () => void {
     age.className = `age${value && (error || old) ? " old" : ""}`;
     age.textContent = !value ? "" : error ? `Read at ${clock(at)}. Clyde can't be reached now.` : `Read at ${clock(at)}`;
     age.title = error;
-    if (!value) return body.replaceChildren(h("p", { class: "none" }, error ? `Clyde's board can't be read. ${error}` : "Reading the board."));
-    const { bins, busy, finished, trash } = wallOf(value.quests, value.launches, value.chats, Date.now());
+    if (!value) return news.replaceChildren(h("b", null, error ? "I can't reach the board." : "Reading the board.")), body.replaceChildren(h("p", { class: "none" }, error ? `Clyde's board can't be read. ${error}` : ""));
+    const wall = wallOf(value.quests, value.launches, value.chats, Date.now()), { bins, busy, finished, trash } = wall, { lead, rest } = newsOf(wall);
+    news.replaceChildren(h("b", null, lead), rest ? h("span", null, rest) : "");
+    talk.hidden = false, talk.textContent = value.bot ? "Talk to Clyde" : "Make Clyde a bot";
     const zone = (bin: Bin, empty: string) => h("div", { class: "zone" }, ...(bins[bin].length ? bins[bin].map((n) => noteEl(n)) : [h("p", { class: "none" }, empty)]));
     const pickup = value.pickup.on && !value.pickup.paused, first = pickup && bins.pile.find((n) => !value.homeless.includes(n.quest.id));
     // The top note lies over the ones under it.
@@ -228,7 +236,7 @@ export function showWall(root: HTMLElement): () => void {
           h("div", { class: "row" }, h("button", { onclick: act("quest.open", { launch: l.id }) }, squiggle("--ok"), h("b", null, tag(l.quest), l.title), h("small", { class: "dim" }, "CLOSED")),
             h("div", { class: "do" }, button("Clear away its workspace", act("quest.clear", { launch: l.id })))))) : null,
         h("div", { class: `spike${stack.length ? "" : " bare"}` }, spikeTip(),
-          h("div", { class: "zone" }, ...(stack.length ? stack : [h("p", { class: "none" }, "Stick notes here. Urgent ones arrive by themselves.")])), spikeFoot())), trashEl(trash)));
+          h("div", { class: "zone" }, ...(stack.length ? stack : [h("p", { class: "none" }, "Stick notes here.")])), spikeFoot())), trashEl(trash)));
     if (keep) body.querySelector<HTMLElement>(`[data-id="${keep}"]`)?.focus({ preventScroll: true });
   }
 

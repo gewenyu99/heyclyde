@@ -23,6 +23,9 @@ export function svg(tag: string, props?: Props | null, ...children: Child[]): SV
   return el;
 }
 
+/** Clyde's head, from the page itself. */
+export const face = () => (document.getElementById("clyde") as HTMLTemplateElement).content.cloneNode(true);
+
 /** Asks the plugin's worker. */
 export const ask = <T>(name: string, input: object = {}, timeoutMs = 30_000): Promise<T> =>
   orca.plugin.request(name, json(input) as Record<string, string>, { timeoutMs }) as Promise<T>;

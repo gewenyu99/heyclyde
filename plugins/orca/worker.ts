@@ -5,14 +5,16 @@ import { fileURLToPath } from "node:url";
 import type { OrcaWorkerApi } from "orca/worker";
 import { approve, isApproved, withdraw } from "./core/approvals.ts";
 import { type Orca, orcaCli, RUNTIME } from "./core/cli.ts";
+import { setup } from "./core/bot.ts";
 import { type Clyde, connectClyde } from "./core/clyde.ts";
 import { type Home, installScripts, openHome } from "./core/home.ts";
 import { json } from "./core/json.ts";
+import { botOf, showChat, showWall } from "./core/place.ts";
 import { sheetPath } from "./core/prompt.ts";
 import { checkouts, homeless } from "./core/repos.ts";
 import { type Answer, type Answers, hides } from "./core/sheet.ts";
 import { readBoard, readChats, start } from "./core/start.ts";
-import { latest, type Launch, launchOf, type Quest, type Stamp, stampOf } from "./core/wall.ts";
+import { latest, type Launch, launchOf, newsOf, type Quest, type Stamp, stampOf, wallOf } from "./core/wall.ts";
 
 export type WallData = {
   quests: Quest[]; launches: Launch[]; chats: Record<string, string> | null;
@@ -21,6 +23,8 @@ export type WallData = {
   repos: string[];
   /** Quests whose repo has no checkout here. */
   homeless: number[];
+  /** Whether Clyde is a bot in this Orca. */
+  bot: boolean;
 };
 export type SheetData = { linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers };
 type Parts = { clyde: Clyde; orca: Orca; home: Home };
@@ -28,13 +32,15 @@ type Parts = { clyde: Clyde; orca: Orca; home: Home };
 const AUTOMATION = "Clyde pickup";
 /** How many thrown-away quests the wall can bring back. */
 const TRASH = 30;
+/** How often the status bar reads the board by itself. An open wall reads it every 30 seconds, and the bar follows along. */
+const NEWS_MS = 5 * 60_000;
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
 const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handlers: T): T =>
   Object.fromEntries(Object.entries(handlers).map(([name, answer]) => [name, async (input: unknown) => json(await answer(input))])) as T;
 
 /** The worker's handlers, apart from Orca, so tests can give them a fake Orca and a fake Clyde. */
-export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels">, { clyde, orca: cli, home }: Parts) {
+export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home }: Parts) {
   const must = async (args: string[], timeoutMs?: number) => {
     const reply = await cli(args, timeoutMs);
     if (!reply.ok) throw new Error(reply.error);
@@ -85,14 +91,22 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels">, { clyde, o
     }
   }
 
+  const bar = (text: string, tone: "neutral" | "accent" | "warning", tooltip: string) =>
+    void orca.host.call("statusBar.update", { id: "clyde", text, tone, tooltip: tooltip.slice(0, 256) }).catch(() => {});
+
   return plain({
     async "wall.read"(): Promise<WallData> {
-      const [board, { chats }, repos] = await Promise.all([readBoard(clyde), readChats(cli), checkouts(cli)]);
+      const [board, { chats }, repos] = await Promise.all([readBoard(clyde), readChats(cli), checkouts(cli)]).catch((e: Error) => {
+        bar("Clyde: can't be reached", "warning", e.message);
+        throw e;
+      });
       const { pickup, launches: all } = home.read(), launches = Object.values(all).filter((l) => !l.cleared);
       const trash = board.filter((q) => q.state === "abandoned").sort(latest).slice(0, TRASH);
       const quests = board.filter((q) => q.state === "open" || q.state === "claimed" || trash.includes(q) || launches.some((l) => l.quest === q.id));
+      const { short, tone, lead, rest } = newsOf(wallOf(quests, launches, chats, Date.now()));
+      bar(short, tone, `${lead} ${rest}`.trim());
       return {
-        quests, chats, launches,
+        quests, chats, launches, bot: Boolean(botOf(home)),
         pickup: { on: Boolean(pickup.automation), paused: pickup.paused, last: pickup.last },
         repos: [...new Set(repos.map((r) => r.slug))].sort(),
         homeless: homeless(repos, quests),
@@ -143,6 +157,17 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels">, { clyde, o
       home.change((s) => void (s.pickup = { automation: id, refusals: 0, last: s.pickup.last }));
       return {};
     },
+    async "wall.show"() {
+      await showWall(cli, home);
+      return {};
+    },
+    async "bot.chat"() {
+      await showChat(cli, home);
+      return {};
+    },
+    async "bot.setup"() {
+      return { said: await setup({ orca: cli, home }, "Clyde") };
+    },
     async "sheet.read"({ launch: id }: { launch: string }): Promise<SheetData> {
       const launch = home.read().launches[id];
       if (!launch || launch.cleared) return { linked: false, stamp: null, answers: {} };
@@ -176,7 +201,12 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels">, { clyde, o
 export default function activate(orca: OrcaWorkerApi): void {
   const home = openHome();
   installScripts(dirname(fileURLToPath(import.meta.url)), home.app);
-  for (const [name, answer] of Object.entries(desk(orca, { clyde: connectClyde(), orca: orcaCli, home }))) {
-    orca.panels.handle(name, answer as Parameters<typeof orca.panels.handle>[1]);
-  }
+  const answers = desk(orca, { clyde: connectClyde(), orca: orcaCli, home });
+  for (const [name, answer] of Object.entries(answers)) orca.panels.handle(name, answer as Parameters<typeof orca.panels.handle>[1]);
+  orca.commands.register("wall", async () => void await answers["wall.show"]({}));
+  orca.commands.register("chat", async () => void await answers["bot.chat"]({}));
+  // The bar says what went wrong by itself.
+  const look = () => void answers["wall.read"]({}).catch(() => {});
+  look();
+  setInterval(look, NEWS_MS).unref();
 }
