@@ -114,6 +114,24 @@ test('R34: a shadow ranks every recall and logs one ranked row of 1 to 12 ids an
   }
 })
 
+// R92 (#97): live on 2026-12-23, three recalls' shadows held three of the four connections and the next recalls took turns on the last.
+test("R92: recalls don't wait for shadow work", { skip: SKIP }, async () => {
+  await allocate({ shadows: ['hybrid.t2'] })
+  memory.openai.options.shadowDelayMs = 4000
+  try {
+    const first = await Promise.all([1, 2, 3, 4].map((i) => recall(`${WORD} lane ${i}`)))
+    assert.deepEqual(first.map((r) => r.status), [200, 200, 200, 200])
+    const from = performance.now(), next = await Promise.all([5, 6, 7, 8].map((i) => recall(`${WORD} lane ${i}`))), ms = Math.round(performance.now() - from)
+    assert.deepEqual(next.map((r) => r.status), [200, 200, 200, 200])
+    assert.ok(ms <= 2000, `${ms} ms`)
+    assert.equal(rowsFor(first.map((r) => rid(r.text))).length, 0, 'the first four are still being shadowed')
+    delete memory.openai.options.shadowDelayMs
+    await until(() => rowsFor([...first, ...next].map((r) => rid(r.text))).length === 8, 30_000)
+  } finally {
+    delete memory.openai.options.shadowDelayMs
+  }
+})
+
 // R34 (#38): "variants: degraded and scoped recalls still log a row per shadow".
 test('R34: a degraded recall logs skipped:error for each of 2 shadows, and a scoped one logs ranked', { skip: SKIP }, async () => {
   await allocate({ shadows: ['hybrid.t1', 'hybrid.t2'] })

@@ -30,6 +30,9 @@ const client = (max: number) => postgres(config.databaseUrl, {
 export const root = client(3);
 /** The connections tenant transactions hold, one per request in flight. */
 const tenants = client(4);
+/** The connections work nobody waits for holds: what a request left for later, the learner and the archive sweep. It can hold
+ * one for seconds while a model answers, so it never takes one a request could use (R92). */
+const background = client(2);
 
 type Scope = {
   tx: postgres.TransactionSql;
@@ -78,11 +81,11 @@ export const currentOwner = () => scope.getStore()?.owner ?? null;
 
 /** Runs fn as owner, in one transaction: as memory_tenant, or as memory_console for Wen's console. Work fn hands to later()
  * starts after the transaction commits, in a tenant transaction of its own, so a failure there never undoes the answer. */
-export function asTenant<T>(owner: string, fn: () => Promise<T>, opts: { console?: boolean; timings?: string[] } = {}): Promise<T> {
+export function asTenant<T>(owner: string, fn: () => Promise<T>, opts: { console?: boolean; timings?: string[]; background?: boolean } = {}): Promise<T> {
   const s = { owner, later: [], held: [], timings: opts.timings ?? [] } as unknown as Scope;
   return new Promise<T>((resolve, reject) => {
     let answered = false;
-    const done = tenants.begin(async (tx) => {
+    const done = (opts.background ? background : tenants).begin(async (tx) => {
       await tx.unsafe(opts.console ? "set local role memory_console" : "set local role memory_tenant");
       await tx`select set_config('memory.owner', ${owner}, true), set_config('lock_timeout', ${WAITS.lock_timeout}, true),
         set_config('statement_timeout', ${WAITS.statement_timeout}, true),
@@ -103,7 +106,7 @@ export function asTenant<T>(owner: string, fn: () => Promise<T>, opts: { console
     }).then((result) => {
       if (!answered) resolve(result as T);
       for (const work of s.later) {
-        runLater(asTenant(owner, work, { console: opts.console }).catch((e) => console.error("background:", e)));
+        runLater(asTenant(owner, work, { console: opts.console, background: true }).catch((e) => console.error("background:", e)));
       }
     }, (e) => answered ? console.error("held work:", e) : reject(e));
     if (typeof EdgeRuntime !== "undefined" && EdgeRuntime) EdgeRuntime.waitUntil(done);

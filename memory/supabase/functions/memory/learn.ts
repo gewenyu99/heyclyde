@@ -163,7 +163,7 @@ export async function learn(limit = 40): Promise<Done> {
     for (const { owner_id } of owners) {
       await root`update memory.setting set value = (now() + interval '5 minutes')::text where name = 'learn_lease'`;
       try {
-        const one = await asTenant(owner_id, () => learnOwner(limit));
+        const one = await asTenant(owner_id, () => learnOwner(limit), { background: true });
         for (const k of Object.keys(done) as (keyof Done)[]) done[k] += one[k];
       } catch (e) {
         console.error("learner: an owner's recalls failed, going on to the next.", owner_id, e);

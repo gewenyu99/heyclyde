@@ -23,12 +23,12 @@ export type FakeCall = {
 }
 export type FakeOpenAI = { url: string; geminiUrl: string; calls: FakeCall[]; options: FakeOptions; close: () => Promise<void> }
 /** embedTokens, when set, is the usage every embedding answer reports (tokens covers the rest).
- * delayMs holds every /decisions answer that long, and embedDelayMs every embedding answer. failShadow answers 500 to every
+ * delayMs holds every /decisions answer that long, shadowDelayMs only the shadow runner's, and embedDelayMs every embedding answer. failShadow answers 500 to every
  * call the shadow runner tags with x-memory-purpose: shadow. geminiStatus answers every Gemini call with that error. All are
  * the fake's options, so the function itself has no fault switch, and a test may change them on the running fake through its
  * `options`. */
 export type FakeOptions = {
-  delayMs?: number; embedDelayMs?: number; failShadow?: boolean; geminiStatus?: number; tokens?: number; embedTokens?: number
+  delayMs?: number; shadowDelayMs?: number; embedDelayMs?: number; failShadow?: boolean; geminiStatus?: number; tokens?: number; embedTokens?: number
 }
 
 function vector(text: string): number[] {
@@ -128,7 +128,7 @@ export async function startFakeOpenAI(options: FakeOptions = {}): Promise<FakeOp
         res.writeHead(out ? 200 : 400, { 'content-type': 'application/json' })
         res.end(JSON.stringify(out ?? { error: { message: `fake OpenAI has no ${req.method} ${req.url}` } }))
       }
-      const delay = path === '/decisions' ? options.delayMs : options.embedDelayMs
+      const delay = path === '/decisions' ? (shadow && options.shadowDelayMs) || options.delayMs : options.embedDelayMs
       if (delay) setTimeout(send, delay)
       else send()
     })
