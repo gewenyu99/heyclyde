@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Board, type Launch, moved, type Quest, stampOf, waitingIds, wallOf } from "../core/wall.ts";
+import { quest } from "./fakes.ts";
+
+const NOW = Date.parse("2026-12-23T12:00:00.000Z"), ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+const launch = (q: Quest, more: Partial<Launch> = {}): Launch => ({ id: `l${q.id}`, quest: q.id, title: q.title, startedAt: q.started_at!, from: "pile", phase: "started", name: "n", workspace: "/ws/n", chat: "c", ...more });
+
+test("each state of a quest shows its own stamp", () => {
+  const started = quest(1, { started_at: ago(3) }), late = quest(1, { started_at: ago(11) }), claimed = quest(1, { started_at: ago(30), state: "claimed", claimed_by: "claude" });
+  const at = (q: Quest, l?: Launch, chats: Record<string, string> | null = {}) => stampOf(q, l, chats, NOW);
+  assert.equal(at(quest(1)), null);
+  assert.equal(at(started), "STARTED");
+  assert.equal(at(late), "DIDN'T START");
+  assert.equal(at(started, launch(started, { phase: "unconfirmed" })), "COULDN'T CONFIRM");
+  assert.equal(at(late, launch(late, { phase: "unconfirmed" })), "COULDN'T CONFIRM");
+  assert.equal(at(quest(1, { started_at: ago(300), stopped_at: ago(5) })), "STOPPED EARLY");
+  assert.equal(at(claimed, launch(claimed), { c: "working" }), "WORKING");
+  assert.equal(at(claimed, launch(claimed), { c: "done" }), "WAITING FOR YOU");
+  assert.equal(at(claimed, launch(claimed), {}), "WAITING FOR YOU", "its chat was closed");
+  assert.equal(at(claimed, launch(claimed), null), "WORKING", "Orca couldn't be asked");
+  assert.equal(at(claimed), "WORKING", "another agent claimed it");
+  assert.equal(at(quest(1, { state: "done" })), null);
+});
+
+test("only claimed quests whose chat ended its turn count as waiting", () => {
+  const a = quest(1, { state: "claimed", started_at: ago(9) }), b = quest(2, { state: "claimed", started_at: ago(9) }), c = quest(3, { started_at: ago(2) });
+  const launches = [launch(a, { chat: "a" }), launch(b, { chat: "b" }), launch(c, { chat: "c" })];
+  assert.deepEqual(waitingIds([a, b, c], launches, { a: "done", b: "working", c: "done" }, NOW), [1]);
+  assert.deepEqual(waitingIds([a, b, c], launches, null, NOW), []);
+});
+
+test("the wall sorts quests into bins, the pile by its order", () => {
+  const wall = wallOf([
+    quest(1, { priority: "high" }), quest(2, { priority: "urgent" }), quest(3), quest(4, { priority: "low" }), quest(5, { only_you: true, priority: "high" }),
+    quest(6, { pile_rank: 2 }), quest(7, { pile_rank: 0, priority: "urgent" }), quest(8, { state: "claimed" }), quest(9, { state: "done" }), quest(10, { started_at: ago(1) }),
+  ], [], {}, NOW);
+  const ids = Object.fromEntries(Object.entries(wall.bins).map(([k, v]) => [k, v.map((n) => n.quest.id)]));
+  assert.deepEqual(ids, { high: [2, 1], normal: [3], low: [4], you: [5], pile: [7, 6] });
+  assert.deepEqual(wall.busy.map((n) => n.quest.id), [8, 10]);
+});
+
+test("a finished quest offers its workspace for clearing until it's cleared", () => {
+  const q = quest(1, { state: "done", started_at: ago(60) });
+  assert.equal(wallOf([q], [launch(q)], {}, NOW).finished.length, 1);
+  assert.equal(wallOf([q], [launch(q, { cleared: true })], {}, NOW).finished.length, 0);
+});
+
+test("a move lands where the note was dropped", () => {
+  const board = [quest(1, { pile_rank: 1 }), quest(2, { pile_rank: 2 }), quest(3, { stopped_at: ago(5), project: null })];
+  const pile = (qs: Quest[]) => qs.filter((q) => q.pile_rank !== null).sort((a, b) => a.pile_rank! - b.pile_rank!).map((q) => q.id);
+  const next = moved(board, 3, "pile", 2, "a/b");
+  assert.deepEqual(pile(next), [1, 3, 2]);
+  assert.equal(next[2].stopped_at, null);
+  assert.equal(next[2].project, "a/b");
+  assert.deepEqual(pile(moved(board, 1, "pile")), [2, 1]);
+  assert.equal(moved(board, 1, "low")[0].priority, "low");
+  assert.deepEqual(pile(moved(board, 1, "low")), [2]);
+});
+
+/** A board whose reads and moves finish when the test says so. */
+function slow(first: Quest[]) {
+  const reads: ((q: Quest[] | Error) => void)[] = [];
+  const board = new Board<{ quests: Quest[] }>(() => new Promise((ok, no) => reads.push((q) => (q instanceof Error ? no(q) : ok({ quests: q })))), () => {});
+  board.value = { quests: first };
+  return { board, reads, bin: () => (board.value!.quests[0].pile_rank === null ? "wall" : "pile") };
+}
+const settle = () => new Promise((r) => setTimeout(r, 0));
+
+test("an old read that finishes after a newer drag is dropped", async () => {
+  const before = [quest(1)], after = [quest(1, { pile_rank: 1 })];
+  const { board, reads, bin } = slow(before);
+  void board.refresh();
+  let sent = () => {};
+  const move = board.move((q) => moved(q, 1, "pile"), () => new Promise<void>((ok) => (sent = ok)));
+  assert.equal(bin(), "pile");
+  reads[0](before);
+  await settle();
+  assert.equal(bin(), "pile", "the read from before the drag changed nothing");
+  void board.refresh();
+  reads[1](before);
+  await settle();
+  assert.equal(bin(), "pile", "nor did one that ran while the move was on its way");
+  sent();
+  await settle();
+  reads[2](after);
+  await move;
+  assert.equal(bin(), "pile");
+});
+
+test("a refused move goes back, and a failed read keeps the last board", async () => {
+  const { board, reads, bin } = slow([quest(1)]);
+  const move = board.move((q) => moved(q, 1, "pile"), () => Promise.reject(new Error("Only the person can do it.")));
+  await settle();
+  reads[0]([quest(1)]);
+  await assert.rejects(move, /Only the person/);
+  assert.equal(bin(), "wall");
+  const at = board.at, read = board.refresh();
+  reads[1](new Error("no network"));
+  await read;
+  assert.equal(board.value!.quests.length, 1);
+  assert.equal(board.at, at);
+  assert.equal(board.error, "no network");
+});

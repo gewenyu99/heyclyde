@@ -1,0 +1,87 @@
+# Clyde for Orca
+
+Your Clyde quests hang on a wall in an Orca tab. Drag one onto the pickup pile, or start it yourself, and Orca opens a Claude chat on it in a workspace of its own. The agent shows its work on a sheet, and you answer by clicking.
+
+Orca starts and runs every agent. Clyde keeps the quests.
+
+## Install
+
+You need Orca 1.4.248 or newer on a Mac, and Clyde signed in on this computer (`~/.config/memory`).
+
+```sh
+orca plugin install "$PWD/plugins/orca"
+```
+
+Orca lists what the plugin may do and gives you the command that approves it. It runs its own code as you, so read that list first. Then choose **+ → Clyde wall** in any workspace.
+
+## The wall
+
+- **High, Normal and Low** hold quests agents can take. **Only you** holds the ones that need your login or your name, and those never go to an agent.
+- **The pickup pile** starts from the top. Urgent quests land there by themselves. Drag to reorder, or press P on a note. Press H, N or L to move it to a bin.
+- **NEEDS A REPO** marks a quest in the pile whose repo has no checkout on this computer. Pickup passes it over until you pick one.
+- **Click a note** to read it and to start it now.
+- **Pickup is off** until you turn it on in the pile. Turning it on makes one Orca automation, "Clyde pickup", that checks the pile every 10 minutes. Turning it off removes it. The pile shows the last check and why nothing started.
+
+Two quests from the pile run at once. One that waits for you frees its place, up to five waiting. Nothing starts with less than 10 GB free. After three refused starts in a row, pickup pauses and says why.
+
+| Stamp | What it means |
+| --- | --- |
+| STARTED | Orca took the launch. The chat hasn't claimed the quest yet. |
+| WORKING | The chat claimed it. |
+| WAITING FOR YOU | The chat claimed it and its turn has ended, or its chat is closed. |
+| STOPPED EARLY | The chat let go before it was done, or you put it back. |
+| DIDN'T START | Ten minutes went by without a claim. |
+| COULDN'T CONFIRM | Orca's answer was lost and no chat was found. Look in Orca before you start another. |
+
+## Sheets
+
+An agent writes its sheet to `.clyde/quest-<number>.clyde` in its workspace. [SHEET.md](SHEET.md) has the format. Your answers go to the chat as messages. **SENT** means Orca said the chat took it. If Orca's answer is lost, the desk asks again about the same message and never sends it twice.
+
+## Nothing leaves without your click
+
+Before a chat starts, the plugin puts a guard in the workspace's `.claude/settings.local.json`. Claude Code runs it before every tool call. It refuses:
+
+- `git push`, and `gh` commands that change something
+- publishing packages and pushing images
+- deploys and other changes with `wrangler`, `supabase`, `vercel`, `fly`, `aws`, `kubectl` and the like
+- `curl`, `wget` and `http` when they send data anywhere but this computer
+- `ssh`, `scp`, and `rsync` to another computer
+- MCP tools that write, except Clyde's own
+- starting other agents, which wouldn't have the guard
+- any command it can't read, such as `$TOOL push`
+
+Reading and fetching pass. If the guard itself fails, it refuses the call.
+
+An agent that needs one of these puts the exact command on its sheet. **Approve once** lets those exact words through one time, from that workspace, while its files are as they were when you clicked. If another of your hooks refuses the call first, the approval stays good for the next try.
+
+### What the guard can't catch
+
+It reads commands. It isn't a sandbox.
+
+- **Programs that send something themselves.** It checks shell scripts in the workspace and npm scripts for the commands above, and code passed to `node -e` or `python -c` for the usual signs. It doesn't read what `node build.js`, a test suite, a Makefile recipe or a git hook does.
+- **Reading that carries data out.** A GET request can hold anything in its address.
+- **Your own shell aliases and functions.** It knows the usual short names for `git push`, such as `gp`, and no others.
+- **Messages to other chats** with Claude Code's own SendMessage.
+- **An agent that sets out to beat it.** The agent runs as you. The guard refuses the plain ways to edit its settings or approvals, and a hidden way would still work.
+- **Chats you start yourself,** in Orca or anywhere else. Only chats the desk starts have it.
+
+It adds to your own permission rules and never loosens them, except that an action you approved on the sheet doesn't ask again unless one of your rules says to ask.
+
+## Where things are kept
+
+- `~/.clyde/orca` holds the launches, the pickup switch, the approvals and a copy of the scripts, because the guard and the pickup check run outside Orca.
+- The plugin's own storage in Orca holds your answers.
+- Quests are in Clyde. The plugin uses this computer's Clyde sign-in and never registers as an agent.
+
+**Clear away its workspace** on a finished quest removes the workspace and your answers. Orca refuses while there's work that isn't committed.
+
+## Work on it
+
+```sh
+npm --prefix plugins/orca test            # needs Node 22.18 or newer
+orca plugin validate plugins/orca
+orca plugin test plugins/orca
+orca plugin check plugins/orca
+```
+
+`core/wall.ts` works out every state on the wall, `core/start.ts` starts chats, `guard/` decides what must wait, and `page/` draws. The page never writes to a `.clyde` file.

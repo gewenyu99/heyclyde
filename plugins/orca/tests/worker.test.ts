@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { Reply } from "../core/cli.ts";
+import type { Answers } from "../core/sheet.ts";
+import type { Launch } from "../core/wall.ts";
+import { desk } from "../worker.ts";
+import { fakeClyde, fakeOrca, quest, tempHome } from "./fakes.ts";
+
+function mount(answers: Parameters<typeof fakeOrca>[0] = {}) {
+  const stored = new Map<string, any>(), posts: { launch: string; answers: Answers }[] = [];
+  const host = {
+    storage: {
+      get: async (k: string) => structuredClone(stored.get(k) ?? null),
+      set: async (k: string, v: unknown) => void stored.set(k, structuredClone(v)),
+      delete: async (k: string) => void stored.delete(k),
+    },
+    panels: { post: (_: string, p: any) => void posts.push(structuredClone(p)) },
+  };
+  const started_at = "2026-12-23T10:00:00.000Z", home = tempHome(), orca = fakeOrca(answers);
+  const clyde = fakeClyde([quest(7, { state: "claimed", claimed_by: "claude", started_at, started_from: "pile" })]);
+  const launch: Launch = { id: "abc", quest: 7, title: "Quest 7", startedAt: started_at, from: "pile", phase: "started", name: "n", workspace: mkdtempSync(join(home.dir, "ws-")), chat: "chat-1" };
+  home.change((s) => void (s.launches.abc = launch));
+  orca.agents.push({ orcaSessionId: "chat-1", kind: "chat", state: "done", worktreeId: "r::/ws/n" });
+  return { ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home }), stored, posts, orca, home, clyde };
+}
+const click = { launch: "abc", key: "k", said: "Leave it", message: "\"Who owns it?\" My answer: Leave it." };
+
+test("a click is stored first, and counts as sent once Orca took it", async () => {
+  const d = mount();
+  const answer = await d["sheet.answer"](click);
+  assert.equal(answer.phase, "sent");
+  assert.deepEqual(d.posts.map((p) => p.answers.k.phase), ["sending", "sent"]);
+  assert.equal(d.stored.get("answers:abc").k.said, "Leave it");
+  const sent = d.orca.calls.find((a) => a[1] === "send")!;
+  assert.equal(sent[2], "chat-1");
+  assert.match(sent[3], /^From the sheet for quest #7: /);
+});
+
+test("a double click sends one message, and a changed mind sends another", async () => {
+  const d = mount();
+  await Promise.all([d["sheet.answer"](click), d["sheet.answer"](click)]);
+  await d["sheet.answer"](click);
+  assert.equal(d.orca.count("agent send"), 1);
+  await d["sheet.answer"]({ ...click, said: "Fix it" });
+  assert.equal(d.orca.count("agent send"), 2);
+});
+
+test("two answers at once are both kept", async () => {
+  const d = mount();
+  await Promise.all([d["sheet.answer"](click), d["sheet.answer"]({ ...click, key: "other" })]);
+  assert.deepEqual(Object.keys(d.stored.get("answers:abc")).sort(), ["k", "other"]);
+});
+
+test("a refused message isn't sent, and can be clicked again", async () => {
+  let answer: Reply | undefined = { ok: false, sure: true, error: "This chat is closed." };
+  const d = mount({ send: () => answer as Reply });
+  assert.deepEqual((({ phase, error }) => ({ phase, error }))(await d["sheet.answer"](click)), { phase: "refused", error: "This chat is closed." });
+  answer = undefined;
+  assert.equal((await d["sheet.answer"](click)).phase, "sent");
+});
+
+test("a lost answer is asked about by its request id, never sent again", async () => {
+  const lost: Reply = { ok: false, sure: false, error: "Lost.", data: { orchestrationRequestId: "req-1" } };
+  const found = mount({ send: (args) => (args.includes("--retry-request") ? { ok: true, result: { status: "accepted" } } : lost) });
+  assert.equal((await found["sheet.answer"](click)).phase, "sent");
+  assert.deepEqual(found.orca.calls.filter((a) => a[1] === "send").map((a) => a[5]), [undefined, "req-1"]);
+  const gone = mount({ send: () => lost });
+  assert.equal((await gone["sheet.answer"](click)).phase, "unsure");
+  assert.equal(gone.orca.count("agent send"), 2);
+});
+
+test("the sheet shows its quest's state, and a click cut short as unsure", async () => {
+  const d = mount();
+  d.stored.set("answers:abc", { k: { said: "x", at: "", phase: "sending" } });
+  const data = await d["sheet.read"]({ launch: "abc" });
+  assert.equal(data.stamp, "WAITING FOR YOU");
+  assert.equal(data.linked, true);
+  assert.equal(data.answers.k.phase, "unsure");
+  assert.equal((await d["sheet.read"]({ launch: "no such" })).linked, false);
+  await assert.rejects(d["sheet.answer"]({ ...click, launch: "no such" }), /isn't linked/);
+});
+
+test("an action with characters that don't show can't be approved", async () => {
+  await assert.rejects(mount()["sheet.approve"]({ launch: "abc", key: "k", text: "git push\u202e origin" }), /don't show/);
+});
+
+test("turning pickup on makes one automation, and turning it off removes it", async () => {
+  const d = mount();
+  await d["pickup.set"]({ on: true }), await d["pickup.set"]({ on: true });
+  assert.equal(d.orca.automations.length, 1);
+  assert.equal(d.home.read().pickup.automation, "auto-1");
+  const made = d.orca.calls.find((a) => a[1] === "create")!;
+  assert.equal(made[made.indexOf("--trigger") + 1], "*/10 * * * *");
+  assert.match(made[made.indexOf("--precheck") + 1], /^ELECTRON_RUN_AS_NODE=1 '\/.*Orca' '\/.*core\/pickup\.ts'$/);
+  await d["pickup.set"]({ on: false });
+  assert.deepEqual(d.orca.automations, []);
+  assert.equal(d.home.read().pickup.automation, undefined);
+});
+
+test("clearing away removes the workspace and the answers, and only after Orca agreed", async () => {
+  const d = mount();
+  await d["sheet.answer"](click);
+  await d["quest.clear"]({ launch: "abc" });
+  assert.equal(d.orca.count("worktree rm"), 1);
+  assert.equal(d.stored.size, 0);
+  assert.equal(d.home.read().launches.abc.cleared, true);
+});
