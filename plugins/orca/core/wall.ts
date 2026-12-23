@@ -54,6 +54,9 @@ export type Wall = { bins: Record<Bin, Note[]>; busy: Note[]; finished: Launch[]
 export const binOf = (q: Quest): Bin =>
   q.only_you ? "you" : q.pile_rank !== null ? "pile" : q.priority === "urgent" || q.priority === "high" ? "high" : q.priority === "low" ? "low" : "normal";
 
+/** The desk starts Claude chats, since only those can have its guard. A quest for another agent isn't the desk's to start. */
+export const forClaude = (q: Quest) => /^(any|claude(-.*)?)$/.test(q.assignee);
+
 export const latest = (a: Quest, b: Quest) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.id - a.id;
 const PRIORITIES = ["urgent", "high", "normal", "low"];
 /** Highest priority first, and within one the latest update first. */

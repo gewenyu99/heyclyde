@@ -38,6 +38,8 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 - **The trash** takes any note you drop on it, or press Backspace on the note. No agent can take a quest in the trash. Click the bin to take one back. It holds the last 30.
 - **Pickup is off** until you flip the switch on the pile. Turning it on makes one Orca automation, "Clyde pickup", that checks the pile every 10 minutes. Turning it off removes it. The pile shows the last check and why nothing started.
 
+The desk only starts Claude, because the guard below doesn't work in other agents yet. A quest for another agent says so on its note, and the pile passes it over.
+
 Two quests from the pile run at once. One that waits for you frees its place, up to five waiting. Nothing starts with less than 10 GB free. After three refused starts in a row, pickup pauses and says why.
 
 | Stamp | What it means |

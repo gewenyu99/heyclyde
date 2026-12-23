@@ -1,5 +1,5 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
-import { type Bin, Board, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
+import { type Bin, Board, forClaude, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
 import type { WallData } from "../worker.ts";
 import { basket, spikeFoot, spikeTip } from "./doodles.ts";
 import { ask, clock, day, face, h, svg } from "./dom.ts";
@@ -92,7 +92,7 @@ export function showWall(root: HTMLElement): () => void {
     // Pickup passes these over, so the pile says which ones they are.
     const away = note.bin === "pile" && !stamp && board.value!.homeless.includes(quest.id);
     const el = h("div", { class: `s n${isOpen ? " open" : ""}${stamp || away ? " stamped" : ""}`, tabindex: 0, role: "button", "aria-expanded": String(isOpen), "data-id": quest.id },
-      h("div", { class: "from" }, `#${quest.id}`, h("span", null, quest.project?.split("/").at(-1) ?? ""), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
+      h("div", { class: "from" }, `#${quest.id}`, h("span", null, [quest.project?.split("/").at(-1), forClaude(quest) ? "" : `for ${quest.assignee}`].filter(Boolean).join(", ")), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
       h("b", null, quest.title),
       isOpen ? h("div", { class: "more" }, h("strong", null, "Done when "), quest.done_when) : null,
       isOpen && quest.brief ? h("div", { class: "more" }, quest.brief) : null,
@@ -101,7 +101,7 @@ export function showWall(root: HTMLElement): () => void {
       isOpen ? h("div", { class: "when" }, `Posted ${day(quest.created_at)}. Changed ${day(quest.updated_at)}.`) : null,
       isOpen ? h("div", { class: "do" },
         away ? button("Pick a repo", () => move(note, "pile", after(quest.id))) : null,
-        note.bin !== "you" ? button("Start now", () => begin(note)) : null,
+        note.bin !== "you" && forClaude(quest) ? button("Start now", () => begin(note)) : null,
         note.bin !== "you" && note.bin !== "pile" ? button("Move to the pile", () => move(note, "pile")) : null,
         note.launch?.workspace ? button("Look for its chat", act("quest.open", { launch: note.launch.id })) : null,
         button("Throw away", () => throwAway(note))) : null,
@@ -223,7 +223,7 @@ export function showWall(root: HTMLElement): () => void {
     const named = Object.keys(TITLES) as (keyof typeof TITLES)[], full = named.filter((b) => bins[b].length), bare = named.filter((b) => !bins[b].length);
     const binEl = (bin: keyof typeof TITLES) => h("section", { class: `bin ${bin}`, "data-bin": bin, style: `--notes:${bins[bin].length}` },
       h("div", { class: "tape" }, TITLES[bin], bins[bin].length ? h("small", null, String(bins[bin].length)) : null), h("div", { class: "zone" }, ...bins[bin].map((n) => noteEl(n))));
-    const pickup = value.pickup.on && !value.pickup.paused, first = pickup && bins.pile.find((n) => !value.homeless.includes(n.quest.id));
+    const pickup = value.pickup.on && !value.pickup.paused, first = pickup && bins.pile.find((n) => !value.homeless.includes(n.quest.id) && forClaude(n.quest));
     // The top note lies over the ones under it.
     const stack = bins.pile.map((n, i) => {
       const el = noteEl(n, n === first);

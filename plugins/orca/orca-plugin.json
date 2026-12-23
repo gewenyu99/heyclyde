@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "clyde",
   "name": "Clyde",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Your Clyde quests on a wall, each quest's work on a sheet you answer by clicking, and what needs you in the status bar.",
   "icon": "icon.png",
   "engines": { "orca": ">=1.4.248" },

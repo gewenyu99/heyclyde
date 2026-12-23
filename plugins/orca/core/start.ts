@@ -6,7 +6,7 @@ import type { Clyde } from "./clyde.ts";
 import type { Home } from "./home.ts";
 import { questPrompt } from "./prompt.ts";
 import { type Checkout, checkoutFor, checkouts, homeless } from "./repos.ts";
-import { type Chats, type Launch, type Quest, waitingIds } from "./wall.ts";
+import { type Chats, forClaude, type Launch, type Quest, waitingIds } from "./wall.ts";
 import { guardWorkspace } from "./workspace.ts";
 
 export const MIN_FREE_GB = 10, REFUSALS = 3;
@@ -79,8 +79,11 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
   if (ask.from === "pile") {
     const [{ chats }, board] = await Promise.all([readChats(orca), readBoard(clyde)]);
     const waiting = waitingIds(board, Object.values(home.read().launches), chats, now().getTime());
-    taken = await clyde("start_quest", { from: "pile", waiting, skip: homeless(repos, board) });
+    taken = await clyde("start_quest", { from: "pile", waiting, skip: [...new Set([...homeless(repos, board), ...board.filter((q) => q.state === "open" && !forClaude(q)).map((q) => q.id)])] });
   } else {
+    // Asked before the quest is taken, so it keeps its place in the pile.
+    const it = (await readBoard(clyde)).find((q) => q.id === ask.id);
+    if (it && !forClaude(it)) return { state: "nothing", reason: `#${it.id} ${it.title} didn't start. It's for ${it.assignee}, and the desk can only start Claude, because its guard doesn't work in other agents yet.` };
     taken = await clyde("start_quest", { from: "desk", id: ask.id, ...(ask.project ? { project: ask.project } : {}) });
   }
   const quest = taken.quest;
@@ -156,7 +159,7 @@ const chatOf = (reply: Reply): string | undefined => {
 const WHY: Record<string, string> = {
   empty: "The pile is empty.",
   full: "Every place is taken: two agents working, or five quests waiting for you.",
-  needs_repo: "Every quest in the pile still needs a repo on this computer.",
+  needs_repo: "Nothing in the pile can start here: each quest needs a repo on this computer, or is for another agent.",
 };
 
 /** One pickup check. The reason it gives is what the pile shows. */

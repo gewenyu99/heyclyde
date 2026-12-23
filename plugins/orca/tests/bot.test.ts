@@ -66,11 +66,12 @@ test("setup turns a bot into Clyde once, keeps the person's changes, and its gua
   assert.equal(at("SOUL.before-clyde.md"), "Orca's own words\n");
   assert.ok(statSync(join(folder, "desk")).mode & 0o100, "desk can be run");
   assert.deepEqual(automations.map((a) => a.name), [URGENT, BRIEF]);
-  assert.ok(calls.some((c) => c.join(" ") === "bot set --bot clyde --agent claude --model claude-sonnet-5-5"));
+  assert.ok(calls.some((c) => c.join(" ") === "bot set --bot clyde --agent claude --model claude-opus-5-6 --effort medium"));
 
   writeFileSync(join(folder, "SOUL.md"), "Mine now\n");
   assert.match(await setup({ orca, home }, "clyde", root, process.execPath), /stayed as it is/);
   assert.deepEqual([at("SOUL.md"), automations.length], ["Mine now\n", 2]);
+  assert.equal(calls.filter((c) => c[1] === "set").length, 1, "a second setup keeps the model the person picked");
   const hooks = JSON.parse(at(".claude/settings.local.json")).hooks.PreToolUse;
   assert.equal(hooks.length, 1);
   const run = (command: string) => spawnSync("/bin/sh", ["-c", hooks[0].hooks[0].command], { input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: folder }), encoding: "utf8" });
