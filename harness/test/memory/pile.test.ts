@@ -232,7 +232,7 @@ test('only the signed-in desk starts quests, and no agent sees the tool', { skip
   assert.deepEqual([names.includes('move_quest'), names.includes('start_quest')], [true, false])
   const board = json(await (await desk()).send('list_quests', { show: 'board', after: id - 1 }))
   assert.equal(board.quests[0].id, id)
-  for (const key of ['pile_rank', 'started_at', 'started_from', 'stopped_at', 'lease_until', 'only_you']) assert.ok(key in board.quests[0], key)
+  for (const key of ['pile_rank', 'started_at', 'started_from', 'stopped_at', 'lease_until', 'only_you', 'updated_at']) assert.ok(key in board.quests[0], key)
 })
 
 // Two Claude Code chats share one agent name, so the second could claim, close or withdraw the first one's quest, and its calls

@@ -5,7 +5,7 @@
 export type Quest = {
   id: number; title: string; brief: string; done_when: string; priority: string; state: string; claimed_by: string | null;
   project: string | null; assignee: string; tags: string[]; pile_rank: number | null; started_at: string | null;
-  started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean;
+  started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean; updated_at: string;
 };
 
 /** One start, saved before Orca is asked for anything. */
@@ -54,6 +54,11 @@ export type Wall = { bins: Record<Bin, Note[]>; busy: Note[]; finished: Launch[]
 export const binOf = (q: Quest): Bin =>
   q.only_you ? "you" : q.pile_rank !== null ? "pile" : q.priority === "urgent" || q.priority === "high" ? "high" : q.priority === "low" ? "low" : "normal";
 
+const PRIORITIES = ["urgent", "high", "normal", "low"];
+/** Highest priority first, and within one the latest update first. */
+export const byPriority = (a: Quest, b: Quest) =>
+  PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) || Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.id - a.id;
+
 export function wallOf(quests: Quest[], launches: Launch[], chats: Chats, now: number): Wall {
   const wall: Wall = { bins: { high: [], normal: [], low: [], you: [], pile: [] }, busy: [], finished: [] };
   for (const quest of quests) {
@@ -65,7 +70,7 @@ export function wallOf(quests: Quest[], launches: Launch[], chats: Chats, now: n
   }
   wall.bins.pile.sort((a, b) => a.quest.pile_rank! - b.quest.pile_rank! || a.quest.id - b.quest.id);
   for (const bin of ["high", "normal", "low", "you"] as const) {
-    wall.bins[bin].sort((a, b) => Number(b.urgent) - Number(a.urgent) || b.quest.id - a.quest.id);
+    wall.bins[bin].sort((a, b) => byPriority(a.quest, b.quest));
   }
   return wall;
 }
@@ -74,7 +79,7 @@ export function wallOf(quests: Quest[], launches: Launch[], chats: Chats, now: n
 export function moved(quests: Quest[], id: number, to: Bin | "wall", before?: number, project?: string): Quest[] {
   const it = quests.find((q) => q.id === id);
   if (!it) return quests;
-  const next = { ...it, project: project ?? it.project };
+  const next = { ...it, project: project ?? it.project, updated_at: new Date().toISOString() };
   if (to === "pile") {
     const pile = quests.filter((q) => q.state === "open" && q.pile_rank !== null && q.id !== id).sort((a, b) => a.pile_rank! - b.pile_rank! || a.id - b.id);
     const at = before === undefined ? -1 : pile.findIndex((q) => q.id === before);

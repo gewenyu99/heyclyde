@@ -303,7 +303,7 @@ export function annotateQuestsForViewer(
 export const boardQuest = (q: Row) => ({
   id: Number(q.id), title: q.title, brief: q.brief, done_when: q.done_when, priority: q.priority, state: q.state, claimed_by: q.claimed_by,
   project: q.project, assignee: q.assignee, tags: q.tags, pile_rank: q.pile_rank, started_at: q.started_at, started_from: q.started_from,
-  stopped_at: q.stopped_at, lease_until: q.lease_until, only_you: onlyYou(q.tags),
+  stopped_at: q.stopped_at, lease_until: q.lease_until, only_you: onlyYou(q.tags), updated_at: q.updated_at,
 });
 
 /** The account owner's board, for a signed-in desk. The paid device endpoint is tenant-scoped by the caller.
@@ -507,6 +507,7 @@ export async function updateQuest(who: Who, args: Record<string, unknown>) {
     const { q, kind } = await noting(tx, id, who);
     await tx`insert into memory.quest_note (quest_id, author, device, kind, body) values (${id}, ${who.name}, ${who.principal}, ${kind}, ${note})`;
     if (kind === "comment") {
+      await tx`update memory.quest set updated_at = now() where id = ${id}`;
       return `Added as a comment on quest #${id}, since you don't hold its claim: it's ${q.state === "claimed"
         ? `claimed by ${q.claimed_by} until ${hhmm(q.lease_until)}` : "open"}, and the lease, state and claimer are unchanged. ` +
         (named(who, q) ? REOPENED : "claim_quest takes it if it's open.");

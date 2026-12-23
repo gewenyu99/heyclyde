@@ -295,7 +295,10 @@ test('update_quest without the claim leaves a comment, and the claimer\'s update
   const other = await agent('m-quest-x')
   const id = await postQuest(poster)
   // On an open quest.
+  // The wall sorts by the last update, and a comment changed nothing there, so a quest with fresh news stayed at the bottom.
+  sql(`update memory.quest set updated_at = now() - interval '1 day' where id = ${id}`)
   const open = await other.send('update_quest', { id, note: 'The old pages moved to /v2.' })
+  assert.ok(new Date(quest(id).updated_at).getTime() > Date.now() - 60_000, 'a comment counts as an update')
   assert.equal(open.error, false, open.text)
   assert.match(open.text, /comment/)
   assert.equal(quest(id).state, 'open')

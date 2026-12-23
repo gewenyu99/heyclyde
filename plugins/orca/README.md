@@ -17,6 +17,7 @@ Orca lists what the plugin may do and gives you the command that approves it. It
 ## The wall
 
 - **High, Normal and Low** hold quests agents can take. **Only you** holds the ones that need your login or your name, and those never go to an agent.
+- **Each bin** puts the highest priority first, then the quest that changed last. The number on a note is the one agents use, like #96.
 - **The pickup pile** starts from the top. Urgent quests land there by themselves. Drag to reorder, or press P on a note. Press H, N or L to move it to a bin.
 - **NEEDS A REPO** marks a quest in the pile whose repo has no checkout on this computer. Pickup passes it over until you pick one.
 - **Click a note** to read it and to start it now.

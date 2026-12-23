@@ -40,6 +40,27 @@ test("the wall sorts quests into bins, the pile by its order", () => {
   assert.deepEqual(wall.busy.map((n) => n.quest.id), [8, 10]);
 });
 
+// Bins were sorted by number, so a quest that just changed sat under every newer one. "Only you" mixes priorities, and a fresh low quest must not pass a high one.
+test("in a bin, priority comes first and then the latest update", () => {
+  const wall = wallOf([
+    quest(1, { updated_at: ago(5) }), quest(2, { updated_at: ago(90) }), quest(3, { updated_at: ago(30) }),
+    quest(4, { priority: "high", updated_at: ago(1) }), quest(5, { priority: "urgent", updated_at: ago(500) }), quest(6, { priority: "high", updated_at: ago(60) }),
+    quest(7, { only_you: true, priority: "low", updated_at: ago(1) }), quest(8, { only_you: true, updated_at: ago(2) }), quest(9, { only_you: true, priority: "high", updated_at: ago(900) }),
+    quest(10, { pile_rank: 1, updated_at: ago(800) }), quest(11, { pile_rank: 2, priority: "urgent", updated_at: ago(1) }),
+  ], [], {}, NOW);
+  const ids = (bin: "high" | "normal" | "you" | "pile") => wall.bins[bin].map((n) => n.quest.id);
+  assert.deepEqual(ids("normal"), [1, 3, 2]);
+  assert.deepEqual(ids("high"), [5, 4, 6]);
+  assert.deepEqual(ids("you"), [9, 8, 7]);
+  assert.deepEqual(ids("pile"), [10, 11], "the pile keeps the order it starts in");
+});
+
+// Clyde counts a move as an update. Without the same time here, a dropped note would land low in its bin and jump up at the next read.
+test("a moved note goes to the top of its priority at once", () => {
+  const board = [quest(1, { updated_at: ago(500) }), quest(2, { priority: "low", updated_at: ago(5) })];
+  assert.deepEqual(wallOf(moved(board, 1, "low"), [], {}, NOW).bins.low.map((n) => n.quest.id), [1, 2]);
+});
+
 test("a finished quest offers its workspace for clearing until it's cleared", () => {
   const q = quest(1, { state: "done", started_at: ago(60) });
   assert.equal(wallOf([q], [launch(q)], {}, NOW).finished.length, 1);

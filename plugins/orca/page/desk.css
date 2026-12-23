@@ -80,6 +80,7 @@ h1 { font: 700 clamp(24px, 3vw, 36px)/1.12 var(--disp); letter-spacing: -.025em;
 .row small.you { color: var(--blue) } .row small.dim { color: var(--ink2) }
 .row .do { display: flex; gap: 14px; margin: 5px 0 2px 35px; font-size: 13px }
 .rows { margin-bottom: 16px }
+.wall .no { font: 500 .82em var(--mono); letter-spacing: 0; color: var(--ink2) }
 .red { position: relative }
 .red::after { content: ""; position: absolute; left: 0; right: 12%; bottom: -3px; height: 5px; border-bottom: 2.4px solid var(--bad); border-radius: 50%; transform: rotate(-.8deg) }
 .repo { margin-top: 8px; font-size: 12px }

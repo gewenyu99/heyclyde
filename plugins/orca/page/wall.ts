@@ -75,7 +75,7 @@ export function showWall(root: HTMLElement): () => void {
     // Pickup passes these over, so the pile says which ones they are.
     const away = note.bin === "pile" && !stamp && board.value!.homeless.includes(quest.id);
     const el = h("div", { class: `s n${isOpen ? " open" : ""}${stamp || away ? " stamped" : ""}`, tabindex: 0, role: "button", "aria-expanded": String(isOpen), "data-id": quest.id },
-      h("b", null, h("span", { class: note.urgent ? "red" : undefined, style: "color:inherit" }, quest.title)),
+      h("b", null, tag(quest.id), h("span", { class: note.urgent ? "red" : undefined, style: "color:inherit" }, quest.title)),
       h("span", { class: "done" }, quest.done_when),
       isOpen && quest.brief ? h("div", { class: "more" }, quest.brief) : null,
       isOpen && stamp && HINTS[stamp] ? h("div", { class: "more" }, HINTS[stamp]!) : null,
@@ -142,13 +142,15 @@ export function showWall(root: HTMLElement): () => void {
     };
   }
 
+  /** The number agents and messages call a quest by. */
+  const tag = (id: number) => h("span", { class: "no" }, `#${id} `);
   const squiggle = (color: string) => svg("svg", { viewBox: "0 0 26 20", "aria-hidden": "true" }, svg("path", { class: "pen", style: `stroke:var(${color})`, d: "M2 14C7 9 9 17 14 12S20 7 24 9" }));
   function busyRow(note: Note) {
     const { quest, stamp, launch } = note, you = stamp === "WAITING FOR YOU", isOpen = open === quest.id;
     return h("div", { class: "row" },
       h("button", { "aria-expanded": String(isOpen), onclick: () => (you && launch ? act("quest.open", { launch: launch.id })() : toggle(quest.id)) },
         squiggle(you ? "--blue" : stamp === "STARTED" ? "--ink3" : "--vio"),
-        h("b", null, quest.title),
+        h("b", null, tag(quest.id), quest.title),
         h("small", { class: you ? "you" : stamp === "STARTED" ? "dim" : undefined }, stamp!, launch || !quest.claimed_by ? "" : ` · ${quest.claimed_by}`)),
       isOpen || you ? h("div", { class: "do" },
         launch && !you ? button("Open", act("quest.open", { launch: launch.id })) : null,
@@ -186,7 +188,7 @@ export function showWall(root: HTMLElement): () => void {
         h("section", { class: `bin ${bin}`, "data-bin": bin }, h("div", { class: "tape" }, TITLES[bin]), zone(bin, "Nothing here.")))),
       h("aside", { class: "pile", "data-bin": "pile" }, h("h2", null, "Pickup pile"), ...pickupEl(value.pickup),
         busy.length || finished.length ? h("div", { class: "rows" }, ...busy.map(busyRow), ...finished.map((l) =>
-          h("div", { class: "row" }, h("button", { onclick: act("quest.open", { launch: l.id }) }, squiggle("--ok"), h("b", null, l.title), h("small", { class: "dim" }, "CLOSED")),
+          h("div", { class: "row" }, h("button", { onclick: act("quest.open", { launch: l.id }) }, squiggle("--ok"), h("b", null, tag(l.quest), l.title), h("small", { class: "dim" }, "CLOSED")),
             h("div", { class: "do" }, button("Clear away its workspace", act("quest.clear", { launch: l.id })))))) : null,
         zone("pile", "Drag notes here. Urgent ones arrive by themselves.")));
     if (keep) body.querySelector<HTMLElement>(`[data-id="${keep}"]`)?.focus({ preventScroll: true });
