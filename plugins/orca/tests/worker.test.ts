@@ -4,28 +4,49 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { Reply } from "../core/cli.ts";
 import type { Answers } from "../core/sheet.ts";
-import type { Launch } from "../core/wall.ts";
+import type { Launch, Quest } from "../core/wall.ts";
 import { desk } from "../worker.ts";
-import { fakeClyde, fakeOrca, quest, tempHome } from "./fakes.ts";
+import { fakeClyde, fakeOrca, onlyJson, quest, tempHome } from "./fakes.ts";
 
-function mount(answers: Parameters<typeof fakeOrca>[0] = {}) {
+function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {}) {
   const stored = new Map<string, any>(), posts: { launch: string; answers: Answers }[] = [];
   const host = {
     storage: {
       get: async (k: string) => structuredClone(stored.get(k) ?? null),
-      set: async (k: string, v: unknown) => void stored.set(k, structuredClone(v)),
+      set: async (k: string, v: unknown) => void stored.set(k, structuredClone(onlyJson(v))),
       delete: async (k: string) => void stored.delete(k),
     },
-    panels: { post: (_: string, p: any) => void posts.push(structuredClone(p)) },
+    panels: { post: (_: string, p: any) => void posts.push(structuredClone(onlyJson(p))) },
   };
   const started_at = "2026-12-23T10:00:00.000Z", home = tempHome(), orca = fakeOrca(answers);
-  const clyde = fakeClyde([quest(7, { state: "claimed", claimed_by: "claude", started_at, started_from: "pile" })]);
+  const clyde = fakeClyde([quest(7, { state: "claimed", claimed_by: "claude", started_at, started_from: "pile" }), ...more]);
   const launch: Launch = { id: "abc", quest: 7, title: "Quest 7", startedAt: started_at, from: "pile", phase: "started", name: "n", workspace: mkdtempSync(join(home.dir, "ws-")), chat: "chat-1" };
   home.change((s) => void (s.launches.abc = launch));
   orca.agents.push({ orcaSessionId: "chat-1", kind: "chat", state: "done", worktreeId: "r::/ws/n" });
   return { ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home }), stored, posts, orca, home, clyde };
 }
 const click = { launch: "abc", key: "k", said: "Leave it", message: "\"Who owns it?\" My answer: Leave it." };
+
+// With pickup off, "paused" and "last" were undefined, and Orca refused the whole wall.
+test("every answer to the page is plain JSON, with pickup off and before its first check", async () => {
+  const d = mount();
+  assert.deepEqual(onlyJson(await d["wall.read"]()).pickup, { on: false });
+  await d["pickup.set"]({ on: true });
+  assert.deepEqual(onlyJson(await d["wall.read"]()).pickup, { on: true });
+  onlyJson(await d["sheet.read"]({ launch: "abc" }));
+  onlyJson(await d["sheet.answer"](click));
+  onlyJson(await d["quest.start"]({ id: 7 }));
+  onlyJson(await d["quest.move"]({ id: 7, to: "wall" }));
+});
+
+// Closed quests pile up for ever, and Orca caps the size of an answer.
+test("the wall gets a closed quest only while its workspace is still here", async () => {
+  const d = mount([quest(8, { state: "done" }), quest(9)]);
+  d.clyde.by(7).state = "done";
+  assert.deepEqual((await d["wall.read"]()).quests.map((q) => q.id), [7, 9]);
+  await d["quest.clear"]({ launch: "abc" });
+  assert.deepEqual((await d["wall.read"]()).quests.map((q) => q.id), [9]);
+});
 
 test("a click is stored first, and counts as sent once Orca took it", async () => {
   const d = mount();
@@ -55,7 +76,7 @@ test("two answers at once are both kept", async () => {
 
 test("a refused message isn't sent, and can be clicked again", async () => {
   let answer: Reply | undefined = { ok: false, sure: true, error: "This chat is closed." };
-  const d = mount({ send: () => answer as Reply });
+  const d = mount([], { send: () => answer as Reply });
   assert.deepEqual((({ phase, error }) => ({ phase, error }))(await d["sheet.answer"](click)), { phase: "refused", error: "This chat is closed." });
   answer = undefined;
   assert.equal((await d["sheet.answer"](click)).phase, "sent");
@@ -63,10 +84,10 @@ test("a refused message isn't sent, and can be clicked again", async () => {
 
 test("a lost answer is asked about by its request id, never sent again", async () => {
   const lost: Reply = { ok: false, sure: false, error: "Lost.", data: { orchestrationRequestId: "req-1" } };
-  const found = mount({ send: (args) => (args.includes("--retry-request") ? { ok: true, result: { status: "accepted" } } : lost) });
+  const found = mount([], { send: (args) => (args.includes("--retry-request") ? { ok: true, result: { status: "accepted" } } : lost) });
   assert.equal((await found["sheet.answer"](click)).phase, "sent");
   assert.deepEqual(found.orca.calls.filter((a) => a[1] === "send").map((a) => a[5]), [undefined, "req-1"]);
-  const gone = mount({ send: () => lost });
+  const gone = mount([], { send: () => lost });
   assert.equal((await gone["sheet.answer"](click)).phase, "unsure");
   assert.equal(gone.orca.count("agent send"), 2);
 });

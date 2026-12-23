@@ -7,6 +7,7 @@ import { approve, isApproved, withdraw } from "./core/approvals.ts";
 import { type Orca, orcaCli, RUNTIME } from "./core/cli.ts";
 import { type Clyde, connectClyde } from "./core/clyde.ts";
 import { type Home, installScripts, openHome } from "./core/home.ts";
+import { json } from "./core/json.ts";
 import { sheetPath } from "./core/prompt.ts";
 import { checkouts, homeless } from "./core/repos.ts";
 import { type Answer, type Answers, hides } from "./core/sheet.ts";
@@ -26,6 +27,9 @@ type Parts = { clyde: Clyde; orca: Orca; home: Home };
 
 const AUTOMATION = "Clyde pickup";
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+
+const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handlers: T): T =>
+  Object.fromEntries(Object.entries(handlers).map(([name, answer]) => [name, async (input: unknown) => json(await answer(input))])) as T;
 
 /** The worker's handlers, apart from Orca, so tests can give them a fake Orca and a fake Clyde. */
 export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels">, { clyde, orca: cli, home }: Parts) {
@@ -79,12 +83,13 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels">, { clyde, o
     }
   }
 
-  return {
+  return plain({
     async "wall.read"(): Promise<WallData> {
-      const [quests, { chats }, repos] = await Promise.all([readBoard(clyde), readChats(cli), checkouts(cli)]);
-      const { pickup, launches } = home.read();
+      const [board, { chats }, repos] = await Promise.all([readBoard(clyde), readChats(cli), checkouts(cli)]);
+      const { pickup, launches: all } = home.read(), launches = Object.values(all).filter((l) => !l.cleared);
+      const quests = board.filter((q) => q.state === "open" || q.state === "claimed" || launches.some((l) => l.quest === q.id));
       return {
-        quests, chats, launches: Object.values(launches).filter((l) => !l.cleared),
+        quests, chats, launches,
         pickup: { on: Boolean(pickup.automation), paused: pickup.paused, last: pickup.last },
         repos: [...new Set(repos.map((r) => r.slug))].sort(),
         homeless: homeless(repos, quests),
@@ -162,7 +167,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels">, { clyde, o
       if (answer.phase === "refused") withdraw(home.approvals, workspace, text);
       return answer;
     },
-  };
+  });
 }
 
 export default function activate(orca: OrcaWorkerApi): void {

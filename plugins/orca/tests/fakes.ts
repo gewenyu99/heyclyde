@@ -86,6 +86,14 @@ export function fakeOrca(answers: { launch?: () => Reply; create?: () => Reply; 
   return { orca, calls, count, agents, automations };
 }
 
+/** Refuses what Orca refuses between a page and its worker: a field that's there but undefined, a date, a function. */
+export function onlyJson<T>(value: T, at = "it"): T {
+  if (Array.isArray(value)) value.forEach((v, i) => onlyJson(v, `${at}[${i}]`));
+  else if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) Object.entries(value).forEach(([k, v]) => onlyJson(v, `${at}.${k}`));
+  else if (value !== null && !["string", "boolean"].includes(typeof value) && !Number.isFinite(value)) throw new Error(`${at} isn't JSON`);
+  return value;
+}
+
 const homes: string[] = [];
 process.on("exit", () => homes.forEach((d) => rmSync(d, { recursive: true, force: true })));
 export function tempDir(): string {

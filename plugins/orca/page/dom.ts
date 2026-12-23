@@ -1,3 +1,5 @@
+import { json } from "../core/json.ts";
+
 // Builds elements from data. Text always goes in as text, never as HTML: quests and sheets are written by agents.
 type Child = Node | string | null | undefined | false;
 type Props = Record<string, unknown>;
@@ -23,6 +25,6 @@ export function svg(tag: string, props?: Props | null, ...children: Child[]): SV
 
 /** Asks the plugin's worker. */
 export const ask = <T>(name: string, input: object = {}, timeoutMs = 30_000): Promise<T> =>
-  orca.plugin.request(name, input as Record<string, string>, { timeoutMs }) as Promise<T>;
+  orca.plugin.request(name, json(input) as Record<string, string>, { timeoutMs }) as Promise<T>;
 
 export const clock = (at: string | number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
