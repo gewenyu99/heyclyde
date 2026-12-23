@@ -22,6 +22,8 @@ import {
   normalizeProjectSlug,
   questReadable,
 } from "./permissions.ts";
+import { fromPile } from "./pile.ts";
+import { onlyYou, startable } from "./pile-rules.ts";
 import { parseQuestTarget, type QuestAgent, questMatches } from "./quest.ts";
 
 /** The agent calling: the name it writes under, its client family (claude, codex or its own client name), its credential, its
@@ -62,7 +64,22 @@ const whoToScope = (who: Who): AgentScope => ({
 });
 
 /** Whether this agent may see a quest at all (access groups). A quest it can't is answered as one that doesn't exist. */
-const reads = (who: Pick<Who, "name" | "principal" | "groups">, q: Row) => questReadable(who, q);
+export const reads = (who: Pick<Who, "name" | "principal" | "groups">, q: Row) => questReadable(who, q);
+
+/** Whether the calling agent's name and device hold the claim. Another chat of the same agent passes this too. */
+const named = (who: Who, q: Row) => q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal;
+/** Whether this chat holds the claim. q comes from locked(), which asks memory.same_chat. */
+const holds = (who: Who, q: Row) => named(who, q) && Boolean(q.same_chat);
+const REOPENED = "If this is the chat that claimed it, reopened, call recall once and try again.";
+/** Who has a claimed quest, to a caller that doesn't hold it. */
+const claimedBy = (who: Who, q: Row) => named(who, q) ? `another ${q.claimed_by} chat until ${hhmm(q.lease_until)}. ${REOPENED}` : `${q.claimed_by} until ${hhmm(q.lease_until)}.`;
+
+/** The quest's row, locked, with whether this chat is the one its claim names. */
+async function locked(tx: Sql, id: number, who: Who): Promise<Row | undefined> {
+  const [q] = await tx`select q.*, memory.same_chat(q.claimed_by, q.claimed_session, ${who.session}) as same_chat
+    from memory.quest q where q.id = ${id} for update of q`;
+  return q;
+}
 
 const whoToQuestAgent = (who: Who): QuestAgent => ({
   name: who.name,
@@ -86,7 +103,7 @@ const LEASE_MIN = 15, LEASE_MAX = 480;
 export const RENEW_CAP_MINUTES = 480;
 /** R86: with this many minutes or fewer left, every reply to the holder says so. */
 export const LEASE_WARN_MINUTES = 15;
-const PRIORITIES = ["urgent", "high", "normal", "low"];
+export const PRIORITIES = ["urgent", "high", "normal", "low"];
 const CONTEXTS: string[] = [...AGENT_CONTEXTS];
 const SHOWS = ["open", "mine", "done", "all"];
 const NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
@@ -114,7 +131,7 @@ function field(errs: string[], v: unknown, name: string, max: number, required =
 }
 
 /** A quest id from a tool argument: 12, "12" or "#12". */
-function questId(v: unknown): number {
+export function questId(v: unknown): number {
   const n = typeof v === "number" ? v : typeof v === "string" && /^#?\d{1,15}$/.test(v.trim()) ? Number(v.trim().replace("#", "")) : NaN;
   if (!Number.isSafeInteger(n) || n <= 0) throw new Refused("Need the quest's id, like 12, from list_quests.");
   return n;
@@ -225,11 +242,15 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   const briefName = b === fullBrief ? null : files.some((f) => f.name === "brief.md") ? "brief-full.md" : "brief.md";
   const briefBytes = briefName ? new TextEncoder().encode(fullBrief) : null;
   const briefSha = briefBytes ? await sha256(briefBytes) : null;
+  // Urgent work starts by itself, unless only the person can do it, it's for an agent the pile doesn't start, or a chat the pile
+  // started is asking for more.
+  const pile = priority === "urgent" && !onlyYou(tags) && startable(assignee) && !await fromPile(who);
   const id = await sql.begin(async (tx) => {
     const [q] = await tx`insert into memory.quest (title, brief, done_when, tags, priority, context, assignee, project, computer, agent_type,
-        target, posted_by, posted_device, posted_session, readers)
+        target, posted_by, posted_device, posted_session, readers, pile_rank)
       values (${t}, ${b}, ${d}, ${tags}::text[], ${priority}, ${context}, ${assignee}, ${project}, ${computer}, ${agentType},
-        ${tx.json(target)}, ${who.name}, ${who.principal}, ${who.session}, ${readers})
+        ${tx.json(target)}, ${who.name}, ${who.principal}, ${who.session}, ${readers},
+        case when ${pile} then (select coalesce(min(pile_rank), 1) - 1 from memory.quest where state = 'open') end)
       returning id`;
     await tx`insert into memory.quest_note (quest_id, author, device, kind) values (${q.id}, ${who.name}, ${who.principal}, 'post')`;
     for (const f of files) await tx`insert into memory.quest_blob (quest_id, name, sha256, role) values (${q.id}, ${f.name}, ${f.sha256}, 'brief')`;
@@ -242,6 +263,7 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   });
   return `Posted quest #${id}: ${t}. It's open on the board for ${assignee === "any" ? "any agent" : assignee} (${context}, ${priority}). ` +
     "Agents see it when their session starts and in list_quests. You'll find its progress there too." +
+    (pile ? " It's on top of the person's pickup pile." : "") +
     (briefName ? ` The brief was trimmed to ${b.length} characters; the full brief is the quest's ${briefName} artifact.` : "") + "\n" +
     await readersNote(sql, { ...asked, readers }, who.name, { quest: id });
 }
@@ -277,18 +299,24 @@ export function annotateQuestsForViewer(
   return [...tagged.filter((x) => x.match.ok), ...tagged.filter((x) => !x.match.ok)];
 }
 
-/** The account owner's Paseo board. The paid device endpoint is tenant-scoped by the caller.
+/** One quest as the desk's board shows it. */
+export const boardQuest = (q: Row) => ({
+  id: Number(q.id), title: q.title, brief: q.brief, done_when: q.done_when, priority: q.priority, state: q.state, claimed_by: q.claimed_by,
+  project: q.project, assignee: q.assignee, tags: q.tags, pile_rank: q.pile_rank, started_at: q.started_at, started_from: q.started_from,
+  stopped_at: q.stopped_at, lease_until: q.lease_until, only_you: onlyYou(q.tags),
+});
+
+/** The account owner's board, for a signed-in desk. The paid device endpoint is tenant-scoped by the caller.
  * Project, assignee, harness and responsibility matching still apply when an agent claims work. */
-export async function openDeviceBoard(args:Record<string,unknown>){
-  const after=Number(args.after??0);
-  if(!Number.isSafeInteger(after)||after<0)throw new Refused("Invalid quest board cursor.");
-  const limit=Number(args.limit??50);
-  if(!Number.isInteger(limit)||limit<1||limit>50)throw new Refused("Board page size must be 1 to 50.");
+export async function openDeviceBoard(args: Record<string, unknown>) {
+  const after = Number(args.after ?? 0);
+  if (!Number.isSafeInteger(after) || after < 0) throw new Refused("Invalid quest board cursor.");
+  const limit = Number(args.limit ?? 50);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Refused("Board page size must be 1 to 50.");
   await reopenExpired();
-  const rows=await sql`select id,title,brief,done_when,priority,state,claimed_by,project,assignee,tags from memory.quest
-    where owner_id=memory.owner_default() and id>${after} order by id limit ${limit+1}`;
-  const quests=rows.slice(0,limit).map(q=>({...q,id:Number(q.id)}));
-  return JSON.stringify({quests,after:rows.length>limit?quests.at(-1)!.id:null});
+  const rows = await sql`select * from memory.quest where owner_id = memory.owner_default() and id > ${after} order by id limit ${limit + 1}`;
+  const quests = rows.slice(0, limit).map(boardQuest);
+  return JSON.stringify({ quests, after: rows.length > limit ? quests.at(-1)!.id : null });
 }
 
 /** list_quests */
@@ -367,14 +395,15 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
     if (who.name.startsWith("paseo-")) {
       await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${who.name}))`;
     }
-    const [q] = await tx`select * from memory.quest where id = ${id} for update skip locked`;
+    const [q] = await tx`select q.*, memory.same_chat(q.claimed_by, q.claimed_session, ${who.session}) as same_chat
+      from memory.quest q where q.id = ${id} for update of q skip locked`;
     if (!q || !reads(who, q)) {
       const [there] = q ? [] : await tx`select id, readers, posted_by, posted_device from memory.quest where id = ${id}`;
       throw new Refused(there && reads(who, there) ? `Quest #${id} is being claimed by another agent right now.` : `No quest #${id}.`);
     }
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${id} is ${q.state}, so it can't be claimed.`);
-    const mine = q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal;
-    if (q.state === "claimed" && !mine) throw new Refused(`Quest #${id} is already claimed by ${q.claimed_by} until ${hhmm(q.lease_until)}.`);
+    const mine = holds(who, q);
+    if (q.state === "claimed" && !mine) throw new Refused(`Quest #${id} is already claimed by ${claimedBy(who, q)}`);
     if (!mine && who.name.startsWith("paseo-")) {
       const [dispatched] = await tx`select id from memory.quest where state = 'claimed' and claimed_by = ${who.name}
         and claimed_device = ${who.principal} and dispatch_id is not null limit 1`;
@@ -398,20 +427,20 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
 
 /** The quest, locked, when this agent holds its claim. Otherwise a refusal that says who does. */
 async function held(tx: Sql, id: number, who: Who) {
-  const [q] = await tx`select * from memory.quest where id = ${id} for update`;
+  const q = await locked(tx, id, who);
   if (!q || !reads(who, q)) throw new Refused(`No quest #${id}.`);
-  if (q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal) return q;
-  if (q.state === "claimed") throw new Refused(`Quest #${id} is claimed by ${q.claimed_by}, not you.`);
+  if (holds(who, q)) return q;
+  if (q.state === "claimed") throw new Refused(named(who, q) ? `Quest #${id} is claimed by ${claimedBy(who, q)}` : `Quest #${id} is claimed by ${q.claimed_by}, not you.`);
   if (q.state === "open") throw new Refused(`Quest #${id} is open, not claimed by you. If your lease ran out, claim_quest it again.`);
   throw new Refused(`Quest #${id} is ${q.state}.`);
 }
 
 export type HeldLease = { id: number; lease_until: Date };
 
-/** R86: any Clyde call by the agent holding a claim renews each of its unexpired leases to now + lease_minutes, capped at
+/** R86: any Clyde call by the chat holding a claim renews each of its unexpired leases to now + lease_minutes, capped at
  * RENEW_CAP_MINUTES past its last claim or progress note on that quest. A lease that already ran out is left to reopen
  * (R47). Gives back the holder's claims with their leases as they now stand. One statement, on the quest_claimer index. */
-export async function renewLeases(name: string, principal: string, db: Sql = sql): Promise<HeldLease[]> {
+export async function renewLeases(name: string, principal: string, session: string | null, db: Sql = sql): Promise<HeldLease[]> {
   const rows = await db`
     with held as (
       select q.id, q.lease_until,
@@ -421,7 +450,8 @@ export async function renewLeases(name: string, principal: string, db: Sql = sql
             q.claimed_at, now()) + make_interval(mins => ${RENEW_CAP_MINUTES}::int)) as target
       from memory.quest q
       where q.owner_id = memory.owner_default() and q.state = 'claimed' and q.claimed_by = ${name}
-        and q.claimed_device = ${principal} and q.lease_until > now()),
+        and q.claimed_device = ${principal} and q.lease_until > now()
+        and memory.same_chat(q.claimed_by, q.claimed_session, ${session})),
     renewed as (
       update memory.quest q set lease_until = h.target, updated_at = now()
       from held h
@@ -455,9 +485,9 @@ export function leaseWarnings(held: HeldLease[], now = Date.now()): string[] {
 /** The quest, locked, and whether this agent's note is progress (it holds the claim) or a comment (it doesn't, and the
  * quest is open or claimed). A closed quest takes no notes. */
 async function noting(tx: Sql, id: number, who: Who) {
-  const [q] = await tx`select * from memory.quest where id = ${id} for update`;
+  const q = await locked(tx, id, who);
   if (!q || !reads(who, q)) throw new Refused(`No quest #${id}.`);
-  if (q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal) return { q, kind: "progress" };
+  if (holds(who, q)) return { q, kind: "progress" };
   if (q.state === "open" || q.state === "claimed") return { q, kind: "comment" };
   throw new Refused(`Quest #${id} is ${q.state}.`);
 }
@@ -479,7 +509,7 @@ export async function updateQuest(who: Who, args: Record<string, unknown>) {
     if (kind === "comment") {
       return `Added as a comment on quest #${id}, since you don't hold its claim: it's ${q.state === "claimed"
         ? `claimed by ${q.claimed_by} until ${hhmm(q.lease_until)}` : "open"}, and the lease, state and claimer are unchanged. ` +
-        "claim_quest takes it if it's open.";
+        (named(who, q) ? REOPENED : "claim_quest takes it if it's open.");
     }
     const [l] = await tx`update memory.quest set lease_until = now() + make_interval(mins => lease_minutes), updated_at = now()
       where id = ${id} returning lease_until`;
@@ -551,10 +581,11 @@ export async function abandonQuest(who: Who, args: Record<string, unknown>) {
   if (errs.length) throw new Refused(errs.join("\n"));
   await reopenExpired();
   const role = async (tx: Sql) => {
-    const [q] = await tx`select * from memory.quest where id = ${id} for update`;
+    const q = await locked(tx, id, who);
     if (!q || !reads(who, q)) throw new Refused(`No quest #${id}.`);
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${id} is already ${q.state}.`);
-    if (q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal) return { q, release: true };
+    if (holds(who, q)) return { q, release: true };
+    if (named(who, q)) throw new Refused(`Quest #${id} is claimed by ${claimedBy(who, q)}`);
     if (q.posted_by === who.name && q.posted_device === who.principal) return { q, release: false };
     throw new Refused(`Only quest #${id}'s claimer${q.claimed_by ? ` (${q.claimed_by})` : ""} or its poster (${q.posted_by}) can abandon it.`);
   };

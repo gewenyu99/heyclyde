@@ -7,6 +7,7 @@ import type { Verdict } from "./billing/entitlement.ts";
 import * as limits from "./billing/limits.ts";
 import { config } from "./config.ts";
 import { sql } from "./db.ts";
+import * as pile from "./pile.ts";
 import * as quests from "./quests.ts";
 import { blameEntry } from "./archive.ts";
 import * as access from "./access.ts";
@@ -50,7 +51,8 @@ export const INSTRUCTIONS = "Clyde keeps one set of notes for all of a person's 
   "agent uses renews the lease, up to 8 hours past its last update_quest, and replies warn when under 15 minutes remain. " +
   "update_quest reports progress, or from an agent without the claim leaves a comment, and a lease that runs out puts the quest " +
   "back on the board. complete_quest closes a quest with the evidence and the id of the note the work produced. " +
-  "abandon_quest gives a claimed quest back, or withdraws a posted one. Done quests stay as history that recall finds. " +
+  "abandon_quest gives a claimed quest back, or withdraws a posted one. move_quest puts one in the person's pickup pile, whose " +
+  "quests start by themselves, only when the person asks. Done quests stay as history that recall finds. " +
   "Notes and quests are open to all of the person's agents by default. One that some agents should not read (evaluator-only " +
   "material, an independent review, anything the person said to keep from a worker) takes readers in remember or post_quest: " +
   "an access group, or @author. When unsure who should see it, readers \"ask\" with an audience tag saves it for its writer " +
@@ -421,7 +423,7 @@ export const TOOLS = [
     description: "Takes a quest from the board, so no other agent works on it. The claim is a lease, 4 hours unless " +
       "lease_minutes says otherwise. Any Clyde tool this agent uses renews it, up to 8 hours past its last update_quest, and " +
       "if it runs out the quest goes back on the board. The reply " +
-      "has the brief, done_when, the artifacts and the latest notes. Only one agent can hold a quest.",
+      "has the brief, done_when, the artifacts and the latest notes. Only one chat can hold a quest.",
     inputSchema: {
       type: "object", required: ["id"],
       properties: { id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 240") },
@@ -462,6 +464,19 @@ export const TOOLS = [
     inputSchema: {
       type: "object", required: ["id", "reason"],
       properties: { id: int("The quest's id"), reason: str("Why, up to 500 characters") },
+    },
+  },
+  {
+    name: "move_quest",
+    ...hints("Move quest", false, false),
+    description: "Moves an open quest on the person's board, only when the person asks. pile puts it in the pickup pile, whose quests " +
+      "start by themselves from the top. wall takes it out. high, normal and low change its bin.",
+    inputSchema: {
+      type: "object", required: ["id", "to"],
+      properties: {
+        id: int("The quest's id"), to: str("pile, wall, high, normal or low"), before: int("In the pile, the quest it goes above. Default: the bottom"),
+        project: str("The repo it's for, like owner/repo, when it has none"),
+      },
     },
   },
   {
@@ -726,6 +741,10 @@ function mailboxes(c: Pick<Call, "agent" | "client">): string[] {
 }
 
 /** The agent a quest tool acts as (R47). */
+/** The desk: the quest board of a signed-in computer, which acts for the person and is no agent. */
+const DESKS = new Set(["clyde-paseo-board", "clyde-orca-desk"]);
+const atDesk = (c: Call) => DESKS.has(c.client ?? "") && !c.agent && c.physicalDevice;
+
 const questor = (c: Call): quests.Who => ({
   name: nameOf(c), family: service.agentName(c.client), principal: c.principal, session: c.session,
   context: c.agent?.context ?? null, profile: c.agent ? `${c.agent.name}, a ${c.agent.context} agent on ${c.agent.surface}` : null,
@@ -825,10 +844,16 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   post_quest: (c) => quests.postQuest(questor(c), c.args),
   list_quests: (c) => {
     if(c.args.show !== "board")return quests.listQuests(questor(c),c.args);
-    if(c.client!=="clyde-paseo-board" || c.agent || !c.physicalDevice)throw new Refused("The shared board requires the signed-in desktop device.");
+    if (!atDesk(c)) throw new Refused("The shared board requires the signed-in desktop device.");
     return quests.openDeviceBoard(c.args);
   },
   dispatch_quest: (c) => quests.dispatchQuest(questor(c), c.args),
+  move_quest: (c) => pile.moveQuest({ desk: atDesk(c), who: questor(c) }, c.args),
+  // Not in TOOLS: it opens agents on the person's computer, so only the desk calls it and no agent is told of it.
+  start_quest: (c) => {
+    if (!atDesk(c)) throw new Refused("Only the signed-in desk starts quests.");
+    return pile.startQuest({ desk: true, who: questor(c) }, c.args);
+  },
   claim_quest: (c) => quests.claimQuest(questor(c), c.args),
   update_quest: (c) => quests.updateQuest(questor(c), c.args),
   complete_quest: (c) => quests.completeQuest(questor(c), c.args),
@@ -927,7 +952,7 @@ async function card(c: Parameters<typeof cardData>[0]): Promise<{ _meta: Record<
   }
 }
 
-const QUEST_TOOLS = new Set(["dispatch_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
+const QUEST_TOOLS = new Set(["dispatch_quest", "move_quest", "start_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
 
 async function answer(msg: RpcMessage, session: string | null, minted: { id?: string }, who: Principal, userAgent: string | null) {
   const id = msg.id;
@@ -1028,7 +1053,7 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
         // R86: any call by the agent holding a claim renews its leases. A failure here never costs the call itself.
         leaseHolder = nameOf({ agent: known.agent, client: known.client });
         try {
-          held = await quests.renewLeases(leaseHolder, principal);
+          held = await quests.renewLeases(leaseHolder, principal, session);
         } catch (e) {
           console.error(e);
         }
