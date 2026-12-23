@@ -69,7 +69,9 @@ async function countingProxy() {
         if (pending.length < at + 4) break
         const size = at + pending.readInt32BE(at)
         if (pending.length < size) break
-        if (started && (pending[0] === 0x50 || pending[0] === 0x51)) seen.statements++
+        // The driver looks up the array types once per connection it opens. That is no part of a recall, and it lands in whichever
+        // recall the second connection opens during.
+        if (started && (pending[0] === 0x50 || pending[0] === 0x51) && !pending.subarray(0, size).includes('pg_catalog.pg_type')) seen.statements++
         started = true
         pending = pending.subarray(size)
       }
