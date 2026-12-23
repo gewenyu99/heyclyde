@@ -73,14 +73,14 @@ test('R50: plan rows', { skip: SKIP }, () => {
     [true, false, 0, false, true, true])
   const free = by.free, starter = by.starter, clyde = by.clyde, own = by.owner
   assert.deepEqual([free.seats, free.recalls_month, free.remembers_month, Number(free.blob_bytes_total), Number(free.openai_tokens_month), free.artifacts, free.quests, free.connected_agents, free.overage, free.entries_total],
-    [1000, 50, 15, 0, 50000, false, false, 2, false, 25])
+    [100, 50, 15, 0, 300000, false, false, 2, false, 25])
   assert.deepEqual([Number(starter.price_micro_usd_month), Number(starter.openai_tokens_month), Number(starter.blob_bytes_total), starter.recalls_month,
     starter.remembers_month, starter.overage, Number(starter.margin_floor), starter.entries_total, starter.artifacts, starter.quests, starter.connected_agents],
     [2990000, 500000, 524288000, 600, 200, false, 0.2, 600, true, false, 3])
   assert.deepEqual([Number(clyde.price_micro_usd_month), Number(clyde.openai_tokens_month), Number(clyde.blob_bytes_total), clyde.recalls_month,
     clyde.remembers_month, clyde.overage, Number(clyde.margin_floor), clyde.entries_total], [12990000, 1500000, 5368709120, 2000, 500, true, 0.75, null])
   const limits = ['recalls_month', 'remembers_month', 'blob_bytes_total', 'openai_tokens_month', 'connected_agents', 'burst_calls',
-    'burst_seconds', 'overage_ceiling_micro_usd_month', 'seats', 'entries_total']
+    'burst_seconds', 'overage_ceiling_micro_usd_month', 'seats', 'entries_total', 'hook_bytes_month']
   assert.deepEqual(limits.filter((k) => own[k] !== null), [])
   assert.deepEqual(limits.filter((k) => partner[k] !== null), [])
 })

@@ -13,7 +13,7 @@ Clyde gives every agent a person runs one shared memory, so work picked up weeks
 - **Store listings.** Claude directory and plugin, ChatGPT and Codex, Gemini Connected Apps, Antigravity marketplace, Gemini CLI gallery, Grok.
 - **Tenancy.** `owner_id` on every per-user table, forced RLS, role `memory_tenant`.
 - **One plan.** Clyde at $12.99 a month with included usage, then metered overage at a 50% margin.
-- **Free allocation.** The first 1,000 accounts get a small, capped free allowance.
+- **Free allocation.** The first 100 accounts get a small, capped free allowance (R90).
 - **`/me` API.** The site's only door to a user's data, with the user's own JWT.
 - **Agent identity v2.** Nickname, type, harness, machine, repos and work flag. Quests target type and environment.
 
@@ -55,7 +55,7 @@ Wen's rulings, 2026-11-15, plus the recommendations he told the design to take w
 | D1 | One project, `wlhlncmgjqyidosunugv`. Wen's rows get his owner id in place | He asked to be a normal user of his own product. No copy, no second bill, no drift between two deploys |
 | D2 | Owner columns plus forced RLS, not schema-per-tenant | Per-tenant schemas mean every migration and every pg_cron job runs once per user. RLS fails closed when the owner isn't set |
 | D3 | One paid plan, Clyde, $12.99 a month with included usage. Overage at cost plus a fixed 50% margin | Wen: "just one plan tier with a covered limit, and then you will pay per usage", with "an extra 50% margin" |
-| D4 | Free allocation for the first 1,000 accounts, capped hard, no overage | Trying Clyde costs Wen about $0.014 a user a month and fits Pro's included usage |
+| D4 | Free allocation for the first 100 accounts (1,000 until R90), capped hard, no overage | Trying Clyde costs Wen about $0.014 a user a month and fits Pro's included usage |
 | D5 | Wen's account is plan `owner`: no limits, no billing | He dogfoods first and is always premium |
 | D6 | Store listings are a must-have, ahead of every site feature except Wen's own login | Wen: a manual MCP URL "is too awkward to use" |
 | D7 | The site is static assets on the existing `memory-proxy` Worker, talking only to `/me` on the function | One Worker, one deploy, one gate for quotas and audit. Static asset requests are free |

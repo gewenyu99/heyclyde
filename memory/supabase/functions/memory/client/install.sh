@@ -107,16 +107,20 @@ sign_in() {
     printf 'Your email: ' >/dev/tty; read -r email </dev/tty
   fi
   # Anyone not allowed stops here, before any email is sent.
-  python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1]}))' "$email" |
+  # The server also says whether the link may create the account, which it does for a new person while sign-up is open.
+  create=$(python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1]}))' "$email" |
     curl -sS -m 15 -X POST "$URL/install/check" -H "Content-Type: application/json" --data-binary @- |
-    python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if d.get("allowed") else d.get("error") or "not allowed")'
+    python3 -c 'import json, sys
+d = json.load(sys.stdin)
+if not d.get("allowed"): sys.exit(d.get("error") or "not allowed")
+print("1" if d.get("create_user") is True else "0")')
   set -- $(python3 -c 'import base64, hashlib, secrets
 v = secrets.token_urlsafe(48)
 print(v, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode(), secrets.token_urlsafe(24))')
   verifier=$1 challenge=$2 claim=$3
   redirect=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$URL/install/approve?claim=$claim")
-  python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1], "create_user": False, "code_challenge": sys.argv[2], "code_challenge_method": "s256"}))' \
-    "$email" "$challenge" | curl -fsS -m 15 -o /dev/null -X POST "$auth/otp?redirect_to=$redirect" \
+  python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1], "create_user": sys.argv[3] == "1", "code_challenge": sys.argv[2], "code_challenge_method": "s256"}))' \
+    "$email" "$challenge" "$create" | curl -fsS -m 15 -o /dev/null -X POST "$auth/otp?redirect_to=$redirect" \
     -H "apikey: $key" -H "Content-Type: application/json" --data-binary @-
   say "Check $email and click the sign-in link, from any device. Waiting..."
   code=

@@ -273,7 +273,7 @@ test('burst: shared across instances, hooks and the runtime token not counted', 
   }
 })
 
-test('free plan: the first 1,000 accounts, its limits give 402 with the checkout link, no artifacts, no quests, and 50k tokens', { skip: SKIP }, async () => {
+test('free plan: the first 100 accounts, its limits give 402 with the checkout link, no artifacts, no quests, and 300k tokens', { skip: SKIP }, async () => {
   const p = await paid()
   assert.equal((await tool(p.oauth, 'list_quests', {})).status, 200)
   const u = user()
@@ -295,7 +295,7 @@ test('free plan: the first 1,000 accounts, its limits give 402 with the checkout
   assert.equal((await remember(u.oauth)).status, 200)
   const tok = user()
   assert.equal((await rpc(tok.oauth, 'initialize', { protocolVersion: '2025-06-18' })).status, 200)
-  seed(tok, 'openai_tokens_month', 50_000)
+  seed(tok, 'openai_tokens_month', 300_000)
   const tokWrite = await remember(tok.oauth)
   assert.equal(tokWrite.status, 402, tokWrite.text)
   assert.ok(JSON.parse(tokWrite.text).checkout_url.includes(tok.id))
@@ -308,7 +308,7 @@ test('free plan: the first 1,000 accounts, its limits give 402 with the checkout
     assert.equal(sql(`select free_slot from memory.account where owner_id = '${late.id}'`)[0].free_slot, false)
     assert.equal((await recall(late.oauth)).status, 402)
   } finally {
-    sql(`update memory.plan set seats = 1000 where id = 'free'`)
+    sql(`update memory.plan set seats = 100 where id = 'free'`)
   }
 })
 

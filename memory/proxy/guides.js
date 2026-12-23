@@ -178,7 +178,7 @@ export const GUIDES = [
     faq: [
       ["Do Claude and ChatGPT talk to each other through Clyde?", "Not directly. They read and write the same notes, and they can leave work for each other on the quest board."],
       ["Is ChatGPT support finished?", "Not quite. It works through ChatGPT's developer mode and is marked work in progress."],
-      ["What does it cost?", "There's a tight free demo tier (10 seats at launch plus 10 per paid user, up to 1,000 total). Starter is $2.99 USD/month with hard caps, and the Clyde plan is $12.99 USD/month. Details are in the FAQ."],
+      ["What does it cost?", "There's a tight free demo tier for the first 100 users. Starter is $2.99 USD/month with hard caps, and the Clyde plan is $12.99 USD/month. Details are in the FAQ."],
     ],
     related: ["chatgpt-forgets", "claude-forgets", "hand-off-between-agents"],
   },

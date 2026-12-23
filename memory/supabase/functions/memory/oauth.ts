@@ -736,6 +736,35 @@ export async function inviteInfo(url: URL): Promise<Response> {
   });
 }
 
+/** Counts one sign-up try against the email and the address it came from. Why it may not go ahead, or null when it may. */
+async function signupLimited(req: Request, email: string): Promise<string | null> {
+  const client = await clientKey(req);
+  const [{ to, from }] = await sql`select
+      count(*) filter (where email = ${email})::int as to,
+      count(*) filter (where client = ${client})::int as from
+    from memory.signup_attempt where at > now() - interval '1 hour'`;
+  if (to >= MAX_PER_EMAIL) return "Too many sign-in emails to that address in the last hour. Try again later.";
+  if (from >= MAX_PER_CLIENT) return "Too many sign-ins from your address in the last hour. Try again later.";
+  await sql`delete from memory.signup_attempt where at < now() - interval '1 day'`;
+  await sql`insert into memory.signup_attempt (client, email) values (${client}, ${email})`;
+  return null;
+}
+
+/** POST /install/check (R89): whether the installer may send this email a sign-in link, and whether that link may create
+ * the account. The allowlist always may. Anyone else may while open_signup is on, under the website form's region and
+ * rate limits. */
+export async function installCheck(req: Request, email: string): Promise<Response> {
+  email = email.trim().toLowerCase();
+  const open = await openSignup();
+  if (await allowed(email)) return Response.json({ allowed: true, create_user: open });
+  if (!open) return Response.json({ error: `${email || "That email"} isn't on Clyde's allowlist, and sign-ups are closed right now.` }, { status: 403 });
+  if (!EMAIL.test(email)) return Response.json({ error: "Enter a valid email address." }, { status: 400 });
+  if (geoBlocked(geoOf(req, await viaProxy(req)))) return Response.json({ error: REFUSAL }, { status: 451 });
+  const tooMany = await signupLimited(req, email);
+  if (tooMany) return Response.json({ error: tooMany }, { status: 429 });
+  return Response.json({ allowed: true, create_user: true });
+}
+
 /** Public email sign-up from /invite: geo-checked, rate-limited, and gated on open_signup (or allowed_email or active invite code). */
 export async function inviteSignup(req: Request): Promise<Response> {
   const j = (body: unknown, status = 200) =>
@@ -768,15 +797,8 @@ export async function inviteSignup(req: Request): Promise<Response> {
   if (!validCode && !(await openSignup()) && !(await allowed(email))) {
     return j({ error: "Sign-ups are closed right now." }, 403);
   }
-  const client = await clientKey(req);
-  const [{ to, from }] = await sql`select
-      count(*) filter (where email = ${email})::int as to,
-      count(*) filter (where client = ${client})::int as from
-    from memory.signup_attempt where at > now() - interval '1 hour'`;
-  if (to >= MAX_PER_EMAIL) return j({ error: "Too many sign-in emails to that address in the last hour. Try again later." }, 429);
-  if (from >= MAX_PER_CLIENT) return j({ error: "Too many sign-ins from your address in the last hour. Try again later." }, 429);
-  await sql`delete from memory.signup_attempt where at < now() - interval '1 day'`;
-  await sql`insert into memory.signup_attempt (client, email) values (${client}, ${email})`;
+  const tooMany = await signupLimited(req, email);
+  if (tooMany) return j({ error: tooMany }, 429);
   const target = validCode
     ? `https://heyclyde.me/memories?onboarding=1&invite=${encodeURIComponent(validCode)}`
     : "https://heyclyde.me/memories?onboarding=1";

@@ -173,6 +173,8 @@ test('R74: the guard runs hourly', { skip: SKIP }, () => {
     exec(`delete from memory.usage where kind in ('ai', 'storage_gb_hours', 'egress_bytes', 'requests', 'db_bytes');`)
     apply('20261116050000_free_ratio_and_spend_cap.sql')
     apply('20261117000000_metering_r59.sql')
+    apply('20261224000000_bounded_logs_r90.sql')
+    sql(`select cron.unschedule('memory-log-retention')`)
     sql(`select cron.unschedule('memory-usage-sample') where exists (select 1 from cron.job where jobname = 'memory-usage-sample')`)
   }
 })
@@ -206,7 +208,7 @@ test('R75: free seats scale as N per M paid users (Clyde is 1st paid user) and s
   }
 })
 
-test('R75: free monthly spend pool, 50K per-user token cap, and quest-board gate stop free usage', { skip: SKIP }, async () => {
+test('R75: free monthly spend pool, per-user token cap, and quest-board gate stop free usage', { skip: SKIP }, async () => {
   exec(`update memory.account set free_slot = false;`)
   sql(`update memory.plan set seats = 1000, free_per_paid_n = 10, free_per_paid_m = 1 where id = 'free'`)
   const month = `date_trunc('month', now() at time zone 'utc')::date`

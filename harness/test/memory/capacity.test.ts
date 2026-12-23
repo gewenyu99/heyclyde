@@ -12,10 +12,10 @@ before(() => {
 })
 
 test('event retention', { skip: SKIP }, () => {
-  apply('20261117010000_event_retention_r66.sql')
+  apply('20261224000000_bounded_logs_r90.sql')
   try {
-    const [job] = sql(`select schedule, command from cron.job where jobname = 'memory-event-retention'`)
-    assert.ok(job, 'memory-event-retention cron job is scheduled')
+    const [job] = sql(`select schedule, command from cron.job where jobname = 'memory-log-retention'`)
+    assert.ok(job, 'memory-log-retention cron job is scheduled')
     assert.equal(job.schedule, '29 4 * * *')
 
     exec(`
@@ -34,7 +34,7 @@ test('event retention', { skip: SKIP }, () => {
     assert.equal(expired.n, 0, 'events created 181 days ago are deleted')
     assert.equal(kept.n, 4, 'events created 179 days ago stay intact')
   } finally {
-    exec(`select cron.unschedule('memory-event-retention') where exists (select 1 from cron.job where jobname = 'memory-event-retention');`)
+    exec(`select cron.unschedule('memory-log-retention') where exists (select 1 from cron.job where jobname = 'memory-log-retention');`)
   }
 })
 

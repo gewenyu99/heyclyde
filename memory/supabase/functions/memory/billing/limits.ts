@@ -20,7 +20,7 @@ export type Metered = "recalls_month" | "remembers_month" | "openai_tokens_month
 export const FREE_POOL_OWNER = "00000000-0000-0000-0000-00000000f4ee";
 const MONTHLY = new Set<string>([
   "recalls_month", "remembers_month", "openai_tokens_month", "overage_micro_usd_month", "free_pool_micro_usd_month",
-  "ai", "storage_gb_hours", "egress_bytes", "requests", "db_bytes",
+  "ai", "storage_gb_hours", "egress_bytes", "requests", "db_bytes", "hook_bytes_month",
 ]);
 const TOTAL_PERIOD = "1970-01-01";
 
@@ -203,6 +203,10 @@ export async function assertTokens(v: Verdict | undefined) {
   if (await used(v.owner, "openai_tokens_month") >= cap) throw await over(v, "openai_tokens_month", cap);
 }
 
+/** Whether the owner this request runs for has a token allowance of their own, so what they spend is bounded by it, by the free
+ * pool or by their spend limit, and never by the budget everyone else shares (R90). */
+export const hasOwnTokens = () => (current.getStore()?.v.plan.openai_tokens_month ?? null) !== null;
+
 /** Why the owner this request runs for may not spend OpenAI tokens now, or null. budget.ts asks before every call, so a
  * recall at the cap serves keyword ranks, degraded, and spends nothing. */
 export async function ownerTokensSpent(): Promise<string | null> {
@@ -363,6 +367,20 @@ export async function burst(v: Verdict | undefined) {
   const wait = r?.wait ?? secs;
   throw new Limited(Response.json({ error: `Clyde: more than ${cap} calls in ${secs} seconds. Try again in ${wait} second${wait === 1 ? "" : "s"}.` },
     { status: 429, headers: { "retry-after": String(wait) } }));
+}
+
+/** Whether this owner's hook events may still be stored this month, counting this one (R90). Hooks are too many for the burst
+ * limit and run by themselves, so past the plan's hook_bytes_month they're dropped, never refused. */
+export async function takeHookBytes(v: Verdict | undefined, payload: unknown): Promise<boolean> {
+  const cap = v?.plan.hook_bytes_month ?? null;
+  if (!v || cap === null) return true;
+  const bytes = new TextEncoder().encode(JSON.stringify(payload)).length;
+  if (bytes > cap) return false;
+  const rows = await sql`insert into memory.usage as u (owner_id, period, kind, amount)
+      values (${v.owner}, ${periodOf("hook_bytes_month")}, 'hook_bytes_month', ${bytes})
+    on conflict (owner_id, period, kind) do update set amount = u.amount + excluded.amount where u.amount + excluded.amount <= ${cap}
+    returning 1`;
+  return rows.length > 0;
 }
 
 /** How many computers this owner has claimed and not revoked, against connected_agents. */

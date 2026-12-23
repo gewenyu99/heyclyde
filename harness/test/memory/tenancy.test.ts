@@ -95,7 +95,8 @@ test('R48: memory_tenant sees only its owner', { skip: SKIP }, () => {
     `select memory.claim_free_seat('${A}'::uuid)`,
     `select memory.cost_reading()`,
     `select memory.sample_usage()`,
-    `select memory.purge_events(interval '1 day')`,
+    `select memory.purge_logs()`,
+    `select * from memory.log_windows()`,
     `update memory.account set email = 'gewenyu99@gmail.com', email_confirmed = true where owner_id = '${A}'::uuid`,
     `update memory.account set free_slot = true where owner_id = '${A}'::uuid`,
   ]) {

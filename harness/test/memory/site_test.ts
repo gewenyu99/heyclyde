@@ -170,7 +170,7 @@ Deno.test("R90: the free plan's copy", async () => {
   for (const path of ['/', '/docs', '/terms', '/privacy', '/llms.txt']) {
     const { r, html } = await get(`https://heyclyde.me${path}`)
     assert.equal(r.status, 200, path)
-    const t = path === '/llms.txt' ? html : text(html)
+    const t = path === '/llms.txt' ? await r.text() : text(html)
     assert.ok(!/per paid user|\+10|10 seats|1,000 users|50K tokens/.test(t), `${path} still ties free seats to paying users`)
     if (/100 (seats|users)/.test(t)) said.push(path)
   }
