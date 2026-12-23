@@ -20,9 +20,9 @@ export type FakeCall = { path: string; body: any; headers: Record<string, string
 export type FakeOpenAI = { url: string; geminiUrl: string; calls: FakeCall[]; options: FakeOptions; close: () => Promise<void> }
 /** embedTokens, when set, is the usage every embedding answer reports (tokens covers the rest).
  * delayMs holds every /decisions answer that long. failShadow answers 500 to every call the shadow runner tags with
- * x-memory-purpose: shadow. Both are the fake's options, so the function itself has no fault switch, and a test may change
- * them on the running fake through its `options`. */
-export type FakeOptions = { delayMs?: number; failShadow?: boolean; tokens?: number; embedTokens?: number }
+ * x-memory-purpose: shadow. geminiStatus answers every Gemini call with that error. All are the fake's options, so the
+ * function itself has no fault switch, and a test may change them on the running fake through its `options`. */
+export type FakeOptions = { delayMs?: number; failShadow?: boolean; geminiStatus?: number; tokens?: number; embedTokens?: number }
 
 function vector(text: string): number[] {
   const v = new Array<number>(DIM).fill(0)
@@ -93,7 +93,7 @@ export async function startFakeOpenAI(options: FakeOptions = {}): Promise<FakeOp
         body = null
       }
       const shadow = req.headers['x-memory-purpose'] === 'shadow'
-      const down = JSON.stringify(body ?? '').includes(FAKE_DOWN) || (shadow && options.failShadow)
+      const down = JSON.stringify(body ?? '').includes(FAKE_DOWN) || (shadow && options.failShadow) || (gemini && Boolean(options.geminiStatus))
       const safety = gemini && path === '/decisions' && JSON.stringify(body ?? '').includes(FAKE_SAFETY)
       const authOk = gemini ? Boolean(req.headers['x-goog-api-key']) && !req.headers.authorization : Boolean(req.headers.authorization)
       const out = !down && !safety && req.method === 'POST' && body && authOk ? answer(path, body, gemini, options.tokens, options.embedTokens) as any : null
@@ -107,7 +107,7 @@ export async function startFakeOpenAI(options: FakeOptions = {}): Promise<FakeOp
       })
       const send = () => {
         if (down) {
-          res.writeHead(500, { 'content-type': 'application/json' })
+          res.writeHead((gemini && options.geminiStatus) || 500, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ error: { message: 'fake OpenAI is down' } }))
           return
         }

@@ -78,6 +78,8 @@ type Fake = {
   answer: Record<string, { status: number; body: string }>
   /** What GET /messages/<agent> answers. */
   inbox: string
+  /** What /install/check says about create_user. Unset, the answer leaves it out, as servers before R89 did. */
+  createUser?: boolean
   delayMs: number
   close: () => Promise<void>
 }
@@ -130,7 +132,7 @@ async function fakeServer(version = NEW): Promise<Fake> {
         return
       }
       if (req.method === 'POST' && req.url === '/install/check') {
-        res.end(JSON.stringify({ allowed: true }))
+        res.end(JSON.stringify({ allowed: true, ...(fake.createUser === undefined ? {} : { create_user: fake.createUser }) }))
         return
       }
       if (req.method === 'POST' && req.url?.startsWith('/auth/otp')) {
@@ -1463,6 +1465,26 @@ test('MEMORY_CLAUDE=plugin leaves Claude Code\'s MCP server to the plugin and ke
   }
 })
 
+// R89 (#94): the server says whether a sign-in link may create the account.
+test('R89: the installer asks for a new account only when told to', async () => {
+  const fake = await fakeServer(NEW)
+  try {
+    for (const createUser of [true, false]) {
+      fake.createUser = createUser
+      const home = tempDir('memory-new-')
+      try {
+        const ran = await installAlone(fake, home, { env: { MEMORY_EMAIL: 'new@example.com' } })
+        assert.equal(ran.code, 0, ran.stderr)
+        assert.equal(JSON.parse(fake.bodies['POST /auth/otp'].at(-1)!).create_user, createUser)
+      } finally {
+        rmSync(home, { recursive: true, force: true })
+      }
+    }
+  } finally {
+    await fake.close()
+  }
+})
+
 test('with MEMORY_EMAIL and no terminal, the installer signs in without asking', async () => {
   const fake = await fakeServer(NEW)
   const home = tempDir('memory-email-')
@@ -1473,6 +1495,7 @@ test('with MEMORY_EMAIL and no terminal, the installer signs in without asking',
     assert.equal(JSON.parse(fake.bodies['POST /install/check'][0]).email, 'wen@example.com')
     assert.equal(JSON.parse(fake.bodies['POST /auth/otp'][0]).email, 'wen@example.com', 'the sign-in link went to that email')
     assert.match(ran.stderr, /Check wen@example\.com and click the sign-in link/, 'the waiting line goes to stderr with no terminal')
+    assert.equal(JSON.parse(fake.bodies['POST /auth/otp'][0]).create_user, false, "a server that doesn't say so gets no new account")
   } finally {
     await fake.close()
     rmSync(home, { recursive: true, force: true })

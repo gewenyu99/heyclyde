@@ -141,7 +141,8 @@ Deno.test('pricing matches memory.plan', async () => {
   const freeRecalls = /recalls_month = (\d+)/.exec(tierSql)![1]
   const freeWrites = /remembers_month = (\d+)/.exec(tierSql)![1]
   const freeAgents = /connected_agents = (\d+)/.exec(tierSql)![1]
-  const freeSeats = /seats = (\d+)/.exec(tierSql)![1]
+  const boundedSql = Deno.readTextFileSync(new URL('../../../memory/supabase/migrations/20261224000000_bounded_logs_r90.sql', import.meta.url))
+  const freeSeats = /seats = (\d+)/.exec(boundedSql)![1]
 
   const t = text((await get('https://heyclyde.me/')).html)
   const n = (v: string) => Number(v).toLocaleString('en-US')
@@ -161,6 +162,20 @@ Deno.test('pricing matches memory.plan', async () => {
   assert.ok(t.includes(`first ${n(freeSeats)} users`), `free: first ${n(freeSeats)} users`)
   const plans = /<section[^>]*id="pricing"[\s\S]*?<\/section>/.exec((await get('https://heyclyde.me/')).html)?.[0] ?? ''
   assert.ok(plans && !/\bremembers\b/.test(plans), 'plans count writes, not remembers')
+})
+
+// R90 (like-vincent #95): 100 flat free seats, wherever the site says so.
+Deno.test("R90: the free plan's copy", async () => {
+  const said: string[] = []
+  for (const path of ['/', '/docs', '/terms', '/privacy', '/llms.txt']) {
+    const { r, html } = await get(`https://heyclyde.me${path}`)
+    assert.equal(r.status, 200, path)
+    const t = path === '/llms.txt' ? html : text(html)
+    assert.ok(!/per paid user|\+10|10 seats|1,000 users|50K tokens/.test(t), `${path} still ties free seats to paying users`)
+    if (/100 (seats|users)/.test(t)) said.push(path)
+  }
+  assert.deepEqual(said, ['/', '/terms', '/llms.txt'])
+  assert.match(text((await get('https://heyclyde.me/privacy')).html), /deleted after 7 days on Free and 30 days on Starter and Clyde/)
 })
 
 Deno.test('the other pages, the 404 and the www redirect', async () => {

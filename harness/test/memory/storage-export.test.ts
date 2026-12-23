@@ -12,7 +12,7 @@ import { test } from 'node:test'
 import { repoRoot } from '../../src/config.ts'
 import { request } from '../../src/request.ts'
 import { bearer, bedFor, countOf, nonce, note, sha256, upload } from './bed.ts'
-import { SKIP, sql, startRealMemory, startStorageBed, type RealMemory } from './server.ts'
+import { exec, SKIP, sql, startRealMemory, startStorageBed, type RealMemory } from './server.ts'
 
 const BACKUP = `backup-${randomBytes(6).toString('hex')}`
 
@@ -169,6 +169,33 @@ test('R20 storage: exporting 19,100 blob rows takes 100 requests or fewer', { sk
   } finally {
     proxy.closeAllConnections()
     proxy.close()
+    await memory.close()
+  }
+})
+
+// R23 (#27): the nightly backup died with HTTP 546 because 2,000 rows of a log table can pass the function's memory.
+test('R23: every table\'s pages are cut by bytes, and export.py still gets every row', { skip: SKIP }, async () => {
+  const memory = await bedWithBackupToken({ MEMORY_EXPORT_PAGE_BYTES: '100000' })
+  try {
+    // 40 events of about 10 KB and one bigger than a whole page.
+    exec(`insert into memory.event (event, payload) select 'Stop', jsonb_build_object('n', g, 'text', repeat('x', 10000)) from generate_series(1, 40) g;
+      insert into memory.event (event, payload) values ('Stop', jsonb_build_object('n', 41, 'text', repeat('y', 250000)));`)
+    const { rows, pages } = await exported(memory, 'event')
+    assert.deepEqual(rows.filter((r) => r.payload?.text).map((r) => r.payload.n), Array.from({ length: 41 }, (_, i) => i + 1))
+    assert.ok(rows.every((r) => !('page_bytes' in r) && !('page_row' in r) && !('page_rows' in r)))
+    assert.ok(pages.length >= 5, `${pages.length} pages`)
+    assert.ok(pages.slice(0, -1).every((p) => p['x-truncated'] === '1') && !pages.at(-1)!['x-truncated'])
+    const out = await new Promise<{ code: number | null; text: string }>((resolve) => {
+      const child = spawn('python3', [join(repoRoot(), 'memory', 'backup', 'export.py')], {
+        env: { ...process.env, MEMORY_URL: memory.url, MEMORY_BACKUP_TOKEN: BACKUP }, stdio: ['ignore', 'pipe', 'inherit'],
+      })
+      let text = ''
+      child.stdout!.on('data', (c) => (text += c))
+      child.on('close', (code) => resolve({ code, text }))
+    })
+    assert.equal(out.code, 0)
+    assert.equal(out.text.split('\n').filter((l) => l.includes('"table":"event"')).length, rows.length)
+  } finally {
     await memory.close()
   }
 })
