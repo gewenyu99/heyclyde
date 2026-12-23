@@ -9,14 +9,7 @@
     "index.server.ts",
     "client/",
     "server/",
-    "shared/",
-    "runtime/bin/",
-    "runtime/src/",
-    "runtime/flows/",
-    "runtime/pi/",
-    "runtime/package.json",
-    "runtime/package-lock.json",
-    "skills/"
+    "shared/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

@@ -8,7 +8,7 @@ Use the [Clyde design system](./design/README.md) for the shared brand, tokens, 
 
 ## Paseo
 
-The [Paseo plugin](./plugins/paseo/OVERVIEW.md) includes the local orchestration runtime, chat memory cards, approvals, and quest panel. From this checkout run `npm --prefix plugins/paseo ci`, then `paseo plugin install "$PWD/plugins/paseo"`. In a project chat, `/clyde` opens the panel. `/clyde-recall <query>` recalls project notes into that chat.
+The [Paseo plugin](./plugins/paseo/OVERVIEW.md) adds chat memory cards, the quest board, and Clyde tools for every Paseo agent. From this checkout run `npm --prefix plugins/paseo ci`, then `paseo plugin install "$PWD/plugins/paseo"`. In a project chat, `/clyde` opens the panel. `/clyde-recall <query>` recalls project notes into that chat.
 
 ## Packages
 

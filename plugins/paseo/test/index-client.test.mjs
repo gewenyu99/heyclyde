@@ -14,18 +14,12 @@ function loadClient() {
   const panel = () => {}, sidecar = () => {};
   const modules = {
     "react/jsx-runtime": { jsx, jsxs: jsx },
-    "@getpaseo/plugin/client": {
-      useRpc: () => async () => ({}),
-    },
     "@getpaseo/plugin/client/ui": { SidebarRow: "SidebarRow" },
-    "@tanstack/react-query": { useQuery: () => ({}) },
-    "react-native": { Text: "Text", View: "View", Pressable: "Pressable", ScrollView: "ScrollView" },
     "./client/brand": { scheme: () => "light", clydeTheme: t => t },
     "./client/brand.generated": { artwork: { light: { mark: "mark" } } },
     "./client/icon": { clydeIcon: "icon" },
     "./client/screen": { ClydeScreen: () => {}, ClydeWorkspacePanel: panel },
     "./client/sidecar": { Sidecar: sidecar },
-    "./client/nodes": { useLive() {}, tones: () => ({}) },
   };
   const exports = {};
   new Function("require", "exports", output)(name => modules[name] ?? {}, exports);

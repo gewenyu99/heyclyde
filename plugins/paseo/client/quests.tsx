@@ -7,10 +7,11 @@ import { Linking, Pressable, ScrollView, Text, TextInput, View } from "react-nat
 import { boardRpc, newQuestRpc, projectsRpc, questProjectMatches, sharedBoardRpc, spawnQuestRpc, type BoardQuest } from "../shared/clyde";
 import { artwork, palette } from "./brand.generated";
 import { formatRpcError, MIN_HIT_HEIGHT, scheme, tones } from "./palette";
-import { requestId } from "./request-id";
 
 export type QuestStampKind = "picked-up" | "needs-review" | "done" | "abandoned";
 export type QuestStampSpec = { kind: QuestStampKind; label: string; detail?: string; tone: "blue" | "amber" | "green" | "red" };
+
+const REVIEW_STATES = ["review", "needs_review", "in_review"];
 
 /** Resolve the classic rubber stamp for a quest's current state (open quests stay unstamped). */
 export function questStamp(q: BoardQuest): QuestStampSpec | null {
@@ -21,11 +22,10 @@ export function questStamp(q: BoardQuest): QuestStampSpec | null {
   if (state === "abandoned") {
     return { kind: "abandoned", label: "ABANDONED", tone: "red" };
   }
-  if (q.needs_review || ["review", "needs_review", "in_review"].includes(state)) {
-    const detail = q.run_status === "asking" ? "awaiting you" : q.claimed_by || undefined;
-    return { kind: "needs-review", label: "NEEDS REVIEW", detail, tone: "amber" };
+  if (REVIEW_STATES.includes(state)) {
+    return { kind: "needs-review", label: "NEEDS REVIEW", detail: q.claimed_by || undefined, tone: "amber" };
   }
-  if (state === "claimed" || q.run_id) {
+  if (state === "claimed") {
     return { kind: "picked-up", label: "PICKED UP", detail: q.claimed_by || undefined, tone: "blue" };
   }
   return null;
@@ -113,32 +113,13 @@ export type QuestProjectOption = {
   path: string;
   kind: string;
   eligible: boolean;
-  workspaces: { id: string; name: string; path: string }[];
   chats: { id: string; title: string; provider: string; updatedAt: string }[];
 };
 
-/** Resolve an unambiguous project and workspace for one-click quest acceptance. */
-export function resolveQuestTarget(
-  quest: BoardQuest,
-  projects: readonly QuestProjectOption[] | undefined,
-  pinnedWorkspaceId?: string,
-): { project: QuestProjectOption; workspaceId?: string } | null {
-  if (!projects?.length) return null;
+/** The one project a quest can start in, or null when the person has to choose. */
+export function resolveQuestTarget(quest: BoardQuest, projects: readonly QuestProjectOption[]): QuestProjectOption | null {
   const matching = projects.filter(p => p.eligible !== false && questProjectMatches(p.slug, quest.project));
-  if (pinnedWorkspaceId) {
-    const pinned = matching.find(p => p.workspaces.some(w => w.id === pinnedWorkspaceId)) ?? (matching.length === 1 ? matching[0] : undefined);
-    return pinned ? { project: pinned, workspaceId: pinnedWorkspaceId } : null;
-  }
-  if (matching.length !== 1) return null;
-  const project = matching[0];
-  if (project.kind !== "git") {
-    const rootWs = project.workspaces.find(w => w.path === project.path);
-    return { project, workspaceId: rootWs?.id };
-  }
-  if (project.workspaces.length === 0) return { project };
-  if (project.workspaces.length === 1) return { project, workspaceId: project.workspaces[0].id };
-  const primary = project.workspaces.find(w => w.path === project.path) ?? project.workspaces[0];
-  return { project, workspaceId: primary?.id };
+  return matching.length === 1 ? matching[0] : null;
 }
 
 function RubberStamp({ theme, stamp }: { theme: PluginTheme; stamp: QuestStampSpec }) {
@@ -182,29 +163,26 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
   theme: PluginTheme;
   agent?: string;
   workspaceId?: string;
-  onStarted: (id: string) => void;
+  onStarted: (agentId: string) => void;
 }) {
   const c = theme.colors;
   const mode = scheme(theme);
   const paper = palette[mode];
-  const t = tones(theme);
   const [boardWidth, setBoardWidth] = useState(0);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"active" | "picked" | "finished">("active");
   const [expanded, setExpanded] = useState<number | null>(null);
   const [startingId, setStartingId] = useState<number | null>(null);
   const [project, setProject] = useState("");
-  const [workspace, setWorkspace] = useState("");
   const [existing, setExisting] = useState(false);
   const [chosen, setChosen] = useState("");
-  const [menu, setMenu] = useState<"project" | "workspace" | "chat" | null>(null);
+  const [menu, setMenu] = useState<"project" | "chat" | null>(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const locked = useRef(false);
-  const pending = useRef<{ key: string; id: string } | null>(null);
   const read = useRpc(sharedBoardRpc), readProjects = useRpc(projectsRpc), scoped = useRpc(boardRpc);
   const startNew = useRpc(newQuestRpc), spawn = useRpc(spawnQuestRpc), cache = useQueryClient();
   const query = useQuery({ queryKey: ["clyde", "shared-quests"], queryFn: () => read({}), refetchInterval: 30000, retry: false });
-  // Load projects eagerly so clicking Accept on any sticky note starts an orchestrated task in one click.
+  // Load projects eagerly so clicking Accept on any sticky note starts an agent in one click.
   const projects = useQuery({ queryKey: ["clyde", "projects", workspaceId ?? "all"], queryFn: () => readProjects({ workspaceId }) });
   const projectList = Array.isArray(projects.data) ? projects.data : [];
   const allQuests = query.data?.quests ?? [];
@@ -212,16 +190,13 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
   // Match the server's canonical slug; project names and path basenames can collide.
   const targets = projectList.filter(p => p.eligible !== false && questProjectMatches(p.slug, currentQuest?.project));
   const target = targets.find(p => p.id === project) ?? (targets.length === 1 ? targets[0] : undefined);
-  const workspaces = target?.workspaces ?? [];
-  const targetWorkspace = workspaceId || workspaces.find(w => w.id === workspace)?.id || (target?.kind === "git" && workspaces.length === 1 ? workspaces[0].id : undefined);
-  const needsWorkspace = target?.kind === "git" && !targetWorkspace && workspaces.length > 1;
   const chats = target?.chats ?? [];
   const agent = chats.find(chat => chat.id === chosen)?.id || chats.find(chat => chat.id === activeAgent)?.id;
   const matches = useQuery({ queryKey: ["clyde", "eligible-quests", agent], queryFn: () => scoped({ agent: agent! }), enabled: existing && !!agent, refetchInterval: 30000, retry: false });
   const eligible = new Set(matches.data?.map(q => q.id) ?? []);
   const term = search.trim().toLowerCase().replace(/^#/, "");
   const isFinished = (q: BoardQuest) => q.state === "done" || q.state === "abandoned";
-  const isPickedOrReview = (q: BoardQuest) => !isFinished(q) && (q.state === "claimed" || q.needs_review || !!q.run_id || ["review", "needs_review", "in_review"].includes((q.state || "").toLowerCase()));
+  const isPickedOrReview = (q: BoardQuest) => !isFinished(q) && ["claimed", ...REVIEW_STATES].includes((q.state || "").toLowerCase());
   const activeCount = allQuests.filter(q => !isFinished(q)).length;
   const pickedCount = allQuests.filter(isPickedOrReview).length;
   const finishedCount = allQuests.filter(isFinished).length;
@@ -232,21 +207,18 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
   const colCount = stickyColumns(boardWidth);
   const columns = distributeMasonry(quests, colCount, expanded);
 
-  async function launchQuest(id: number, target: { id: string }, targetWorkspace?: string, useExistingAgentId?: string) {
+  async function launchQuest(id: number, target: { id: string }, existingAgentId?: string) {
     if (locked.current) return;
     locked.current = true;
     setBusy(true);
     setStartingId(id);
     setError("");
-    const key = JSON.stringify([id, target.id, targetWorkspace ?? ""]);
-    if (pending.current?.key !== key) pending.current = { key, id: requestId() };
     try {
-      const run = useExistingAgentId
-        ? await spawn({ agent: useExistingAgentId, quest: id })
-        : await startNew({ quest: id, project: target.id, ...(targetWorkspace ? { workspaceId: targetWorkspace } : {}), requestId: pending.current.id });
-      pending.current = null;
+      const { agentId } = existingAgentId
+        ? await spawn({ agent: existingAgentId, quest: id })
+        : await startNew({ quest: id, project: target.id });
       void cache.invalidateQueries({ queryKey: ["clyde"] });
-      onStarted(run.id);
+      onStarted(agentId);
     } catch (e) {
       setExpanded(id);
       setError(formatRpcError(e));
@@ -258,24 +230,23 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
   }
 
   async function start(id: number) {
-    if (!target || locked.current || (!existing && needsWorkspace) || (existing && (!agent || !eligible.has(id)))) return;
-    await launchQuest(id, target, targetWorkspace, existing ? agent : undefined);
+    if (!target || locked.current || (existing && (!agent || !eligible.has(id)))) return;
+    await launchQuest(id, target, existing ? agent : undefined);
   }
 
   async function quickAccept(q: BoardQuest) {
     if (locked.current || busy) return;
     const assigned = !!q.assignee && q.assignee !== "any";
     if (!assigned) {
-      const resolved = resolveQuestTarget(q, projectList as QuestProjectOption[], workspaceId);
+      const resolved = resolveQuestTarget(q, projectList);
       if (resolved) {
-        await launchQuest(q.id, resolved.project, resolved.workspaceId);
+        await launchQuest(q.id, resolved);
         return;
       }
     }
     // Fall back to expanding the sticky note inline when a project/chat choice is required.
     setExpanded(q.id);
     setProject("");
-    setWorkspace("");
     setChosen("");
     setExisting(assigned);
     setMenu(assigned ? "chat" : "project");
@@ -381,9 +352,9 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
                 {col.map(q => {
                   const stamp = questStamp(q);
                   const finished = isFinished(q);
-                  const isOpen = (!q.state || q.state === "open") && !q.run_id && !q.needs_review;
+                  const isOpen = !q.state || q.state === "open";
                   const assigned = !!q.assignee && q.assignee !== "any";
-                  const startDisabled = busy || !target || (existing ? !agent || !eligible.has(q.id) : needsWorkspace);
+                  const startDisabled = busy || !target || (existing && (!agent || !eligible.has(q.id)));
                   const highPriority = ["high", "urgent"].includes(q.priority);
                   const isExpanded = expanded === q.id;
                   const isStartingThis = startingId === q.id;
@@ -460,7 +431,6 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
                           onPress={() => {
                             setExpanded(isExpanded ? null : q.id);
                             setProject("");
-                            setWorkspace("");
                             setChosen("");
                             setExisting(assigned);
                             setMenu(null);
@@ -493,11 +463,11 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
                           </View>
                         </Pressable>
 
-                        {/* One-click Accept / Open action right on the sticky note */}
+                        {/* One-click Accept right on the sticky note */}
                         {isOpen && !isExpanded && (
                           <Pressable
                             accessibilityRole="button"
-                            accessibilityLabel={`Accept quest #${q.id} and open orchestrated task`}
+                            accessibilityLabel={`Accept quest #${q.id} and start an agent`}
                             accessibilityState={{ disabled: busy }}
                             disabled={busy}
                             onPress={() => void quickAccept(q)}
@@ -511,28 +481,8 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
                             }}
                           >
                             <Text style={{ color: busy ? c.foregroundMuted : c.accentForeground, fontSize: 13, fontWeight: "700" }}>
-                              {isStartingThis ? "Opening task…" : "Accept quest →"}
+                              {isStartingThis ? "Starting agent…" : "Accept quest →"}
                             </Text>
-                          </Pressable>
-                        )}
-
-                        {!isOpen && q.run_id && !isExpanded && (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={`Open active run for quest #${q.id}`}
-                            onPress={() => onStarted(q.run_id!)}
-                            style={{
-                              minHeight: MIN_HIT_HEIGHT,
-                              justifyContent: "center",
-                              alignItems: "center",
-                              backgroundColor: t.blue.soft,
-                              borderWidth: 1,
-                              borderColor: t.blue.ink,
-                              borderRadius: 6,
-                              paddingHorizontal: 12,
-                            }}
-                          >
-                            <Text style={{ color: t.blue.ink, fontSize: 13, fontWeight: "700" }}>Open active run ↗</Text>
                           </Pressable>
                         )}
 
@@ -545,24 +495,6 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
                                 <Text selectable style={{ color: paper.ink, fontSize: 13, lineHeight: 19 }}>{q.done_when}</Text>
                               </View>
                             )}
-                            {q.run_id && (
-                              <Pressable
-                                accessibilityRole="button"
-                                onPress={() => onStarted(q.run_id!)}
-                                style={{
-                                  minHeight: MIN_HIT_HEIGHT,
-                                  justifyContent: "center",
-                                  alignSelf: "flex-start",
-                                  backgroundColor: t.blue.soft,
-                                  borderWidth: 1,
-                                  borderColor: t.blue.ink,
-                                  borderRadius: 6,
-                                  paddingHorizontal: 12,
-                                }}
-                              >
-                                <Text style={{ color: t.blue.ink, fontSize: 13, fontWeight: "700" }}>Open active run ↗</Text>
-                              </Pressable>
-                            )}
                             {isOpen ? (
                               <>
                                 {assigned && <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>Assigned to {q.assignee}</Text>}
@@ -570,7 +502,7 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
                                 {menu === "project" && (
                                   <View style={{ paddingLeft: 10 }}>
                                     {targets.map(p => (
-                                      <Pressable key={p.id} accessibilityRole="button" accessibilityState={{ selected: target?.id === p.id, disabled: busy }} disabled={busy} onPress={() => { setProject(p.id); setWorkspace(""); setChosen(""); setMenu(null); setError(""); }} style={{ minHeight: MIN_HIT_HEIGHT, justifyContent: "center" }}>
+                                      <Pressable key={p.id} accessibilityRole="button" accessibilityState={{ selected: target?.id === p.id, disabled: busy }} disabled={busy} onPress={() => { setProject(p.id); setChosen(""); setMenu(null); setError(""); }} style={{ minHeight: MIN_HIT_HEIGHT, justifyContent: "center" }}>
                                         <Text style={{ color: target?.id === p.id ? c.accent : c.foreground, fontSize: 13 }}>{p.name}</Text>
                                         <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{p.path}</Text>
                                       </Pressable>
@@ -582,20 +514,8 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
                                     {targets.length ? "Choose where this quest should run." : currentQuest?.project ? "Open the quest’s project in Paseo to start it." : "Open a project in Paseo to start this quest."}
                                   </Text>
                                 )}
-                                {!existing && !workspaceId && target && workspaces.length > 0 && (target.kind !== "git" || workspaces.length > 1) && (
-                                  <View>
-                                    {button((workspaces.find(w => w.id === targetWorkspace)?.name || (target.kind === "git" ? "Choose a workspace" : "Project folder")) + " ▾", () => setMenu(menu === "workspace" ? null : "workspace"), busy)}
-                                    {menu === "workspace" && target.kind !== "git" && button("Use project folder", () => { setWorkspace(""); setMenu(null); }, busy)}
-                                    {menu === "workspace" && workspaces.map(w => (
-                                      <Pressable key={w.id} accessibilityRole="button" accessibilityState={{ selected: targetWorkspace === w.id, disabled: busy }} disabled={busy} onPress={() => { setWorkspace(w.id); setMenu(null); setError(""); }} style={{ minHeight: MIN_HIT_HEIGHT, justifyContent: "center", paddingLeft: 10 }}>
-                                        <Text style={{ color: targetWorkspace === w.id ? c.accent : c.foreground, fontSize: 13 }}>{w.name}</Text>
-                                        <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{w.path}</Text>
-                                      </Pressable>
-                                    ))}
-                                  </View>
-                                )}
                                 {!existing ? (
-                                  button(busy ? "Starting…" : "Start with new orchestrator", () => void start(q.id), startDisabled, true)
+                                  button(busy ? "Starting…" : "Start a new agent", () => void start(q.id), startDisabled, true)
                                 ) : (
                                   <View style={{ gap: 4 }}>
                                     {button((chats.find(chat => chat.id === agent)?.title || "Choose an existing chat") + " ▾", () => setMenu(menu === "chat" ? null : "chat"), busy || !target)}
@@ -606,11 +526,11 @@ export function Quests({ theme, agent: activeAgent, workspaceId, onStarted }: {
                                     ))}
                                     {agent && matches.isPending && <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>Checking chat…</Text>}
                                     {agent && matches.isSuccess && !eligible.has(q.id) && <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>This chat is not eligible for this quest.</Text>}
-                                    {!chats.length && target && <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>No existing chats in this project. Start with a new orchestrator.</Text>}
+                                    {!chats.length && target && <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>No existing chats in this project. Start a new agent.</Text>}
                                     {button(busy ? "Starting…" : "Start in selected chat", () => void start(q.id), startDisabled)}
                                   </View>
                                 )}
-                                {!assigned && button(existing ? "Use a new orchestrator instead" : "Use an existing chat instead", () => { setExisting(!existing); setMenu(null); setError(""); }, busy)}
+                                {!assigned && button(existing ? "Start a new agent instead" : "Use an existing chat instead", () => { setExisting(!existing); setMenu(null); setError(""); }, busy)}
                                 {!!error && <Text accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: 13 }}>{error}</Text>}
                                 {(projects.error || (existing && matches.error)) && <Text accessibilityRole="alert" style={{ color: c.statusDanger, fontSize: 13 }}>{formatRpcError(projects.error || matches.error)}</Text>}
                               </>

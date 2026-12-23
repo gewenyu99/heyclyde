@@ -30,11 +30,11 @@ function readConfigValue(dir: string, file: string): string {
     value = readFileSync(path, "utf8").trim();
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new Error("Clyde isn't connected on this machine. Run `clyde install` or sign in first.");
+      throw new Error("Clyde isn't connected on this machine. Sign in first: https://heyclyde.me/docs");
     }
     throw err;
   }
-  if (!value) throw new Error(`Clyde config file ${file} is empty. Run \`clyde install\` to reconnect.`);
+  if (!value) throw new Error(`Clyde config file ${file} is empty. Sign in again: https://heyclyde.me/docs`);
   return value;
 }
 

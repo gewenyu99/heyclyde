@@ -26,7 +26,6 @@ new Function("require", "module", "exports", compiled)(
       return { artwork: { light: {}, dark: {} }, palette: { light: p, dark: p } };
     }
     if (name === "./palette") return {};
-    if (name === "./request-id") return { requestId: () => "id" };
     return require(name);
   },
   mod,
@@ -43,12 +42,6 @@ test("questStamp renders classic rubber stamps for picked-up, needs-review, done
     label: "PICKED UP",
     detail: "antigravity-paseo",
     tone: "blue",
-  });
-  assert.deepEqual(questStamp({ ...base, state: "claimed", claimed_by: "claude", needs_review: true, run_status: "asking" }), {
-    kind: "needs-review",
-    label: "NEEDS REVIEW",
-    detail: "awaiting you",
-    tone: "amber",
   });
   assert.deepEqual(questStamp({ ...base, state: "needs_review", claimed_by: "sol" }), {
     kind: "needs-review",
@@ -91,16 +84,13 @@ test("stickyColumns and distributeMasonry pack sticky notes into multi-column ma
   assert.equal(stickyVisual(items[0], "light", false, true).tilt, "0deg", "expanded notes straighten");
 });
 
-test("resolveQuestTarget resolves unambiguous project/workspace for one-click quest accept", () => {
+test("resolveQuestTarget resolves an unambiguous project for one-click quest accept", () => {
   const projects = [
-    { id: "p-clyde", name: "heyclyde", slug: "gewenyu99/heyclyde", path: "/work/heyclyde", kind: "git", eligible: true, workspaces: [{ id: "ws-main", name: "main", path: "/work/heyclyde" }], chats: [] },
-    { id: "p-docs", name: "posthog.com", slug: "posthog/posthog.com", path: "/work/posthog.com", kind: "git", eligible: true, workspaces: [{ id: "ws-docs", name: "main", path: "/work/posthog.com" }], chats: [] },
+    { id: "p-clyde", name: "heyclyde", slug: "gewenyu99/heyclyde", path: "/work/heyclyde", kind: "git", eligible: true, chats: [] },
+    { id: "p-docs", name: "posthog.com", slug: "posthog/posthog.com", path: "/work/posthog.com", kind: "git", eligible: true, chats: [] },
   ];
-  const match = resolveQuestTarget({ ...base, project: "gewenyu99/heyclyde" }, projects);
-  assert.equal(match?.project.id, "p-clyde");
-  assert.equal(match?.workspaceId, "ws-main");
+  assert.equal(resolveQuestTarget({ ...base, project: "gewenyu99/heyclyde" }, projects)?.id, "p-clyde");
   assert.equal(resolveQuestTarget({ ...base, project: null }, projects), null, "ambiguous multi-project quest expands picker");
-  const pinned = resolveQuestTarget({ ...base, project: null }, projects, "ws-docs");
-  assert.equal(pinned?.project.id, "p-docs");
-  assert.equal(pinned?.workspaceId, "ws-docs");
+  // In a workspace panel the server lists only that workspace's project.
+  assert.equal(resolveQuestTarget({ ...base, project: null }, [projects[1]])?.id, "p-docs");
 });

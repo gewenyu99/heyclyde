@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { realpathSync,statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { PluginHandlerContext,PluginServerContext } from '@getpaseo/plugin/server';
-import { openProjectRpc,projectsRpc,type ProjectChat } from '../shared/clyde.ts';
+import { projectsRpc,type ProjectChat } from '../shared/clyde.ts';
 import { isProjectChat,listAllAgents } from './residents.ts';
 import {verifyDirectory,directorySlug} from './project-path.ts';
 
@@ -36,8 +36,6 @@ export async function canonicalProjectSlug(root:string):Promise<string> {
 }
 
 export function projectRegistry(server:PluginServerContext):void {
-  const requestPaths=new Map<string,string>();
-  const opening=new Map<string,Promise<{projectId:string;workspaceId?:string;path:string}>>();
   server.handle(projectsRpc,async({workspaceId},{paseo})=>{
     const [{projects},{entries:workspaces},agents]=await Promise.all([paseo.projects.list(),paseo.workspaces.list(),listAllAgents(paseo).catch(()=>[])]);
     const workspace=workspaceId?workspaces.find(w=>w.id===workspaceId):undefined;
@@ -52,29 +50,8 @@ export function projectRegistry(server:PluginServerContext):void {
     }
     return Promise.all(projects.filter(p=>!workspaceId || p.projectId===workspace?.projectId).map(async p=>{
       const [eligibility,slug]=await Promise.all([projectEligibility(p),p.projectKind==='git'?canonicalProjectSlug(p.projectRootPath):directorySlug(p.projectRootPath)]);
-      return {id:p.projectId,name:p.projectDisplayName,label:p.projectDisplayName+' · '+(p.projectKind==='git'?slug:'folder'),slug,path:p.projectRootPath,kind:p.projectKind,...eligibility,
-        workspaces:workspaces.filter(w=>w.projectId===p.projectId && (!workspaceId || w.id===workspaceId) && !w.background && !w.internal && !w.archivingAt && !(w as {archivedAt?:string|null}).archivedAt)
-          .map(w=>({id:w.id,name:w.title || w.name || w.id,path:w.workspaceDirectory})),
+      return {id:p.projectId,name:p.projectDisplayName,slug,path:p.projectRootPath,kind:p.projectKind,...eligibility,
         chats:(chatsByProject.get(p.projectId)??[]).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))};
     }));
-  });
-  server.handle(openProjectRpc,async({path,requestId},{paseo})=>{
-    const root=verifyDirectory(path.trim());
-    if(requestPaths.has(requestId) && requestPaths.get(requestId)!==root)throw new Error('This request already belongs to another project path.');
-    requestPaths.set(requestId,root);
-    const pending=opening.get(root);if(pending)return pending;
-    const operation=(async()=>{
-      const before=await paseo.projects.list();
-      const existing=before.projects.find(p=>canonical(p.projectRootPath)===root);
-      if(existing)return {projectId:existing.projectId,path:root};
-      // The public SDK performs Paseo's native open-project workflow; never borrow an ancestor or a name match.
-      const workspace=await paseo.workspaces.open({cwd:root,requestId});
-      const after=await paseo.projects.list();
-      const registered=after.projects.find(p=>canonical(p.projectRootPath)===root);
-      if(!registered || workspace.projectId!==registered.projectId || canonical(workspace.directory??'')!==root)throw new Error('Paseo did not register the selected directory as its own project. Open that exact directory in Paseo and retry.');
-      return {projectId:registered.projectId,workspaceId:workspace.id,path:root};
-    })();
-    opening.set(root,operation);
-    try{return await operation;}finally{if(opening.get(root)===operation)opening.delete(root);}
   });
 }
