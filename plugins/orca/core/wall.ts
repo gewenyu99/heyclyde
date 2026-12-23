@@ -1,0 +1,129 @@
+// What the wall shows, worked out from the board, the desk's launches and Orca's chats. No imports: the page, the plugin and
+// the pickup check all use it.
+
+/** A quest as list_quests {show: "board"} gives it. */
+export type Quest = {
+  id: number; title: string; brief: string; done_when: string; priority: string; state: string; claimed_by: string | null;
+  project: string | null; assignee: string; tags: string[]; pile_rank: number | null; started_at: string | null;
+  started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean;
+};
+
+/** One start, saved before Orca is asked for anything. */
+export type Launch = {
+  id: string; quest: number; title: string; startedAt: string; from: "pile" | "desk";
+  /** launching: nobody has heard back yet. started: Orca took it. unconfirmed: Orca's answer was lost and no chat was found. */
+  phase: "launching" | "started" | "unconfirmed";
+  name: string; workspace?: string; chat?: string; cleared?: boolean;
+};
+
+/** Orca's chats by session id. Null when Orca couldn't be asked. */
+export type Chats = Record<string, string> | null;
+
+export type Stamp = "STARTED" | "WORKING" | "WAITING FOR YOU" | "STOPPED EARLY" | "DIDN'T START" | "COULDN'T CONFIRM";
+export type Bin = "high" | "normal" | "low" | "you" | "pile";
+
+export const START_MINUTES = 10;
+
+const same = (a: string | null | undefined, b: string | null | undefined) => Boolean(a && b) && Date.parse(a!) === Date.parse(b!);
+
+/** The launch behind a quest's latest start, if this desk made it. */
+export const launchOf = (q: Quest, launches: Launch[]): Launch | undefined =>
+  launches.find((l) => l.quest === q.id && !l.cleared && same(l.startedAt, q.started_at));
+
+export function stampOf(q: Quest, launch: Launch | undefined, chats: Chats, now: number): Stamp | null {
+  if (q.state === "claimed") {
+    // Only a chat this desk launched can be asked. Any other agent holds its claim, and that's all the desk knows.
+    if (launch?.chat && chats && chats[launch.chat] !== "working") return "WAITING FOR YOU";
+    return "WORKING";
+  }
+  if (q.state !== "open") return null;
+  if (q.stopped_at) return "STOPPED EARLY";
+  if (!q.started_at) return null;
+  if (launch?.phase === "unconfirmed") return "COULDN'T CONFIRM";
+  return now - Date.parse(q.started_at) < START_MINUTES * 60_000 ? "STARTED" : "DIDN'T START";
+}
+
+/** Claimed quests from the pile whose chat has ended its turn. Each frees its place until the person answers. */
+export function waitingIds(quests: Quest[], launches: Launch[], chats: Chats, now: number): number[] {
+  return quests.filter((q) => stampOf(q, launchOf(q, launches), chats, now) === "WAITING FOR YOU").map((q) => q.id);
+}
+
+export type Note = { quest: Quest; bin: Bin; urgent: boolean; stamp: Stamp | null; launch?: Launch };
+export type Wall = { bins: Record<Bin, Note[]>; busy: Note[]; finished: Launch[] };
+
+export const binOf = (q: Quest): Bin =>
+  q.only_you ? "you" : q.pile_rank !== null ? "pile" : q.priority === "urgent" || q.priority === "high" ? "high" : q.priority === "low" ? "low" : "normal";
+
+export function wallOf(quests: Quest[], launches: Launch[], chats: Chats, now: number): Wall {
+  const wall: Wall = { bins: { high: [], normal: [], low: [], you: [], pile: [] }, busy: [], finished: [] };
+  for (const quest of quests) {
+    const launch = launchOf(quest, launches), stamp = stampOf(quest, launch, chats, now);
+    const note: Note = { quest, bin: binOf(quest), urgent: quest.priority === "urgent", stamp, launch };
+    if (quest.state === "claimed" || stamp === "STARTED") wall.busy.push(note);
+    else if (quest.state === "open") wall.bins[note.bin].push(note);
+    else if (launch?.workspace) wall.finished.push(launch);
+  }
+  wall.bins.pile.sort((a, b) => a.quest.pile_rank! - b.quest.pile_rank! || a.quest.id - b.quest.id);
+  for (const bin of ["high", "normal", "low", "you"] as const) {
+    wall.bins[bin].sort((a, b) => Number(b.urgent) - Number(a.urgent) || b.quest.id - a.quest.id);
+  }
+  return wall;
+}
+
+/** The board as it will look once Clyde has taken a move, so a dropped note stays where it was dropped. */
+export function moved(quests: Quest[], id: number, to: Bin | "wall", before?: number, project?: string): Quest[] {
+  const it = quests.find((q) => q.id === id);
+  if (!it) return quests;
+  const next = { ...it, project: project ?? it.project };
+  if (to === "pile") {
+    const pile = quests.filter((q) => q.state === "open" && q.pile_rank !== null && q.id !== id).sort((a, b) => a.pile_rank! - b.pile_rank! || a.id - b.id);
+    const at = before === undefined ? -1 : pile.findIndex((q) => q.id === before);
+    pile.splice(at < 0 ? pile.length : at, 0, Object.assign(next, { started_at: null, started_from: null, stopped_at: null }));
+    const rank = new Map(pile.map((q, i) => [q.id, i + 1]));
+    return quests.map((q) => rank.has(q.id) ? { ...(q.id === id ? next : q), pile_rank: rank.get(q.id)! } : q);
+  }
+  if (it.state === "claimed") Object.assign(next, { state: "open", claimed_by: null, lease_until: null, stopped_at: it.stopped_at ?? new Date().toISOString() });
+  else Object.assign(next, { pile_rank: null, priority: to === "wall" || to === "you" ? it.priority : to });
+  return quests.map((q) => (q.id === id ? next : q));
+}
+
+/** The board as the page holds it. A read that began before the latest move ended is dropped, since it may show the note where
+ * it was. The move's own read follows it. A read that failed keeps the last board. */
+export class Board<T extends { quests: Quest[] }> {
+  value: T | null = null;
+  /** When the board on show was read. */
+  at = 0;
+  error = "";
+  #moves = 0;
+  #open = 0;
+  #read: () => Promise<T>;
+  #draw: () => void;
+  constructor(read: () => Promise<T>, draw: () => void) {
+    this.#read = read;
+    this.#draw = draw;
+  }
+  async refresh(): Promise<void> {
+    const moves = this.#moves, began = Date.now();
+    try {
+      const value = await this.#read();
+      if (moves !== this.#moves || this.#open) return;
+      this.value = value, this.at = began, this.error = "";
+    } catch (e) {
+      if (moves !== this.#moves || this.#open) return;
+      this.error = (e as Error).message;
+    }
+    this.#draw();
+  }
+  /** Shows the move at once, then sends it. A refused move puts the board back as Clyde has it. */
+  async move(change: (quests: Quest[]) => Quest[], send: () => Promise<unknown>): Promise<void> {
+    this.#moves++, this.#open++;
+    if (this.value) this.value = { ...this.value, quests: change(this.value.quests) };
+    this.#draw();
+    try {
+      await send();
+    } finally {
+      this.#moves++, this.#open--;
+      await this.refresh();
+    }
+  }
+}

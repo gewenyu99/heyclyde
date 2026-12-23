@@ -1,0 +1,97 @@
+// A Clyde that follows pile.ts's rules in memory, and an Orca that makes workspaces and chats out of nothing.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Orca, Reply } from "../core/cli.ts";
+import type { Clyde } from "../core/clyde.ts";
+import { openHome } from "../core/home.ts";
+import type { Quest } from "../core/wall.ts";
+
+export const quest = (id: number, more: Partial<Quest> = {}): Quest => ({
+  id, title: `Quest ${id}`, brief: "", done_when: "It works.", priority: "normal", state: "open", claimed_by: null, project: "a/b", assignee: "any",
+  tags: [], pile_rank: null, started_at: null, started_from: null, stopped_at: null, lease_until: null, only_you: false, ...more,
+});
+
+export function fakeClyde(quests: Quest[], now = () => Date.now()) {
+  const calls: [string, any][] = [], by = (id: number) => quests.find((q) => q.id === id)!;
+  const starting = (q: Quest) => q.state === "open" && q.started_at && !q.stopped_at && now() - Date.parse(q.started_at) < 600_000;
+  const clyde: Clyde = async (tool, args: any) => {
+    calls.push([tool, args]);
+    if (tool === "list_quests") {
+      const rows = quests.filter((q) => q.id > (args.after ?? 0)).sort((a, b) => a.id - b.id), page = rows.slice(0, args.limit);
+      return structuredClone({ quests: page, after: rows.length > page.length ? page.at(-1)!.id : null });
+    }
+    if (tool === "move_quest") {
+      const q = by(args.id);
+      if (args.to === "pile") Object.assign(q, { pile_rank: 99, started_at: null, started_from: null, stopped_at: null }, args.project && { project: args.project });
+      else Object.assign(q, { pile_rank: null });
+      return structuredClone({ quest: q });
+    }
+    if (tool !== "start_quest") throw new Error(`Unknown tool ${tool}`);
+    if (args.refused) {
+      const q = by(args.id);
+      if (!starting(q) || q.started_at !== args.started_at) throw new Error("No such start.");
+      Object.assign(q, { pile_rank: q.started_from === "pile" ? 0 : null, started_at: null, started_from: null });
+      return structuredClone({ quest: q });
+    }
+    let q: Quest | undefined;
+    if (args.from === "pile") {
+      const live = quests.filter((x) => x.started_from === "pile" && (x.state === "claimed" || starting(x))), idle = live.filter((x) => args.waiting.includes(x.id)).length;
+      const pile = quests.filter((x) => x.state === "open" && x.pile_rank !== null).sort((a, b) => a.pile_rank! - b.pile_rank!);
+      if (!pile.length) return { quest: null, reason: "empty" };
+      if (live.length - idle >= 2 || idle >= 5) return { quest: null, reason: "full" };
+      q = pile.find((x) => x.project && !args.skip?.includes(x.id));
+      if (!q) return { quest: null, reason: "needs_repo" };
+    } else q = by(args.id);
+    if (q.state === "claimed" || starting(q)) return structuredClone({ quest: q, again: true });
+    Object.assign(q, { pile_rank: null, started_at: new Date(now()).toISOString(), started_from: args.from, stopped_at: null });
+    return structuredClone({ quest: q, again: false });
+  };
+  return { clyde, calls, by };
+}
+
+export function fakeOrca(answers: { launch?: () => Reply; create?: () => Reply; send?: (args: string[]) => Reply } = {}) {
+  const calls: string[][] = [], agents: { orcaSessionId: string; kind: string; state: string; worktreeId: string }[] = [], automations: { id: string; name: string }[] = [];
+  const flag = (args: string[], name: string) => args[args.indexOf(name) + 1];
+  const orca: Orca = async (args) => {
+    calls.push(args);
+    await new Promise((r) => setTimeout(r, 1));
+    const ok = (result: any): Reply => ({ ok: true, result });
+    switch (args.slice(0, 2).join(" ")) {
+      case "agent list": return ok({ agents: structuredClone(agents), truncated: false });
+      case "worktree create": return answers.create?.() ?? ok({ worktree: { id: `r::/ws/${flag(args, "--name")}`, path: `/ws/${flag(args, "--name")}` } });
+      case "worktree list": return ok({ worktrees: [{ path: "/home/ws", hostId: "local" }] });
+      case "agent launch": {
+        const answer = answers.launch?.();
+        if (answer) return answer;
+        const id = `chat-${agents.length + 1}`;
+        agents.push({ orcaSessionId: id, kind: "chat", state: "working", worktreeId: `r::${flag(args, "--worktree").slice(5)}` });
+        return ok({ outcome: { kind: "structured", sessionId: id } });
+      }
+      case "agent send": return answers.send?.(args) ?? ok({ status: "accepted", receipt: { requestId: "r1" } });
+      case "automations list": return ok({ automations: structuredClone(automations) });
+      case "automations create": {
+        const made = { id: `auto-${automations.length + 1}`, name: flag(args, "--name") };
+        automations.push(made);
+        return ok({ automation: made });
+      }
+      case "automations remove": {
+        automations.splice(automations.findIndex((a) => a.id === args[2]), 1);
+        return ok({});
+      }
+      default: return ok({});
+    }
+  };
+  const count = (start: string) => calls.filter((a) => a.join(" ").startsWith(start)).length;
+  return { orca, calls, count, agents, automations };
+}
+
+const homes: string[] = [];
+process.on("exit", () => homes.forEach((d) => rmSync(d, { recursive: true, force: true })));
+export function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "clyde-orca-"));
+  homes.push(dir);
+  return dir;
+}
+export const tempHome = () => openHome(tempDir());
+export const REPOS = async () => [{ slug: "a/b", path: "/code/b", orca: "repo-1" }];

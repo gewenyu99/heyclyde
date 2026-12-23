@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { Reply } from "../core/cli.ts";
+import { cleanEnv, readReply } from "../core/cli.ts";
+import { pickup, start } from "../core/start.ts";
+import type { Launch } from "../core/wall.ts";
+import { fakeClyde, fakeOrca, quest, REPOS, tempHome } from "./fakes.ts";
+
+const REFUSED: Reply = { ok: false, sure: true, error: "No chat for this agent." };
+const LOST: Reply = { ok: false, sure: false, error: "Orca could not confirm the launch outcome.", data: { launchOutcome: "unknown" } };
+
+function desk(quests = [quest(1)], answers: Parameters<typeof fakeOrca>[0] = {}, more: { freeGb?: number } = {}) {
+  let time = Date.parse("2026-12-23T10:00:00.000Z");
+  const clock = { now: () => time, pass: (minutes: number) => void (time += minutes * 60_000) };
+  const clyde = fakeClyde(quests, clock.now), orca = fakeOrca(answers), home = tempHome(), guarded: string[] = [];
+  const deps = {
+    clyde: clyde.clyde, orca: orca.orca, home, repos: REPOS, now: () => new Date(time), freeGb: () => more.freeGb ?? 100,
+    guard: (path: string) => {
+      assert.equal(orca.count("agent launch"), guarded.length, "the guard goes in before the chat starts");
+      guarded.push(path);
+    },
+  };
+  return { deps, clyde, orca, home, guarded, clock, launches: () => Object.values(home.read().launches) as Launch[] };
+}
+
+test("a start makes one guarded workspace with one chat, and remembers both", async () => {
+  const d = desk();
+  const { state, launch } = await start(d.deps, { from: "desk", id: 1 });
+  assert.equal(state, "started");
+  assert.equal(launch!.chat, "chat-1");
+  assert.deepEqual(d.guarded, [launch!.workspace]);
+  assert.deepEqual(d.launches(), [launch]);
+  const args = d.orca.calls.find((a) => a[1] === "launch")!;
+  assert.equal(args[args.indexOf("--surface") + 1], "chat");
+  assert.match(args[args.indexOf("--prompt") + 1], new RegExp(`"launch": "${launch!.id}"`));
+});
+
+test("the launch is saved before Orca hears of it", async () => {
+  const d = desk([quest(1)], { create: () => (assert.equal(d.launches()[0].phase, "launching"), { ok: true, result: { worktree: { path: "/ws/x" } } }) });
+  assert.equal((await start(d.deps, { from: "desk", id: 1 })).state, "started");
+});
+
+test("a double click launches one chat", async () => {
+  const d = desk();
+  const both = await Promise.all([start(d.deps, { from: "desk", id: 1 }), start(d.deps, { from: "desk", id: 1 })]);
+  assert.deepEqual(both.map((o) => o.state).sort(), ["again", "started"]);
+  assert.equal(d.orca.count("agent launch"), 1);
+});
+
+test("Accept and pickup at the same moment launch one chat", async () => {
+  const d = desk([quest(1, { pile_rank: 1 })]);
+  await Promise.all([start(d.deps, { from: "desk", id: 1 }), start(d.deps, { from: "pile" })]);
+  assert.equal(d.orca.count("agent launch"), 1);
+});
+
+test("a refused launch puts the quest back on top of the pile and leaves nothing behind", async () => {
+  const d = desk([quest(1, { pile_rank: 1 }), quest(2, { pile_rank: 2 })], { launch: () => REFUSED });
+  const { state, reason } = await start(d.deps, { from: "pile" });
+  assert.equal(state, "refused");
+  assert.match(reason, /No chat for this agent/);
+  assert.equal(d.clyde.by(1).pile_rank, 0);
+  assert.equal(d.clyde.by(1).started_at, null);
+  assert.deepEqual(d.launches(), []);
+  assert.equal(d.orca.count("worktree rm"), 1);
+});
+
+test("three refusals in a row pause pickup, and a start in between resets the count", async () => {
+  let answer: Reply | undefined = REFUSED;
+  const d = desk([1, 2, 3, 4, 5, 6].map((id) => quest(id, { pile_rank: id })), { launch: () => answer as Reply });
+  d.home.change((s) => void (s.pickup.automation = "auto-1"));
+  await pickup(d.deps), await pickup(d.deps);
+  answer = undefined;
+  assert.match(await pickup(d.deps), /^Started/);
+  answer = REFUSED;
+  await pickup(d.deps), await pickup(d.deps);
+  assert.equal(d.home.read().pickup.paused, undefined);
+  await pickup(d.deps);
+  assert.match(d.home.read().pickup.paused!, /3 starts in a row/);
+  const before = d.orca.calls.length;
+  assert.match(await pickup(d.deps), /^Pickup is paused/);
+  assert.equal(d.orca.calls.length, before);
+});
+
+test("an unknown launch is looked for, and never launched again", async () => {
+  const d = desk([quest(1, { pile_rank: 1 })], { launch: () => LOST });
+  d.home.change((s) => void (s.pickup.automation = "auto-1"));
+  assert.match(await pickup(d.deps), /didn't confirm/);
+  assert.equal(d.launches()[0].phase, "unconfirmed");
+  for (let i = 0; i < 4; i++) d.clock.pass(10), assert.equal(await pickup(d.deps), "The pile is empty.");
+  assert.equal(d.orca.count("agent launch"), 1);
+  assert.equal(d.orca.count("worktree rm"), 0);
+  assert.equal(d.clyde.calls.filter(([, a]) => a.refused).length, 0);
+});
+
+test("a chat that turns up later settles an unknown launch", async () => {
+  const d = desk([quest(1)], { launch: () => LOST });
+  const { launch } = await start(d.deps, { from: "desk", id: 1 });
+  d.orca.agents.push({ orcaSessionId: "late", kind: "chat", state: "working", worktreeId: `r::${launch!.workspace}` });
+  await start(d.deps, { from: "pile" });
+  assert.equal(d.launches()[0].phase, "started");
+  assert.equal(d.launches()[0].chat, "late");
+});
+
+test("a lost answer whose chat is there counts as started", async () => {
+  const d = desk([quest(1)], {
+    launch: () => (d.orca.agents.push({ orcaSessionId: "here", kind: "chat", state: "working", worktreeId: `r::${d.launches()[0].workspace}` }), LOST),
+  });
+  assert.equal((await start(d.deps, { from: "desk", id: 1 })).state, "started");
+  assert.equal(d.launches()[0].chat, "here");
+});
+
+test("a crash before the workspace leaves a launch that's dropped, since no chat was asked for", async () => {
+  const d = desk([]);
+  d.home.change((s) => void (s.launches.x = { id: "x", quest: 1, title: "", startedAt: "", from: "pile", phase: "launching", name: "x" }));
+  await start(d.deps, { from: "pile" });
+  assert.equal(d.launches()[0].cleared, true);
+});
+
+test("a guard that doesn't work stops the start", async () => {
+  const d = desk();
+  const { state, reason } = await start({ ...d.deps, guard: () => { throw new Error("Clyde's guard didn't stop a test push."); } }, { from: "desk", id: 1 });
+  assert.equal(state, "refused");
+  assert.match(reason, /guard/);
+  assert.equal(d.orca.count("agent launch"), 0);
+});
+
+test("nothing starts below 10 GB, and Clyde isn't asked for a quest", async () => {
+  const d = desk([quest(1, { pile_rank: 1 })], {}, { freeGb: 9.4 });
+  d.home.change((s) => void (s.pickup.automation = "auto-1"));
+  assert.match(await pickup(d.deps), /Only 9.4 GB is free/);
+  assert.equal(d.clyde.calls.filter(([t]) => t === "start_quest").length, 0);
+  assert.match(d.home.read().pickup.last!.reason, /9.4 GB/);
+});
+
+test("two working quests fill the pile's places, and one that waits for the person frees its own", async () => {
+  const d = desk([1, 2, 3].map((id) => quest(id, { pile_rank: id })));
+  d.home.change((s) => void (s.pickup.automation = "auto-1"));
+  await pickup(d.deps), await pickup(d.deps);
+  for (const id of [1, 2]) Object.assign(d.clyde.by(id), { state: "claimed", claimed_by: "claude" });
+  assert.match(await pickup(d.deps), /Every place is taken/);
+  d.orca.agents[0].state = "done";
+  assert.match(await pickup(d.deps), /^Started #3/);
+});
+
+test("every reason nothing started is one plain line", async () => {
+  const d = desk([]);
+  assert.equal(await pickup(d.deps), "Pickup is off.");
+  d.home.change((s) => void (s.pickup.automation = "auto-1"));
+  assert.equal(await pickup(d.deps), "The pile is empty.");
+  const e = desk([quest(1, { pile_rank: 1, project: null })]);
+  e.home.change((s) => void (s.pickup.automation = "auto-1"));
+  assert.equal(await pickup(e.deps), "Every quest in the pile still needs a repo on this computer.");
+  const f = desk([quest(1, { pile_rank: 1, project: "a/other" })]);
+  f.home.change((s) => void (s.pickup.automation = "auto-1"));
+  assert.equal(await pickup(f.deps), "Every quest in the pile still needs a repo on this computer.");
+  const g = pickup({ ...e.deps, clyde: async () => { throw new Error("Clyde answered\nwith HTTP 500."); } });
+  assert.equal(await g, "The check failed. Clyde answered with HTTP 500.");
+});
+
+// An urgent quest for a repo this computer doesn't have went back on top each time, and three tries paused pickup.
+test("pickup passes over a quest whose repo has no checkout here", async () => {
+  const d = desk([quest(1, { pile_rank: 1, project: "a/other" }), quest(2, { pile_rank: 2 })]);
+  d.home.change((s) => void (s.pickup.automation = "auto-1"));
+  assert.match(await pickup(d.deps), /^Started #2/);
+  assert.deepEqual([d.clyde.by(1).pile_rank, d.clyde.by(1).started_at, d.home.read().pickup.refusals], [1, null, 0]);
+});
+
+test("starting it by hand says there's no checkout", async () => {
+  const d = desk([quest(1, { project: "a/other" })]);
+  assert.match((await start(d.deps, { from: "desk", id: 1 })).reason, /no checkout of a\/other/);
+});
+
+test("a lock left by a dead process is cleared", async () => {
+  const d = desk();
+  mkdirSync(join(d.home.dir, "lock"));
+  writeFileSync(join(d.home.dir, "lock/pid"), "999999");
+  assert.equal((await start(d.deps, { from: "desk", id: 1 })).state, "started");
+});
+
+test("an answer from the orca CLI is a refusal only when Orca says so", () => {
+  const no = (error: object) => readReply(JSON.stringify({ ok: false, error }), null) as { sure: boolean };
+  assert.equal(no({ code: "agent_invalid_id", message: "x", data: { effectsApplied: false } }).sure, true);
+  assert.equal(no({ code: "agent_session_operation_unknown", message: "x", data: { launchOutcome: "unknown" } }).sure, false);
+  assert.equal(no({ code: "runtime_timeout", message: "x" }).sure, false);
+  assert.equal(no({ code: "unsupported_agent", message: "x" }).sure, true);
+  assert.equal((readReply("", "killed") as { sure: boolean }).sure, false);
+  assert.deepEqual(cleanEnv({ PATH: "/bin", ORCA_AGENT_SESSION_ID: "x", ORCA_USER_DATA_PATH: "/p" }), { PATH: "/bin", ORCA_USER_DATA_PATH: "/p" });
+});

@@ -1,0 +1,174 @@
+// Answers the page. Everything it does goes through Clyde's endpoint or the orca CLI, so the page itself never holds a token.
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { OrcaWorkerApi } from "orca/worker";
+import { approve, isApproved, withdraw } from "./core/approvals.ts";
+import { type Orca, orcaCli, RUNTIME } from "./core/cli.ts";
+import { type Clyde, connectClyde } from "./core/clyde.ts";
+import { type Home, installScripts, openHome } from "./core/home.ts";
+import { sheetPath } from "./core/prompt.ts";
+import { checkouts, homeless } from "./core/repos.ts";
+import { type Answer, type Answers, hides } from "./core/sheet.ts";
+import { readBoard, readChats, start } from "./core/start.ts";
+import { type Launch, launchOf, type Quest, type Stamp, stampOf } from "./core/wall.ts";
+
+export type WallData = {
+  quests: Quest[]; launches: Launch[]; chats: Record<string, string> | null;
+  pickup: { on: boolean; paused?: string; last?: { at: string; reason: string } };
+  /** Repos with a checkout on this computer, for "Which repo?". */
+  repos: string[];
+  /** Quests whose repo has no checkout here. */
+  homeless: number[];
+};
+export type SheetData = { linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers };
+type Parts = { clyde: Clyde; orca: Orca; home: Home };
+
+const AUTOMATION = "Clyde pickup";
+const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+
+/** The worker's handlers, apart from Orca, so tests can give them a fake Orca and a fake Clyde. */
+export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels">, { clyde, orca: cli, home }: Parts) {
+  const must = async (args: string[], timeoutMs?: number) => {
+    const reply = await cli(args, timeoutMs);
+    if (!reply.ok) throw new Error(reply.error);
+    return reply.result;
+  };
+  const launchBy = (id: unknown): Launch => {
+    const launch = home.read().launches[String(id)];
+    if (!launch || launch.cleared) throw new Error("This sheet isn't linked to a chat the desk started.");
+    return launch;
+  };
+  const answersKey = (launch: string) => `answers:${launch}`;
+  const answersOf = async (launch: string) => (await orca.storage.get(answersKey(launch)) ?? {}) as Answers;
+
+  // One write at a time: each reads the stored answers first, so two clicks can't drop each other.
+  let writes: Promise<unknown> = Promise.resolve();
+  const store = (launch: string, key: string, answer: Answer) => {
+    const next = writes.then(async () => {
+      const answers = { ...await answersOf(launch), [key]: answer };
+      await orca.storage.set(answersKey(launch), answers);
+      orca.panels.post("answers", { launch, answers });
+    });
+    writes = next.catch(() => {});
+    return next;
+  };
+  const sending = new Set<string>();
+
+  /** One click, one message. The answer counts as sent once Orca says the chat took it. */
+  async function send(launch: Launch, key: string, said: string, message: string, again = false): Promise<Answer> {
+    const once = `${launch.id} ${key}`;
+    const before = (await answersOf(launch.id))[key];
+    if (sending.has(once) || (!again && before?.phase === "sent" && before.said === said)) return before ?? { said, at: "", phase: "sending" };
+    if (!launch.chat) throw new Error("The desk never found this quest's chat, so there's nobody to send this to.");
+    sending.add(once);
+    try {
+      const at = new Date().toISOString();
+      await store(launch.id, key, { said, at, phase: "sending" });
+      const args = ["agent", "send", launch.chat, message];
+      let reply = await cli(args);
+      // Orca names the request whose answer was lost. Asking about that name again never sends twice.
+      const request = !reply.ok && !reply.sure && reply.data?.orchestrationRequestId;
+      if (request) reply = await cli([...args, "--retry-request", request]);
+      const answer: Answer = reply.ok && reply.result?.status === "accepted" ? { said, at, phase: "sent" }
+        : { said, at, phase: !reply.ok && reply.sure ? "refused" : "unsure", error: reply.ok ? "Orca didn't say the chat took it." : reply.error };
+      await store(launch.id, key, answer);
+      return answer;
+    } finally {
+      sending.delete(once);
+    }
+  }
+
+  return {
+    async "wall.read"(): Promise<WallData> {
+      const [quests, { chats }, repos] = await Promise.all([readBoard(clyde), readChats(cli), checkouts(cli)]);
+      const { pickup, launches } = home.read();
+      return {
+        quests, chats, launches: Object.values(launches).filter((l) => !l.cleared),
+        pickup: { on: Boolean(pickup.automation), paused: pickup.paused, last: pickup.last },
+        repos: [...new Set(repos.map((r) => r.slug))].sort(),
+        homeless: homeless(repos, quests),
+      };
+    },
+    async "quest.move"({ id, to, before, project }: { id: number; to: string; before?: number; project?: string }) {
+      await clyde("move_quest", { id, to, ...(before ? { before } : {}), ...(project ? { project } : {}) });
+      return {};
+    },
+    async "quest.start"({ id, project }: { id: number; project?: string }) {
+      const { state, reason } = await start({ clyde, orca: cli, home }, { from: "desk", id, project });
+      return { state, reason };
+    },
+    /** Shows a quest's sheet, or its workspace while there's no sheet yet. */
+    async "quest.open"({ launch: id }: { launch: string }) {
+      const { workspace, quest } = launchBy(id);
+      if (!workspace) throw new Error("This quest has no workspace.");
+      const at = `path:${workspace}`, sheet = join(workspace, sheetPath(quest));
+      await must(existsSync(sheet) ? ["file", "open", sheet, "--worktree", at, "--focus"] : ["worktree", "activate", "--worktree", at]);
+      return {};
+    },
+    /** Orca refuses when the workspace still holds work that isn't committed, and the person sees why. */
+    async "quest.clear"({ launch: id }: { launch: string }) {
+      const { workspace } = launchBy(id);
+      if (workspace && existsSync(workspace)) await must(["worktree", "rm", "--worktree", `path:${workspace}`], 100_000);
+      home.change((s) => void (s.launches[id].cleared = true));
+      await orca.storage.delete(answersKey(id));
+      return {};
+    },
+    async "pickup.set"({ on }: { on: boolean }) {
+      const listed = (await must(["automations", "list"])).automations as { id: string; name: string }[];
+      const mine = listed.filter((a) => a.name === AUTOMATION);
+      if (!on) {
+        // Off comes first: a check that still runs then does nothing.
+        home.change((s) => void (s.pickup = { refusals: 0, last: s.pickup.last }));
+        for (const a of mine) await must(["automations", "remove", a.id]);
+        return {};
+      }
+      const id = mine[0]?.id ?? await (async () => {
+        const place = (await must(["worktree", "list"])).worktrees?.find((w: { hostId?: string }) => !w.hostId || w.hostId === "local");
+        if (!place) throw new Error("Add a project to Orca first. Its automation needs a place to run.");
+        const check = `ELECTRON_RUN_AS_NODE=1 ${quote(RUNTIME)} ${quote(join(home.app, "core/pickup.ts"))}`;
+        const made = await must(["automations", "create", "--name", AUTOMATION, "--trigger", "*/10 * * * *", "--precheck", check, "--precheck-timeout", "300",
+          "--workspace", `path:${place.path}`, "--provider", "claude", "--prompt", "Do nothing. Reply only: Clyde's pickup check starts quests by itself, so there's nothing to do here."]);
+        if (!made.automation?.id) throw new Error("Orca didn't say it made the automation.");
+        return made.automation.id as string;
+      })();
+      home.change((s) => void (s.pickup = { automation: id, refusals: 0, last: s.pickup.last }));
+      return {};
+    },
+    async "sheet.read"({ launch: id }: { launch: string }): Promise<SheetData> {
+      const launch = home.read().launches[id];
+      if (!launch || launch.cleared) return { linked: false, stamp: null, answers: {} };
+      const [quests, { chats }, answers] = await Promise.all([readBoard(clyde).catch(() => null), readChats(cli), answersOf(id)]);
+      // A click whose worker stopped halfway may or may not have arrived.
+      for (const [key, a] of Object.entries(answers)) if (a.phase === "sending" && !sending.has(`${id} ${key}`)) answers[key] = { ...a, phase: "unsure" };
+      const quest = quests?.find((q) => q.id === launch.quest);
+      const current = quest && launchOf(quest, [launch]);
+      return { linked: Boolean(launch.chat), answers, stamp: !quest || !current ? null : quest.state === "done" ? "DONE" : stampOf(quest, launch, chats, Date.now()) };
+    },
+    async "sheet.answer"({ launch: id, key, said, message }: { launch: string; key: string; said: string; message: string }) {
+      const launch = launchBy(id);
+      return await send(launch, key, said, `From the sheet for quest #${launch.quest}: ${message}`);
+    },
+    /** Approves one action for its exact words, then tells the chat. The guard uses the approval up. */
+    async "sheet.approve"({ launch: id, key, text }: { launch: string; key: string; text: string }) {
+      const launch = launchBy(id);
+      if (!launch.workspace) throw new Error("This quest has no workspace.");
+      if (hides(text)) throw new Error("This action has characters that don't show, so it can't be approved.");
+      const workspace = realpathSync(launch.workspace);
+      // Once the guard has used an approval up, or dropped it because the work changed, a click approves it again.
+      const again = !isApproved(home.approvals, workspace, text), commit = approve(home.approvals, workspace, text);
+      const answer = await send(launch, key, "approve",
+        `From the sheet for quest #${launch.quest}: approved, once, for the work as it is now at ${commit.slice(0, 9)}. Run exactly this from ${workspace}, before you change any file:\n\n${text}`, again);
+      if (answer.phase === "refused") withdraw(home.approvals, workspace, text);
+      return answer;
+    },
+  };
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  const home = openHome();
+  installScripts(dirname(fileURLToPath(import.meta.url)), home.app);
+  for (const [name, answer] of Object.entries(desk(orca, { clyde: connectClyde(), orca: orcaCli, home }))) {
+    orca.panels.handle(name, answer as Parameters<typeof orca.panels.handle>[1]);
+  }
+}

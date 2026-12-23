@@ -1,0 +1,21 @@
+{
+  "manifestVersion": 2,
+  "id": "clyde",
+  "name": "Clyde",
+  "version": "0.1.0",
+  "description": "Your Clyde quests on a wall, and each quest's work on a sheet you answer by clicking.",
+  "icon": "icon.png",
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.ts",
+  "contributes": {
+    "customEditors": [
+      { "id": "desk", "title": "Clyde", "extensions": [".clyde"], "entry": "page/index.html", "frame": "isolated" }
+    ],
+    "newFiles": [
+      { "id": "wall", "title": "Clyde wall", "extension": ".clyde", "template": "page/wall.clyde" }
+    ]
+  },
+  "capabilities": [{ "kind": "storage:own" }]
+}
