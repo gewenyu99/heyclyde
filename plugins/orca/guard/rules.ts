@@ -11,6 +11,8 @@ export type Context = {
   read: (path: string) => string | null;
   /** Clyde's bot, in its own folder. It may run its desk command and keep its notes in Orca. */
   bot?: boolean;
+  /** A Codex chat. It can type into a program that's already running, and the guard never sees what it types. */
+  codex?: boolean;
 };
 /** Why a call must wait for the person, or null when it may run. */
 export type Verdict = string | null;
@@ -73,6 +75,7 @@ const SENDING_NAME = /(^|[:._/-])(deploy|publish|release|push|ship|upload)([:._/
 /** Signs of a write in code passed inline to node, python and the like. */
 const SENDING_CODE = /method["']?\s*[:=]\s*["'](POST|PUT|PATCH|DELETE)|\b(requests|httpx|axios|session|client|http)\.(post|put|patch|delete)\s*\(|\bsmtplib\b|\bsendmail\b|\bgit["',\s]+push\b|\bgh["',\s]+(pr|issue|release|api|repo)\b|\b(npm|cargo|twine)["',\s]+(publish|upload)\b|urlopen\([^)]*data\s*=|net\.(connect|createConnection)|Net::HTTP::(Post|Put|Patch|Delete)/i;
 const WRITE_METHOD = /^(POST|PUT|PATCH|DELETE)$/i;
+const TYPED = "it opens a prompt, and the guard can't see what gets typed there. Run each command in a call of its own";
 const SHELLS = words("sh bash zsh dash ksh fish ash");
 const INLINE = words("node nodejs python python3 python2 ruby perl php deno bun tsx ts-node osascript lua");
 const PACKAGES = words("npm pnpm yarn bun cargo uv poetry hatch flit pdm gem deno jsr vsce ovsx twine mvn gradle gradlew docker podman nerdctl buildah skopeo posthog-cli hg svn sl jj");
@@ -92,7 +95,7 @@ const helps = (args: Word[]) => args.length > 0 && args.every((w) => /^(-h|--hel
 type Run = { ctx: Context; cwd: string; depth: number; /** Inside a script file: only a plain sending command counts. */ file: boolean };
 
 export function judgeCommand(script: string, ctx: Context): Verdict {
-  if (/settings\.local\.json|\.claude\b[^]*settings/.test(script) || script.includes(ctx.desk) || /\.clyde\/orca\b/.test(script)) {
+  if (/settings\.local\.json|\.claude\b[^]*settings|\.codex\b[^]*(hooks|config)/.test(script) || script.includes(ctx.desk) || /\.clyde\/orca\b/.test(script)) {
     const only = words("cat ls head tail grep rg jq wc stat");
     const reading = safely(script)?.every((c) => c.words.length > 0 && only.has(program(c.words[0])) && !c.words[0].open && c.writes.every((w) => w.text === "/dev/null"));
     if (!reading) return "it names the guard's own settings or the desk's folder. Only the person changes those";
@@ -158,7 +161,7 @@ function judgeSimple(c: Simple, run: Run): Verdict {
 /** undefined means the program isn't one the guard knows. */
 function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Run): Verdict | undefined {
   const deep = (script: string, more: Partial<Run> = {}) => judgeScript(script, { ...run, depth: run.depth + 1, ...more });
-  const unclear = (what: string) => (run.file ? null : `the guard can't tell ${what}. Write it out in full`);
+  const unclear = (what: string) => (run.file ? null : `the guard can't tell ${what}. Write it out in full`), typed = run.ctx.codex && !run.file;
 
   if (run.ctx.bot && head.text === "./desk" && run.cwd === run.ctx.workspace) {
     return BOT_DESK.test(args.map((w) => w.text).join(" ")) ? null : "the bot can only use ./desk offers, ./desk brief and ./desk start with a number";
@@ -174,7 +177,8 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
     if (SHELLS.has(name) && args[0]?.text === "-n") return null;
     const script = args.find((w) => !w.text.startsWith("-"));
     if (script) return script.open ? unclear("which script it runs") : readScript(script.text, run);
-    if (!c.stdin || helps(args)) return null;
+    if (helps(args)) return null;
+    if (!c.stdin) return typed ? TYPED : null;
     if ("pipe" in c.stdin || c.stdin.open) return unclear("what's piped into the shell");
     return deep(c.stdin.text);
   }
@@ -230,6 +234,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
     const code = [...args.filter((w, i) => /^(-e|-c|-p|-pe|--eval|--print|-r|eval)$/.test(args[i - 1]?.text ?? "") || /\n/.test(w.text)).map((w) => w.text), c.stdin && "text" in c.stdin ? c.stdin.text : ""].join("\n");
     if (SENDING_CODE.test(code)) return `the ${name} code in it looks like it sends something`;
     if (/^python/.test(name) && /^(twine upload|smtplib)/.test(verb(args))) return "it would publish a package";
+    if (typed && !c.stdin && args.every((w) => /^(-|-[a-zA-Z]*i[a-zA-Z]*|-[uqBIES]+|--interactive)$/.test(w.text))) return TYPED;
     return code.trim() ? null : undefined;
   }
   // A shell script in the workspace, run by its path.
@@ -394,13 +399,22 @@ const CLYDE = /^mcp__(clyde|memory|plugin_[a-z0-9-]*_?clyde|claude_ai_clyde)__/i
 /** Tools of Claude Code that publish, or start an agent on another computer. */
 const SENDING_TOOL = /^(RemoteTrigger|PublishPlugin|SavePlugin|ShareOnboardingGuide|PushNotification|SendUserFile)$|artifact|publish|remote|share|upload/i;
 const FILE_TOOLS = words("Write Edit MultiEdit NotebookEdit");
+const PATCHED = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm;
 
 export function judge(tool: string, input: Record<string, unknown>, ctx: Context): Verdict {
+  // Codex edits files with a patch, which comes in under the same name as a shell command.
+  if (tool === "apply_patch") {
+    for (const [, path] of String(input.command ?? "").matchAll(PATCHED)) {
+      const why = judge("Edit", { file_path: path.trim() }, ctx);
+      if (why) return why;
+    }
+    return null;
+  }
   // Bash, Monitor and any other tool that takes a shell command.
   if (!tool.startsWith("mcp__") && typeof input.command === "string") return judgeCommand(input.command, ctx);
   if (FILE_TOOLS.has(tool)) {
     const path = resolve(ctx.cwd, String(input.file_path ?? input.notebook_path ?? "").replace(/^~(?=\/)/, process.env.HOME ?? "~"));
-    if (path.toLowerCase().startsWith(ctx.desk.toLowerCase()) || /\/\.claude\/settings[^/]*\.json$/i.test(path)) return "it changes the guard's own settings or the desk's folder. Only the person changes those";
+    if (path.toLowerCase().startsWith(ctx.desk.toLowerCase()) || /\/\.claude\/settings[^/]*\.json$|\/\.codex\/(hooks\.json|config\.toml)$/i.test(path)) return "it changes the guard's own settings or the desk's folder. Only the person changes those";
     if (ctx.bot && path === join(ctx.workspace, "desk")) return "it changes the command the bot talks to the desk with";
     return null;
   }

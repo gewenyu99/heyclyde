@@ -7,14 +7,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Orca, orcaCli, RUNTIME } from "./cli.ts";
 import { type Clyde, connectClyde } from "./clyde.ts";
+import { codexNeeds } from "./codex.ts";
 import { type Home, installScripts, openHome, writeWhole } from "./home.ts";
 import { type Checkout, checkouts, homeless } from "./repos.ts";
 import { readBoard, readChats, start } from "./start.ts";
-import { type Chats, forClaude, latest, launchOf, type Quest, stampOf, wallOf } from "./wall.ts";
+import { agentFor, type Chats, latest, launchOf, type Quest, stampOf, wallOf } from "./wall.ts";
 import { botOf, wallFile } from "./place.ts";
 import { guardFolder } from "./workspace.ts";
 
-export type Deps = { clyde: Clyde; orca: Orca; home: Home; repos?: () => Promise<Checkout[]>; now?: () => Date };
+export type Deps = { clyde: Clyde; orca: Orca; home: Home; repos?: () => Promise<Checkout[]>; codex?: () => Promise<string | null>; now?: () => Date };
 type Seen = { quests: Quest[]; chats: Chats; away: number[]; state: ReturnType<Home["read"]>; now: Date };
 
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
@@ -33,7 +34,7 @@ async function look({ clyde, orca, home, repos, now }: Deps): Promise<Seen> {
 function urgent({ quests, chats, away, state, now }: Seen): Quest[] {
   if (state.pickup.automation && !state.pickup.paused) return [];
   const launches = Object.values(state.launches);
-  return quests.filter((q) => q.priority === "urgent" && q.state === "open" && !q.only_you && forClaude(q) && !away.includes(q.id)
+  return quests.filter((q) => q.priority === "urgent" && q.state === "open" && !q.only_you && agentFor(q) && !away.includes(q.id)
     && !stampOf(q, launchOf(q, launches), chats, now.getTime())).sort(latest);
 }
 
@@ -60,7 +61,7 @@ export async function brief(deps: Deps, daily = false): Promise<string> {
   const open = Object.values(wall.bins).flat(), rest = open.filter((n) => !n.stamp), free = rest.filter((n) => n.bin !== "you");
   const waits = wall.busy.filter((n) => n.stamp === "WAITING FOR YOU"), since = Date.parse(state.bot?.briefed ?? "") || now.getTime() - 86_400_000;
   const show = (q: Quest, more = "") => `#${q.id} ${line(q.title, 120)}${more && ` (${more})`}`;
-  const cant = (q: Quest) => (away.includes(q.id) ? (q.project ? "no checkout here" : "names no repo") : forClaude(q) ? "" : `for ${q.assignee}`);
+  const cant = (q: Quest) => (away.includes(q.id) ? (q.project ? "no checkout here" : "names no repo") : agentFor(q) ? "" : `for ${q.assignee}`);
   const parts: [string, string[]][] = [
     ["Waiting for the person", waits.map((n) => show(n.quest))],
     ["Stopped or didn't start", open.filter((n) => n.stamp).map((n) => show(n.quest, n.stamp!.toLowerCase()))],
@@ -83,7 +84,7 @@ export async function brief(deps: Deps, daily = false): Promise<string> {
 }
 
 /** What this computer still needs before all of Clyde works in Orca. Each line that isn't ok says what fixes it. */
-export async function doctor({ clyde, orca, home, repos }: Deps, version: string): Promise<{ ok: boolean; text: string }> {
+export async function doctor({ clyde, orca, home, repos, codex }: Deps, version: string): Promise<{ ok: boolean; text: string }> {
   const lines: [boolean, string][] = [], notes: string[] = [], say = (ok: boolean, good: string, fix: string) => (lines.push([ok, ok ? good : fix]), ok);
   const plugins = await orca(["plugin", "list"]);
   if (say(plugins.ok, "Orca answers.", `Open Orca, then run this again. ${plugins.ok ? "" : plugins.error}`) && plugins.ok) {
@@ -94,6 +95,10 @@ export async function doctor({ clyde, orca, home, repos }: Deps, version: string
     if (say(Boolean(bot) && [URGENT, BRIEF].every((n) => names.includes(n)), "Clyde is a bot, with both automations.", "Make a bot called Clyde in Orca's Bots, then run this script again with: setup Clyde"))
       say(/^upload:/.test(JSON.parse(readFileSync(join(bot!.folder, "bot.json"), "utf8")).avatar ?? ""), "Clyde has a picture of its own.", "Click the bot's picture in Orca, press Upload, and pick plugins/orca/bot/clyde.png");
   }
+  const needs = await (codex ?? (() => codexNeeds(home)))();
+  // A computer without Codex is fine. It only can't run Codex's quests.
+  if (needs?.startsWith("Codex can't")) notes.push(`note  Codex quests won't start here. ${needs}.`);
+  else say(!needs, "Codex trusts Clyde's guard.", `${needs}.`);
   const quests = await readBoard(clyde).catch((e: Error) => e);
   if (say(Array.isArray(quests), "Clyde's board answers.", `Clyde's board can't be read. ${(quests as Error).message}`)) {
     const here = await (repos ?? (() => checkouts(orca)))(), open = quests as Quest[], away = homeless(here, open);

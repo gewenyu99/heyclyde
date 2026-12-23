@@ -1,6 +1,6 @@
 # Clyde for Orca
 
-Your Clyde quests hang on a wall in an Orca tab. Drag one onto the pickup pile, or start it yourself, and Orca opens a Claude chat on it in a workspace of its own. The agent shows its work on a sheet, and you answer by clicking.
+Your Clyde quests hang on a wall in an Orca tab. Drag one onto the pickup pile, or start it yourself, and Orca opens a Claude or Codex chat on it in a workspace of its own. The agent shows its work on a sheet, and you answer by clicking.
 
 Orca starts and runs every agent. Clyde keeps the quests.
 
@@ -38,7 +38,17 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 - **The trash** takes any note you drop on it, or press Backspace on the note. No agent can take a quest in the trash. Click the bin to take one back. It holds the last 30.
 - **Pickup is off** until you flip the switch on the pile. Turning it on makes one Orca automation, "Clyde pickup", that checks the pile every 10 minutes. Turning it off removes it. The pile shows the last check and why nothing started.
 
-The desk only starts Claude, because the guard below doesn't work in other agents yet. A quest for another agent says so on its note, and the pile passes it over.
+A quest for Codex opens Codex on GPT-6.3-Astra. Every other quest opens Claude, except one for an agent the guard below doesn't work in. That one says so on its note, and the pile passes it over.
+
+### Codex, once per computer
+
+Codex only runs hooks you trust, and skips the rest without a word. So the desk asks Codex about its guard before every start, and starts nothing until you've done this once:
+
+1. Start a Codex quest from the wall, or run the `doctor` above. Either one adds the guard to `~/.codex/hooks.json`.
+2. In a terminal, run `codex` and type `/hooks`.
+3. Trust "Clyde's guard".
+
+The hook runs in all your Codex chats and does nothing in the ones Clyde didn't start.
 
 Two quests from the pile run at once. One that waits for you frees its place, up to five waiting. Nothing starts with less than 10 GB free. After three refused starts in a row, pickup pauses and says why.
 
@@ -71,7 +81,7 @@ The bot starts a quest only after your yes in its chat or on its item. That is i
 
 ## Nothing leaves without your click
 
-Before a chat starts, the plugin puts a guard in the workspace's `.claude/settings.local.json`. Claude Code runs it before every tool call. It refuses:
+Before a chat starts, the plugin puts a guard in the workspace's `.claude/settings.local.json`. Claude Code runs it before every tool call, and Codex does through the hook above, for its helper agents too. It refuses:
 
 - `git push`, and `gh` commands that change something
 - publishing packages and pushing images
@@ -81,6 +91,7 @@ Before a chat starts, the plugin puts a guard in the workspace's `.claude/settin
 - MCP tools that write, except Clyde's own
 - starting other agents, which wouldn't have the guard
 - any command it can't read, such as `$TOOL push`
+- in Codex, a bare `bash` or `python3`, because Codex can type into it later and no hook sees that
 
 Reading and fetching pass. If the guard itself fails, it refuses the call.
 
@@ -94,6 +105,7 @@ It reads commands. It isn't a sandbox.
 - **Reading that carries data out.** A GET request can hold anything in its address.
 - **Your own shell aliases and functions.** It knows the usual short names for `git push`, such as `gp`, and no others.
 - **Messages to other chats** with Claude Code's own SendMessage.
+- **Typing into other programs in Codex.** An editor or a pager with a shell of its own stays open to that.
 - **An agent that sets out to beat it.** The agent runs as you. The guard refuses the plain ways to edit its settings or approvals, and a hidden way would still work.
 - **Chats you start yourself,** in Orca or anywhere else. Only chats the desk starts have it.
 
