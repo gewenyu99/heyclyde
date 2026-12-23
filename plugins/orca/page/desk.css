@@ -49,9 +49,10 @@ h1 { font: 700 clamp(24px, 3vw, 36px)/1.12 var(--disp); letter-spacing: -.025em;
 .n:nth-child(5n+1) { transform: rotate(-1.7deg) } .n:nth-child(5n+2) { transform: rotate(1.3deg) translateX(3px) } .n:nth-child(5n+3) { transform: rotate(-.5deg) translateX(-3px) } .n:nth-child(5n+4) { transform: rotate(1.9deg) } .n:nth-child(5n) { transform: rotate(-1.1deg) translateX(2px) }
 .n:hover { box-shadow: 3px 10px 18px -8px var(--sh) }
 .n b { overflow-wrap: anywhere }
-.n .done { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden }
+.n .done { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere }
 .high .n b { font: 700 16px/1.2 var(--disp); letter-spacing: -.012em; margin-bottom: 4px }
 .low .n .done, .pile .n .done { display: none }
+.n .when { margin-top: 7px; font: 11.5px/1.4 var(--mono); color: var(--ink2) }
 .low .n { padding-bottom: 9px }
 .you .n { --sty: var(--wash); --strip: var(--copy); --sedge: var(--blue) }
 /* Inside the note: a stamp that hangs over the edge is cut off at the end of a column. */
@@ -61,16 +62,47 @@ h1 { font: 700 clamp(24px, 3vw, 36px)/1.12 var(--disp); letter-spacing: -.025em;
 .n.open .done { display: block }
 .n .more { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--sedge); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto }
 .n .do { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 9px }
-.do button, .tiny { font-weight: 600; color: var(--blue) }
-.n.drag { position: fixed; z-index: 9; pointer-events: none; transform: rotate(3deg); box-shadow: 6px 18px 28px -10px var(--sh); cursor: grabbing }
+.do button { font-weight: 600; color: var(--blue) }
+.n.drag { position: fixed; z-index: 9; pointer-events: none; transform: rotate(3deg); box-shadow: 6px 18px 28px -10px var(--sh); cursor: grabbing; transition: scale .16s cubic-bezier(.23, 1, .32, 1) }
+/* Small enough to see the trash behind it. */
+.n.drag.going { scale: .42; opacity: .85 }
 .gap { background: var(--p2); border-radius: 3px; break-inside: avoid; margin: 0 0 13px }
 .none { color: var(--ink3); font-size: 13px; padding-left: 2px }
-.pile { border: 2px solid var(--ink); border-top: 0; border-radius: 0 0 7px 7px; padding: 4px 13px 13px; background: linear-gradient(transparent, var(--p2)); min-height: 270px }
-.pile h2 { font: 700 19px/1.2 var(--disp); letter-spacing: -.015em; margin: 0 0 3px }
-.pile p { margin: 0 0 6px; color: var(--ink2); font-size: 13px }
-.pile .tiny { margin-bottom: 14px; font-size: 13px }
-.pile .n { margin-bottom: 7px; --under: var(--p2) }
-.pile .zone { min-height: 90px }
+/* The right side stays in sight, so a note can be dragged to it from any bin. */
+aside { position: sticky; top: 12px; display: flex; flex-direction: column; gap: 14px; max-height: calc(100vh - 24px) }
+.pile { flex: 0 1 auto; min-height: 0; overflow: hidden auto; padding: 2px 10px 0; margin: 0 -10px; border-radius: 6px }
+.cap { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+.pile h2 { font: 700 21px/1.2 var(--disp); letter-spacing: -.02em; margin: 0 }
+.pile p { margin: 3px 0 0; color: var(--ink2); font-size: 13px }
+.pile p button, .trash p button, .scraps button { font-weight: 600; color: var(--blue) }
+.switch { position: relative; flex: none; width: 40px; height: 22px; border: 2px solid var(--ink); border-radius: 12px 11px 13px 10px; background: var(--p1) }
+.switch::after { content: ""; position: absolute; left: 3px; top: 3px; width: 12px; height: 12px; border-radius: 50% 46% 52% 48%; background: var(--ink); transition: transform .16s cubic-bezier(.23, 1, .32, 1) }
+.switch[aria-checked=true] { background: var(--blue) } .switch[aria-checked=true]::after { transform: translateX(18px); background: var(--p1) }
+.pile .rows { margin-top: 12px }
+.doodle { display: block; overflow: visible }
+.doodle path { fill: none; stroke: var(--ink); stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke }
+.doodle .thin { stroke-width: 1.2; stroke: var(--ink2) } .doodle .fill { fill: var(--p1); stroke: none } .doodle .solid { fill: var(--p1) } .doodle .ball { fill: var(--sty); stroke-width: 1.7 } .doodle .back { stroke-width: 1.6 }
+.spike { padding-top: 8px }
+.tip { width: 20px; height: 44px; margin: 0 auto -15px; position: relative; z-index: 60; pointer-events: none }
+.foot { width: 170px; height: 40px; margin: -5px auto 0; max-width: 100%; position: relative }
+.pile .n { margin: 0 0 -9px; padding-top: 14px; --under: var(--sty); box-shadow: 1px 6px 9px -5px var(--sh) }
+.pile .n:first-child { padding-top: 16px }
+.pile .n:first-child::before { content: ""; position: absolute; left: calc(50% - 6px); top: 5px; width: 12px; height: 5px; border-radius: 50%; background: var(--ink) }
+.pile .n:first-child .done { display: -webkit-box; -webkit-line-clamp: 2 }
+.pile .n:last-child { margin-bottom: 0; --under: var(--p0) }
+.pile .n.open { z-index: 50 !important; margin-bottom: 4px } .n.drag { z-index: 90 !important }
+.pile .gap { margin: 0 0 -9px }
+.next { float: right; margin: 3px 0 0 8px; font: 700 10px/1 var(--mono); letter-spacing: .1em; color: var(--blue) }
+.bare .tip { height: 92px; width: 42px; margin-bottom: -6px } .bare .zone { position: absolute; left: calc(50% + 22px); right: 0; top: 14px } .bare { position: relative }
+.trash { flex: none; border-radius: 6px }
+.can { display: flex; align-items: center; gap: 14px; width: 100% }
+.can b { display: block; font: 700 16px/1.2 var(--disp); letter-spacing: -.012em } .can small { color: var(--ink2); font-size: 13px }
+.basket { flex: none; width: 52px; height: 64px; transform-origin: 50% 90%; transition: transform .16s cubic-bezier(.23, 1, .32, 1) }
+.trash.over .basket { transform: rotate(-7deg) scale(1.1) } .trash.over { outline: 2px dashed var(--bad); outline-offset: 5px }
+.trash p { margin: 6px 0 0; font-size: 13px; color: var(--ink2) }
+.scraps { max-height: 210px; overflow: auto; margin-top: 8px; border-top: 1px solid var(--rules); font-size: 13px }
+.scraps > div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--rules) }
+.scraps span { overflow-wrap: anywhere } .scraps button { flex: none }
 .row { border-bottom: 1px solid var(--rules); padding: 7px 0 }
 .row:first-of-type { border-top: 1px solid var(--rules) }
 .row > button { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 0 9px; align-items: center; width: 100%; font-size: 13px }
@@ -160,7 +192,8 @@ button.l:hover { background: var(--p2) }
 }
 @media (max-width: 900px) { .high .zone { columns: 2 } }
 @media (max-width: 640px) {
-  .wall { grid-template-columns: 1fr } .pile { order: -1 } .bins { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .wall { grid-template-columns: 1fr } aside { order: -1; position: static; max-height: none }
+  .trash { position: fixed; right: 12px; bottom: 12px; z-index: 8; background: var(--p0); padding: 6px 10px; border: 1px solid var(--rules); max-width: 260px } .bins { grid-template-columns: repeat(2, minmax(0, 1fr)) }
 }
 @container (max-width: 620px) {
   .hd, .l { grid-template-columns: minmax(0, 1fr) var(--narrow) }

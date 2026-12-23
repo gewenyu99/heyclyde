@@ -10,7 +10,7 @@ import type { Quest } from "../core/wall.ts";
 export const quest = (id: number, more: Partial<Quest> = {}): Quest => ({
   id, title: `Quest ${id}`, brief: "", done_when: "It works.", priority: "normal", state: "open", claimed_by: null, project: "a/b", assignee: "any",
   tags: [], pile_rank: null, started_at: null, started_from: null, stopped_at: null, lease_until: null, only_you: false,
-  updated_at: "2026-12-01T00:00:00.000Z", ...more,
+  created_at: "2026-12-01T00:00:00.000Z", updated_at: "2026-12-01T00:00:00.000Z", ...more,
 });
 
 export function fakeClyde(quests: Quest[], now = () => Date.now()) {

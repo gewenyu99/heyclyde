@@ -48,6 +48,14 @@ test("the wall gets a closed quest only while its workspace is still here", asyn
   assert.deepEqual((await d["wall.read"]()).quests.map((q) => q.id), [9]);
 });
 
+// Every quest ever withdrawn would grow the wall's answer for ever too, and none at all would leave nothing to take back.
+test("the wall gets the 30 quests thrown away last", async () => {
+  const thrown = Array.from({ length: 32 }, (_, i) => quest(100 + i, { state: "abandoned", updated_at: `2026-12-${String(1 + i % 28).padStart(2, "0")}T0${Math.floor(i / 28)}:00:00.000Z` }));
+  const got = (await mount(thrown)["wall.read"]()).quests.filter((q) => q.state === "abandoned").map((q) => q.id);
+  assert.equal(got.length, 30);
+  assert.ok(!got.includes(100) && !got.includes(128), "the two oldest stay out");
+});
+
 test("a click is stored first, and counts as sent once Orca took it", async () => {
   const d = mount();
   const answer = await d["sheet.answer"](click);

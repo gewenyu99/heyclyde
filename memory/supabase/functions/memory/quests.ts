@@ -303,7 +303,7 @@ export function annotateQuestsForViewer(
 export const boardQuest = (q: Row) => ({
   id: Number(q.id), title: q.title, brief: q.brief, done_when: q.done_when, priority: q.priority, state: q.state, claimed_by: q.claimed_by,
   project: q.project, assignee: q.assignee, tags: q.tags, pile_rank: q.pile_rank, started_at: q.started_at, started_from: q.started_from,
-  stopped_at: q.stopped_at, lease_until: q.lease_until, only_you: onlyYou(q.tags), updated_at: q.updated_at,
+  stopped_at: q.stopped_at, lease_until: q.lease_until, only_you: onlyYou(q.tags), created_at: q.created_at, updated_at: q.updated_at,
 });
 
 /** The account owner's board, for a signed-in desk. The paid device endpoint is tenant-scoped by the caller.

@@ -12,7 +12,7 @@ import { sheetPath } from "./core/prompt.ts";
 import { checkouts, homeless } from "./core/repos.ts";
 import { type Answer, type Answers, hides } from "./core/sheet.ts";
 import { readBoard, readChats, start } from "./core/start.ts";
-import { type Launch, launchOf, type Quest, type Stamp, stampOf } from "./core/wall.ts";
+import { latest, type Launch, launchOf, type Quest, type Stamp, stampOf } from "./core/wall.ts";
 
 export type WallData = {
   quests: Quest[]; launches: Launch[]; chats: Record<string, string> | null;
@@ -26,6 +26,8 @@ export type SheetData = { linked: boolean; stamp: Stamp | "DONE" | null; answers
 type Parts = { clyde: Clyde; orca: Orca; home: Home };
 
 const AUTOMATION = "Clyde pickup";
+/** How many thrown-away quests the wall can bring back. */
+const TRASH = 30;
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
 const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handlers: T): T =>
@@ -87,7 +89,8 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels">, { clyde, o
     async "wall.read"(): Promise<WallData> {
       const [board, { chats }, repos] = await Promise.all([readBoard(clyde), readChats(cli), checkouts(cli)]);
       const { pickup, launches: all } = home.read(), launches = Object.values(all).filter((l) => !l.cleared);
-      const quests = board.filter((q) => q.state === "open" || q.state === "claimed" || launches.some((l) => l.quest === q.id));
+      const trash = board.filter((q) => q.state === "abandoned").sort(latest).slice(0, TRASH);
+      const quests = board.filter((q) => q.state === "open" || q.state === "claimed" || trash.includes(q) || launches.some((l) => l.quest === q.id));
       return {
         quests, chats, launches,
         pickup: { on: Boolean(pickup.automation), paused: pickup.paused, last: pickup.last },

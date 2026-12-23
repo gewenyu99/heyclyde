@@ -1,7 +1,8 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
-import { type Bin, Board, moved, type Note, type Stamp, wallOf } from "../core/wall.ts";
+import { type Bin, Board, moved, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
 import type { WallData } from "../worker.ts";
-import { ask, clock, h, svg } from "./dom.ts";
+import { basket, spikeFoot, spikeTip } from "./doodles.ts";
+import { ask, clock, day, h, svg } from "./dom.ts";
 
 const TITLES: Record<Exclude<Bin, "pile">, string> = { high: "High", normal: "Normal", low: "Low", you: "Only you" };
 const BAD: Stamp[] = ["DIDN'T START", "COULDN'T CONFIRM"];
@@ -19,6 +20,8 @@ export function showWall(root: HTMLElement): () => void {
   root.replaceChildren(h("div", { class: "top" }, h("span", { class: "word" }, "clyde"), age), says, body);
 
   let open: number | null = null, dragging = false;
+  /** Whether the trash shows what's in it, and the last quest thrown there, until something else moves. */
+  let rummaging = false, thrown: number | null = null;
   /** The quest being asked "Which repo?", and what to do with the answer. */
   let asking: { id: number; then: (repo: string) => void } | null = null;
   const starting = new Set<number>();
@@ -30,7 +33,7 @@ export function showWall(root: HTMLElement): () => void {
   function move(note: Note, to: Bin, before?: number, project?: string) {
     const { quest } = note;
     if (note.bin === "you" || to === "you") return draw();
-    tell(), open = null;
+    tell(), open = null, thrown = null;
     if (to === "pile" && !project && board.value?.homeless.includes(quest.id)) {
       asking = { id: quest.id, then: (repo) => move(note, "pile", before, repo) };
       return draw();
@@ -39,6 +42,14 @@ export function showWall(root: HTMLElement): () => void {
     // High holds urgent notes too. Dropping one where it already is changes nothing.
     if (to === note.bin && to !== "pile") return draw();
     board.move((quests) => moved(quests, quest.id, to, before, project), () => ask("quest.move", { id: quest.id, to, before, project })).catch(fail);
+  }
+  function throwAway({ quest }: Note) {
+    tell(), open = null, asking = null, thrown = quest.id;
+    board.move((quests) => moved(quests, quest.id, "trash"), () => ask("quest.move", { id: quest.id, to: "trash" })).catch((e) => (thrown = null, fail(e)));
+  }
+  function takeBack(id: number) {
+    tell(), thrown = null;
+    board.move((quests) => moved(quests, id, "wall"), () => ask("quest.move", { id, to: "wall" })).catch(fail);
   }
   function begin(note: Note, project?: string) {
     const { id } = note.quest;
@@ -70,26 +81,30 @@ export function showWall(root: HTMLElement): () => void {
       h("div", null, ...repos.map((r) => button(r, () => asking?.then(r)))));
   }
 
-  function noteEl(note: Note): HTMLElement {
+  function noteEl(note: Note, next = false): HTMLElement {
     const { quest, stamp } = note, isOpen = open === quest.id;
     // Pickup passes these over, so the pile says which ones they are.
     const away = note.bin === "pile" && !stamp && board.value!.homeless.includes(quest.id);
     const el = h("div", { class: `s n${isOpen ? " open" : ""}${stamp || away ? " stamped" : ""}`, tabindex: 0, role: "button", "aria-expanded": String(isOpen), "data-id": quest.id },
+      next ? h("i", { class: "next", style: "font-style:normal" }, "NEXT") : null,
       h("b", null, tag(quest.id), h("span", { class: note.urgent ? "red" : undefined, style: "color:inherit" }, quest.title)),
       h("span", { class: "done" }, quest.done_when),
       isOpen && quest.brief ? h("div", { class: "more" }, quest.brief) : null,
       isOpen && stamp && HINTS[stamp] ? h("div", { class: "more" }, HINTS[stamp]!) : null,
       isOpen && away ? h("div", { class: "more" }, `Pickup passes it over: ${quest.project ? `there's no checkout of ${quest.project} here` : "it names no repo"}.`) : null,
+      isOpen ? h("div", { class: "when" }, `Posted ${day(quest.created_at)}. Changed ${day(quest.updated_at)}.`) : null,
       isOpen ? h("div", { class: "do" },
         away ? button("Pick a repo", () => move(note, "pile", after(quest.id))) : null,
         note.bin !== "you" ? button("Start now", () => begin(note)) : null,
         note.bin !== "you" && note.bin !== "pile" ? button("Move to the pile", () => move(note, "pile")) : null,
-        note.launch?.workspace ? button("Look for its chat", act("quest.open", { launch: note.launch.id })) : null) : null,
+        note.launch?.workspace ? button("Look for its chat", act("quest.open", { launch: note.launch.id })) : null,
+        button("Throw away", () => throwAway(note))) : null,
       asking?.id === quest.id ? whichRepo(note) : null,
       starting.has(quest.id) ? h("i", { class: "stamp dim", style: "font-style:normal" }, "STARTING") : stamp ? h("i", { class: `stamp ${BAD.includes(stamp) ? "bad" : "dim"}`, style: "font-style:normal" }, stamp) : away ? h("i", { class: "stamp dim", style: "font-style:normal" }, "NEEDS A REPO") : null);
     el.onkeydown = (e) => {
       if (e.target !== el || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Enter" || e.key === " ") e.preventDefault(), toggle(quest.id);
+      else if (e.key === "Backspace" || e.key === "Delete") throwAway(note);
       else if (KEYS[e.key]) move(note, KEYS[e.key]);
     };
     if (!isOpen) drag(el, note);
@@ -117,12 +132,16 @@ export function showWall(root: HTMLElement): () => void {
           gap = h("div", { class: "gap", style: `height:${tall}px` });
           el.before(gap);
           el.classList.add("drag");
-          el.style.width = `${w}px`;
+          el.style.width = `${w}px`, el.style.transformOrigin = `${dx}px ${dy}px`;
         }
         el.style.left = `${m.clientX - dx}px`, el.style.top = `${m.clientY - dy}px`;
         const under = document.elementsFromPoint(m.clientX, m.clientY) as HTMLElement[];
-        const over = note.bin === "you" ? undefined : under.find((x) => x.dataset.bin && x.dataset.bin !== "you");
+        // A quest only the person can do stays in its bin, but it can be thrown away.
+        const over = under.find((x) => x.dataset.bin === "trash" || (note.bin !== "you" && x.dataset.bin && x.dataset.bin !== "you"));
         body.querySelectorAll("[data-bin]").forEach((x) => x.classList.toggle("over", x === over));
+        el.classList.toggle("going", over?.dataset.bin === "trash");
+        if (over?.dataset.bin === "trash") return gap.remove();
+        if (!gap.isConnected) el.before(gap);
         if (!over) return;
         const zone = over.querySelector(".zone")!, near = under.find((x) => x.classList.contains("n") && x !== el);
         if (near && zone.contains(near)) {
@@ -134,6 +153,7 @@ export function showWall(root: HTMLElement): () => void {
       el.onpointerup = () => {
         stop();
         if (!gap) return toggle(note.quest.id);
+        if (!gap.isConnected) return throwAway(note);
         const to = (gap.closest("[data-bin]") as HTMLElement).dataset.bin as Bin;
         let next = gap.nextElementSibling as HTMLElement | null;
         if (next === el) next = next.nextElementSibling as HTMLElement | null;
@@ -161,14 +181,24 @@ export function showWall(root: HTMLElement): () => void {
   }
 
   function pickupEl({ on, paused, last }: WallData["pickup"]) {
-    const set = (text: string, to: boolean) => h("button", { class: "tiny", onclick: act("pickup.set", { on: to }) }, text);
-    if (!on) return [h("p", null, "Pickup is off, so nothing here starts by itself."), set("Turn pickup on", true)];
-    if (paused) return [h("p", null, `Pickup is paused. ${paused}`), set("Try again", true)];
+    const top = h("div", { class: "cap" }, h("h2", null, "Pickup pile"),
+      h("button", { class: "switch", role: "switch", "aria-checked": String(on), "aria-label": "Pickup", title: on ? "Turn pickup off" : "Turn pickup on", onclick: act("pickup.set", { on: !on }) }));
+    if (!on) return [top, h("p", null, "Off. Nothing here starts by itself.")];
+    if (paused) return [top, h("p", null, `Paused. ${paused} `, button("Try again", act("pickup.set", { on: true })))];
     const late = last && Date.now() - Date.parse(last.at) > 25 * 60_000;
     return [
+      top,
       h("p", null, last ? `${late ? "The last check was at" : "Checked at"} ${clock(last.at)}. ${last.reason}${late ? " Orca checks every 10 minutes while this computer is awake." : ""}` : "Orca checks the pile every 10 minutes. The first check hasn't run yet."),
-      set("Turn pickup off", false),
     ];
+  }
+
+  function trashEl(trash: Quest[]) {
+    return h("section", { class: "trash", "data-bin": "trash" },
+      h("button", { class: "can", "aria-expanded": String(rummaging), onclick: () => (rummaging = !rummaging, draw()) },
+        basket(trash.length), h("span", null, h("b", null, "Trash"), h("small", null, trash.length ? `${trash.length === 1 ? "1 quest" : `${trash.length} quests`} in it` : "Empty. Drop a note here."))),
+      thrown !== null && !rummaging ? h("p", null, `#${thrown} is in the trash. `, button("Take it back", () => takeBack(thrown!))) : null,
+      rummaging && trash.length ? h("div", { class: "scraps" }, ...trash.map((q) =>
+        h("div", null, h("span", null, tag(q.id), q.title), button("Take it back", () => takeBack(q.id))))) : null);
   }
 
   function draw() {
@@ -180,17 +210,25 @@ export function showWall(root: HTMLElement): () => void {
     age.textContent = !value ? "" : error ? `Read at ${clock(at)}. Clyde can't be reached now.` : `Read at ${clock(at)}`;
     age.title = error;
     if (!value) return body.replaceChildren(h("p", { class: "none" }, error ? `Clyde's board can't be read. ${error}` : "Reading the board."));
-    const { bins, busy, finished } = wallOf(value.quests, value.launches, value.chats, Date.now());
-    const zone = (bin: Bin, empty: string) => h("div", { class: "zone" }, ...(bins[bin].length ? bins[bin].map(noteEl) : [h("p", { class: "none" }, empty)]));
+    const { bins, busy, finished, trash } = wallOf(value.quests, value.launches, value.chats, Date.now());
+    const zone = (bin: Bin, empty: string) => h("div", { class: "zone" }, ...(bins[bin].length ? bins[bin].map((n) => noteEl(n)) : [h("p", { class: "none" }, empty)]));
+    const pickup = value.pickup.on && !value.pickup.paused, first = pickup && bins.pile.find((n) => !value.homeless.includes(n.quest.id));
+    // The top note lies over the ones under it.
+    const stack = bins.pile.map((n, i) => {
+      const el = noteEl(n, n === first);
+      el.style.zIndex = String(bins.pile.length - i);
+      return el;
+    });
     const keep = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.id : undefined;
     body.replaceChildren(
       h("div", { class: "bins" }, ...(Object.keys(TITLES) as (keyof typeof TITLES)[]).map((bin) =>
         h("section", { class: `bin ${bin}`, "data-bin": bin }, h("div", { class: "tape" }, TITLES[bin]), zone(bin, "Nothing here.")))),
-      h("aside", { class: "pile", "data-bin": "pile" }, h("h2", null, "Pickup pile"), ...pickupEl(value.pickup),
+      h("aside", null, h("section", { class: "pile", "data-bin": "pile" }, ...pickupEl(value.pickup),
         busy.length || finished.length ? h("div", { class: "rows" }, ...busy.map(busyRow), ...finished.map((l) =>
           h("div", { class: "row" }, h("button", { onclick: act("quest.open", { launch: l.id }) }, squiggle("--ok"), h("b", null, tag(l.quest), l.title), h("small", { class: "dim" }, "CLOSED")),
             h("div", { class: "do" }, button("Clear away its workspace", act("quest.clear", { launch: l.id })))))) : null,
-        zone("pile", "Drag notes here. Urgent ones arrive by themselves.")));
+        h("div", { class: `spike${stack.length ? "" : " bare"}` }, spikeTip(),
+          h("div", { class: "zone" }, ...(stack.length ? stack : [h("p", { class: "none" }, "Stick notes here. Urgent ones arrive by themselves.")])), spikeFoot())), trashEl(trash)));
     if (keep) body.querySelector<HTMLElement>(`[data-id="${keep}"]`)?.focus({ preventScroll: true });
   }
 

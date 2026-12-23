@@ -27,4 +27,5 @@ export function svg(tag: string, props?: Props | null, ...children: Child[]): SV
 export const ask = <T>(name: string, input: object = {}, timeoutMs = 30_000): Promise<T> =>
   orca.plugin.request(name, json(input) as Record<string, string>, { timeoutMs }) as Promise<T>;
 
+export const day = (at: string) => new Date(at).toLocaleDateString([], { month: "short", day: "numeric" });
 export const clock = (at: string | number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });

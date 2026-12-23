@@ -45,17 +45,24 @@ function repo(v: unknown): string | null {
   return slug;
 }
 
-/** move_quest: into the pile, out of it, or into another bin. On a claimed quest, wall is the person taking it back. */
+/** move_quest: into the pile, out of it, or into another bin. On a claimed quest, wall is the person taking it back. The desk can
+ * also throw an open quest away, and wall takes it out of the trash again. */
 export async function moveQuest(mover: Mover, args: Record<string, unknown>) {
   const id = questId(args.id), to = String(args.to ?? "").trim().toLowerCase(), project = repo(args.project);
   const bin = to !== "urgent" && PRIORITIES.includes(to);
-  if (to !== "pile" && to !== "wall" && !bin) throw new Refused("to must be pile, wall, high, normal or low.");
+  if (to !== "pile" && to !== "wall" && !bin && !(to === "trash" && mover.desk)) throw new Refused("to must be pile, wall, high, normal or low.");
   const before = args.before === undefined || args.before === null ? null : questId(args.before);
   await reopenExpired();
   return await sql.begin(async (tx) => {
     await lockPile(tx);
     if (!mover.desk && await fromPile(mover.who, tx)) throw new Refused("This chat came from the pickup pile, so it can't move quests. Leave it on the wall for the person.");
     const q = await row(tx, id, mover);
+    if (q.state === "abandoned" && mover.desk && to === "wall") {
+      const [back] = await tx`update memory.quest set state = 'open', closed_at = null, started_at = null, started_from = null, stopped_at = null,
+        updated_at = now() where id = ${id} returning *`;
+      await log(tx, id, mover, "reopen", "The person took it out of the trash.");
+      return reply(back);
+    }
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${id} is ${q.state}.`);
     if (q.state === "claimed") {
       if (!mover.desk || to !== "wall") throw new Refused(`Quest #${id} is claimed by ${q.claimed_by}.`);
@@ -63,6 +70,12 @@ export async function moveQuest(mover: Mover, args: Record<string, unknown>) {
         claimed_at = null, dispatch_id = null, dispatch_run = null, lease_until = null, updated_at = now() where id = ${id} returning *`;
       await log(tx, id, mover, "release", "The person took it back.");
       return reply(open);
+    }
+    if (to === "trash") {
+      if (starting(q)) throw new Refused(`Quest #${id} is starting now.`);
+      const [gone] = await tx`update memory.quest set state = 'abandoned', closed_at = now(), updated_at = now() where id = ${id} returning *`;
+      await log(tx, id, mover, "abandon", "The person threw it away.");
+      return reply(gone);
     }
     if (to !== "pile") {
       const [moved] = await tx`update memory.quest set pile_rank = null, priority = ${bin ? to : q.priority},

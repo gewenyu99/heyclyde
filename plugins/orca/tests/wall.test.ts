@@ -61,6 +61,15 @@ test("a moved note goes to the top of its priority at once", () => {
   assert.deepEqual(wallOf(moved(board, 1, "low"), [], {}, NOW).bins.low.map((n) => n.quest.id), [1, 2]);
 });
 
+// A thrown-away quest vanished with every other closed one, so nothing on the wall could bring it back.
+test("a quest thrown away is in the trash, last one first, and goes back to its own bin", () => {
+  const board = [quest(1, { priority: "low", pile_rank: 1, started_at: ago(60) }), quest(2, { state: "abandoned", updated_at: ago(9) }), quest(3, { state: "done" })];
+  const thrown = moved(board, 1, "trash"), wall = wallOf(thrown, [], {}, NOW);
+  assert.deepEqual([wall.trash.map((q) => q.id), wall.bins.pile, wall.bins.low], [[1, 2], [], []]);
+  const back = wallOf(moved(thrown, 1, "wall"), [], {}, NOW);
+  assert.deepEqual([back.trash.map((q) => q.id), back.bins.low.map((n) => [n.quest.id, n.stamp])], [[2], [[1, null]]]);
+});
+
 test("a finished quest offers its workspace for clearing until it's cleared", () => {
   const q = quest(1, { state: "done", started_at: ago(60) });
   assert.equal(wallOf([q], [launch(q)], {}, NOW).finished.length, 1);

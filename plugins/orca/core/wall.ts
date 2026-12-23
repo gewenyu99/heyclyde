@@ -5,7 +5,7 @@
 export type Quest = {
   id: number; title: string; brief: string; done_when: string; priority: string; state: string; claimed_by: string | null;
   project: string | null; assignee: string; tags: string[]; pile_rank: number | null; started_at: string | null;
-  started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean; updated_at: string;
+  started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean; created_at: string; updated_at: string;
 };
 
 /** One start, saved before Orca is asked for anything. */
@@ -49,25 +49,30 @@ export function waitingIds(quests: Quest[], launches: Launch[], chats: Chats, no
 }
 
 export type Note = { quest: Quest; bin: Bin; urgent: boolean; stamp: Stamp | null; launch?: Launch };
-export type Wall = { bins: Record<Bin, Note[]>; busy: Note[]; finished: Launch[] };
+export type Wall = { bins: Record<Bin, Note[]>; busy: Note[]; finished: Launch[]; /** Thrown away, the last one first. */ trash: Quest[] };
 
 export const binOf = (q: Quest): Bin =>
   q.only_you ? "you" : q.pile_rank !== null ? "pile" : q.priority === "urgent" || q.priority === "high" ? "high" : q.priority === "low" ? "low" : "normal";
 
+export const latest = (a: Quest, b: Quest) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.id - a.id;
 const PRIORITIES = ["urgent", "high", "normal", "low"];
 /** Highest priority first, and within one the latest update first. */
 export const byPriority = (a: Quest, b: Quest) =>
-  PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) || Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.id - a.id;
+  PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) || latest(a, b);
 
 export function wallOf(quests: Quest[], launches: Launch[], chats: Chats, now: number): Wall {
-  const wall: Wall = { bins: { high: [], normal: [], low: [], you: [], pile: [] }, busy: [], finished: [] };
+  const wall: Wall = { bins: { high: [], normal: [], low: [], you: [], pile: [] }, busy: [], finished: [], trash: [] };
   for (const quest of quests) {
     const launch = launchOf(quest, launches), stamp = stampOf(quest, launch, chats, now);
     const note: Note = { quest, bin: binOf(quest), urgent: quest.priority === "urgent", stamp, launch };
     if (quest.state === "claimed" || stamp === "STARTED") wall.busy.push(note);
     else if (quest.state === "open") wall.bins[note.bin].push(note);
-    else if (launch?.workspace) wall.finished.push(launch);
+    else {
+      if (launch?.workspace) wall.finished.push(launch);
+      if (quest.state === "abandoned") wall.trash.push(quest);
+    }
   }
+  wall.trash.sort(latest);
   wall.bins.pile.sort((a, b) => a.quest.pile_rank! - b.quest.pile_rank! || a.quest.id - b.quest.id);
   for (const bin of ["high", "normal", "low", "you"] as const) {
     wall.bins[bin].sort((a, b) => byPriority(a.quest, b.quest));
@@ -76,7 +81,7 @@ export function wallOf(quests: Quest[], launches: Launch[], chats: Chats, now: n
 }
 
 /** The board as it will look once Clyde has taken a move, so a dropped note stays where it was dropped. */
-export function moved(quests: Quest[], id: number, to: Bin | "wall", before?: number, project?: string): Quest[] {
+export function moved(quests: Quest[], id: number, to: Bin | "wall" | "trash", before?: number, project?: string): Quest[] {
   const it = quests.find((q) => q.id === id);
   if (!it) return quests;
   const next = { ...it, project: project ?? it.project, updated_at: new Date().toISOString() };
@@ -87,7 +92,9 @@ export function moved(quests: Quest[], id: number, to: Bin | "wall", before?: nu
     const rank = new Map(pile.map((q, i) => [q.id, i + 1]));
     return quests.map((q) => rank.has(q.id) ? { ...(q.id === id ? next : q), pile_rank: rank.get(q.id)! } : q);
   }
-  if (it.state === "claimed") Object.assign(next, { state: "open", claimed_by: null, lease_until: null, stopped_at: it.stopped_at ?? new Date().toISOString() });
+  if (to === "trash") Object.assign(next, { state: "abandoned", pile_rank: null });
+  else if (it.state === "abandoned") Object.assign(next, { state: "open", started_at: null, started_from: null, stopped_at: null });
+  else if (it.state === "claimed") Object.assign(next, { state: "open", claimed_by: null, lease_until: null, stopped_at: it.stopped_at ?? new Date().toISOString() });
   else Object.assign(next, { pile_rank: null, priority: to === "wall" || to === "you" ? it.priority : to });
   return quests.map((q) => (q.id === id ? next : q));
 }

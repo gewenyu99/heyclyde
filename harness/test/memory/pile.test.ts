@@ -232,7 +232,21 @@ test('only the signed-in desk starts quests, and no agent sees the tool', { skip
   assert.deepEqual([names.includes('move_quest'), names.includes('start_quest')], [true, false])
   const board = json(await (await desk()).send('list_quests', { show: 'board', after: id - 1 }))
   assert.equal(board.quests[0].id, id)
-  for (const key of ['pile_rank', 'started_at', 'started_from', 'stopped_at', 'lease_until', 'only_you', 'updated_at']) assert.ok(key in board.quests[0], key)
+  for (const key of ['pile_rank', 'started_at', 'started_from', 'stopped_at', 'lease_until', 'only_you', 'created_at', 'updated_at']) assert.ok(key in board.quests[0], key)
+})
+
+// The wall had no way to drop a quest, and only its poster could withdraw it. Throwing one away can be a slip, so it has to come back whole.
+test('the person throws a quest away and takes it back out, and an agent can do neither', { skip: SKIP }, async () => {
+  const worker = await chat('pile-w12'), d = await desk()
+  const id = await post(worker, { priority: 'urgent' })
+  assert.equal((await worker.send('move_quest', { id, to: 'trash' })).error, true)
+  assert.equal(json(await d.send('move_quest', { id, to: 'trash' })).quest.state, 'abandoned')
+  assert.deepEqual([pile(), (await worker.send('claim_quest', { id })).error], [[], true])
+  for (const [who, to] of [[worker, 'wall'], [d, 'pile'], [d, 'high']] as const) assert.equal((await who.send('move_quest', { id, to })).error, true, to)
+  const back = json(await d.send('move_quest', { id, to: 'wall' })).quest
+  assert.deepEqual([back.state, back.priority, back.pile_rank, quest(id).closed_at], ['open', 'urgent', null, null])
+  assert.equal((await worker.send('claim_quest', { id })).error, false)
+  assert.equal((await d.send('move_quest', { id, to: 'trash' })).error, true, 'an agent is on it')
 })
 
 // Two Claude Code chats share one agent name, so the second could claim, close or withdraw the first one's quest, and its calls
