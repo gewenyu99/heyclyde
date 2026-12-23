@@ -15,4 +15,7 @@ export const config = {
   clientCutoffDays: num("MEMORY_CLIENT_CUTOFF_DAYS", 30),
   // How long an owner's plan and access are cached per instance (R38): a revoke or refund reaches every instance within it.
   entitlementTtlMs: num("MEMORY_ENTITLEMENT_TTL_MS", 60_000),
+  // The share of MCP recalls whose judge is asked in two parallel calls rather than one (R88, like-vincent #93). 0.5 while the
+  // live test runs. Then its rule decides: 1 keeps the split and 0 turns it off.
+  judgeSplitShare: num("MEMORY_JUDGE_SPLIT_SHARE", 0.5),
 };
