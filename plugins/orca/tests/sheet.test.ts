@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import * as sheets from "../core/sheet.ts";
 import { answerKey, hides, readBlock, readFile, type Sheet, visible } from "../core/sheet.ts";
 
 test("every example in SHEET.md is drawn as the block it shows", () => {
@@ -10,7 +11,11 @@ test("every example in SHEET.md is drawn as the block it shows", () => {
     // Two examples stand on two lines in one fence.
     for (const one of json.trim().includes("\n{") ? json.trim().split("\n") : [json]) {
       const value = JSON.parse(one.replaceAll("[...]", '[{ "code": "x" }]'));
-      if (value.kind) assert.equal(readFile(one).kind, "sheet");
+      if (value.kind) {
+        assert.equal(readFile(one).kind, "sheet");
+        // An agent copies this example. If it loses a line, sheets open without saying how bad it is or what the person owes.
+        for (const line of ["impact", "status", "needs"]) assert.ok((readFile(one) as unknown as Record<string, string>)[line], `the example has no ${line}`);
+      }
       else types.push(value.type), assert.equal(readBlock(value).type, value.type, one);
     }
   }
@@ -48,4 +53,35 @@ test("a reworded question is another question", () => {
 test("characters that don't show are shown", () => {
   assert.equal(visible("git push\u202e x\u200b"), "git push\\u{202e} x\\u{200b}");
   assert.equal(hides("git push\n\torigin café 日本"), false);
+});
+
+// The top of a sheet used to be the title alone, so the person couldn't tell how bad it was or whether they were needed.
+// Check the three lines reach the page, and that a sheet written before them still opens with none.
+test("a sheet says how bad it is, where it stands and what the person owes", () => {
+  const sheet = readFile('{"kind":"sheet","title":"T","impact":"Jobs lose rows.","status":"Not finished.","needs":"Nothing yet.","blocks":[]}') as unknown as Record<string, unknown>;
+  assert.deepEqual([sheet.impact, sheet.status, sheet.needs], ["Jobs lose rows.", "Not finished.", "Nothing yet."]);
+  const old = readFile('{"kind":"sheet","title":"T","blocks":[{"type":"code","lines":["x"]}]}') as unknown as Record<string, unknown>;
+  assert.deepEqual([old.kind, old.impact, old.status, old.needs], ["sheet", "", "", ""]);
+});
+
+// A check that passed used to get the same panel as the bug. Check only an explicit true folds one, so no older sheet loses a panel.
+test("only a code block marked passed is folded", () => {
+  const passed = (more: object) => (readBlock({ type: "code", lines: ["x"], ...more }) as unknown as { passed: boolean }).passed;
+  assert.deepEqual([passed({ passed: true }), passed({}), passed({ passed: "yes" })], [true, false, false]);
+});
+
+// "110/222" sat in a green stamp as the smallest text on the page. Check a count is read as numbers for the words and the bar,
+// and that a stamp that isn't a count, or counts past its total, stays a stamp.
+test("a stamp that counts is read as done of total", () => {
+  const tally = (sheets as unknown as { tally?: (stamp: string) => unknown }).tally;
+  assert.equal(typeof tally, "function", "core/sheet.ts has no tally");
+  assert.deepEqual(["7/10", " 110 / 222 ", "0 of 222", "1,397/2,000"].map((s) => tally!(s)), [{ done: 7, of: 10 }, { done: 110, of: 222 }, { done: 0, of: 222 }, { done: 1397, of: 2000 }]);
+  assert.deepEqual(["65 PASS", "bf1a5654", "12/5", "3/0", "", "4/10 lanes"].map((s) => tally!(s)), [null, null, null, null, null, null]);
+});
+
+// The old map had room for four points, so a step with ten review lanes showed four. Check a list keeps them, up to twelve.
+test("a step keeps up to twelve points", () => {
+  const points = (n: number) => Array.from({ length: n }, (_, i) => ({ name: `lane ${i}` }));
+  const count = (n: number) => (readBlock({ type: "progress", steps: [{ name: "Review", points: points(n) }] }) as unknown as { steps: { points: unknown[] }[][] }).steps[0][0].points.length;
+  assert.deepEqual([count(10), count(20)], [10, 12]);
 });
