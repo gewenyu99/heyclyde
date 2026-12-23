@@ -3,6 +3,7 @@ import { config } from "./config.ts";
 import { type Row, type Sql, timing } from "./db.ts";
 import { activeEmbedModel, embed, toPgvector } from "./embed.ts";
 import { type Params, SPREAD, spreadKnobs } from "./params.ts";
+import { stage } from "./stages.ts";
 import type { Params as CoreParams } from "./core/params.ts";
 import {
   type ArmResult,
@@ -130,7 +131,7 @@ export async function indexSearch(
   const raw = tokens(rawQuery ?? query);
   const hasTask = rawQuery !== undefined && rawQuery !== query && raw.size > 0;
   const hits: Ranked[] = [], scoped = new Set<string>(), info = new Map<string, Scoped>();
-  for (const l of await indexLines(db, agentScope, filter)) {
+  for (const l of await stage("index", () => indexLines(db, agentScope, filter))) {
     const words = tokens(l.line + " " + l.id.replaceAll("-", " "));
     let hit = 0;
     for (const t of q) if (words.has(t)) hit += hasTask && raw.has(t) ? 2 : 1;
@@ -182,24 +183,22 @@ async function chineseRanks(db: Sql, query: string, limit: number, agentScope: A
 
 const queryVectors = new Map<string, number[]>();
 
+type QueryVector = { vec: number[]; model: string };
+/** How a search turns its query into a vector. It calls `sent` when the request goes to the provider. The tests pass their own. */
+type EmbedQuery = (query: string, sent: () => void) => Promise<QueryVector>;
+
 /** Keep the last 512 query vectors per isolate, so a repeated query costs no API call. */
-async function queryVector(query: string) {
+async function queryVector(query: string, sent?: () => void): Promise<QueryVector> {
   const model = await activeEmbedModel();
   const key = `${model}\n${query}`;
   if (!queryVectors.has(key)) {
     if (queryVectors.size >= 512) queryVectors.delete(queryVectors.keys().next().value!);
-    queryVectors.set(key, (await embed([query]))[0]);
+    queryVectors.set(key, (await embed([query], { sent }))[0]);
   }
   return { vec: queryVectors.get(key)!, model };
 }
 
-async function vectorRanks(db: Sql, query: string, limit: number, agentScope: AgentScope = null, filter?: EntryFilter): Promise<[string[], string | null]> {
-  let vec: number[], model: string;
-  try {
-    ({ vec, model } = await queryVector(query));
-  } catch (e) { // Provider down, no key or over budget: keyword ranks still answer.
-    return [[], `embed-failed: ${(e as Error).name}`];
-  }
+async function vectorRanks(db: Sql, { vec, model }: QueryVector, limit: number, agentScope: AgentScope = null, filter?: EntryFilter): Promise<string[]> {
   // R49: an exact scan of the owner's own vectors, halfvec(1024) stored inline, found through entry_embedding's
   // (owner_id, entry_id) key; row-level security keeps it to the owner. The nearest 4 x limit are ranked on the vectors
   // alone, then only those few meet their entries: replaced ones and any the agent's scope excludes leave. Server-Timing's
@@ -213,22 +212,56 @@ async function vectorRanks(db: Sql, query: string, limit: number, agentScope: Ag
       ${entryWhereStartSql(db, "e", agentScope, filter)}
     order by n.d limit ${limit}`;
   timing(`vector;dur=${(performance.now() - started).toFixed(2)}`);
-  return [rows.map((r: Row) => r.id), null];
+  return rows.map((r: Row) => r.id);
 }
 
 // hybrid keyword, CJK bigram, and vector rankers live here while pure fusion lives in ./core/ranking.ts.
 
-/** Each ranker's list on its own, so an eval can tell which one lost an entry. The 中文 ranker only runs on queries
- * with 中文 in them, so English keyword evidence never counts twice. */
-export async function hybridComponents(db: Sql, query: string, p: Params, agentScope: AgentScope = null, filter?: EntryFilter) {
-  const [vec, degraded] = await vectorRanks(db, query, p.candidates, agentScope, filter);
+/** The keyword rankers' lists. The 中文 ranker only runs on queries with 中文 in them, so English keyword evidence never
+ * counts twice. */
+async function keywordRanks(db: Sql, query: string, p: Params, agentScope: AgentScope = null, filter?: EntryFilter) {
   const en = await englishRanks(db, query, p.candidates, agentScope, filter);
-  let zh: string[] = [], keyword = en;
-  if (hasCjk(query)) {
-    zh = await chineseRanks(db, query, p.candidates, agentScope, filter);
-    keyword = rrf([en, zh], undefined, p.rrfK).map(([id]) => id);
+  if (!hasCjk(query)) return { en, zh: [] as string[], keyword: en };
+  const zh = await chineseRanks(db, query, p.candidates, agentScope, filter);
+  return { en, zh, keyword: rrf([en, zh], undefined, p.rrfK).map(([id]) => id) };
+}
+
+/** Runs `work` while the query is being embedded, then gives both (R87). The embedding is a network call and `work` holds the
+ * request's one database connection, so neither waits for the other. `work` starts once the request has gone to the provider,
+ * because the budget check before that uses the same connection and would queue behind the first search. An embedding that
+ * fails (provider down, no key or over budget) comes back as its reason, and keyword ranks still answer.
+ *
+ * It returns or throws only once the embedding has settled. What the embedding spent is written on the request's transaction,
+ * and a write sent after that transaction ended would land on a connection another tenant may hold by then (R49). */
+async function whileEmbedding<T>(query: string, embedQuery: EmbedQuery, work: () => Promise<T>): Promise<[T, QueryVector | string]> {
+  let sent = () => {};
+  const underway = new Promise<void>((resolve) => sent = resolve);
+  const embedding = stage("embed", () => embedQuery(query, sent)).catch((e) => `embed-failed: ${(e as Error).name}`);
+  await Promise.race([underway, embedding]);
+  let done: T;
+  try {
+    done = await work();
+  } finally {
+    await stage("embed_wait", () => embedding);
   }
-  return { parts: { en, zh, keyword, vec }, degraded };
+  return [done, await embedding];
+}
+
+/** Each ranker's list on its own, so an eval can tell which one lost an entry. */
+export async function hybridComponents(db: Sql, query: string, p: Params, agentScope: AgentScope = null, filter?: EntryFilter) {
+  return await hybridLists(db, query, p, agentScope, filter, () => Promise.resolve([]), queryVector);
+}
+
+/** The rankers' lists and the title matches, with the vector search last, since only it needs the embedding. */
+async function hybridLists<T>(db: Sql, query: string, p: Params, agentScope: AgentScope, filter: EntryFilter | undefined, titles: () => Promise<T>,
+  embedQuery: EmbedQuery) {
+  const [{ words, titleHits }, embedded] = await whileEmbedding(query, embedQuery, async () => ({
+    words: await stage("keyword", () => keywordRanks(db, query, p, agentScope, filter)),
+    titleHits: await stage("title", titles),
+  }));
+  const degraded = typeof embedded === "string" ? embedded : null;
+  const vec = typeof embedded === "string" ? [] : await stage("vector", () => vectorRanks(db, embedded, p.candidates, agentScope, filter));
+  return { parts: { ...words, vec }, degraded, titleHits };
 }
 
 /** Entries whose title matches 2+ distinct non-stopword query terms or CJK bigrams, newest/unembedded first. */
@@ -266,9 +299,10 @@ export async function hybridSearch(
   agentScope: AgentScope = null,
   filter?: EntryFilter,
   rawQuery?: string,
+  embedQuery: EmbedQuery = queryVector,
 ): Promise<ArmResult> {
-  const { parts, degraded } = await hybridComponents(db, query, p, agentScope, filter);
-  const titleHits = await titleMatches(db, rawQuery ?? query, p.candidates, agentScope, filter);
+  const { parts, degraded, titleHits } = await hybridLists(db, query, p, agentScope, filter,
+    () => titleMatches(db, rawQuery ?? query, p.candidates, agentScope, filter), embedQuery);
   const eligibleTitle = titleHits.filter((r) => (p.trialItems ?? 0) > 0 || r.unembedded).map((r) => r.id);
   const lists = eligibleTitle.length ? [parts.keyword, parts.vec, eligibleTitle] : [parts.keyword, parts.vec];
   const weights = eligibleTitle.length ? [1, p.vecWeight, 1 + p.vecWeight] : [1, p.vecWeight];
@@ -449,7 +483,7 @@ export async function spreadingSearch(
   rawQuery?: string,
 ): Promise<ArmResult> {
   const [seedsRanked, degraded, seedTrace] = await spreadSeeds(db, query, scope, p, agentScope, filter, rawQuery);
-  const g = await graph(db);
+  const g = await stage("graph", () => graph(db));
   const out = permittedEdges(edgesUnder(g, p.linkTypeWeights), g, agentScope, filter);
   if (spreadKnobs(p as CoreParams).mode === "bestfirst") {
     const [ranked, frontier] = bestFirstRanked(out, seedsRanked, g.superseded, p);
