@@ -193,6 +193,17 @@ test('a quest with no repo waits for one while the next starts', { skip: SKIP },
   assert.equal((await start(d)).quest.id, bare)
 })
 
+// One quest for a repo this computer doesn't have would hold up everything under it.
+test('the desk can pass over quests whose repo it has no checkout of', { skip: SKIP }, async () => {
+  const poster = await chat('pile-post15'), d = await desk()
+  const away = await post(poster), here = await post(poster)
+  for (const id of [away, here]) await d.send('move_quest', { id, to: 'pile' })
+  assert.equal((await start(d, { from: 'pile', skip: [away] })).quest?.id, here)
+  assert.deepEqual(pile(), [away])
+  assert.equal((await start(d, { from: 'pile', skip: [away] })).reason, 'needs_repo')
+  assert.equal((await start(d)).quest?.id, away)
+})
+
 // An agent from the pile could have kept the pile full on its own. Any other agent moves quests when the person asks.
 test('an agent moves quests, but a chat that came from the pile never fills it', { skip: SKIP }, async () => {
   const poster = await chat('pile-post10'), d = await desk(), worker = await chat('pile-w10')

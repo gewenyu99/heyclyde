@@ -86,27 +86,27 @@ export async function moveQuest(mover: Mover, args: Record<string, unknown>) {
   });
 }
 
-/** The quest at the top of the pile that can start now, or why none can. */
-async function next(tx: Sql, waiting: number[]): Promise<Row | string> {
+/** The quest at the top of the pile that can start now, or why none can. The desk has no checkout for those in skip. */
+async function next(tx: Sql, waiting: number[], skip: number[]): Promise<Row | string> {
   const live = (await tx`select id from memory.quest where started_from = 'pile'
     and (state = 'claimed' or (state = 'open' and stopped_at is null and started_at > now() - make_interval(mins => ${START_MINUTES}::int)))`).map((r) => Number(r.id));
   const idle = live.filter((id) => waiting.includes(id)).length;
   const pile = await tx`select * from memory.quest where state = 'open' and pile_rank is not null order by pile_rank, id for update`;
   if (!pile.length) return "empty";
   if (live.length - idle >= PLACES || idle >= WAITING) return "full";
-  return pile.find((q) => q.project) ?? "needs_repo";
+  return pile.find((q) => q.project && !skip.includes(Number(q.id))) ?? "needs_repo";
 }
 
 /** start_quest, for the desk alone. Takes the quest before any chat exists: a crash after this leaves a quest that says it
  * didn't start, never two chats on it. Asked again for a quest already started, it gives the same start back. */
 export async function startQuest(mover: Mover, args: Record<string, unknown>) {
   const from = args.from === "pile" ? "pile" : "desk", project = repo(args.project);
-  const waiting = Array.isArray(args.waiting) ? args.waiting.map(Number).filter(Number.isSafeInteger) : [];
+  const ids = (v: unknown) => Array.isArray(v) ? v.map(Number).filter(Number.isSafeInteger) : [];
   await reopenExpired();
   return await sql.begin(async (tx) => {
     await lockPile(tx);
     if (args.refused === true) return await putBack(tx, mover, questId(args.id), String(args.started_at ?? ""));
-    const q = from === "pile" ? await next(tx, waiting) : await row(tx, questId(args.id), mover);
+    const q = from === "pile" ? await next(tx, ids(args.waiting), ids(args.skip)) : await row(tx, questId(args.id), mover);
     if (typeof q === "string") return reply(null, { reason: q });
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${q.id} is ${q.state}.`);
     if (q.state === "claimed" || starting(q)) return reply(q, { again: true });
