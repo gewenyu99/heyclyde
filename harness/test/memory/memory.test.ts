@@ -881,7 +881,7 @@ test('queue: the tool surface only grows, and the console API, export and import
   const tools: Record<string, any> = Object.fromEntries((await rpc(2, 'tools/list')).tools.map((t: any) => [t.name, t]))
   assert.deepEqual(Object.keys(tools).sort(),
     ['abandon_quest', 'access_group', 'ack_messages', 'blame', 'check_messages', 'claim_quest', 'complete_quest', 'dismiss_messages', 'dispatch_quest', 'feedback', 'get_blob', 'get_entry',
-      'list_quests', 'post_message', 'post_quest', 'recall', 'recall_more', 'register_agent', 'remember', 'search_archive', 'update_quest', 'upload_blob'])
+      'list_quests', 'move_quest', 'post_message', 'post_quest', 'recall', 'recall_more', 'register_agent', 'remember', 'search_archive', 'update_quest', 'upload_blob'])
   // to is optional since reply_to and about can name the recipients.
   assert.deepEqual(tools.post_message.inputSchema.required, ['body'])
   assert.deepEqual(tools.recall.inputSchema.required, ['query'])

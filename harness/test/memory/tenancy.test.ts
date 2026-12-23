@@ -183,6 +183,7 @@ test("R49: no route returns another owner's rows", { skip: SKIP }, async () => {
     update_quest: { id: Number(bQid), note: 'A was here.' },
     complete_quest: { id: Number(bQid), evidence: 'A says so.', entry_id: aId },
     abandon_quest: { id: Number(bQid), reason: 'A gives up.' },
+    move_quest: { id: Number(bQid), to: 'pile' },
     dispatch_quest: { action: 'peek', areas: ['isolation'] },
     search_archive: { query: `${MB} B first` },
     blame: { id: b1 },
@@ -225,7 +226,7 @@ test("R49: no route returns another owner's rows", { skip: SKIP }, async () => {
   assert.equal(blobAnswer.status, 404)
   assert.deepEqual(sql(countsBy(A.id, B.id)).map((r) => [r.t, r.b]), before, "B's rows are as they were")
   assert.equal(sql(`select count(*)::int as n from memory.message_delivery where owner_id = '${B.id}' and acked_at is not null`)[0].n, 0)
-  assert.equal(sql(`select state from memory.quest where owner_id = '${B.id}' and id = ${bQid}`)[0].state, 'open')
+  assert.deepEqual(sql(`select state, pile_rank from memory.quest where owner_id = '${B.id}' and id = ${bQid}`), [{ state: 'open', pile_rank: null }])
 })
 
 test("R49: recall ranks only the owner's notes", { skip: SKIP }, async () => {
