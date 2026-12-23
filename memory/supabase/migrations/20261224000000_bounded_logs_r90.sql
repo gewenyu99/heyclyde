@@ -6,6 +6,8 @@
 -- daily job, memory.purge_logs(), replaces purge_events() and variant_retention(). Wen's own history keeps its 180 days.
 -- Worst case for 100 free accounts: 10 MB of events each inside a 7-day window is 1 GB of Supabase Pro's 8, and 300,000 tokens
 -- each at $0.15 a million is $4.50 of the $5 pool. Idempotent: safe to rerun.
+-- Give up on a lock after 5 seconds rather than make every request queue behind this one (R94).
+set lock_timeout = '5s';
 set search_path = memory, extensions, public;
 
 alter table memory.plan
