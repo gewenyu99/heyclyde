@@ -80,7 +80,7 @@ test("R92: people don't queue behind each other", { skip: SKIP }, async () => {
       call(memory.token, wen.session, 'recall', { query: `oolong temperature ${word}` })]
     const all = await Promise.all(four.map((c) => timed(c)))
     assert.deepEqual(all.map((r) => r.value.status), [200, 200, 200, 200])
-    assert.ok(Math.max(...all.map((r) => r.ms)) <= 3500, all.map((r) => Math.round(r.ms)).join(', '))
+    assert.ok(Math.max(...all.map((r) => r.ms)) <= 2500, all.map((r) => Math.round(r.ms)).join(', '))
   } finally {
     delete memory.openai.options.delayMs
   }
