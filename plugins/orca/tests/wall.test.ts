@@ -138,7 +138,7 @@ test("Clyde says what needs the person first, and the status bar says the same",
   const waiting = quest(1, { state: "claimed", started_at: ago(30) }), stopped = quest(2, { stopped_at: ago(5) }), urgent = quest(3, { priority: "urgent", pile_rank: 1 }), busy = quest(4, { state: "claimed" });
   const said = (...quests: Quest[]) => newsOf(wallOf(quests, [launch(waiting)], { c: "done" }, NOW));
   assert.deepEqual(said(waiting, stopped, urgent, busy), {
-    short: "Clyde: 1 waits for you", lead: "1 quest waits for you.", rest: "1 stopped or didn't start. 1 is urgent. 1 is being worked on. 2 quests are on the wall.", tone: "accent",
+    short: "Clyde: 1 waits for you", lead: "1 quest waits for you.", rest: "1 quest stopped or didn't start. 1 is urgent. 1 is being worked on. 2 quests are on the wall.", tone: "accent",
   });
   assert.deepEqual([said(stopped, urgent).short, said(urgent, busy).short, said(busy).short], ["Clyde: 1 stopped", "Clyde: 1 urgent", "Clyde: 1 working"]);
   assert.deepEqual([said(quest(5)).short, said(quest(5)).lead, said().lead], ["Clyde", "Nothing needs you.", "No quests. Enjoy it."]);

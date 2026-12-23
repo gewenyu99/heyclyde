@@ -86,7 +86,7 @@ export function newsOf({ bins, busy }: Wall): News {
   const open = Object.values(bins).flat(), n = (count: number, one: string, more: string) => (count ? `${count} ${count === 1 ? one : more}` : "");
   const waits = busy.filter((x) => x.stamp === "WAITING FOR YOU").length, stuck = open.filter((x) => x.stamp).length;
   const urgent = open.filter((x) => x.urgent && !x.stamp).length;
-  const parts = [n(waits, "quest waits for you", "quests wait for you"), n(stuck, "stopped or didn't start", "stopped or didn't start"), n(urgent, "is urgent", "are urgent"), n(busy.length - waits, "is being worked on", "are being worked on")].filter(Boolean);
+  const parts = [n(waits, "quest waits for you", "quests wait for you"), n(stuck, "quest stopped or didn't start", "quests stopped or didn't start"), n(urgent, "is urgent", "are urgent"), n(busy.length - waits, "is being worked on", "are being worked on")].filter(Boolean);
   const total = `${n(open.length, "quest is", "quests are")} on the wall`;
   if (!parts.length) return { short: "Clyde", lead: open.length ? "Nothing needs you." : "No quests. Enjoy it.", rest: open.length ? `${total}.` : "", tone: "neutral" };
   const [lead, ...rest] = open.length ? [...parts, total] : parts;

@@ -33,7 +33,8 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 - **Each bin** puts the highest priority first, then the quest that changed last. The number on a note is the one agents use, like #96.
 - **The pickup pile** starts from the top. Urgent quests land there by themselves. Drag to reorder, or press P on a note. Press H, N or L to move it to a bin.
 - **NEEDS A REPO** marks a quest in the pile whose repo has no checkout on this computer. Pickup passes it over until you pick one.
-- **Click a note** to read it and to start it now.
+- **A note shows its number, its repo and its title.** Click it for the brief, what done looks like, and to start it now.
+- **An empty bin** is only its label. You can still drop a note on it.
 - **The trash** takes any note you drop on it, or press Backspace on the note. No agent can take a quest in the trash. Click the bin to take one back. It holds the last 30.
 - **Pickup is off** until you flip the switch on the pile. Turning it on makes one Orca automation, "Clyde pickup", that checks the pile every 10 minutes. Turning it off removes it. The pile shows the last check and why nothing started.
 

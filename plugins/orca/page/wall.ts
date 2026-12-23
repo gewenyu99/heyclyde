@@ -92,9 +92,9 @@ export function showWall(root: HTMLElement): () => void {
     // Pickup passes these over, so the pile says which ones they are.
     const away = note.bin === "pile" && !stamp && board.value!.homeless.includes(quest.id);
     const el = h("div", { class: `s n${isOpen ? " open" : ""}${stamp || away ? " stamped" : ""}`, tabindex: 0, role: "button", "aria-expanded": String(isOpen), "data-id": quest.id },
-      next ? h("i", { class: "next", style: "font-style:normal" }, "NEXT") : null,
-      h("b", null, tag(quest.id), h("span", { class: note.urgent ? "red" : undefined, style: "color:inherit" }, quest.title)),
-      h("span", { class: "done" }, quest.done_when),
+      h("div", { class: "from" }, `#${quest.id}`, h("span", null, quest.project?.split("/").at(-1) ?? ""), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
+      h("b", null, quest.title),
+      isOpen ? h("div", { class: "more" }, h("strong", null, "Done when "), quest.done_when) : null,
       isOpen && quest.brief ? h("div", { class: "more" }, quest.brief) : null,
       isOpen && stamp && HINTS[stamp] ? h("div", { class: "more" }, HINTS[stamp]!) : null,
       isOpen && away ? h("div", { class: "more" }, `Pickup passes it over: ${quest.project ? `there's no checkout of ${quest.project} here` : "it names no repo"}.`) : null,
@@ -219,7 +219,10 @@ export function showWall(root: HTMLElement): () => void {
     const wall = wallOf(value.quests, value.launches, value.chats, Date.now()), { bins, busy, finished, trash } = wall, { lead, rest } = newsOf(wall);
     news.replaceChildren(h("b", null, lead), rest ? h("span", null, rest) : "");
     talk.hidden = false, talk.textContent = value.bot ? "Talk to Clyde" : "Make Clyde a bot";
-    const zone = (bin: Bin, empty: string) => h("div", { class: "zone" }, ...(bins[bin].length ? bins[bin].map((n) => noteEl(n)) : [h("p", { class: "none" }, empty)]));
+    // A bin with nothing in it is only its tape, so it takes no room from the notes but still takes a drop.
+    const named = Object.keys(TITLES) as (keyof typeof TITLES)[], full = named.filter((b) => bins[b].length), bare = named.filter((b) => !bins[b].length);
+    const binEl = (bin: keyof typeof TITLES) => h("section", { class: `bin ${bin}`, "data-bin": bin, style: `--notes:${bins[bin].length}` },
+      h("div", { class: "tape" }, TITLES[bin], bins[bin].length ? h("small", null, String(bins[bin].length)) : null), h("div", { class: "zone" }, ...bins[bin].map((n) => noteEl(n))));
     const pickup = value.pickup.on && !value.pickup.paused, first = pickup && bins.pile.find((n) => !value.homeless.includes(n.quest.id));
     // The top note lies over the ones under it.
     const stack = bins.pile.map((n, i) => {
@@ -229,8 +232,7 @@ export function showWall(root: HTMLElement): () => void {
     });
     const keep = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.id : undefined;
     body.replaceChildren(
-      h("div", { class: "bins" }, ...(Object.keys(TITLES) as (keyof typeof TITLES)[]).map((bin) =>
-        h("section", { class: `bin ${bin}`, "data-bin": bin }, h("div", { class: "tape" }, TITLES[bin]), zone(bin, "Nothing here.")))),
+      h("div", { class: "bins" }, ...full.map(binEl), bare.length ? h("div", { class: "bare-bins" }, ...bare.map(binEl)) : null),
       h("aside", null, h("section", { class: "pile", "data-bin": "pile" }, ...pickupEl(value.pickup),
         busy.length || finished.length ? h("div", { class: "rows" }, ...busy.map(busyRow), ...finished.map((l) =>
           h("div", { class: "row" }, h("button", { onclick: act("quest.open", { launch: l.id }) }, squiggle("--ok"), h("b", null, tag(l.quest), l.title), h("small", { class: "dim" }, "CLOSED")),
