@@ -128,11 +128,11 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [home-60] Free
 
-[home-61] $0 first 1,000 users (10 at launch, +10/paid user)
+[home-61] $0 first 100 users
 
 [home-62] 25 stored notes, 50 recalls and 15 writes / month
 
-[home-63] 50K tokens / month (shared $5/mo pool)
+[home-63] 300K tokens / month (shared $5/mo pool)
 
 [home-64] 2 computers, no credit card required
 
@@ -431,7 +431,7 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [privacy-22] Retention, export, and deletion
 
-[privacy-23] Data is kept until you delete it or close your account.
+[privacy-23] Your notes are kept until you delete them or close your account. The activity your agents' hooks send, and the log of what each recall served, are deleted after 7 days on Free and 30 days on Starter and Clyde.
 
 [privacy-24] Export: Email support@heyclyde.me from your account email. We'll send a JSON archive of your notes, tasks, messages, and files within 30 days, usually within a week.
 
@@ -478,7 +478,7 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [terms-10] Plans and billing
 
-[terms-11] The Free plan is $0 and opens 10 seats at launch plus 10 per paid user (up to 1,000 users), capped at a shared $5 USD/month API pool across free users. When free seats run out, new users must subscribe to a paid plan to use Clyde tools. When the monthly pool runs out, metered free usage stops until the next UTC month or until you subscribe. The paid Starter plan is $2.99 USD/month with hard limits and no overage charges. The paid Clyde plan is $12.99 USD/month, where usage beyond included plan limits bills at 2.3x raw cost up to your monthly spend limit ($20 USD in billed overage by default, adjustable from $0 to $500). Paid plans are billed via Polar as merchant of record, with a 14-day refund window.
+[terms-11] The Free plan is $0 for the first 100 users, capped at a shared $5 USD/month API pool across free users. When free seats run out, new users must subscribe to a paid plan to use Clyde tools. When the monthly pool runs out, metered free usage stops until the next UTC month or until you subscribe. The paid Starter plan is $2.99 USD/month with hard limits and no overage charges. The paid Clyde plan is $12.99 USD/month, where usage beyond included plan limits bills at 2.3x raw cost up to your monthly spend limit ($20 USD in billed overage by default, adjustable from $0 to $500). Paid plans are billed via Polar as merchant of record, with a 14-day refund window.
 
 [terms-12] Acceptable use
 

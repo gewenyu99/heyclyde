@@ -1,0 +1,60 @@
+/**
+ * Tier 3: R91 (#96), when Gemini can't answer, OpenAI does, against the real memory function. The fake Gemini answers 402 to
+ * everything, as it did on 2026-12-21 when its prepaid credit ran out. failover_test.ts covers the judge alone.
+ */
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import { bedFor, idOf, marker, note } from './bed.ts'
+import { putSecret } from './billing.ts'
+import { SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
+import { WEN_ID } from './tenants.ts'
+
+let memory: RealMemory
+
+before(async () => {
+  if (SKIP) return
+  memory = await startRealMemory({}, { openai: { geminiStatus: 402 } })
+  putSecret('gemini_key', 'fake-gemini-key')
+})
+
+after(async () => {
+  await memory?.close()
+})
+
+const told = () => sql(`select body from memory.message where owner_id = '${WEN_ID}' and sender = 'memory' and recipient = 'wen' and body like 'Gemini%'`)
+
+test('R91: a note survives the outage', { skip: SKIP }, async () => {
+  const s = await bedFor(memory).mcp(), word = marker()
+  const kept = await s.tool('remember', note(`Kept through an outage ${word}`, { body: `The ${word} setting is on.` }))
+  assert.match(kept.text, /^Remembered/, kept.text)
+  const found = await s.tool('recall', { query: `${word} setting` })
+  assert.ok(found.text.includes(idOf(kept.text)), found.text)
+  const judged = memory.openai.calls.filter((c) => c.path === '/decisions')
+  assert.ok(judged.some((c) => c.api === 'gemini') && judged.some((c) => c.api === 'openai' && c.tokens > 0))
+  assert.ok(!/filter-failed/.test(found.text), found.text)
+})
+
+test('R91: Wen hears once a day', { skip: SKIP }, async () => {
+  // Two more instances meet the same outage, each for the first time.
+  for (let i = 0; i < 2; i++) {
+    const other = await startSibling(memory)
+    try {
+      const s = await bedFor({ ...memory, url: other.url }).mcp()
+      assert.match((await s.tool('remember', note(`Another instance ${marker()}`))).text, /^Remembered/)
+    } finally {
+      await other.close()
+    }
+  }
+  const notes = told()
+  assert.equal(notes.length, 1, JSON.stringify(notes))
+  assert.match(notes[0].body, /402/)
+  sql(`update memory.setting set value = (now() - interval '25 hours')::text where name = 'gemini_alert_at'`)
+  const other = await startSibling(memory)
+  try {
+    const s = await bedFor({ ...memory, url: other.url }).mcp()
+    await s.tool('remember', note(`The next day ${marker()}`))
+    assert.equal(told().length, 2)
+  } finally {
+    await other.close()
+  }
+})

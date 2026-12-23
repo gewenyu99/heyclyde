@@ -1,6 +1,6 @@
 # Billing and entitlement (R38, #42)
 
-Clyde has **two paid plans: `starter` ($2.99/mo, hard monthly caps) and `clyde` ($12.99/mo, included limits plus pay-per-use overage at a fixed 50% gross margin net of Polar's fee)**. There is also a **tightened free allocation (10 free seats per paid seat up to 1,000 users)**, and Wen is on the comp **`owner`** plan with no limits (Wen, 2026-11-15). All user-facing text says Clyde, never "memory".
+Clyde has **two paid plans: `starter` ($2.99/mo, hard monthly caps) and `clyde` ($12.99/mo, included limits plus pay-per-use overage at a fixed 50% gross margin net of Polar's fee)**. There is also a **tight free allocation of 100 seats**, and Wen is on the comp **`owner`** plan with no limits (Wen, 2026-11-15). All user-facing text says Clyde, never "memory".
 
 Clyde sells through a merchant of record: **Polar** first, **Paddle** as the fallback. Polar is the legal seller, so it handles sales tax, VAT, invoices, refunds and chargebacks. It pays out to Wen's Canadian bank through Stripe Connect Express. It charges 5% + 50¢ a sale, 1.5% more on non-US cards, and nothing a month.
 
@@ -52,7 +52,7 @@ On a plan without overage, a paid owner past a cap gets **429**, naming the cap 
 
 The seeded rows follow memory/CLYDE-DESIGN.md (R50 #55, R59 #64) and migration `20261122010000`:
 
-- **free** opens 10 seats per paid seat (up to 1,000), sharing a $5/month API pool. Each account holds up to 25 notes, with 50 recalls, 15 remembers, and 50K tokens a month across 2 computers, no artifacts, no quest board, and no overage.
+- **free** has 100 seats (R90), sharing a $5/month API pool. Each account holds up to 25 notes, with 50 recalls, 15 remembers, and 300K tokens a month across 2 computers, no artifacts, no quest board, and no overage.
 - **starter** costs $2.99 a month and includes hard monthly caps: up to 600 stored notes, 600 recalls, 200 remembers, 500 MB of artifacts (`524288000` bytes), 500K OpenAI tokens, and 3 computers, with 20 calls per 10 s, no quest board, and no overage. It is `listed`, with a `margin_floor` of 0.20 (23.4% net margin under `PLANNED`).
 - **clyde** costs $12.99 and includes unlimited stored notes, 2,000 recalls, 500 remembers, 5 GiB of artifacts, 1.5M OpenAI tokens, the quest board, and 10 computers, with 20 calls per 10 s. Past that, overage is billed up to a ceiling of $20 a month. It is `listed`, with a `margin_floor` of 0.75.
 - **owner** has no limits.

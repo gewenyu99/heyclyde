@@ -1,8 +1,11 @@
 // What memory spends at OpenAI, metered by kind. embed, judge_recall, shadow and research share the general budget. The judge
 // that screens writes (judge_write) has a reserve of its own that nothing else spends, so when the general budget is gone
 // recall serves keyword ranks and degraded, and remember still screens.
+//
+// Both budgets are for the spend nothing else bounds: Wen's, and memory's own shadows and research. An owner whose plan has a
+// token allowance spends that instead (R90), so one busy account can't stop anyone else's recalls or writes.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { meterOwner, ownerTokensSpent } from "./billing/limits.ts";
+import { hasOwnTokens, meterOwner, ownerTokensSpent } from "./billing/limits.ts";
 import { root, setting, sql } from "./db.ts";
 import { stage } from "./stages.ts";
 
@@ -71,13 +74,11 @@ const stageOf = (kind: Kind, part: string) => `${kind === "embed" ? "embed" : "j
 export const assertBudget = (kind: Kind) => stage(stageOf(kind, "budget"), () => assertWithin(kind));
 
 async function assertWithin(kind: Kind) {
-  const why = verdict(kind, await usage(), await caps(kind));
-  if (why) throw new OverBudget(why);
   // The plan of the owner this request runs for has its own cap (R38). Shadows and research are memory's spend, not theirs.
-  if (kind !== "shadow" && kind !== "research") {
-    const mine = await ownerTokensSpent();
-    if (mine) throw new OverBudget(mine);
-  }
+  const theirs = kind !== "shadow" && kind !== "research";
+  const why = (theirs && hasOwnTokens() ? null : verdict(kind, await usage(), await caps(kind))) ??
+    (theirs ? await ownerTokensSpent() : null);
+  if (why) throw new OverBudget(why);
 }
 
 // What one recall spends at OpenAI, for its retrieval row's openai_tokens and the cost guardrail (R34). Shadow and research
@@ -96,7 +97,10 @@ async function record(kind: Kind, tokens: number, model?: string) {
   if (!tokens) return;
   const spent = kind === "shadow" || kind === "research" ? undefined : tally.getStore();
   if (spent) spent.tokens += tokens;
-  if (kind !== "shadow" && kind !== "research") await meterOwner(tokens, model);
+  if (kind !== "shadow" && kind !== "research") {
+    await meterOwner(tokens, model);
+    if (hasOwnTokens()) return;
+  }
   await sql`insert into memory.openai_usage (month, kind, tokens) values (date_trunc('month', now())::date, ${kind}, ${tokens})
     on conflict (month, kind) do update set tokens = memory.openai_usage.tokens + excluded.tokens`;
 }

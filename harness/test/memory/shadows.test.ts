@@ -347,7 +347,7 @@ test('R34: a shadow row is at most 1024 bytes, and rows older than 180 days expi
   for (const [p, days] of [['hybrid.t3', 179], ['hybrid.one', 181]] as const) {
     sql(`insert into memory.shadow_retrieval (retrieval_id, param_set, status, created_at) values ('${r}', '${p}', 'ranked', now() - interval '${days} days')`)
   }
-  sql('select memory.variant_retention()')
+  sql('select memory.purge_logs()')
   assert.deepEqual(sql(`select param_set from memory.shadow_retrieval where retrieval_id = '${r}' and param_set in ('hybrid.t3', 'hybrid.one')`)
     .map((x) => x.param_set), ['hybrid.t3'])
 })

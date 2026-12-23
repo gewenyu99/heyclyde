@@ -8,7 +8,7 @@
 // ranks what the served set ranked costs nothing. What it does spend is metered as kind 'shadow', inside the general budget
 // and the research budget (setting research_budget_tokens).
 import { assertBudget, OverBudget } from "./budget.ts";
-import { sql } from "./db.ts";
+import { currentOwner, sql, wen } from "./db.ts";
 import { sha256 } from "./embed.ts";
 import { activeJudgeVersion, relevanceWithVersion } from "./judge.ts";
 import { paramSet } from "./params.ts";
@@ -62,8 +62,11 @@ function cachedJudge(querySha: string, stats: { calls: number }): Judge {
   };
 }
 
-/** Rank one recall under every shadow set and log a row for each. Never throws for a shadow's own failure. */
+/** Rank one recall under every shadow set and log a row for each. Never throws for a shadow's own failure. Only Wen's recalls
+ * are shadowed (R90): the experiments are his, and on every account they'd be the largest AI cost Clyde has. */
 export async function runShadows(s: Served) {
+  const owner = currentOwner();
+  if (owner && owner !== await wen()) return;
   const ids = (await shadowSets()).filter((id) => id !== s.set);
   if (!ids.length) return;
   const request = s.task ? `${s.task}\n${s.query}`.trim() : s.query;

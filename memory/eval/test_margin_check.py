@@ -15,19 +15,22 @@ class MarginCheckTest(unittest.TestCase):
         self.assertEqual(quotas["mau"], 100_000)
 
         plan = load_free_plan()
-        self.assertEqual(plan["seats"], 1000)
+        self.assertEqual(plan["seats"], 100)
         self.assertEqual(plan["entries_total"], 25)
         self.assertEqual(plan["recalls_month"], 50)
         self.assertEqual(plan["remembers_month"], 15)
         self.assertEqual(plan["blob_bytes_total"], 0)
-        self.assertEqual(plan["openai_tokens_month"], 50_000)
+        self.assertEqual(plan["openai_tokens_month"], 300_000)
+        self.assertEqual(plan["hook_bytes_month"], 10_000_000)
 
-    def test_1000_free_accounts_fit_pro(self):
-        ok, report = evaluate(1000)
+    def test_every_free_seat_fits_pro_with_room_for_twice_as_many(self):
+        seats = load_free_plan()["seats"]
+        self.assertTrue(evaluate(2 * seats)[0])
+        ok, report = evaluate(seats)
         self.assertTrue(ok)
         self.assertTrue(all(m["ok"] for m in report["metrics"].values()))
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(main(["--free", "1000", "--json"]), 0)
+            self.assertEqual(main(["--free", str(seats), "--json"]), 0)
 
     def test_excess_free_accounts_fail_pro_quotas(self):
         ok, report = evaluate(10_000)

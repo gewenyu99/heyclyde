@@ -13,6 +13,7 @@ import {
   relevance,
   relevanceWithVersion,
   screen,
+  wakeGemini,
 } from '../../../memory/supabase/functions/memory/judge.ts'
 
 const RELEVANT_TRUE =
@@ -44,6 +45,8 @@ async function withMockFetch(
 ) {
   const original = globalThis.fetch
   const calls: RecordedFetch[] = []
+  // Each case meets a Gemini that hasn't just failed (R91).
+  wakeGemini()
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     const method = init?.method ?? (input instanceof Request ? input.method : 'GET')

@@ -1,9 +1,9 @@
-// The cheap judge: Gemini's Decisions API with gemini-decision-1 when gemini_key is configured, falling back seamlessly to
-// OpenAI's Decisions API with gpt-6-luna otherwise. Every note and message an agent or clyde-flow writes is asked three typed
+// The cheap judge: Gemini's Decisions API with gemini-decision-1 when gemini_key is configured, and OpenAI's Decisions API with
+// gpt-6-luna when it isn't, or when Gemini can't answer (R91). Every note and message an agent or clyde-flow writes is asked three typed
 // questions before it's stored. Any yes refuses the write, and so does a judge that can't answer: memory fails closed. Hook
 // events are too many and too time-bound for it, so they get redact.ts alone.
 import { assertBudget, type Kind, meter } from "./budget.ts";
-import { secret } from "./db.ts";
+import { root, secret } from "./db.ts";
 import { openai } from "./embed.ts";
 
 const OPENAI_MODEL = "gpt-6-luna";
@@ -57,7 +57,15 @@ export type JudgeDeps = {
   assertBudget?: (kind: Kind) => Promise<void>;
   meter?: (kind: Kind, tokens: number, model?: string) => Promise<void>;
   readSecret?: (name: string) => Promise<string>;
+  tellWen?: (note: string) => Promise<unknown>;
 };
+
+/** A provider that refused a call, with its HTTP status. blocked says why when that was Gemini's safety filter. */
+class ProviderError extends Error {
+  constructor(message: string, readonly status: number, readonly blocked: string | null) {
+    super(message);
+  }
+}
 
 type Backend = { provider: "gemini" | "openai"; model: string; url: string; key: string };
 
@@ -73,11 +81,61 @@ export async function activeJudgeVersion(deps?: Pick<JudgeDeps, "readSecret">): 
   return (await geminiConfig(deps?.readSecret ?? secret)) ? GEMINI_JUDGE_VERSION : JUDGE_VERSION;
 }
 
-async function resolveBackend(deps?: Pick<JudgeDeps, "readSecret">): Promise<Backend> {
-  const gem = await geminiConfig(deps?.readSecret ?? secret);
-  if (gem) return { provider: "gemini", model: GEMINI_MODEL, ...gem };
+async function openaiBackend(): Promise<Backend> {
   const { url, key } = await openai();
   return { provider: "openai", model: OPENAI_MODEL, url: url.replace(/\/+$/, ""), key };
+}
+
+// After Gemini fails, this instance asks OpenAI first for a minute, so an outage costs one slow call a minute, not every one.
+const REST_MS = 60_000;
+let geminiRestsUntil = 0;
+
+/** Ends Gemini's rest, for tests. */
+export const wakeGemini = () => {
+  geminiRestsUntil = 0;
+};
+
+/** Runs one question against Gemini when it's configured, and against OpenAI when it isn't or when Gemini can't answer (R91).
+ * Throws the first provider's error when neither can, so a caller that fails closed still does. */
+async function ask<T>(deps: JudgeDeps | undefined, work: (backend: Backend) => Promise<T>): Promise<T> {
+  const gem = await geminiConfig(deps?.readSecret ?? secret);
+  if (!gem) return await work(await openaiBackend());
+  const gemini = async () => await work({ provider: "gemini", model: GEMINI_MODEL, ...gem });
+  const backup = async () => await work(await openaiBackend());
+  const resting = Date.now() < geminiRestsUntil;
+  try {
+    return await (resting ? backup : gemini)();
+  } catch (first) {
+    if (!resting) await noteFailure(first, deps);
+    try {
+      return await (resting ? gemini : backup)();
+    } catch (second) {
+      console.error("judge: neither provider answered.", (second as Error).message);
+      throw first;
+    }
+  }
+}
+
+/** Rests Gemini after a failure that will outlast this call. One only Wen can fix (no credit, a dead key) he hears about. */
+async function noteFailure(e: unknown, deps?: JudgeDeps) {
+  const status = e instanceof ProviderError ? e.status : null;
+  // Any other 4xx is about this one question, so the next still goes to Gemini.
+  const outage = status === null || status >= 500 || [401, 402, 403, 429].includes(status);
+  if (outage) geminiRestsUntil = Date.now() + REST_MS;
+  console.warn("judge: Gemini failed, asking OpenAI.", (e as Error).message);
+  if (status === null || ![401, 402, 403].includes(status)) return;
+  const note = `Gemini answers ${status}, so Clyde asks OpenAI instead: ${(e as Error).message.slice(0, 200)}. New notes can't be ` +
+    "embedded until it's fixed, so recall finds them by keyword. Check the Gemini project's billing.";
+  await (deps?.tellWen ?? tellWenOnceADay)(note).catch((err) => console.error("judge: couldn't tell Wen.", err));
+}
+
+/** One message to Wen about Gemini a day, however many instances see it fail. */
+async function tellWenOnceADay(note: string) {
+  await root`with claimed as (
+      insert into memory.setting as s (name, value) values ('gemini_alert_at', now()::text)
+      on conflict (name) do update set value = excluded.value where s.value::timestamptz < now() - interval '1 day'
+      returning 1)
+    insert into memory.message (owner_id, sender, recipient, body) select memory.wen(), 'memory', 'wen', ${note} from claimed`;
 }
 
 async function postDecisions(
@@ -85,17 +143,21 @@ async function postDecisions(
   payload: Record<string, unknown>,
   timeoutMs: number,
   extraHeaders: Record<string, string> = {},
-) {
+): Promise<Record<string, any>> {
   const { url, key } = backend;
   const auth: Record<string, string> = backend.provider === "gemini"
     ? { "x-goog-api-key": key }
     : { Authorization: `Bearer ${key}` };
-  return await fetch(`${url}/decisions`, {
+  const r = await fetch(`${url}/decisions`, {
     method: "POST",
     headers: { ...auth, "Content-Type": "application/json", ...extraHeaders },
     body: JSON.stringify({ model: backend.model, ...payload }),
     signal: AbortSignal.timeout(timeoutMs),
   });
+  if (r.ok) return await r.json();
+  const raw = await r.text(), gemini = backend.provider === "gemini";
+  throw new ProviderError(`${gemini ? "Gemini" : "OpenAI"} Decisions ${r.status}: ${raw.slice(0, 200)}`, r.status,
+    gemini ? geminiSafetyBlock(r.status, raw) : null);
 }
 
 function usageTokens(backend: Backend, body: Record<string, any>): number {
@@ -131,21 +193,22 @@ const asMap = (answers: unknown): Record<string, Record<string, any>> =>
 /** Why memory won't store this text, or null when it may. Throws when the judge can't answer, so callers fail closed. */
 export async function screen(text: string, deps?: JudgeDeps): Promise<string | null> {
   await (deps?.assertBudget ?? assertBudget)("judge_write");
-  const backend = await resolveBackend(deps);
+  return await ask(deps, (backend) => screenWith(backend, text, deps));
+}
+
+async function screenWith(backend: Backend, text: string, deps?: JudgeDeps): Promise<string | null> {
   const input = text.slice(0, 24000);
   const questions = backend.provider === "gemini"
     ? Object.fromEntries(QUESTIONS.map((q) => [q.name, { type: "noul", instructions: q.instructions }]))
     : QUESTIONS;
-  const r = await postDecisions(backend, { input, questions }, 4000);
-  if (!r.ok) {
-    const raw = await r.text();
-    if (backend.provider === "gemini") {
-      const blocked = geminiSafetyBlock(r.status, raw);
-      if (blocked) return blocked;
-    }
-    throw new Error(`${backend.provider === "gemini" ? "Gemini" : "OpenAI"} Decisions ${r.status}: ${raw.slice(0, 200)}`);
+  let body: Record<string, any>;
+  try {
+    body = await postDecisions(backend, { input, questions }, 4000);
+  } catch (e) {
+    // A safety block is an answer: the note is refused, and OpenAI isn't asked for a second opinion.
+    if (e instanceof ProviderError && e.blocked) return e.blocked;
+    throw e;
   }
-  const body = await r.json();
   await (deps?.meter ?? meter)("judge_write", usageTokens(backend, body), backend.model);
   const flagged: string[] = [];
   if (backend.provider === "gemini") {
@@ -176,10 +239,13 @@ export async function relevanceWithVersion(
   kind: Kind = "judge_recall",
   deps?: JudgeDeps,
 ): Promise<{ scores: number[]; judgeVersion: string }> {
-  const backend = await resolveBackend(deps);
-  const judgeVersion = backend.provider === "gemini" ? GEMINI_JUDGE_VERSION : JUDGE_VERSION;
-  if (!items.length) return { scores: [], judgeVersion };
+  if (!items.length) return { scores: [], judgeVersion: await activeJudgeVersion(deps) };
   await (deps?.assertBudget ?? assertBudget)(kind);
+  return await ask(deps, (backend) => relevanceWith(backend, request, items, kind, deps));
+}
+
+async function relevanceWith(backend: Backend, request: string, items: string[], kind: Kind, deps?: JudgeDeps) {
+  const judgeVersion = backend.provider === "gemini" ? GEMINI_JUDGE_VERSION : JUDGE_VERSION;
   const purpose: Record<string, string> = kind === "judge_recall" ? {} : { "x-memory-purpose": kind };
   const input = `Request:\n${request.slice(0, 2000)}\n\nMemory items:\n` +
     items.map((t, i) => `[${i + 1}] ${t.slice(0, 700)}`).join("\n");
@@ -189,11 +255,7 @@ export async function relevanceWithVersion(
         { type: "noul", instructions: RELEVANT.replace("{n}", String(i + 1)), criteria: RELEVANT_CRITERIA },
       ]))
     : items.map((_, i) => ({ type: "predicate", name: `i${i + 1}`, instructions: RELEVANT.replace("{n}", String(i + 1)) }));
-  const r = await postDecisions(backend, { input, questions }, 3000, purpose);
-  if (!r.ok) {
-    throw new Error(`${backend.provider === "gemini" ? "Gemini" : "OpenAI"} Decisions ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  }
-  const body = await r.json();
+  const body = await postDecisions(backend, { input, questions }, 3000, purpose);
   await (deps?.meter ?? meter)(kind, usageTokens(backend, body), backend.model);
   if (backend.provider === "gemini") {
     const answers = asMap(body.answers);
@@ -234,7 +296,10 @@ const CAUSE = "If Wen is pushing back, which memory item delivered to the assist
  * it, by id, or null. Throws when the judge can't answer, and the learner tries that recall again later. */
 export async function reaction(prompt: string, items: { id: string; text: string }[], deps?: JudgeDeps) {
   await (deps?.assertBudget ?? assertBudget)("judge_recall");
-  const backend = await resolveBackend(deps);
+  return await ask(deps, (backend) => reactionWith(backend, prompt, items, deps));
+}
+
+async function reactionWith(backend: Backend, prompt: string, items: { id: string; text: string }[], deps?: JudgeDeps) {
   const input = `Wen's message:\n${prompt.slice(0, 4000)}` + (items.length
     ? "\n\nMemory items delivered to the assistant just before:\n" + items.map((it, i) => `[${i + 1}] ${it.id}: ${it.text.slice(0, 500)}`).join("\n")
     : "");
@@ -260,11 +325,7 @@ export async function reaction(prompt: string, items: { id: string; text: string
           ? [{ type: "choice", name: "cause", instructions: CAUSE, choices: [{ value: "none" }, ...items.map((it) => ({ value: it.id }))] }]
           : []),
       ];
-  const r = await postDecisions(backend, { input, questions }, 5000);
-  if (!r.ok) {
-    throw new Error(`${backend.provider === "gemini" ? "Gemini" : "OpenAI"} Decisions ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  }
-  const body = await r.json();
+  const body = await postDecisions(backend, { input, questions }, 5000);
   await (deps?.meter ?? meter)("judge_recall", usageTokens(backend, body), backend.model);
   if (backend.provider === "gemini") {
     const answers = asMap(body.answers);

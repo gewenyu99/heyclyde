@@ -14,6 +14,8 @@ export type Plan = {
   openai_tokens_month: number | null; connected_agents: number | null; entries_total: number | null; burst_calls: number | null; burst_seconds: number | null;
   overage: boolean; overage_ceiling_micro_usd_month: number | null;
   free_per_paid_n: number | null; free_per_paid_m: number | null; pool_spend_cap_micro_usd_month: number | null;
+  /** Bytes of hook events stored a month, past which they're dropped, and the days any log is kept (R90). */
+  hook_bytes_month: number | null; log_days: number;
   features: Record<string, unknown>;
 };
 
@@ -38,7 +40,7 @@ export type Verdict = {
 const CLOSED: Plan = {
   id: "none", name: "No", open: false, overage: false, overage_ceiling_micro_usd_month: null, artifacts: false, quests: false, price_micro_usd_month: 0, recalls_month: 0, remembers_month: 0,
   blob_bytes_total: 0, openai_tokens_month: 0, connected_agents: 0, entries_total: 0, burst_calls: 20, burst_seconds: 10,
-  free_per_paid_n: null, free_per_paid_m: null, pool_spend_cap_micro_usd_month: null, features: {},
+  free_per_paid_n: null, free_per_paid_m: null, pool_spend_cap_micro_usd_month: null, hook_bytes_month: 0, log_days: 7, features: {},
 };
 
 const cache = new Map<string, { at: number; v: Omit<Verdict, "source" | "ms"> }>();
@@ -75,7 +77,8 @@ export async function entitled(owner: string): Promise<Verdict> {
     ? { ...row.plan, quests: row.plan.quests !== false, price_micro_usd_month: Number(row.plan.price_micro_usd_month), blob_bytes_total: num(row.plan.blob_bytes_total),
       openai_tokens_month: num(row.plan.openai_tokens_month), overage_ceiling_micro_usd_month: num(row.plan.overage_ceiling_micro_usd_month),
       free_per_paid_n: num(row.plan.free_per_paid_n), free_per_paid_m: num(row.plan.free_per_paid_m),
-      pool_spend_cap_micro_usd_month: num(row.plan.pool_spend_cap_micro_usd_month) } as Plan
+      pool_spend_cap_micro_usd_month: num(row.plan.pool_spend_cap_micro_usd_month),
+      hook_bytes_month: num(row.plan.hook_bytes_month) } as Plan
     : CLOSED;
   const v = {
     owner, plan, allowlisted: Boolean(row?.allow_plan), state: row?.state ?? null,

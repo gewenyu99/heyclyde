@@ -69,7 +69,10 @@ async function hooks(req: Request, event: string, url: URL, who: Principal) {
   const agent = (url.searchParams.get("agent") ?? "").toLowerCase();
   let body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : { body: payload };
   if (who.hooks === "metadata") body = Object.fromEntries(HOOK_METADATA.filter((k) => k in body).map((k) => [k, body[k]]));
-  await service.hook(event, body, AGENT.test(agent) ? agent : null, who.device ?? who.role);
+  // Past the plan's monthly hook bytes the event is dropped and the hook still answers, so a full log never breaks an agent (R90).
+  if (await limits.takeHookBytes(who.entitlement, body)) {
+    await service.hook(event, body, AGENT.test(agent) ? agent : null, who.device ?? who.role);
+  }
   // memory-hook prints whatever comes back into the agent's context, so an answer is a decision to make. SessionStart's is the
   // board (R47): unread messages and open quests, in at most 5 lines. A board that fails costs the session nothing.
   if (event === "SessionStart" && AGENT.test(agent)) {
@@ -160,9 +163,11 @@ const ORDER: Record<string, string> = {
   feedback: "id", message: "id", message_delivery: "id", quest: "id", quest_note: "id", quest_blob: "quest_id, name", admin_audit: "id", link_type_weight: "src_pattern, link_type, dst_pattern", device: "id",
   embed_usage: "month", param_set: "id", allocation: "param_set", openai_usage: "month, kind",
 };
-// A blob page is cut by bytes as well as rows (exportBlobs), so its row count is only the most it takes.
+// Every page is cut by bytes as well as rows, so its row count is only the most it takes. 2,000 rows of hook events or recalls
+// can pass 100 MB of JSON, more than the function's memory, which is what ended the nightly backup with HTTP 546 (R23).
 const PAGE = (table: string) => table === "blob" ? 500 : 2000;
 const BLOB_PAGE_BYTES = 16 * 1024 * 1024;
+const PAGE_BYTES = Number(Deno.env.get("MEMORY_EXPORT_PAGE_BYTES")) || 8 * 1024 * 1024;
 
 /** One page of the blob table. A page holds at most 500 rows and about 16 MiB of blob bytes, so the row count it returns
  * (x-rows) can be less than a full page, and x-truncated says it was cut for size. Postgres blobs go out as base64. A Storage blob
@@ -222,13 +227,22 @@ async function exportPage(url: URL) {
   const offset = Number(url.searchParams.get("offset") ?? 0);
   if (!Number.isInteger(offset) || offset < 0) return json({ error: "offset must be a whole number." }, 400);
   if (table === "blob") return exportBlobs(offset);
-  const rows = await sql`select * from ${sql("memory." + table)} order by ${sql.unsafe(ORDER[table])}
-    limit ${PAGE(table)} offset ${offset}`;
-  const body = rows.map((row) => {
+  // Postgres adds up the rows' sizes as text and sends only those that fit, always at least one, so a page never has to be
+  // held to be measured. x-truncated says it was cut for size, and the reader goes on from where it stopped.
+  const order = sql.unsafe(ORDER[table]);
+  const rows = await sql`select * from (
+      select t.*, row_number() over (order by ${order}) as page_row, count(*) over () as page_rows,
+        sum(octet_length(t::text)) over (order by ${order} rows unbounded preceding) as page_bytes
+      from (select * from ${sql("memory." + table)} order by ${order} limit ${PAGE(table)} offset ${offset}) t) p
+    where page_row = 1 or page_bytes <= ${PAGE_BYTES} order by page_row`;
+  const truncated = rows.length > 0 && rows.length < Number(rows[0].page_rows);
+  const body = rows.map(({ page_row: _row, page_rows: _rows, page_bytes: _bytes, ...row }) => {
     if (row.content instanceof Uint8Array) row.content = { base64: encodeBase64(row.content) };
     return JSON.stringify({ table, row }) + "\n";
   }).join("");
-  return new Response(body, { headers: { "content-type": "application/x-ndjson", "x-rows": String(rows.length) } });
+  const headers: Record<string, string> = { "content-type": "application/x-ndjson", "x-rows": String(rows.length) };
+  if (truncated) headers["x-truncated"] = "1";
+  return new Response(body, { headers });
 }
 
 // The files a new computer's installer fetches, and the release's manifest with its signature (manifest.sig). memory/deploy.sh
@@ -250,10 +264,7 @@ function clientFile(name: string) {
 async function install(req: Request, path: string, url: URL) {
   if (path === "/install") return text(clientFile("install.sh"));
   if (path === "/install/check" && req.method === "POST") {
-    const email = String((await admin.readJson(req, 4096))?.email ?? "");
-    return (await allowed(email))
-      ? json({ allowed: true })
-      : json({ error: `${email || "That email"} isn't on memory's allowlist.` }, 403);
+    return oauth.installCheck(req, String((await admin.readJson(req, 4096))?.email ?? ""));
   }
   if (path === "/install/config") {
     return json({ auth: `${Deno.env.get("SUPABASE_URL")}/auth/v1`, key: Deno.env.get("SUPABASE_ANON_KEY") });
