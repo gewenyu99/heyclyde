@@ -685,3 +685,57 @@ Deno.test('Phase B: docs inline code wrap, descriptive copyBox labels, aria-curr
   const agents = (await get('https://heyclyde.me/agents')).html
   assert.ok(agents.includes('href="/agents?connect=1">Connect new agent</a>') && !agents.includes('href="/agents">View agents</a>'), '/agents omits redundant View agents button')
 })
+
+Deno.test('R93: the sign-up page draws the check', async () => {
+  const TURNSTILE = 'https://challenges.cloudflare.com'
+  for (const path of ['/memories', '/graph', '/quests', '/agents', '/apps', '/usage', '/settings', '/auth/callback']) {
+    const { r } = await get(`https://heyclyde.me${path}`)
+    assert.doesNotMatch(String(r.headers.get('content-security-policy')), /https:/, path)
+  }
+  const { r, html } = await get('https://heyclyde.me/invite?step=signup')
+  const csp = String(r.headers.get('content-security-policy'))
+  assert.match(csp, new RegExp(`script-src [^;]*${TURNSTILE}`))
+  assert.match(csp, new RegExp(`frame-src ${TURNSTILE}`))
+  assert.deepEqual([...new Set(csp.match(/https:[^ ;]+/g))], [TURNSTILE])
+
+  // The page's own script, against a stand-in document: it loads Turnstile with the site key the function gives, holds the
+  // form until there is a token, and sends that token.
+  const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>\s*<\/body>/.exec(html)?.[1] ?? ''
+  assert.ok(script.includes('/invite/signup'))
+  const els: Record<string, any> = {}, loaded: any[] = [], sent: any[] = []
+  const mk = () => ({
+    innerHTML: '', textContent: '', value: '', className: '', disabled: false, attrs: {} as Record<string, string>, on: {} as Record<string, (e: unknown) => Promise<void>>,
+    addEventListener(ev: string, fn: (e: unknown) => Promise<void>) { this.on[ev] = fn },
+    setAttribute(k: string, v: string) { this.attrs[k] = v }, getAttribute(k: string) { return this.attrs[k] ?? null }, removeAttribute(k: string) { delete this.attrs[k] },
+    querySelector: () => null, querySelectorAll: () => [], focus() {}, classList: { add() {}, remove() {}, toggle() {} },
+  })
+  const doc = { body: mk(), head: { appendChild: (s: any) => loaded.push(s) }, createElement: () => ({}), getElementById: (k: string) => (els[k] ??= mk()), querySelectorAll: () => [], addEventListener() {} }
+  els['app-root'] = { ...mk(), getAttribute: (k: string) => k === 'data-view' ? 'invite' : null }
+  const loc = { origin: 'https://heyclyde.me', pathname: '/invite', search: '?step=signup', hash: '' }
+  const win: any = { location: loc, addEventListener() {} }
+  const reply = (body: unknown) => ({ ok: true, status: 200, json: () => Promise.resolve(body) })
+  const fetches = (url: string, init?: { body: string }) => {
+    if (url === '/invite/signup') sent.push(JSON.parse(init!.body))
+    return Promise.resolve(reply(url === '/invite/info' ? { turnstile_site_key: '0xKEY' } : { ok: true }))
+  }
+  const store = { getItem: () => null, setItem() {}, removeItem() {} }
+  new Function('document', 'window', 'location', 'localStorage', 'history', 'fetch', script)(doc, win, loc, store, { replaceState() {}, pushState() {} }, fetches)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(loaded.length, 1)
+  assert.ok(String(loaded[0].src).startsWith(`${TURNSTILE}/turnstile/v0/api.js?`))
+  let widget: any, resets = 0
+  win.turnstile = { render: (_: unknown, o: unknown) => { widget = o; return 'w1' }, reset: () => { resets++ } }
+  win[/onload=(\w+)/.exec(loaded[0].src)![1]]()
+  assert.equal(widget.sitekey, '0xKEY')
+  els['inv-email'].value = 'a@example.com'
+  const submit = () => els['inv-email-form'].on.submit({ preventDefault() {} })
+  await submit()
+  assert.equal(sent.length, 0, 'nothing is sent before the check passes')
+  assert.match(els['inv-msg'].textContent, /check/)
+  widget.callback('tok-1')
+  await submit()
+  assert.deepEqual(sent, [{ email: 'a@example.com', turnstile: 'tok-1' }])
+  assert.equal(resets, 1, 'a token works once')
+  await submit()
+  assert.equal(sent.length, 1)
+})

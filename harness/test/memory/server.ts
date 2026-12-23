@@ -59,6 +59,23 @@ export function exec(statements: string): void {
   database(['exec', statements])
 }
 
+/** The same in a session of its own that this test doesn't wait for, such as one that holds a lock. `done` settles when it ends. */
+export function background(statements: string): { done: Promise<void> } {
+  const child = spawn(DENO, ['run', '-A', NO_NODE_MODULES, DATABASE, 'exec', statements], {
+    env: { ...process.env, SUPABASE_DB_URL: DATABASE_URL }, stdio: 'ignore',
+  })
+  return { done: new Promise((resolve) => child.once('exit', () => resolve())) }
+}
+
+/** Runs one of the test directory's Deno scripts against the test database and returns what it printed. */
+export function denoScript(file: string): string {
+  const r = spawnSync(DENO, ['run', '-A', NO_NODE_MODULES, new URL(file, import.meta.url).pathname], {
+    encoding: 'utf8', timeout: 60_000, env: { ...process.env, SUPABASE_DB_URL: DATABASE_URL },
+  })
+  if (r.status !== 0) throw new Error(`${file} failed (${r.status}): ${r.stderr || r.stdout || r.error?.message}`)
+  return r.stdout
+}
+
 /** One statement as role memory_tenant with memory.owner = owner ('' leaves it unset): its rows, or {error, code}. */
 export function asTenant(owner: string, statement: string): Record<string, any>[] | { error: string; code: string | null } {
   return JSON.parse(database(['tenant', owner, statement]))
