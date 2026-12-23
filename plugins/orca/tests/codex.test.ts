@@ -85,9 +85,9 @@ test("Codex needs the person's trust, and any doubt counts as no", async () => {
   const c = codex(), command = c.groups()[0].hooks[0].command;
   const says = (...hooks: { command?: string; enabled: boolean; trustStatus: string }[]) => codexNeeds(c.home, async () => hooks, c.settings);
   assert.equal(await says({ command, enabled: true, trustStatus: "trusted" }), null);
-  for (const trustStatus of ["untrusted", "modified"]) assert.match((await says({ command, enabled: true, trustStatus }))!, /type \/hooks and trust/);
-  assert.match((await says({ command, enabled: false, trustStatus: "trusted" }))!, /\/hooks/);
-  assert.match((await says({ command: "another", enabled: true, trustStatus: "trusted" }))!, /\/hooks/);
+  for (const trustStatus of ["untrusted", "modified"]) assert.match((await says({ command, enabled: true, trustStatus }))!, /run codex.*trust "Clyde's guard"/);
+  assert.match((await says({ command, enabled: false, trustStatus: "trusted" }))!, /trust "Clyde's guard"/);
+  assert.match((await says({ command: "another", enabled: true, trustStatus: "trusted" }))!, /trust "Clyde's guard"/);
   assert.match((await codexNeeds(c.home, async () => { throw new Error("no answer"); }, c.settings))!, /^Codex can't be asked.*no answer/);
   writeFileSync(join(c.settings, "hooks.json"), "{ half a file");
   assert.match((await says({ command, enabled: true, trustStatus: "trusted" }))!, /^Codex can't be asked/);
