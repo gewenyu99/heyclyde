@@ -30,6 +30,8 @@ const MIGRATION = '20261104000000_recall_more.sql'
 const ARMS = { index: 'index.v1', hybrid: 'hybrid.v1', spreading: 'spreading.v1' } as const
 type Arm = keyof typeof ARMS
 const NOTHING_MORE = 'Nothing more in memory matches.'
+const WEAK = 'Weak matches (below the relevance bar). Open any with get_entry(id).'
+const EMPTY = 'Nothing in memory matches. Call recall_more with this retrieval id to dig deeper, or decide by common best practice and remember the decision.'
 const CAP_LINE = 'Memory ranks only the top 50 matches. Narrow the query to see more.'
 const LABEL = /^    kind (fact|wen|observation|plan) · strength [01]\.\d\d · (settled|on trial, [123] left|dormant|superseded by [^ ,]+(, [^ ,]+)*)$/gm
 
@@ -390,7 +392,9 @@ test('R29: when the judge rejects the whole packet, recall_more still returns th
       settled(w, 5, `${w} ${FAKE_IRRELEVANT}`)
       const s = await on(arm)
       const r1 = await recall(s, w)
-      assert.match(r1.text, /Nothing in memory matches/)
+      // Since 2026-12-19 the packet shows the top 3 rejected as weak matches instead of "Nothing in memory matches".
+      assert.equal(count(r1.text, 'Nothing in memory matches'), 0, r1.text)
+      assert.equal(count(r1.text, WEAK), 1, r1.text)
       assert.deepEqual(r1.delivered, [])
       const page = await more(s, r1.id, arm)
       assert.equal(page.delivered.length, 5)
@@ -512,7 +516,7 @@ test('R29: tools/list describes recall_more and recall\'s depth', { skip: SKIP }
   const { rpc } = await mcp()
   const tools: any[] = (await rpc('tools/list')).result.tools
   // 11 tools before R29: register_agent, recall, get_entry, get_blob, upload_blob, remember, feedback and the three message tools.
-  assert.equal(tools.length, 19, '12 tools, plus quest operations and Paseo dispatch')
+  assert.equal(tools.length, 22, '12 tools, plus quest operations, Paseo dispatch, blame, search_archive (R85) and access_group')
   const named = tools.filter((t) => t.name === 'recall_more')
   assert.equal(named.length, 1)
   assert.deepEqual(named[0].inputSchema.required, ['retrieval_id'])
@@ -523,6 +527,67 @@ test('R29: tools/list describes recall_more and recall\'s depth', { skip: SKIP }
   assert.match(recallTool.inputSchema.properties.depth.description, /deep/)
 })
 
+/** The ids listed under the weak-matches line, in order. */
+function weakIds(text: string) {
+  const lines = text.split('\n')
+  const at = lines.indexOf(WEAK)
+  if (at < 0) return []
+  const out: string[] = []
+  for (const l of lines.slice(at + 1)) {
+    const m = /^- `([^`]+)`/.exec(l)
+    if (!m) break
+    out.push(m[1])
+  }
+  return out
+}
+
+// R29 (2026-12-19, audit item 2): when the judge rejects every candidate, the packet lists the top 3 rejected under one line
+// instead of saying nothing matches. It reuses the judgments made, so it costs no judge call, and feedback may name them.
+test('R29: weak matches instead of nothing', { skip: SKIP }, async (t) => {
+  for (const arm of Object.keys(ARMS) as Arm[]) {
+    await t.test(arm, async () => {
+      const w = word()
+      const seeded = settled(w, 6, `${w} ${FAKE_IRRELEVANT}`)
+      const s = await on(arm)
+      const from = memory.openai.calls.length
+      const r1 = await recall(s, w)
+      assert.equal(calls(from, '/decisions'), 1, 'one judge call, as any recall makes')
+      assert.equal(count(r1.text, 'Nothing in memory matches'), 0, r1.text)
+      assert.equal(count(r1.text, WEAK), 1, r1.text)
+      const weak = weakIds(r1.text)
+      assert.equal(weak.length, 3, r1.text)
+      for (const id of weak) assert.ok(seeded.includes(id), id)
+      assert.deepEqual(weak, (r1.row.rejected as string[]).slice(0, 3))
+      assert.deepEqual(r1.delivered, [])
+      assert.equal(Number(sql(`select jsonb_array_length(context->'weak')::int as n from memory.retrieval where id = '${r1.id}'`)[0].n), 3)
+      const fb = await s.tool('feedback', { retrieval_id: r1.id, entries: [{ entry_id: weak[0], verdict: 'used' }] })
+      assert.match(fb.text, /^Logged/)
+      assert.equal(Number(sql(`select count(*)::int as n from memory.feedback where retrieval_id = '${r1.id}' and entry_id = '${weak[0]}'`)[0].n), 1)
+    })
+  }
+})
+
+test('R29: weak matches show titles only and respect permissions', { skip: SKIP }, async (t) => {
+  for (const arm of Object.keys(ARMS) as Arm[]) {
+    await t.test(arm, async () => {
+      const w = word()
+      const p = `${w}-private`
+      seed(p, { title: `${w} ${FAKE_IRRELEVANT} private`, body: 'The secret-body-token is here.', sensitivity: 'private' })
+      const x = `${w}-personal`
+      seed(x, { title: `${w} ${FAKE_IRRELEVANT} personal` })
+      sql(`update memory.entry set context = 'personal', transferability = 'context' where id = '${x}'`)
+      settled(w, 2, `${w} ${FAKE_IRRELEVANT}`)
+      const s = await on(arm)
+      const reg = await s.tool('register_agent', { name: `r29-weak-${w.slice(2, 8)}`, context: 'work', surface: 'claude-code', description: 'A tier 3 work agent.' })
+      assert.equal(reg.error, false, reg.text)
+      const r1 = await recall(s, w)
+      assert.equal(count(r1.text, WEAK), 1, r1.text)
+      assert.equal(count(r1.text, 'secret-body-token'), 0, r1.text)
+      assert.equal(count(r1.text, x), 0, r1.text)
+    })
+  }
+})
+
 test('R29: server instructions and the empty packet tell agents to dig deeper', { skip: SKIP }, async () => {
   const s = await mcp()
   assert.match(s.init.instructions, /recall_more/)
@@ -531,6 +596,10 @@ test('R29: server instructions and the empty packet tell agents to dig deeper', 
   const r = await s.tool('recall', { query: 'xqzzyv nomatch' })
   assert.match(r.text, /Nothing in memory matches/)
   assert.match(r.text, /recall_more/)
+  // R29 and R83 (2026-12-19): the fallback is owner-agnostic and says what to do instead of asking anyone.
+  const body = r.text.split('\n').filter((l) => l && !l.startsWith('retrieval ') && !l.startsWith('After using these, call feedback('))
+  assert.deepEqual(body, [EMPTY])
+  assert.equal(count(r.text, 'Wen'), 0)
 })
 
 test('R29: recall_more and depth deep redact private bodies as recall does', { skip: SKIP }, async (t) => {
@@ -548,7 +617,8 @@ test('R29: recall_more and depth deep redact private bodies as recall does', { s
       for (const text of [pages, deep]) {
         assert.equal(count(text, p), 1, text)
         assert.equal(count(text, title), 1, text)
-        assert.match(text, /\[private entry: ask Wen\]/)
+        assert.match(text, /\[private entry: ask the owner\]/)
+        assert.equal(count(text, 'ask Wen'), 0)
         assert.equal(count(text, 'secret-body-token'), 0)
       }
     })

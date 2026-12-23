@@ -11,54 +11,57 @@ import {
   type AgentScope,
   canReadEntry,
   CATEGORY_RE,
+  entryReadable,
   ENTRY_CONTEXTS,
   normalizeComputer,
   normalizeProjectSlug,
   TRANSFERABILITIES,
 } from "./permissions.ts";
 import { forgetGraph } from "./search.ts";
+import { nearDuplicate } from "./neardup.ts";
+import {
+  AGENT_NAME,
+  AUTHORITY,
+  BODY_SHORT,
+  canonical,
+  trimAtBoundary,
+  DEFAULT_CATEGORY,
+  digestPayload,
+  EVIDENCE_KINDS,
+  FIELDS,
+  FREE_LINKS,
+  ID_RE,
+  LINK_TYPES,
+  makeId,
+  MAX_BLOB_BYTES,
+  MAX_BLOBS,
+  MAX_BLOBS_BYTES,
+  MAX_CHARS,
+  MEDIA_TYPE_RE,
+  PATTERNS,
+  RANK,
+  Refused,
+  SCOPE_RE,
+  SENSITIVITY,
+  slug,
+  START_CONFIDENCE,
+  unstorable,
+} from "./core/write-rules.ts";
 
-const AUTHORITY = new Set(["approved", "observed", "draft"]);
-const LINK_TYPES = new Set(["supersedes", "supports", "contradicts", "derived_from", "relates", "part_of", "corrects"]);
-const PATTERNS = new Set(["projects", "decisions", "observations", "preferences", "recommendations", "references", "reactions"]);
-const EVIDENCE_KINDS = new Set(["quote", "assistant", "summary", "memory"]);
-export const SCOPE_RE = /^(global|domain:[a-z0-9-]+|repo:[A-Za-z0-9._/-]+|run:[A-Za-z0-9._-]+)$/;
-// private: agents and third-party models see the title only. confidential: agents see it all, third-party models the
-// title only, for work material.
-const SENSITIVITY = new Set(["normal", "private", "confidential"]);
+export { BODY_SHORT, canonical, makeId, MAX_BLOB_BYTES, MAX_BLOBS, MAX_BLOBS_BYTES, MEDIA_TYPE_RE, Refused, SCOPE_RE, slug };
+export const digest = digestPayload;
 
-const RANK: Record<string, number> = { draft: 0, observed: 1, approved: 2 };
-// part_of comes from `project` and supersedes from `supersedes`, so `links` takes the other types.
-const FREE_LINKS = new Set([...LINK_TYPES].filter((t) => t !== "part_of" && t !== "supersedes"));
-const FIELDS = new Set(["id", "pattern", "title", "body", "authority", "scope", "sensitivity", "lang", "valid_from",
-  "source", "evidence_kind", "evidence", "evidence_event", "kind", "project", "links", "supersedes", "blobs", "artifacts", "long",
-  "category", "context", "transferability", "project_slug", "computer"]);
-const DEFAULT_CATEGORY: Record<string, string> = {
-  decisions: "architecture",
-  preferences: "preferences",
-  projects: "product",
-  reactions: "workflow",
-};
 // What a note claims. A fact is checkable against an event memory holds, wen is Wen's own words, an observation is an
 // agent's inference or summary, and a plan says what someone means to do.
 const KINDS = ["fact", "wen", "observation", "plan"];
 /** Where a kind of note starts: its confidence, and how many showings it has to prove itself. A fact whose quote checked
  * out against its event starts settled and high. Everything else is on trial for its first 3 showings. */
 export const START: Record<string, { confidence: number; chances: number }> = {
-  fact: { confidence: 0.9, chances: 0 }, wen: { confidence: 0.7, chances: 3 },
-  observation: { confidence: 0.5, chances: 3 }, plan: { confidence: 0.5, chances: 3 },
+  fact: START_CONFIDENCE.fact,
+  wen: START_CONFIDENCE.user,
+  observation: START_CONFIDENCE.observation,
+  plan: START_CONFIDENCE.plan,
 };
-const AGENT_NAME = /^[a-z0-9_-]{1,40}$/;
-const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
-export const MEDIA_TYPE_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
-const SURROGATE = /[\ud800-\udfff]/;
-const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
-
-// One entry can't flood a recall packet. Long material goes in artifacts. An agent's body is held to BODY_SHORT unless it
-// passes long: true.
-const MAX_CHARS: Record<string, number> = { title: 300, body: 4000, evidence: 20000 };
-export const BODY_SHORT = 500;
-export const MAX_BLOBS = 16, MAX_BLOB_BYTES = 4 * 1024 * 1024, MAX_BLOBS_BYTES = 8 * 1024 * 1024;
 
 // The most each caller may write. Every agent session holds a device token, so an agent writes drafts under AGENT_SOURCE,
 // with an id memory generates. A draft hides from no one: authority is a label, and visibility never waits on review. Only
@@ -66,57 +69,10 @@ export const MAX_BLOBS = 16, MAX_BLOB_BYTES = 4 * 1024 * 1024, MAX_BLOBS_BYTES =
 const CALLERS: Record<string, string> = { agent: "draft", runtime: "approved" };
 const AGENT_SOURCE = { kind: "session", title: "An agent session, through remember" };
 
-/** The payload breaks an invariant. Nothing was written. The message has one line per problem. */
-export class Refused extends Error {}
-
-export function slug(text: string) {
-  return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/, "");
-}
-
-/** Python's json.dumps(sort_keys=True), so a digest made by the old server still matches. */
-export function canonical(v: unknown): string {
-  if (Array.isArray(v)) return "[" + v.map(canonical).join(", ") + "]";
-  if (v && typeof v === "object") {
-    return "{" + Object.keys(v).sort().map((k) => `${pyString(k)}: ${canonical((v as Row)[k])}`).join(", ") + "}";
-  }
-  if (typeof v === "string") return pyString(v);
-  if (v === null || v === undefined) return "null";
-  if (typeof v === "number" && Number.isInteger(v)) return String(v);
-  if (typeof v === "number") return Number.isInteger(v) ? `${v}.0` : String(v);
-  return v ? "true" : "false";
-}
-
-function pyString(s: string) {
-  // json.dumps escapes every non-ASCII character as \uXXXX.
-  return JSON.stringify(s).replace(/[\u007f-￿]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
-}
-
-/** sha256 of the payload without its id. Stored on the entry, so a resend can tell its own entry from another. */
-export function digest(payload: Row) {
-  const { id: _, ...rest } = payload;
-  return sha256(canonical(rest));
-}
-
-/** A slug of the scope and title plus the payload's digest. The same write always gets the same id. */
-export function makeId(payload: Row, d: string) {
-  const head = slug(`${payload.scope ?? ""} ${payload.title ?? ""}`);
-  return head ? `${head}-${d.slice(0, 8)}` : d.slice(0, 8);
-}
-
 const text = (v: unknown) => typeof v === "string" && v.trim() ? v.trim() : null;
 const oneOf = (v: unknown, allowed: Set<string>) => typeof v === "string" && allowed.has(v);
 
-/** A refusal for each string memory can't store: NUL outside blob text, or a lone surrogate. */
-function* unstorable(value: unknown, path = ""): Generator<string> {
-  if (typeof value === "string") {
-    if (SURROGATE.test(value) && LONE_SURROGATE.test(value)) yield `${path} has a lone surrogate, half of a character. Send valid UTF-8.`;
-    else if (value.includes("\0") && !/^(blobs|artifacts)\[\d+\]\.text$/.test(path)) yield `${path} has a NUL character, which memory can't store.`;
-  } else if (Array.isArray(value)) {
-    for (const [i, v] of value.entries()) yield* unstorable(v, `${path}[${i}]`);
-  } else if (value && typeof value === "object") {
-    for (const [k, v] of Object.entries(value)) yield* unstorable(v, path ? `${path}.${k}` : k);
-  }
-}
+// digest, makeId, and unstorable live in ./core/write-rules.ts.
 
 const today = () => new Date().toISOString().slice(0, 10);
 const isDate = (v: unknown) =>
@@ -124,7 +80,13 @@ const isDate = (v: unknown) =>
 
 // ---------------------------------------------------------------- checks that need no database
 /** Every check that needs no database. Returns the entry with its defaults filled in, or throws Refused. */
-export async function validate(payload: unknown, caller: string, agentName = "agent", profile: string | null = null): Promise<Row> {
+export async function validate(
+  payload: unknown,
+  caller: string,
+  agentName = "agent",
+  profile: string | null = null,
+  overflow = true,
+): Promise<Row> {
   if (!(caller in CALLERS)) throw new Error(`caller ${caller} must be agent or runtime`);
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Refused("An entry is a JSON object.");
   const raw = payload as Row;
@@ -148,9 +110,20 @@ export async function validate(payload: unknown, caller: string, agentName = "ag
       errs.push(`${field} is ${e[field].length} characters. The limit is ${cap}, so put long material in an artifact.`);
     }
   }
+  // R42 (amended 2026-12-19): an agent's long body keeps its first 500 characters, cut at a boundary, and the full text,
+  // redacted first so a cut never splits a secret, becomes artifact <id>-detail.md below. A plan without artifacts is
+  // refused as before.
   if (agent && e.body && e.body.length > BODY_SHORT && e.body.length <= MAX_CHARS.body && p.long !== true) {
-    errs.push(`body is ${e.body.length} characters. Keep a memory under ${BODY_SHORT} characters and put the detail in an artifact ` +
-      `(artifacts: [{name, kind, text}]), or pass long: true.`);
+    if (overflow) {
+      const full = redactText(e.body)[0];
+      if (full.length > BODY_SHORT) {
+        e.overflow = full;
+        e.body = trimAtBoundary(full);
+      } else e.body = full;
+    } else {
+      errs.push(`body is ${e.body.length} characters. Keep a memory under ${BODY_SHORT} characters and put the detail in an artifact ` +
+        `(artifacts: [{name, kind, text}]), or pass long: true.`);
+    }
   }
   if (!oneOf(e.authority, AUTHORITY)) errs.push("authority must be draft, observed or approved.");
   else if (RANK[e.authority] > RANK[maxAuthority]) {
@@ -173,7 +146,7 @@ export async function validate(payload: unknown, caller: string, agentName = "ag
     errs.push(`evidence_kind must be one of ${[...EVIDENCE_KINDS].sort().join(", ")}.`);
   }
   if (!e.evidence) errs.push("evidence is required and can't be empty.");
-  if (e.evidence_kind === "quote" && e.authority === "draft") errs.push("A quote of Wen can't back a draft.");
+  if (e.evidence_kind === "quote" && e.authority === "draft") errs.push("A quote of the owner can't back a draft.");
 
   if ("valid_from" in p && !isDate(p.valid_from)) errs.push(`valid_from ${JSON.stringify(p.valid_from)} must be a YYYY-MM-DD date.`);
   e.valid_from = "valid_from" in p ? p.valid_from : today();
@@ -230,6 +203,18 @@ export async function validate(payload: unknown, caller: string, agentName = "ag
   e.id = explicitId && !agent ? p.id : makeId(raw, e.digest);
   if (!(typeof e.id === "string" && ID_RE.test(e.id))) {
     errs.push("id must be letters, digits, '.', '_' and '-', starting with a letter or digit.");
+  }
+  if (e.overflow && typeof e.id === "string") {
+    const name = `${e.id}-detail.md`;
+    if (e.blobs.some((b: Row) => b.name === name)) {
+      // The agent sent its own detail artifact under that name: it stands.
+    } else if (e.blobs.length >= MAX_BLOBS) {
+      errs.push(`body is ${e.overflow.length} characters and the entry already has ${MAX_BLOBS} artifacts. Keep the body under ` +
+        `${BODY_SHORT} characters, or pass long: true.`);
+    } else {
+      e.blobs.push(...await artifacts([{ name, kind: "document", media_type: "text/markdown", text: e.overflow }], errs));
+    }
+    e.trimmed = { chars: e.body.length, artifact: name };
   }
   if (e.project !== null && e.project === e.id) errs.push("An entry can't be part of itself.");
   if (e.links.some(([, to]: string[]) => to === e.id)) errs.push("An entry can't link to itself.");
@@ -379,9 +364,12 @@ async function artifacts(value: unknown, errs: string[]): Promise<Row[]> {
  * entry from anyone who could see it before. */
 async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
   const targets = [...new Set([e.project, ...e.links.map(([, to]: string[]) => to), ...e.supersedes].filter(Boolean))];
+  // A note this agent can't read (access groups) is no note to it: it can't link to, file under or supersede it, and the
+  // refusal reads the same as for an id that doesn't exist.
   const known: Record<string, Row> = Object.fromEntries(
-    (await db`select id, pattern, authority, scope, category, context, transferability, project_slug, computer
-      from memory.entry where owner_id = memory.owner_default() and id = any(${targets}::text[])`).map((r) => [r.id, r]),
+    (await db`select id, readers, pattern, authority, scope, category, context, transferability, project_slug, computer
+      from memory.entry where owner_id = memory.owner_default() and id = any(${targets}::text[])`)
+      .filter((r) => entryReadable(agentScope, r)).map((r) => [r.id, r]),
   );
   const errs: string[] = [];
   const p = e.project;
@@ -412,6 +400,12 @@ async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
       errs.push(`A ${e.scope} entry can only supersede entries in ${e.scope}, and ${old} is in ${o.scope}.`);
     }
   }
+  // A replacement never widens who can read: with no readers of its own it keeps the restricted note's.
+  if (!e.readersGiven) {
+    const kept = [...new Set(e.supersedes.map((old: string) => known[old]?.readers).filter(Boolean))];
+    if (kept.length > 1) errs.push(`The notes this supersedes have different readers (${kept.join(", ")}). Pass readers.`);
+    else if (kept.length) e.readers = kept[0];
+  }
   const s = e.source;
   if (!(s.kind && s.title) && !(await db`select 1 from memory.source where owner_id = memory.owner_default() and id = ${s.id}`).length) {
     errs.push(`Source ${s.id} is new, so it needs a kind and a title.`);
@@ -421,9 +415,10 @@ async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
 
 /** True when this payload already landed. Refused when its id holds an entry with different content. */
 async function landed(db: Sql, e: Row) {
-  const [row] = await db`select payload_sha256 from memory.entry where owner_id = memory.owner_default() and id = ${e.id}`;
+  const [row] = await db`select payload_sha256, readers from memory.entry where owner_id = memory.owner_default() and id = ${e.id}`;
   if (!row) return false;
   if (row.payload_sha256 !== e.digest) throw new Refused(`Entry ${e.id} already exists. Write a new entry that supersedes it.`);
+  e.readers = row.readers ?? null;
   return true;
 }
 
@@ -474,11 +469,11 @@ async function insert(db: Sql, e: Row) {
   }
   const inserted = await db`insert into memory.entry (id, pattern, title, body, authority, scope, sensitivity, lang, valid_from,
       source_id, evidence_kind, evidence, evidence_sha256, project, origin, payload_sha256, kind, confidence, chances_left,
-      evidence_event, verified, category, context, transferability, project_slug, computer)
+      evidence_event, verified, category, context, transferability, project_slug, computer, readers)
     values (${e.id}, ${e.pattern}, ${e.title}, ${e.body}, ${e.authority}, ${e.scope}, ${e.sensitivity}, ${e.lang},
       ${e.valid_from}, ${s.id}, ${e.evidence_kind}, ${e.evidence}, ${await sha256(e.evidence)}, ${e.project ?? e.id},
       'runtime', ${e.digest}, ${e.kind}, ${e.confidence}, ${e.chances}, ${e.evidence_event}, ${e.verified},
-      ${e.category}, ${e.context}, ${e.transferability}, ${e.project_slug ?? null}, ${e.computer ?? null})
+      ${e.category}, ${e.context}, ${e.transferability}, ${e.project_slug ?? null}, ${e.computer ?? null}, ${e.readers ?? null})
     on conflict (owner_id, id) do nothing returning id`;
   if (!inserted.length) return false;
   const all: [string, string][] = [
@@ -521,7 +516,7 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
   const waiting = new Map((await sql`select sha256, size, media_type from memory.upload
     where principal = ${principal} and sha256 = any(${shas}::text[])`).map((r) => [r.sha256 as string, r]));
   const blobRows = await sql`select b.sha256, b.size, b.media_type, b.stored,
-      n.sensitivity, n.category, n.context, n.transferability, n.project_slug, n.computer, n.pattern, n.scope
+      n.id, n.readers, n.sensitivity, n.category, n.context, n.transferability, n.project_slug, n.computer, n.pattern, n.scope
     from memory.blob b
     left join memory.entry_blob x on x.owner_id = b.owner_id and x.sha256 = b.sha256
     left join memory.entry n on n.owner_id = x.owner_id and n.id = x.entry_id
@@ -590,6 +585,13 @@ export type Origin = {
   projects?: string[];
   repo?: string | null;
   agentScope?: AgentScope;
+  /** R42: false when the owner's plan has no artifacts, so a long body is refused rather than moved to one. */
+  overflow?: boolean;
+  /** R16: false skips the near-duplicate check. */
+  nearDup?: boolean;
+  /** Access groups: who may read the note (a group, @author, or null for all), when the writer said. Left out, the note is
+   * open, or keeps the readers of a restricted note it supersedes. */
+  readers?: string | null;
 };
 
 /** Resolve R70 category, context, transferability, project_slug, and computer without mutating the pre-digest payload. */
@@ -637,9 +639,16 @@ export function resolveEntryDefaults(
 }
 
 export async function remember(payload: unknown, caller: string, agentName = "agent", principal = "anyone", origin: Origin | null = null) {
-  const e = await validate(payload, caller, agentName, origin?.profile ?? null);
+  const e = await validate(payload, caller, agentName, origin?.profile ?? null, origin?.overflow !== false);
   e.prov = { device: principal, agent: origin?.agent ?? agentName, context: origin?.context ?? null, session: origin?.session ?? null };
-  if (await landed(sql, e)) return { id: e.id, blobs: await blobsOf(e.id), embedded: false };
+  e.readersGiven = origin?.readers !== undefined;
+  e.readers = origin?.readers ?? null;
+  // R16: a resend answers as the first send did, near-duplicate line included.
+  const similarTo = () => caller === "agent" && !e.supersedes.length && origin?.nearDup !== false
+    ? nearDuplicate(e.id, origin?.agentScope ?? null) : Promise.resolve(null);
+  if (await landed(sql, e)) {
+    return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo(), readers: e.readers as string | null };
+  }
   let sessionRepo: string | null = origin?.repo ?? null;
   if (sessionRepo === null && origin?.session) {
     const [sess] = await sql`select repo from memory.mcp_session
@@ -736,5 +745,7 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
     if (b.existing) await store.remove(b.sha256, "incoming").catch(() => {});
   }
   if (e.links.length || e.supersedes.length || e.project) forgetGraph();
-  return { id: e.id, blobs: e.blobs.map(SHAPE), embedded: false };
+  // R16: an agent's note that nearly repeats a recent one is named in the reply. A note that already supersedes skips it.
+  const similar = await similarTo();
+  return { id: e.id, blobs: e.blobs.map(SHAPE), embedded: false, trimmed: e.trimmed ?? null, similar, readers: e.readers as string | null };
 }

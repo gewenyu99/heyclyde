@@ -88,7 +88,8 @@ test('R67 a UI client gets the card links and resources', { skip: SKIP }, async 
     assert.equal(t._meta['openai/outputTemplate'], t._meta.ui.resourceUri, t.name)
   }
   const plain = tools.filter((t) => !(t.name in CARD_TOOLS))
-  assert.equal(plain.length, 7)
+  // 7 plain tools, plus blame and search_archive (R85) and access_group, which have no card.
+  assert.equal(plain.length, 10)
   for (const t of plain) assert.equal(t._meta, undefined, t.name)
   const resources = (await s.rpc('resources/list')).result.resources as any[]
   assert.equal(resources.length, 6)
@@ -174,10 +175,10 @@ test('R67 cards redact private entries as the text does', { skip: SKIP }, async 
   const r = await s.send('recall', { query: `${m} ledger` })
   const item = r._meta[KEY].items.find((i: any) => i.id === p)
   assert.ok(item, textOf(r))
-  assert.deepEqual([item.private, item.body, item.quote, item.artifacts.length], [true, '[private entry: ask Wen]', null, 0])
+  assert.deepEqual([item.private, item.body, item.quote, item.artifacts.length], [true, '[private entry: ask the owner]', null, 0])
   const g = await s.send('get_entry', { id: p })
   assert.equal(g._meta[KEY].entry.artifacts.length, 0)
-  assert.equal(g._meta[KEY].entry.body, '[private entry: ask Wen]')
+  assert.equal(g._meta[KEY].entry.body, '[private entry: ask the owner]')
 })
 
 test('R67 errors render as error cards and missing data adds no card', { skip: SKIP }, async () => {

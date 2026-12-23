@@ -9,6 +9,7 @@ import { runShadows } from "./shadow.ts";
 import { type Params, type ParamSet, paramSet } from "./params.ts";
 import { ARMS, fetchEntries, type Frontier, pack, type Ranked, redact as redactPrivate, renderEntry } from "./search.ts";
 import { closingLine, deepPool, DEPTHS, nextPage, PAGE_HEAD } from "./deep.ts";
+import { getColdEntry } from "./archive.ts";
 import * as store from "./blobs.ts";
 import { MEDIA_TYPE_RE, Refused, SCOPE_RE } from "./write.ts";
 import { redact, redactText } from "./redact.ts";
@@ -25,15 +26,17 @@ import {
   CATEGORY_RE,
   ENTRY_CONTEXTS,
   type EntryFilter,
+  entryReadable,
   hasFilter,
   messageAgentMatches,
   normalizeProjectSlug,
+  questReadable,
   TRANSFERABILITIES,
 } from "./permissions.ts";
 
 const RID = /retrieval ([0-9a-f-]{36})/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const PRIVATE_BLOB = "[private blob: ask Wen]";
+export const PRIVATE_BLOB = "[private blob: ask the owner]";
 const PAGE_MAX = 100_000;
 
 /** The arm's ranking with dormant entries dropped and every candidate given its final score under the set's score form
@@ -146,8 +149,16 @@ export async function rankAndPack(
   candidates = candidates.map(([id, score, line]): Ranked => line !== null && tagged.has(id) ? [id, score, `${line} · ${tagged.get(id)}`] : [id, score, line]);
   const [delivered, chunks] = pack(candidates, rows, p);
   const degraded = [armDegraded, filterDegraded, failed].filter(Boolean).join("; ") || null;
+  // When the judge rejected every candidate (and nothing waits on trial), the best few it rejected go out as index lines
+  // under a line that says they are below the bar, rather than "Nothing in memory matches". Its judgments are already made,
+  // so this asks no judge. They are not delivered: the retrieval logs them as context.weak.
+  const weak = !delivered.length && !trial.length ? rejected.slice(0, WEAK_MAX) : [];
+  const weakLines = weak.map((id) => {
+    const [, , line] = ranked.find(([r]) => r === id) ?? [id, 0, null];
+    return line ?? `- \`${id}\` ${redactPrivate(rows[id]).title}`;
+  });
   return {
-    ranked, degraded, delivered, chunks, lines, rejected, trial, rows, frontier, cNow, judgments, judgeVersion,
+    ranked, degraded, delivered, chunks, lines, rejected, trial, rows, frontier, cNow, judgments, judgeVersion, weak, weakLines,
     features: features(ranked, trace, confidence, judged, rel, clock),
   };
 }
@@ -158,12 +169,19 @@ function degradedLine(degraded: string) {
   return `Degraded: ${degraded}; results are ${how.filter(Boolean).join(" and ") || "partial"}.`;
 }
 
+/** How many rejected candidates an otherwise empty packet shows as weak matches (R29, 2026-12-19). */
+export const WEAK_MAX = 3;
+export const WEAK_HEAD = "Weak matches (below the relevance bar). Open any with get_entry(id).";
+/** What an empty packet says. It names no one: the agent decides by best practice when memory has nothing (R83). */
+export const EMPTY_PACKET =
+  "Nothing in memory matches. Call recall_more with this retrieval id to dig deeper, or decide by common best practice and remember the decision.";
+
 /** What the agent reads under the retrieval id. The console's preview shows the same text. Entries on trial come last, under
- * a line that is exactly "On trial". */
-export function packetText(chunks: string[], lines: boolean, degraded: string | null = null, trial: string[] = []) {
+ * a line that is exactly "On trial". A packet the judge emptied shows its weak matches instead of nothing. */
+export function packetText(chunks: string[], lines: boolean, degraded: string | null = null, trial: string[] = [], weak: string[] = []) {
   const head = degraded ? degradedLine(degraded) + "\n\n" : "";
   if (!chunks.length && !trial.length) {
-    return head + "Nothing in memory matches. Call recall_more with this retrieval id to dig deeper, then ask Wen rather than guessing.";
+    return head + (weak.length ? WEAK_HEAD + "\n" + weak.join("\n") : EMPTY_PACKET);
   }
   const main = !chunks.length ? "" : lines ? "Index lines that match. Open any with get_entry(id).\n" + chunks.join("\n") : chunks.join("\n\n");
   if (!trial.length) return head + main;
@@ -229,7 +247,7 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
   const { set, propensity } = await sessionSet(sql, session, unit, client);
   const mcp = client !== "http";
   const viewer = { device: principal, agent };
-  const { ranked, degraded, delivered: packed, chunks, lines, rejected, trial, rows, frontier, features: logged, cNow, judgments, judgeVersion } =
+  const { ranked, degraded, delivered: packed, chunks, lines, rejected, trial, rows, frontier, features: logged, cNow, judgments, judgeVersion, weak, weakLines } =
     await rankAndPack(sql, set, query, task, scope, true, mcp && !scope, viewer, { agentScope, entryFilter });
   let delivered = packed, deeper = "";
   const rid = crypto.randomUUID();
@@ -250,7 +268,9 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
           returning id, chances_left`).map((r) => [r.id as string, r.chances_left as number]))
       : new Map<string, number>();
     const shown = trial.filter((id) => left.has(id));
-    const packet = packetText(chunks, lines, degraded, shown.map((id, i) => renderTrialItem(i + 1, rows[id], left.get(id)!))) + deeper;
+    // Weak matches go out only when nothing else does, and the trial lane can drop an entry here, so they are decided here too.
+    const weakShown = shown.length ? [] : weak, weakText = shown.length ? [] : weakLines;
+    const packet = packetText(chunks, lines, degraded, shown.map((id, i) => renderTrialItem(i + 1, rows[id], left.get(id)!)), weakText) + deeper;
     const text = mcp ? `${packet}\n${feedbackFooter(rid)}` : packet;
     // c_now is the clock reading every feature is as of, so a replay rebuilds them from events alone.
     const context: Row = { param_set: set.id, c_now: cNow, candidates: logged };
@@ -258,6 +278,7 @@ async function recallOnce(spent: { tokens: number }, session: string, query: str
     // Best-first spreading's frontier (R44), for recall_more to resume the same queue from.
     if (frontier?.length) context.frontier = frontier.map(([id, strength]) => ({ id, strength }));
     if (shown.length) context.trial = shown.map((id) => ({ id, chance: TRIAL_CHANCES - left.get(id)! }));
+    if (weakShown.length) context.weak = weakShown;
     await tx`insert into memory.retrieval (id, mcp_session, arm, query, task, scope, candidates, delivered, rejected, on_trial, latency_ms,
         degraded, packet, param_set, propensity, seq, context, depth, openai_tokens, unit_hash)
       values (${rid}, ${session}, ${set.arm}, ${query}, ${task || null}, ${scope || null},
@@ -325,15 +346,23 @@ export async function recallMore(session: string, retrievalId: string, viewer: V
 /** The entry rendered for an agent, with its links and blobs. null when there is no such entry. */
 export async function getEntry(session: string, id: string, viewer: Viewer = null, agentScope: AgentScope = null): Promise<string | null> {
   const rows = await fetchEntries(sql, [id], agentScope);
-  if (!(id in rows)) return null;
+  // A note this agent can't read (access groups) is no note to it: the same answer as an id that doesn't exist.
+  if (id in rows && !entryReadable(agentScope, rows[id])) delete rows[id];
+  if (!(id in rows)) {
+    const cold = await getColdEntry(sql, id, viewer, agentScope);
+    if (cold) {
+      await sql`insert into memory.event (session_id, event, payload) values (${session}, 'get_entry', ${sql.json({ entry_id: id, cold: true })})`;
+    }
+    return cold;
+  }
   if (!canReadEntry(agentScope, rows[id])) throw new Refused(accessDeniedReason(agentScope, rows[id]));
   const provenance = (await provenanceLines(sql, [id], viewer)).get(id);
   if (provenance) rows[id].provenance = provenance;
-  const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title,
+  const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
       from memory.link l
       join memory.entry e on e.owner_id = l.owner_id and e.id = l.dst where l.src = ${id}
-    union all select 'from', l.type, l.src, e.title,
+    union all select 'from', l.type, l.src, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
       from memory.link l join memory.entry e on e.owner_id = l.owner_id and e.id = l.src where l.dst = ${id}
     order by 1, 2, 3`;
@@ -351,13 +380,27 @@ export async function readBlob(sha: string, agentScope: AgentScope = null): Prom
   const [blob] = await sql`select owner_id, sha256, media_type, size, content, stored
     from memory.blob where owner_id = memory.owner_default() and sha256 = ${clean}`;
   if (!blob) return null;
-  const entries = await sql`select e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+  const attached = await sql`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
     from memory.entry_blob x
     join memory.entry e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}`;
+  const onQuests = await sql`select q.readers, q.posted_by, q.posted_device from memory.quest_blob x
+    join memory.quest q on q.owner_id = x.owner_id and q.id = x.quest_id
+    where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}`;
+  // Access groups: a blob reaches this agent only through the notes and quests it can read. One that hangs only on others'
+  // restricted items is no blob to it.
+  const entries = attached.filter((e) => entryReadable(agentScope, e));
+  const quests = onQuests.filter((q) => questReadable(agentScope, q));
+  if ((attached.length || onQuests.length) && !entries.length && !quests.length) return null;
   const nonPrivate = entries.filter((e) => e.sensitivity !== "private");
+  // R42: a quest's brief.md, which post_quest made from a long brief, is on no entry. Every agent of the owner can read the
+  // quest, so it can read the brief too. A blob some entry holds keeps the entry rule.
+  const [briefOnly] = entries.length ? [] : await sql`select 1 from memory.quest_blob
+    where owner_id = ${blob.owner_id} and sha256 = ${clean} and role = 'brief' and name in ('brief.md', 'brief-full.md') limit 1`;
+  if (briefOnly) return { ...blob, public: true, permitted: true, deniedReason: null };
   const isPublic = nonPrivate.length > 0;
-  const permitted = isPublic && nonPrivate.some((e) => canReadEntry(agentScope, e));
+  const questRef = isPublic && quests.length > 0;
+  const permitted = isPublic && (Boolean(questRef) || nonPrivate.some((e) => canReadEntry(agentScope, e)));
   return {
     ...blob,
     public: isPublic,
@@ -461,9 +504,10 @@ export async function agentFeedback(session: string, args: Record<string, unknow
       return "Logged.";
     });
   }
-  const [r] = await sql`select delivered, on_trial from memory.retrieval where id = ${id} and mcp_session = ${session}`;
+  const [r] = await sql`select delivered, on_trial, context->'weak' as weak from memory.retrieval where id = ${id} and mcp_session = ${session}`;
   if (!r) return `No retrieval ${id}.`;
-  const checked = checkFeedback(args, [...(r.delivered ?? []), ...(r.on_trial ?? [])]);
+  // Weak matches (R29) were shown, so feedback may name them too.
+  const checked = checkFeedback(args, [...(r.delivered ?? []), ...(r.on_trial ?? []), ...(Array.isArray(r.weak) ? r.weak : [])]);
   return await sql.begin(async (tx) => {
     // One call at a time per retrieval, so two at once can't both log.
     await tx`select pg_advisory_xact_lock(hashtext(${id}))`;
@@ -478,13 +522,28 @@ export async function agentFeedback(session: string, args: Record<string, unknow
   });
 }
 
-/** The line that ends a tool reply while this session has recalls with no agent feedback, naming the newest few, or "". It
- * reads the database, so it holds across isolates. `exclude` is the recall this reply is for. */
+/** A reminder lapses this long after its recall: by then the agent has moved on (R33, amended 2026-12-19). */
+export const REMIND_WINDOW_MINUTES = 30;
+
+/** The line that ends a recall or remember reply while this session has recalls with no agent feedback, naming the newest
+ * few, or "". Each recall is named once: naming it stamps context.reminded_at in the same statement, so two replies at once
+ * can't both name it. A recall that delivered nothing and put nothing on trial owes nothing, and one older than
+ * REMIND_WINDOW_MINUTES is left alone. It reads the database, so it holds across isolates. `exclude` is the recall this reply
+ * is for. */
 export async function reminder(session: string, exclude: string | null) {
-  const rows = await sql`select retrieval_id from memory.unanswered_recall
-    where mcp_session = ${session} and retrieval_id is distinct from ${exclude}::uuid
-    order by created_at desc limit ${REMIND_MAX}`;
-  return rows.length ? reminderLine(rows.map((r) => r.retrieval_id as string)) : "";
+  const rows = await sql`update memory.retrieval r
+    set context = coalesce(r.context, '{}'::jsonb) || jsonb_build_object('reminded_at', now())
+    where r.id in (
+      select u.retrieval_id from memory.unanswered_recall u
+      join memory.retrieval x on x.id = u.retrieval_id
+      where u.mcp_session = ${session} and u.retrieval_id is distinct from ${exclude}::uuid
+        and u.created_at > now() - make_interval(mins => ${REMIND_WINDOW_MINUTES}::int)
+        and (x.delivered <> '[]'::jsonb or coalesce(x.on_trial, '[]'::jsonb) <> '[]'::jsonb)
+        and x.context->>'reminded_at' is null
+      order by u.created_at desc limit ${REMIND_MAX})
+    returning r.id, r.created_at`;
+  rows.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  return rows.length ? reminderLine(rows.map((r) => r.id as string)) : "";
 }
 
 /** Postgres text and jsonb refuse NUL, and one in a prompt or tool output would lose the whole event. Drop them. */
@@ -685,13 +744,58 @@ const AGENTS = ["claude", "codex", "all"];
 const AGENT = /^[a-z0-9_-]{1,40}$/;
 // A delivery that isn't acknowledged comes back after this long, up to three times.
 const REDELIVER_MINUTES = 30;
+const given = (v: unknown) => v !== undefined && v !== null && v !== "";
 
+/** What a message replies to and is about, each checked, and who they name when the sender names no one: the other side
+ * of the message it replies to, else the entry's writer, or the quest's poster and claimer. mine is every name the sender
+ * sends and reads as, so "sent or received" covers its family mailbox too. */
+async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw: unknown, scope: AgentScope) {
+  let replyTo: number | null = null, about: string | null = null, named: string[] = [];
+  if (given(replyRaw)) {
+    const t = typeof replyRaw === "string" ? replyRaw.trim().replace(/^#/, "") : replyRaw;
+    const id = typeof t === "number" ? t : typeof t === "string" && /^\d{1,15}$/.test(t) ? Number(t) : NaN;
+    if (!Number.isSafeInteger(id) || id <= 0) throw new Refused("reply_to takes a message id, like 12, from check_messages.");
+    const [m] = await db`select m.sender, m.recipient from memory.message m where m.id = ${id}
+      and (m.sender = any(${mine}::text[]) or exists (select 1 from memory.message_delivery d
+        where d.owner_id = m.owner_id and d.message_id = m.id and d.recipient = any(${mine}::text[])))`;
+    if (!m) throw new Refused(`No message #${id} that you sent or received.`);
+    replyTo = id;
+    // A reply to my own message follows it up with its recipients. A recipient list is stored as "a, b".
+    named = mine.includes(m.sender) ? String(m.recipient).split(", ") : [m.sender];
+  }
+  if (given(aboutRaw)) {
+    const a = typeof aboutRaw === "string" ? aboutRaw.trim() : "";
+    const quest = /^quest:#?(\d{1,15})$/i.exec(a);
+    let found: string[] = [];
+    if (quest) {
+      const [q] = await db`select id, posted_by, posted_device, claimed_by, state, readers from memory.quest where id = ${Number(quest[1])}`;
+      if (!q || !questReadable(scope, q)) throw new Refused(`No quest #${quest[1]}.`);
+      about = `quest:${q.id}`;
+      found = [q.posted_by, ...(q.state === "claimed" && q.claimed_by ? [q.claimed_by] : [])];
+    } else {
+      const [e] = !a ? [] : await db`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability,
+          e.project_slug, e.computer, e.pattern, e.scope, p.agent
+        from memory.entry e left join memory.entry_provenance p on p.owner_id = e.owner_id and p.entry_id = e.id
+        where e.owner_id = memory.owner_default() and e.id = ${a}`;
+      if (!e || !canReadEntry(scope, e)) throw new Refused(`about takes an entry id you can read or quest:<n>, and ${a || "it"} is neither.`);
+      about = a;
+      found = e.agent ? [e.agent] : [];
+    }
+    if (replyTo === null) named = found;
+  }
+  // memory, wen and all are nobody to answer, and the sender doesn't message itself.
+  named = [...new Set(named)].filter((n) => AGENT.test(n) && !["all", "memory", "wen"].includes(n) && !mine.includes(n));
+  return { replyTo, about, named };
+}
+
+/** post_message. Without to, reply_to or about picks the recipients. The message is queued: each recipient reads it at its
+ * next check (session start, its next prompt, or check_messages), and nothing is pushed to it. */
 export async function postMessage(
   db: Sql,
   sender: string,
   to: string,
   body: string,
-  opts?: { context?: unknown; project?: unknown },
+  opts?: { context?: unknown; project?: unknown; reply_to?: unknown; about?: unknown; mailboxes?: string[]; scope?: AgentScope },
 ) {
   to = to.trim().toLowerCase();
   body = body.trim();
@@ -709,11 +813,23 @@ export async function postMessage(
     if (!p) return "project must be a valid project slug like clyde or owner/repo.";
     targetProject = p;
   }
-  // claude, codex and all, or any other agent memory has seen in the last 30 days.
-  const known = AGENTS.includes(to) ||
-    (AGENT.test(to) && (await db`select exists (select 1 from memory.agent_names() a where a = ${to}::text) as known`)[0].known);
-  if (!known || !body) return "Need a recipient (claude, codex, all, or a registered agent's name) and a body.";
-  if (to === sender) return "That's you. Message another agent, or all.";
+  const mine = [...new Set([sender, ...(opts?.mailboxes ?? [])])];
+  const link = given(opts?.reply_to) || given(opts?.about)
+    ? await messageLinks(db, mine, opts?.reply_to, opts?.about, opts?.scope ?? null)
+    : { replyTo: null, about: null, named: [] as string[] };
+  if (!to && (link.replyTo !== null || link.about !== null)) {
+    // Names from the message or the record it points at are agents memory knows, so they skip the seen-lately check.
+    if (!link.named.length) throw new Refused(`Nobody else to tell about ${link.replyTo !== null ? `#${link.replyTo}` : link.about}: pass to.`);
+    if (!body) return "Need a body.";
+  } else {
+    // claude, codex and all, or any other agent memory has seen in the last 30 days.
+    const known = AGENTS.includes(to) ||
+      (AGENT.test(to) && (await db`select exists (select 1 from memory.agent_names() a where a = ${to}::text) as known`)[0].known);
+    if (!known || !body) return "Need a recipient (claude, codex, all, or a registered agent's name) and a body.";
+    if (to === sender) return "That's you. Message another agent, or all.";
+  }
+  const names = to ? (to === "all" ? [] : [to]) : link.named;
+  const recipient = to || names.join(", ");
   body = redactText(body)[0];
   // Messages land straight in another agent's context, so they pass the same judge as notes. Wen's own, from the
   // console, don't.
@@ -731,14 +847,14 @@ export async function postMessage(
   if (scopedAll) {
     const candidates = await db`select name, context, projects from memory.agent
       where owner_id = memory.owner_default() and last_seen > now() - interval '30 days' and name <> ${sender}::text`;
-    const names = candidates
+    const scoped = candidates
       .filter((a) => messageAgentMatches({ name: a.name, context: a.context, projects: a.projects ?? [] }, targetContext, targetProject))
       .map((a) => a.name as string);
-    if (names.length) {
-      [row] = await db`with m as (insert into memory.message (sender, recipient, body)
-          values (${sender}::text, 'all', ${body}::text) returning owner_id, id),
+    if (scoped.length) {
+      [row] = await db`with m as (insert into memory.message (sender, recipient, body, reply_to, about)
+          values (${sender}::text, 'all', ${body}::text, ${link.replyTo}::bigint, ${link.about}::text) returning owner_id, id),
         d as (insert into memory.message_delivery (owner_id, message_id, recipient)
-          select m.owner_id, m.id, r.name from m, unnest(${names}::text[]) as r(name) returning 1)
+          select m.owner_id, m.id, r.name from m, unnest(${scoped}::text[]) as r(name) returning 1)
         select id from m`;
     }
   } else {
@@ -746,23 +862,28 @@ export async function postMessage(
     // codex families seen lately (R47), never an unregistered client name, and never the sender. When that's no one, nothing
     // is posted.
     [row] = await db`with r as (
-        select a as name from memory.board_agents() a where ${to}::text = 'all' and a <> ${sender}::text
-        union select ${to}::text where ${to}::text <> 'all'),
-      m as (insert into memory.message (sender, recipient, body)
-        select ${sender}::text, ${to}::text, ${body}::text where exists (select 1 from r) returning id),
+        select a as name from memory.board_agents() a where ${recipient}::text = 'all' and a <> ${sender}::text
+        union select unnest(${names}::text[])),
+      m as (insert into memory.message (sender, recipient, body, reply_to, about)
+        select ${sender}::text, ${recipient}::text, ${body}::text, ${link.replyTo}::bigint, ${link.about}::text
+        where exists (select 1 from r) returning id),
       d as (insert into memory.message_delivery (message_id, recipient) select m.id, r.name from m, r returning 1)
       select id from m`;
   }
   if (!row) return "No other agent has been seen in the last 30 days, so nobody got it.";
-  return `Posted message ${row.id} to ${to}.`;
+  return `Posted message ${row.id} to ${recipient}.`;
 }
 
 const stamp = (d: Date) => d.toISOString().slice(0, 16).replace("T", " ");
 const count = (k: number, one: string) => `${k} ${one}${k === 1 ? "" : "s"}`;
+const oneLine = (t: string) => String(t).replace(/\s+/g, " ").trim();
 
 /** Up to 20 of my waiting deliveries, oldest first, claimed in one statement: each is hidden for 30 minutes and counted
  * as delivered, and with `ack` it's acknowledged on the spot. skip locked keeps two readers at once from claiming the
- * same one. A delivery already out three times without an ack is dropped here first, with a note to its sender. */
+ * same one. A delivery already out three times without an ack is dropped here first, with a note to its sender. A deferred
+ * delivery waits here until its visible_after, and one set aside for the person never comes (its visible_after is infinity).
+ * The hook reads through this too, so it names no column the replies migration added: m.* carries reply_to and about once
+ * they exist. An ack here sets acked_at only, which is what closes a delivery; state says why an open one waits. */
 export async function claimMessages(mine: string | string[], ack: boolean, limit: number | null = null) {
   const me = Array.isArray(mine) ? mine : [mine];
   return await sql.begin(async (tx) => {
@@ -777,8 +898,7 @@ export async function claimMessages(mine: string | string[], ack: boolean, limit
             and m.expires_at > now()
           order by d2.id limit coalesce(${limit}::int, 20) for update of d2 skip locked)
         returning d.id, d.message_id)
-      select p.id, p.message_id, m.sender, m.recipient, m.body, m.created_at
-      from picked p join memory.message m on m.id = p.message_id order by p.id`;
+      select m.*, p.message_id from picked p join memory.message m on m.id = p.message_id order by p.id`;
   });
 }
 
@@ -788,7 +908,14 @@ function once(rows: Row[]) {
   return rows.filter((r) => !seen.has(String(r.message_id)) && seen.add(String(r.message_id)));
 }
 
-export const messageLine = (r: Row, id: number) => `- #${id} from ${r.sender} to ${r.recipient} at ${stamp(r.created_at)} UTC: ${r.body}`;
+/** What a message replies to and is about, as " (re #12, about quest:4)", or "". */
+const linksOf = (r: Row) => {
+  const said = [r.reply_to ? `re #${r.reply_to}` : "", r.about ? `about ${r.about}` : ""].filter(Boolean).join(", ");
+  return said ? ` (${said})` : "";
+};
+
+export const messageLine = (r: Row, id: number) =>
+  `- #${id} from ${r.sender} to ${r.recipient} at ${stamp(r.created_at)} UTC${linksOf(r)}: ${r.body}`;
 
 /** The hook inbox: my waiting messages as text, acknowledged as they print, since the agent sees them in its context.
  * Hooks have read this format since before the queue, message ids and all. */
@@ -798,9 +925,38 @@ export async function readMessages(me: string | string[]) {
   return "Messages from your other agents (reply with post_message):\n" + rows.map((r) => messageLine(r, r.message_id)).join("\n") + "\n";
 }
 
-/** check_messages: the same list, numbered by message id the same way, left waiting until ack_messages or a dismiss. */
-export async function checkMessages(me: string | string[]) {
-  const rows = once(await claimMessages(me, false));
+/** A delivery's state as a sender sees it. acked_at and dropped_at close a delivery whatever its state says, and a deferral
+ * that has come due, or come back and been shown, is waiting again. */
+const DELIVERY_STATE = `case when d.dropped_at is not null then 'dropped' when d.acked_at is not null then 'handled'
+  when d.state = 'needs_human' then 'needs_human'
+  when d.state = 'deferred' and d.visible_after = d.defer_until and d.visible_after > now() then 'deferred' else 'waiting' end`;
+
+/** check_messages: the same list, numbered by message id the same way, left waiting until ack_messages or a dismiss.
+ * view "sent" lists my own newest messages (me[0] is the name I send as) with each recipient's state, and "needs_human"
+ * every message any agent set aside for the person. Neither claims or marks anything. */
+export async function checkMessages(me: string | string[], view: "inbox" | "sent" | "needs_human" = "inbox") {
+  const mine = Array.isArray(me) ? me : [me];
+  if (view === "sent") {
+    const rows = await sql`select m.id, m.recipient, m.body, m.created_at, m.reply_to, m.about,
+        coalesce((select jsonb_agg(jsonb_build_object('to', d.recipient, 'state', ${sql.unsafe(DELIVERY_STATE)},
+          'n', d.delivered_count) order by d.recipient)
+          from memory.message_delivery d where d.owner_id = m.owner_id and d.message_id = m.id), '[]'::jsonb) as deliveries
+      from memory.message m where m.sender = ${mine[0]} order by m.id desc limit 20`;
+    if (!rows.length) return "You have no sent messages on the board.";
+    return `Your ${count(rows.length, "newest message")}, newest first, with each recipient's state (nothing here is marked):\n` +
+      rows.map((r) => `- #${r.id} to ${r.recipient} at ${stamp(r.created_at)} UTC${linksOf(r)}: ${oneLine(r.body)} [` +
+        (r.deliveries as Row[]).map((d) => `${d.to}: ${d.state}, ${d.n} ${Number(d.n) === 1 ? "delivery" : "deliveries"}`).join("; ") +
+        "]").join("\n") + "\n";
+  }
+  if (view === "needs_human") {
+    const rows = await sql`select d.message_id, m.sender, d.recipient, m.body, m.created_at, m.reply_to, m.about
+      from memory.message_delivery d join memory.message m on m.owner_id = d.owner_id and m.id = d.message_id
+      where d.state = 'needs_human' and d.acked_at is null and d.dropped_at is null order by d.id limit 20`;
+    if (!rows.length) return "No message is waiting on the person.";
+    return "Messages only the person can answer. Ask them, answer the sender with post_message, then ack_messages {ids} " +
+      "closes each (nothing here is marked):\n" + rows.map((r) => messageLine({ ...r, body: oneLine(r.body) }, r.message_id)).join("\n") + "\n";
+  }
+  const rows = once(await claimMessages(mine, false));
   if (!rows.length) return "";
   return "Messages from your other agents (reply with post_message):\n" + rows.map((r) => messageLine(r, r.message_id)).join("\n") + "\n" +
     `Call ack_messages with ids [${rows.map((r) => r.message_id).join(", ")}] once you've handled them. A message you don't ` +
@@ -814,34 +970,70 @@ function messageIds(raw: unknown): number[] | null {
   return ids.length && ids.every((v) => Number.isSafeInteger(v) && (v as number) > 0) ? ids as number[] : null;
 }
 
-/** Closes my deliveries of these messages, by acknowledging or dismissing them. A message and a recipient have one
- * delivery, so the id check_messages and the hook inbox print picks it out. Only mine count: any other id, taken or made
- * up, changes nothing and comes back as "not yours". */
-async function closeDeliveries(mine: string | string[], raw: unknown, verb: string, everything: boolean) {
+/** Settles my deliveries of these messages. A message and a recipient have one delivery, so the id check_messages and the
+ * hook inbox print picks it out. Only mine count: any other id, taken or made up, changes nothing and comes back as "not
+ * yours". The one exception is a message set aside for the person: any agent lists it, so any agent's handled closes it.
+ * - handled (an ack or a dismiss) closes them. Dismissing everything leaves what waits on the person.
+ * - deferred reopens them until `until`, and gives back the delivery they were last shown on, so a deferral never uses up
+ *   one of the three. A deferral not yet shown again gives back nothing more. A message is kept until a day past it.
+ * - needs_human reopens them for the person: visible_after infinity, so nothing redelivers or drops them.
+ * Deferring and setting aside also reopen a message the hook acknowledged as it printed: that's how an agent defers one. */
+async function settle(mine: string | string[], raw: unknown, verb: string, everything: boolean, status = "handled",
+  until: Date | null = null) {
   const me = Array.isArray(mine) ? mine : [mine];
   const ids = everything ? null : messageIds(raw);
   if (!everything && !ids) return "Need the ids check_messages listed, like [12, 13].";
   const done = everything
-    ? await sql`update memory.message_delivery set acked_at = now()
-        where recipient = any(${me}::text[]) and acked_at is null and dropped_at is null returning id`
-    : await sql`update memory.message_delivery set acked_at = now()
-        where message_id = any(${ids}::bigint[]) and recipient = any(${me}::text[]) and acked_at is null and dropped_at is null returning id`;
-  let said = `${verb} ${count(done.length, "message")}.`;
+    ? await sql`update memory.message_delivery set acked_at = now(), state = 'handled'
+        where recipient = any(${me}::text[]) and acked_at is null and dropped_at is null and state <> 'needs_human' returning message_id`
+    : status === "handled"
+    ? await sql`update memory.message_delivery set acked_at = now(), state = 'handled'
+        where message_id = any(${ids}::bigint[]) and acked_at is null and dropped_at is null
+          and (recipient = any(${me}::text[]) or state = 'needs_human') returning message_id`
+    // A deferral comes back a day out unless until says when, and never more than two weeks out.
+    : await sql`with t as (select case when ${status}::text = 'deferred'
+            then least(coalesce(${until}::timestamptz, now() + interval '1 day'), now() + interval '14 days') end as at),
+        d as (
+          update memory.message_delivery set state = ${status}, acked_at = null, defer_until = (select at from t),
+            visible_after = coalesce((select at from t), 'infinity'),
+            delivered_count = case when ${status}::text = 'deferred' and not (state = 'deferred' and visible_after = defer_until)
+              then greatest(delivered_count - 1, 0) else delivered_count end
+          where message_id = any(${ids}::bigint[]) and recipient = any(${me}::text[]) and dropped_at is null
+          returning message_id, defer_until),
+        kept as (
+          update memory.message m set expires_at = greatest(m.expires_at, d.defer_until + interval '1 day')
+          from d where d.defer_until is not null and m.id = d.message_id returning 1)
+        select message_id, defer_until from d`;
+  let said = `${verb} ${count(done.length, "message")}`;
+  said += status === "deferred" && done.length ? ` until ${stamp(done[0].defer_until)} UTC. They come back to you then.`
+    : status === "needs_human" ? ". They won't come back to you: any agent lists them with check_messages {needs_human: true}, " +
+      "and the session-start board counts them, until ack_messages {ids} closes them."
+    : ".";
   if (ids) {
-    const mine = new Set(
-      (await sql`select message_id from memory.message_delivery where message_id = any(${ids}::bigint[]) and recipient = any(${me}::text[])`)
-        .map((r) => Number(r.message_id)),
-    );
+    // What was just settled counts as mine, a closed needs_human delivery of another agent's included.
+    const mine = new Set([...done, ...await sql`select message_id from memory.message_delivery
+        where message_id = any(${ids}::bigint[]) and recipient = any(${me}::text[])`].map((r) => Number(r.message_id)));
     said += [...new Set(ids)].filter((id) => !mine.has(id)).map((id) => ` Message ${id}: not yours.`).join("");
   }
   return said;
 }
 
-/** ack_messages: I've handled these messages. */
-export const ackMessages = (me: string | string[], ids: unknown) => closeDeliveries(me, ids, "Acknowledged", false);
+/** ack_messages: I've handled these messages (status handled, the default), or I'll come back to them (deferred, until an
+ * ISO time, a day ahead by default and two weeks at most), or only the person can answer them (needs_human). */
+export function ackMessages(me: string | string[], ids: unknown, status?: unknown, until?: unknown) {
+  const st = given(status) ? (typeof status === "string" ? status.trim().toLowerCase() : "") : "handled";
+  if (st === "handled") return settle(me, ids, "Acknowledged", false);
+  if (st === "needs_human") return settle(me, ids, "Set aside for the person", false, st);
+  if (st !== "deferred") throw new Refused("status must be handled, deferred or needs_human.");
+  if (!given(until)) return settle(me, ids, "Deferred", false, st);
+  const at = new Date(typeof until === "string" ? until.trim() : NaN);
+  if (isNaN(at.getTime())) throw new Refused("until must be an ISO time, like 2026-12-20T09:00:00Z.");
+  if (at.getTime() <= Date.now()) throw new Refused("until must be in the future.");
+  return settle(me, ids, "Deferred", false, st, at);
+}
 
 /** dismiss_messages: clear these messages, or all of mine, unread. */
 export function dismissMessages(me: string | string[], ids: unknown) {
   const all = ids === "all" || (Array.isArray(ids) && ids.includes("all"));
-  return closeDeliveries(me, ids, "Dismissed", all);
+  return settle(me, ids, "Dismissed", all);
 }

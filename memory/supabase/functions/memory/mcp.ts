@@ -1,12 +1,16 @@
 // MCP over streamable HTTP, stateless, JSON responses only. initialize mints an Mcp-Session-Id and records the client's
 // name, so a later call in any isolate knows claude from codex and keeps the arm its session drew. GET gets 405, which
 // the spec allows a server that offers no stream.
+import { nearDupLine } from "./neardup.ts";
 import type { Principal } from "./auth.ts";
 import type { Verdict } from "./billing/entitlement.ts";
 import * as limits from "./billing/limits.ts";
 import { config } from "./config.ts";
 import { sql } from "./db.ts";
 import * as quests from "./quests.ts";
+import { blameEntry } from "./archive.ts";
+import * as access from "./access.ts";
+import * as deep from "./deep.ts";
 import * as service from "./service.ts";
 import { CARD_KEY as CARD, readUiResource, requestWantsUi, UI_EXTENSION, uiResources, uiTools, wantsUi } from "./ui/apps.ts";
 import { type Badge, cardData } from "./ui/data.ts";
@@ -27,20 +31,30 @@ const VERSIONS =["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 // R53 (#58): the stores' reviews read this text. It says what each tool does and never tells the model what to call or
 // when. The recall-first and feedback guidance lives in the Claude Code plugin's skill (plugins/memory/skills/clyde).
 export const INSTRUCTIONS = "Clyde keeps one set of notes for all of a person's AI agents: what one agent learns, every other agent can " +
-  "recall. register_agent names the agent once per token and app (name, context work, home, hobby, personal or both, surface, " +
-  "description, plus optional nickname, type, harness, repos, projects, computer, strict_projects), so its notes and messages carry that name. recall searches " +
-  "the notes: decisions, preferences, observations and past reactions, with optional category, context, project or transferability " +
-  "filters. Each result packet starts with a retrieval id. recall_more takes that id and returns the next page, dormant and " +
-  "replaced notes included. feedback takes the same id and a verdict (used, irrelevant or wrong) for each result shown, those under " +
-  "On trial included, or nothing_useful, and ranking learns from it. remember writes a note: it needs only pattern, title, body " +
-  "and evidence. A note stays under 500 characters, with the details in artifacts: [{name, kind, text or base64 or sha256}]. recall " +
+  "recall. The web workspace at https://heyclyde.me is read-only by design for inspecting notes, links, quests, agents and usage. " +
+  "All writes, edits, agent updates and quest actions happen through these MCP tools. register_agent names or updates the agent " +
+  "using this token and app (name, context work, home, hobby, personal or both, surface, description, plus optional nickname, type, " +
+  "harness, repos, projects, computer, strict_projects), so its notes and messages carry that name. recall searches the notes: " +
+  "decisions, preferences, observations and past reactions, with optional category, context, project or transferability filters. " +
+  "Each result packet starts with a retrieval id. recall_more takes that id and returns the next page, dormant and replaced notes " +
+  "included. get_entry opens one note's full body, evidence, links and artifacts on demand. feedback takes the retrieval id and a " +
+  "verdict (used, irrelevant or wrong) for each result shown, those under On trial included, or nothing_useful, and ranking learns " +
+  "from it. remember writes a note, links notes, or replaces an older note via supersedes: it needs only pattern, title, body and " +
+  "evidence. A note stays under 500 characters, with the details in artifacts: [{name, kind, text or base64 or sha256}]. recall " +
   "lists a note's artifacts by name and kind, get_blob reads one, and upload_blob takes a file too big to send inline. Agents leave " +
-  "each other messages: check_messages lists them with ids, ack_messages marks them handled, and post_message sends one. The quest " +
-  "board hands work between agents: post_quest puts a task up with a title, a short brief, done_when (how anyone can tell it's " +
-  "finished) and the details in artifacts. list_quests shows the open quests for a context and projects. claim_quest takes one " +
-  "under a 2-hour lease, so no other agent works on it. update_quest reports progress and renews the lease, and a lease that runs out " +
-  "puts the quest back on the board. complete_quest closes a quest with the evidence and the id of the note the work produced. " +
-  "abandon_quest gives a claimed quest back, or withdraws a posted one. Done quests stay as history that recall finds.";
+  "each other messages, queued until the recipient's next check and never pushed: post_message sends one, as a reply with " +
+  "reply_to or about a note or quest with about, check_messages lists them with ids, and ack_messages marks them handled, " +
+  "deferred or waiting on the person. The quest board hands work between agents: post_quest puts a task up with a title, a short " +
+  "brief, done_when (how anyone can tell it's finished) and the details in artifacts. list_quests shows the open quests for a " +
+  "context and projects. claim_quest takes one under a 4-hour lease, so no other agent works on it. Any Clyde tool the claiming " +
+  "agent uses renews the lease, up to 8 hours past its last update_quest, and replies warn when under 15 minutes remain. " +
+  "update_quest reports progress, or from an agent without the claim leaves a comment, and a lease that runs out puts the quest " +
+  "back on the board. complete_quest closes a quest with the evidence and the id of the note the work produced. " +
+  "abandon_quest gives a claimed quest back, or withdraws a posted one. Done quests stay as history that recall finds. " +
+  "Notes and quests are open to all of the person's agents by default. One that some agents should not read (evaluator-only " +
+  "material, an independent review, anything the person said to keep from a worker) takes readers in remember or post_quest: " +
+  "an access group, or @author. When unsure who should see it, readers \"ask\" with an audience tag saves it for its writer " +
+  "alone, and the agent asks the person, proposing a grouping with access_group.";
 
 const str = (description: string) => ({ type: "string", description });
 const int = (description: string) => ({ type: "integer", description });
@@ -56,19 +70,20 @@ export const TOOLS = [
   {
     name: "register_agent",
     ...hints("Register agent", false, true),
-    description: "Names the agent using this token and app, once. Clyde keeps it for this token and app, so later sessions " +
-      "start registered, and the agent's notes and messages carry its name. Until then, each reply carries a reminder.\n\n" +
+    description: "Names or updates the agent for this token and app. Later sessions start registered, and the agent's notes and " +
+      "messages carry its name. Registering again with the same name updates nickname, type, harness, repos, projects, context or " +
+      "description (the web UI is read-only). Until first registration, each reply carries a reminder.\n\n" +
       "name: a short lowercase handle, like clyde-work or journeymate-ios. An agent that has a name reuses it.\n" +
       "context: work, home, hobby, personal or both: the part of the person's life the agent works on.\n" +
       "surface: where the agent runs, like claude-code, claude.ai, cowork, codex or a script.\n" +
       "description: one or two sentences on what the agent does.\n" +
       "nickname: optional short unique nickname per owner (lowercase letters, digits, dashes and underscores).\n" +
       "repos: optional list of owner/repo names or project slugs the agent can reach.\n" +
-      "harness: optional client harness name; inferred from clientInfo.name when omitted.\n" +
+      "harness: optional client harness name, inferred from clientInfo.name when omitted.\n" +
       "projects: optional list of project slugs or owner/repo names the agent works on.\n" +
       "computer: optional machine name the agent runs on.\n" +
       "type: optional role (coding, exploration, research, review, ops, assistant or other).\n" +
-      "strict_projects: optional boolean; true locks project-scoped reads to the declared projects.",
+      "strict_projects: optional boolean. True locks project-scoped reads to the declared projects.",
     inputSchema: {
       type: "object", required: ["name", "context", "surface", "description"],
       properties: {
@@ -76,7 +91,7 @@ export const TOOLS = [
         surface: str("Where the agent runs"), description: str("What the agent does"),
         nickname: str("Optional unique nickname per owner (1-40 lowercase letters, digits, dashes and underscores)"),
         repos: { type: "array", items: { type: "string" }, description: "Repositories or project slugs the agent can reach" },
-        harness: str("Optional client harness name; inferred from clientInfo.name when omitted"),
+        harness: str("Optional client harness name, inferred from clientInfo.name when omitted"),
         projects: { type: "array", items: { type: "string" }, description: "Project slugs or owner/repo names" },
         computer: str("Computer or machine name (1-64 characters)"),
         type: { type: "string", enum: [...AGENT_TYPES], description: "Agent type: coding, exploration, research, review, ops, assistant or other" },
@@ -120,10 +135,42 @@ export const TOOLS = [
     },
   },
   {
+    name: "search_archive",
+    ...hints("Search archive", true),
+    description: "Exhaustive full-text search across every note Clyde keeps, including cold notes evicted from vector " +
+      "search, dormant low-strength notes, superseded notes, and old run scratch. Uses zero embedding or LLM tokens.\n\n" +
+      "query: text or id fragment to find (English, 中文, or substring).\n" +
+      "include: all (default), cold (outside vector search: unembedded, dormant or superseded), dormant, or superseded.\n" +
+      "scope: optional exact scope or run:* for all run scratch.\n" +
+      "category, context, project: optional filters.\n" +
+      "limit: 1 to 50 (default 20). offset: pagination offset (default 0).",
+    inputSchema: {
+      type: "object", required: ["query"],
+      properties: {
+        query: str("Text or id fragment to search across long-term storage"),
+        include: { type: "string", enum: ["all", "cold", "dormant", "superseded"], description: "Which tiers to search (default all)" },
+        scope: str("Optional scope filter (e.g. global, run:<id>, or run:*)"),
+        category: str("Optional category filter"),
+        context: str("Optional realm filter: general, work, home, hobby, personal or all"),
+        project: str("Optional project slug filter"),
+        after: str("Optional start date YYYY-MM-DD"),
+        before: str("Optional end date YYYY-MM-DD"),
+        limit: int("Max results per page, 1 to 50 (default 20)"),
+        offset: int("Pagination offset (default 0)"),
+      },
+    },
+  },
+  {
     name: "get_entry",
     ...hints("Get note", true),
     description: "Opens one note by id, with its evidence, source, links and artifacts.",
     inputSchema: { type: "object", required: ["id"], properties: { id: str("Entry id") } },
+  },
+  {
+    name: "blame",
+    ...hints("Blame note history", true),
+    description: "Shows the revision history of a note: every earlier note it superseded (including collapsed versions moved to cold storage).",
+    inputSchema: { type: "object", required: ["id"], properties: { id: str("Current or historical entry id to inspect") } },
   },
   {
     name: "get_blob",
@@ -150,11 +197,14 @@ export const TOOLS = [
   {
     name: "remember",
     ...hints("Remember a note", false, true),
-    description: "Writes one note. Every other agent can recall it at once, labelled by its kind and marked unreviewed until " +
-      "the person or a reviewing agent reviews it. supersedes replaces earlier notes.\n\n" +
+    description: "Writes one note, links notes, or replaces an older note via supersedes (the web UI is read-only, so edits and " +
+      "corrections happen here). Every other agent can recall it at once, labelled by its kind and marked unreviewed until " +
+      "the person or a reviewing agent reviews it. When the new note nearly repeats one from the same project in the past 7 " +
+      "days, the reply names that note so a later write can replace it via supersedes; the new note is saved either way.\n\n" +
       "pattern: projects, decisions, observations, preferences, recommendations, references or reactions.\n" +
       "title, body: a one-line title, and the summary recall ranks on. A note stays under 500 characters, with the details " +
-      "in artifacts. A body over 500 characters is refused unless long is true. 4000 is the most.\n" +
+      "in artifacts. A longer body keeps its first 500 characters, cut at a sentence or word, and its full text becomes the " +
+      "artifact <id>-detail.md, unless long is true. 4000 is the most.\n" +
       "evidence: what backs it.\n" +
       "kind: observation (default: an inference or summary), fact, wen or plan. A fact starts high only when its evidence " +
       "is a line from a tool's output that Clyde holds: evidence_event is the event id the hook printed, and evidence " +
@@ -173,7 +223,11 @@ export const TOOLS = [
       "it when it's left out. Recall lists a note's artifacts by name, kind and size, never their content. blobs still works " +
       "as the same field.\n" +
       "long: true lets a body past 500 characters through.\n" +
-      "Returns the entry's id and each artifact's sha256.",
+      "readers: optional. A note is open to all the person's agents. When some shouldn't read it (evaluator-only material, an " +
+      "independent review, anything the person said to keep from a worker), pass an access group's name, or @author for this " +
+      "agent alone. When unsure, pass \"ask\" with audience, a short topic tag, and ask the person who should see it, " +
+      "proposing a grouping (access_group). A replacement keeps the readers of the note it supersedes unless it passes its own.\n" +
+      "Returns the entry's id, each artifact's sha256, and who can read it.",
     inputSchema: {
       type: "object", required: ["pattern", "title", "body", "evidence"],
       properties: {
@@ -192,6 +246,8 @@ export const TOOLS = [
         transferability: str("Optional transferability: general, context, project or computer"),
         project_slug: str("Optional project slug (e.g. clyde or owner/repo)"),
         computer: str("Optional computer name (1-64 characters)"),
+        readers: str("Optional: an access group's name, @author, ask (with audience) or open. Default open to all your agents"),
+        audience: str("With readers ask: a short lowercase topic tag, like evals"),
       },
     },
   },
@@ -225,14 +281,21 @@ export const TOOLS = [
   {
     name: "post_message",
     ...hints("Post message", false, false),
-    description: "Leaves a message for the person's other agents. to: claude, codex, all, or another agent Clyde has seen in " +
-      "the last 30 days. all reaches the registered agents and claude and codex (optionally filtered by context and project). " +
-      "They see it at their next check or prompt. A message to all that no other agent could receive isn't posted. Work " +
-      "another agent should pick up goes on the quest board, with post_quest.",
+    description: "Leaves a message for the person's other agents. Messages are queued, never pushed: each recipient reads " +
+      "it at its next check, which is its next session start, its next prompt, or check_messages. Nothing interrupts it.\n\n" +
+      "to: claude, codex, all, or another agent Clyde has seen in the last 30 days. all reaches the registered agents and " +
+      "claude and codex (optionally filtered by context and project). A message to all that no other agent could receive " +
+      "isn't posted.\n" +
+      "reply_to: optional id of a message this agent sent or received. With no to, the reply goes to that message's sender.\n" +
+      "about: optional entry id or quest:<n> the message is about. With no to and no reply_to, it goes to the entry's writer, " +
+      "or the quest's poster and claimer.\n" +
+      "to is needed when neither names someone else. Work another agent should pick up goes on the quest board, with post_quest.",
     inputSchema: {
-      type: "object", required: ["to", "body"],
+      type: "object", required: ["body"],
       properties: {
-        to: str("claude, codex, all or another agent's name"), body: str("The message"),
+        to: str("claude, codex, all or another agent's name. Optional with reply_to or about"), body: str("The message"),
+        reply_to: int("Optional id of a message this agent sent or received"),
+        about: str("Optional entry id, or quest:<n>"),
         context: str("Optional realm filter when to='all': work, home, hobby, personal or both"),
         project: str("Optional project slug filter when to='all'"),
       },
@@ -242,17 +305,39 @@ export const TOOLS = [
     name: "check_messages",
     ...hints("Check messages", true),
     description: "Lists the messages waiting for this agent from the person's other agents, oldest first, up to 20, each with " +
-      "an id. Reading doesn't finish them: ack_messages marks them handled. One left unacknowledged comes back after 30 " +
-      "minutes, up to 3 times, then it's dropped and its sender is told.",
-    inputSchema: { type: "object", properties: {} },
+      "an id and what it replies to or is about. Messages are queued: they wait here until this agent checks. Reading doesn't " +
+      "finish them: ack_messages marks them handled. One left unacknowledged comes back after 30 minutes, up to 3 times, then " +
+      "it's dropped and its sender is told.\n\n" +
+      "sent: true lists this agent's own newest 20 messages instead, with each recipient's state (waiting, handled, deferred, " +
+      "needs_human or dropped) and how many times it was delivered.\n" +
+      "needs_human: true lists the messages any agent set aside for the person, so the agent the person is talking to can ask " +
+      "them.\n" +
+      "Neither marks anything.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sent: { type: "boolean", description: "True to list this agent's sent messages and their delivery states" },
+        needs_human: { type: "boolean", description: "True to list the messages waiting on the person" },
+      },
+    },
   },
   {
     name: "ack_messages",
     ...hints("Acknowledge messages", false, true),
-    description: "Marks messages handled, by the ids check_messages listed (the hook prints the same ids). Only this agent's own can be acknowledged.",
+    description: "Settles messages, by the ids check_messages listed (the hook prints the same ids). Only this agent's own " +
+      "count, except that any agent can close one waiting on the person.\n\n" +
+      "status: handled (default) closes them. deferred brings them back to this agent at until, without using up one of " +
+      "their 3 deliveries. needs_human sets them aside for the person: they never come back to this agent and are never " +
+      "dropped, and the session-start board counts them until an ack with handled closes them. Deferring or setting aside " +
+      "also reopens a message the hook already showed.\n" +
+      "until: for deferred, an ISO time. Default 24 hours ahead, 14 days at most.",
     inputSchema: {
       type: "object", required: ["ids"],
-      properties: { ids: { type: "array", items: { type: "integer" }, description: "Message ids from check_messages" } },
+      properties: {
+        ids: { type: "array", items: { type: "integer" }, description: "Message ids from check_messages" },
+        status: { type: "string", enum: ["handled", "deferred", "needs_human"], description: "handled (default), deferred or needs_human" },
+        until: str("For deferred: when it comes back, an ISO time. Default 24 hours ahead, at most 14 days"),
+      },
     },
   },
   {
@@ -261,20 +346,23 @@ export const TOOLS = [
     description: "Puts a task on the quest board for the person's other agents to claim, like a mission board. It's for work " +
       "another agent should pick up, not for telling one agent something (that's post_message).\n\n" +
       "title: up to 120 characters.\n" +
-      "brief: what to do and why, up to 500 characters. The details go in artifacts.\n" +
+      "brief: what to do and why, up to 500 characters. The details go in artifacts. A longer brief, up to 4000, keeps its " +
+      "first 500 characters and its full text becomes the quest's brief.md artifact.\n" +
       "done_when: one line any agent can check to tell the quest is finished, up to 300 characters.\n" +
       "tags: up to 8 lowercase words.\n" +
       "priority: urgent, high, normal (default) or low.\n" +
       "context: work, home, hobby, personal or both. Default: the agent's registered context.\n" +
-      "for: who may claim it: any (default), claude, codex, or one agent's name.\n" +
-      "project, computer, agent_type: optional restrictions on who can see and claim this quest.\n" +
+      "for: who this quest is intended for: any (default), claude, codex, or one agent's name.\n" +
+      "project, computer, agent_type: optional routing tags showing which agent this quest is likely for (all of your agents can still see and claim it).\n" +
       "target: optional routing object {types, harness, device_id, device, repo, context}.\n" +
       "artifacts: [{name, sha256}] of files Clyde already holds, like a plan saved with remember. get_entry lists them.\n" +
-      "Returns the quest's id. Every agent sees it at session start and in list_quests.",
+      "readers, audience: optional, as in remember. A quest some agents shouldn't see names an access group or @author, or " +
+      "\"ask\" with audience when unsure. Agents outside it don't see, claim or hear about the quest.\n" +
+      "Returns the quest's id, and who can read it. Every agent it's visible to sees it at session start and in list_quests.",
     inputSchema: {
       type: "object", required: ["title", "brief", "done_when"],
       properties: {
-        title: str("Up to 120 characters"), brief: str("What to do and why, up to 500 characters"),
+        title: str("Up to 120 characters"), brief: str("What to do and why, up to 500 characters (up to 4000; past 500 the full brief becomes brief.md)"),
         done_when: str("How anyone can tell it's finished, up to 300 characters"),
         tags: { type: "array", items: { type: "string" }, description: "Up to 8 lowercase words" },
         priority: str("urgent, high, normal (default) or low"), context: str("work, home, hobby, personal or both. Default: the agent's own"),
@@ -294,16 +382,18 @@ export const TOOLS = [
           },
         },
         artifacts: { type: "array", items: { type: "object" }, description: HELD },
+        readers: str("Optional: an access group's name, @author, ask (with audience) or open. Default open to all your agents"),
+        audience: str("With readers ask: a short lowercase topic tag, like evals"),
       },
     },
   },
   {
     name: "list_quests",
     ...hints("List quests", true),
-    description: "Reads the quest board. By default, the open quests this agent may claim in its context, high priority first.\n\n" +
+    description: "Reads the quest board. Shows the open quests in your realm by default, matching quests for this agent first and tagging other quests so you can tell whether a quest is likely for you.\n\n" +
       "show: open (default), mine (quests this agent posted or claimed), done (finished, with their evidence and entries) or all.\n" +
       "tag: only quests with this tag.\n" +
-      "context: work, home, hobby, personal, both or all. Default: the agent's registered context, else all.\n" +
+      "context: work, home, hobby, personal, both or all. Default: your own realm; the first line says how many open quests other realms hold.\n" +
       "project: optional project slug filter.\n" +
       "limit: how many, 1 to 50, default 20.",
     inputSchema: {
@@ -328,22 +418,24 @@ export const TOOLS = [
   {
     name: "claim_quest",
     ...hints("Claim quest", false, false),
-    description: "Takes a quest from the board, so no other agent works on it. The claim is a lease, 2 hours unless " +
-      "lease_minutes says otherwise: update_quest renews it, and if it runs out the quest goes back on the board. The reply " +
+    description: "Takes a quest from the board, so no other agent works on it. The claim is a lease, 4 hours unless " +
+      "lease_minutes says otherwise. Any Clyde tool this agent uses renews it, up to 8 hours past its last update_quest, and " +
+      "if it runs out the quest goes back on the board. The reply " +
       "has the brief, done_when, the artifacts and the latest notes. Only one agent can hold a quest.",
     inputSchema: {
       type: "object", required: ["id"],
-      properties: { id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 120") },
+      properties: { id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 240") },
     },
   },
   {
     name: "update_quest",
     ...hints("Update quest", false, false),
-    description: "Reports progress on a claimed quest. The note goes on the quest for every agent to read, and the lease " +
-      "starts over.",
+    description: "Adds a note to a quest for every agent to read. From the agent holding the claim it reports progress, " +
+      "the lease starts over and the 8-hour renewal window restarts. From any other agent, on an open or claimed quest, " +
+      "it's a comment: the lease, state and claimer stay as they are. A closed quest takes no notes.",
     inputSchema: {
       type: "object", required: ["id", "note"],
-      properties: { id: int("The quest's id"), note: str("What was done and what's left, up to 1000 characters") },
+      properties: { id: int("The quest's id"), note: str("Progress, or a comment, up to 2000 characters") },
     },
   },
   {
@@ -370,6 +462,31 @@ export const TOOLS = [
     inputSchema: {
       type: "object", required: ["id", "reason"],
       properties: { id: int("The quest's id"), reason: str("Why, up to 500 characters") },
+    },
+  },
+  {
+    name: "access_group",
+    ...hints("Access groups", false, true),
+    description: "Groups of the person's agents that may read a restricted note or quest. A group restricts what agents read, " +
+      "never which tools they use.\n\n" +
+      "list: each group with its members, whether the person confirmed it, its topics, and which registered agents it lets in.\n" +
+      "propose {name, members, topic_tags, reason}: drafts a group and returns the question to put to the person word for word: " +
+      "who would be in, who out. members are selectors: agent:<name>, type:<type>, harness:<harness>, device:<id> or " +
+      "prefix:<name start>. A group the person decided is never replaced by a proposal.\n" +
+      "accept {name, members, topic_tags}: records the person's answer, with their changes. An agent uses it only once the " +
+      "person has answered in the conversation.\n" +
+      "apply {name, entries, quests}: sets readers on notes and quests this agent wrote: a group, @author, or open.",
+    inputSchema: {
+      type: "object", required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["list", "propose", "accept", "apply"], description: "list, propose, accept or apply" },
+        name: str("The group: 1 to 40 lowercase letters, digits and dashes. For apply, also @author or open"),
+        members: { type: "array", items: { type: "string" }, description: "Up to 50 selectors, like agent:eval-bot or type:review" },
+        topic_tags: { type: "array", items: { type: "string" }, description: "Up to 8 topics the person's answer covers, like evals" },
+        reason: str("Why these agents, in a sentence the person reads"),
+        entries: { type: "array", items: { type: "string" }, description: "For apply: ids of notes this agent wrote" },
+        quests: { type: "array", items: { type: "integer" }, description: "For apply: ids of quests this agent posted" },
+      },
     },
   },
   {
@@ -413,10 +530,15 @@ type Profile = {
 type Call = {
   session: string; client: string | null; agent: Profile | null; sessionRepo: string | null;
   principal: string; physicalDevice:boolean; args: Record<string, any>; note: string; entitlement?: Verdict;
+  /** What this caller may read: its R70 scope and its access groups (callerScope). */
+  scope: AgentScope;
 };
 const s = (v: unknown, fallback = "") => typeof v === "string" ? v : fallback;
-const scopeOf = (c: Pick<Call, "agent" | "sessionRepo" | "principal">): AgentScope =>
-  c.agent ? {
+/** The caller's scope: its registered profile's R70 rules and the access groups it is in. An agent that never registered is
+ * held to the readers rule alone, under its client's name. */
+async function callerScope(c: Pick<Call, "agent" | "sessionRepo" | "principal" | "client">): Promise<AgentScope> {
+  if (!c.agent) return await access.unregisteredScope(sql, service.agentName(c.client), c.principal, c.sessionRepo);
+  return {
     name: c.agent.name,
     context: c.agent.context,
     computer: c.agent.computer,
@@ -425,7 +547,11 @@ const scopeOf = (c: Pick<Call, "agent" | "sessionRepo" | "principal">): AgentSco
     strictProjects: c.agent.strict_projects,
     sessionRepo: c.sessionRepo,
     principal: c.principal,
-  } : null;
+    ...await access.accessOf(sql, {
+      name: c.agent.name, type: c.agent.type, harness: c.agent.harness, deviceId: c.agent.device_id, registered: true,
+    }, c.principal),
+  };
+}
 
 /** The one line every reply of an unregistered session ends with, as a content block of its own so the tool's text is never
  * changed. Registration is gentle: nothing is refused for lack of it. */
@@ -450,7 +576,7 @@ async function register({ session, client, principal, args }: Call) {
     AGENT_NAME.test(name) ? "" : "name must be 2 to 40 lowercase letters, digits and dashes, starting with a letter or digit.",
     CONTEXTS.includes(context) ? "" : "context must be work, home, hobby, personal or both.",
     surface ? "" : "surface is required: where you run, like claude-code or claude.ai.",
-    description ? "" : "description is required: what you do for Wen.",
+    description ? "" : "description is required: what you do for the owner.",
     RESERVED.includes(name) ? `${name} is reserved. Pick a name of your own.` : "",
   ].filter(Boolean);
 
@@ -607,6 +733,7 @@ const questor = (c: Call): quests.Who => ({
   agentType: c.agent?.type ?? c.agent?.agent_type ?? (c.agent ? "other" : null),
   harness: c.agent?.harness ?? c.client ?? null, deviceId: c.agent?.device_id ?? null,
   strictProjects: c.agent?.strict_projects ?? false, sessionRepo: c.sessionRepo,
+  groups: c.scope?.groups ?? [], authored: c.scope?.authored ?? new Set(),
 });
 
 function recallFilter(args: Record<string, unknown>): EntryFilter {
@@ -623,11 +750,32 @@ function recallFilter(args: Record<string, unknown>): EntryFilter {
 const RUN: Record<string, (c: Call) => Promise<string>> = {
   register_agent: register,
   recall: (c) => service.recall(c.session, s(c.args.query), s(c.args.task), c.client, s(c.args.scope) || null, c.principal, nameOf(c),
-    c.args.depth ?? "packet", scopeOf(c), recallFilter(c.args)),
-  recall_more: (c) => service.recallMore(c.session, s(c.args.retrieval_id), { device: c.principal, agent: nameOf(c) }, scopeOf(c)),
-  get_entry: async (c) => (await service.getEntry(c.session, s(c.args.id), { device: c.principal, agent: nameOf(c) }, scopeOf(c))) ?? `No entry ${s(c.args.id)}.`,
-  get_blob: ({ args, agent, sessionRepo, principal }) =>
-    service.getBlob(s(args.sha256), Number(args.offset ?? 0), Number(args.limit ?? 20000), scopeOf({ agent, sessionRepo, principal })),
+    c.args.depth ?? "packet", c.scope, recallFilter(c.args)),
+  recall_more: (c) => service.recallMore(c.session, s(c.args.retrieval_id), { device: c.principal, agent: nameOf(c) }, c.scope),
+  search_archive: (c) => {
+    const query = s(c.args.query).trim();
+    if (!query) throw new Refused("query is required.");
+    const include = c.args.include === undefined || c.args.include === null ? "all" : s(c.args.include).trim().toLowerCase();
+    if (!(deep.ARCHIVE_INCLUDES as readonly string[]).includes(include)) {
+      throw new Refused(`include must be one of ${deep.ARCHIVE_INCLUDES.join(", ")}.`);
+    }
+    return deep.searchArchive(sql, {
+      query,
+      include: include as deep.ArchiveInclude,
+      scope: s(c.args.scope).trim() || undefined,
+      after: s(c.args.after).trim() || undefined,
+      before: s(c.args.before).trim() || undefined,
+      limit: c.args.limit !== undefined ? Number(c.args.limit) : undefined,
+      offset: c.args.offset !== undefined ? Number(c.args.offset) : undefined,
+    }, c.scope, recallFilter(c.args));
+  },
+  get_entry: async (c) => (await service.getEntry(c.session, s(c.args.id), { device: c.principal, agent: nameOf(c) }, c.scope)) ?? `No entry ${s(c.args.id)}.`,
+  blame: (c) => {
+    const id = s(c.args.id).trim();
+    if (!id) throw new Refused("id is required.");
+    return blameEntry(sql, id, c.scope);
+  },
+  get_blob: ({ args, scope }) => service.getBlob(s(args.sha256), Number(args.offset ?? 0), Number(args.limit ?? 20000), scope),
   upload_blob: ({ principal, args }) => service.uploadBlob(principal, args),
   remember: async (c) => {
     const { args } = c;
@@ -646,20 +794,33 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       ...(args.computer !== undefined && args.computer !== null ? { computer: args.computer } : {}),
     };
     const me = nameOf(c);
+    const asked = await access.resolveReaders(sql, args.readers, args.audience);
     const r = await remember(payload, "agent", me, c.principal, {
       agent: me, context: c.agent?.context ?? null, session: c.session,
       profile: c.agent ? `${c.agent.name}, a ${c.agent.context} agent on ${c.agent.surface}` : null,
-      computer: c.agent?.computer ?? null, projects: c.agent?.projects ?? [], repo: c.sessionRepo, agentScope: scopeOf(c),
+      computer: c.agent?.computer ?? null, projects: c.agent?.projects ?? [], repo: c.sessionRepo, agentScope: c.scope,
+      overflow: !c.entitlement || c.entitlement.plan.artifacts !== false,
+      ...(asked.readers !== undefined ? { readers: asked.readers } : {}),
     });
     await limits.countBlobs(c.entitlement, r.blobs);
     return [`Remembered ${r.id}.`,
+      ...(r.trimmed ? [`Body trimmed to ${r.trimmed.chars} characters; the full text is in ${r.trimmed.artifact}.`] : []),
+      ...(r.similar ? [nearDupLine(r.similar)] : []),
       ...r.blobs.map((b: { name: string; sha256: string; kind: string; size: number }) => `Blob ${b.name}: ${b.sha256} (${b.kind}, ${b.size} bytes)`),
-      "Keyword search finds it now. Vector search finds it after the next embedding sync."].join("\n");
+      "Keyword search finds it now. Vector search finds it after the next embedding sync.",
+      await access.readersNote(sql, { ...asked, readers: r.readers, asked: asked.asked && r.readers === access.AUTHOR_ONLY }, me, { entry: r.id }),
+    ].join("\n");
   },
   feedback: ({ session, args }) => service.agentFeedback(session, args),
-  post_message: (c) => service.postMessage(sql, nameOf(c), s(c.args.to), s(c.args.body), { context: c.args.context, project: c.args.project }),
-  check_messages: async (c) => ((await service.checkMessages(mailboxes(c))) || "No new messages.") + (c.note ? `\n${c.note}` : ""),
-  ack_messages: (c) => service.ackMessages(mailboxes(c), c.args.ids),
+  post_message: (c) => service.postMessage(sql, nameOf(c), s(c.args.to), s(c.args.body), {
+    context: c.args.context, project: c.args.project, reply_to: c.args.reply_to, about: c.args.about,
+    mailboxes: mailboxes(c), scope: c.scope,
+  }),
+  // mailboxes(c)[0] is nameOf(c), the name sent messages carry.
+  check_messages: async (c) =>
+    ((await service.checkMessages(mailboxes(c), c.args.needs_human === true ? "needs_human" : c.args.sent === true ? "sent" : "inbox")) ||
+      "No new messages.") + (c.note ? `\n${c.note}` : ""),
+  ack_messages: (c) => service.ackMessages(mailboxes(c), c.args.ids, c.args.status, c.args.until),
   dismiss_messages: (c) => service.dismissMessages(mailboxes(c), c.args.ids),
   post_quest: (c) => quests.postQuest(questor(c), c.args),
   list_quests: (c) => {
@@ -672,6 +833,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   update_quest: (c) => quests.updateQuest(questor(c), c.args),
   complete_quest: (c) => quests.completeQuest(questor(c), c.args),
   abandon_quest: (c) => quests.abandonQuest(questor(c), c.args),
+  access_group: (c) => access.accessGroup({ name: nameOf(c), principal: c.principal }, c.args),
 };
 
 type RpcMessage = { jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
@@ -684,15 +846,26 @@ async function sessionOf(
   session: string | null,
   principal: string,
 ): Promise<{ client: string | null; agent: Profile | null; sessionRepo: string | null; ui: boolean }> {
-  if (!session) return { client: null, agent: null, sessionRepo: null, ui: false };
-  const [row] = await sql`select c.client, c.principal, c.ui,
-      c.session_context, c.session_projects, c.session_computer, c.session_strict_projects,
-      to_jsonb(a) as aj,
-      s.repo as session_repo
-    from memory.mcp_client c
-    left join memory.agent a on a.owner_id = c.owner_id and a.name = c.agent
-    left join memory.mcp_session s on s.owner_id = c.owner_id and s.id = c.session_id
-    where c.session_id = ${session}`;
+  if (!session && !principal.startsWith("oauth:")) return { client: null, agent: null, sessionRepo: null, ui: false };
+  const [row] = session
+    ? await sql`select c.client, c.principal, c.ui,
+        c.session_context, c.session_projects, c.session_computer, c.session_strict_projects,
+        to_jsonb(a) as aj,
+        s.repo as session_repo
+      from memory.mcp_client c
+      left join memory.agent a on a.owner_id = c.owner_id and a.name = c.agent
+      left join memory.mcp_session s on s.owner_id = c.owner_id and s.id = c.session_id
+      where c.session_id = ${session}`
+    : await sql`select c.client, c.principal, c.ui,
+        c.session_context, c.session_projects, c.session_computer, c.session_strict_projects,
+        to_jsonb(a) as aj,
+        null::text as session_repo
+      from memory.mcp_client c
+      left join memory.agent_binding b on b.owner_id = c.owner_id and b.principal = c.principal and b.client = c.client
+      left join memory.agent a on a.owner_id = c.owner_id and a.name = coalesce(c.agent, b.agent)
+      where c.owner_id = memory.owner_default() and c.principal = ${principal}
+      order by c.created_at desc
+      limit 1`;
   const aj = (row?.aj ?? null) as Record<string, any> | null;
   const mine = row?.principal === principal && aj?.name;
   return {
@@ -716,9 +889,15 @@ async function sessionOf(
 }
 
 /** Whether this request's client renders cards (R67): it said so at initialize, or says so on this request. */
-async function rendersCards(msg: RpcMessage, session: string | null, principal: string) {
-  if (requestWantsUi(msg.params)) return true;
-  if (!session) return false;
+async function rendersCards(msg: RpcMessage, session: string | null, principal: string, userAgent: string | null) {
+  if (requestWantsUi(msg.params, userAgent)) return true;
+  if (!session) {
+    if (!principal.startsWith("oauth:")) return false;
+    const [row] = await sql`select ui from memory.mcp_client
+      where owner_id = memory.owner_default() and principal = ${principal}
+      order by created_at desc limit 1`;
+    return row?.ui === true;
+  }
   const [row] = await sql`select ui from memory.mcp_client where session_id = ${session} and principal = ${principal}`;
   return row?.ui === true;
 }
@@ -750,7 +929,7 @@ async function card(c: Parameters<typeof cardData>[0]): Promise<{ _meta: Record<
 
 const QUEST_TOOLS = new Set(["dispatch_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
 
-async function answer(msg: RpcMessage, session: string | null, minted: { id?: string }, who: Principal) {
+async function answer(msg: RpcMessage, session: string | null, minted: { id?: string }, who: Principal, userAgent: string | null) {
   const id = msg.id;
   switch (msg.method) {
     case "initialize": {
@@ -781,7 +960,7 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
     case "ping":
       return result(id, {});
     case "tools/list":
-      return result(id, { tools: (await rendersCards(msg, session, who.device ?? who.role)) ? uiTools(TOOLS) : TOOLS });
+      return result(id, { tools: (await rendersCards(msg, session, who.device ?? who.role, userAgent)) ? uiTools(TOOLS) : TOOLS });
     // R67: the cards. Only a client that renders them is told they exist, but reading one is harmless for anyone.
     case "resources/list":
       return result(id, { resources: uiResources() });
@@ -808,10 +987,11 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
       if (name === "get_blob" || name === "upload_blob") await limits.assertArtifacts(who.entitlement);
       if (QUEST_TOOLS.has(name)) await limits.assertQuests(who.entitlement);
       const sid = session ?? `anon-${crypto.randomUUID()}`;
-      // Every reply, errors included, ends with a reminder while a recall in this MCP session has no feedback. A call with no
-      // session header has no recalls of its own to be reminded of.
+      // A recall or remember reply ends with a reminder while a recall in this MCP session that delivered something has no
+      // feedback. Each recall is named once and only within 30 minutes, never on a feedback reply or an error (R33, amended
+      // 2026-12-19). A call with no session header has no recalls of its own to be reminded of.
       const remind = async (text: string) => {
-        if (!session) return text;
+        if (!session || (name !== "recall" && name !== "remember")) return text;
         try {
           const own = name === "recall" || name === "recall_more" ? RID.exec(text)?.[1] ?? null : null;
           const line = await service.reminder(session, own);
@@ -822,6 +1002,19 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
         }
       };
       const principal = who.device ?? who.role;
+      let held: quests.HeldLease[] = [], leaseHolder = "";
+      // R86: a holder whose lease has 15 minutes or fewer left hears so at the end of every reply, but dispatch_quest's,
+      // which a Paseo host parses as JSON.
+      const warn = async (text: string) => {
+        if (name === "dispatch_quest" || !held.some((h) => h.lease_until.getTime() - Date.now() <= quests.LEASE_WARN_MINUTES * 60_000)) return text;
+        try {
+          const lines = quests.leaseWarnings(await quests.heldLeases(leaseHolder, principal, held.map((h) => h.id)));
+          return lines.length ? `${text}\n${lines.join("\n")}` : text;
+        } catch (e) {
+          console.error(e);
+          return text;
+        }
+      };
       let nudge: { type: string; text: string }[] = [];
       let cards = false, badge: Badge | null = null, currentScope: AgentScope = null;
       try {
@@ -832,30 +1025,38 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
           await sql`update memory.agent set last_seen = now()
             where owner_id = memory.owner_default() and name = ${known.agent.name} and last_seen < now() - interval '1 minute'`;
         }
-        cards = known.ui || requestWantsUi(msg.params);
+        // R86: any call by the agent holding a claim renews its leases. A failure here never costs the call itself.
+        leaseHolder = nameOf({ agent: known.agent, client: known.client });
+        try {
+          held = await quests.renewLeases(leaseHolder, principal);
+        } catch (e) {
+          console.error(e);
+        }
+        cards = known.ui || requestWantsUi(msg.params, userAgent);
         badge = badgeOf(known);
-        currentScope = scopeOf({ agent: known.agent, sessionRepo: known.sessionRepo, principal });
+        currentScope = await callerScope({ agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client });
         const args = msg.params?.arguments ?? {};
         const text = await run({
           session: sid, client: known.client, agent: known.agent, sessionRepo: known.sessionRepo,
           principal, physicalDevice:who.role==="device" && !!who.device && !who.device.startsWith("oauth:"), args, note: installNote(who), entitlement: who.entitlement,
+          scope: currentScope,
         });
         // R67: the text is what it always was. A card-rendering client also gets the card's data, in _meta, which the
         // model never reads. A registration's card shows the agent it just became.
         if (cards && name === "register_agent") {
           const updated = await sessionOf(session, principal);
           badge = badgeOf(updated);
-          currentScope = scopeOf({ agent: updated.agent, sessionRepo: updated.sessionRepo, principal });
+          currentScope = await callerScope({ agent: updated.agent, sessionRepo: updated.sessionRepo, principal, client: updated.client });
         }
         const meta = cards ? await card({ tool: name, args, text, error: false, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope }) : null;
-        return result(id, { content: [{ type: "text", text: await remind(text) }, ...nudge], ...meta });
+        return result(id, { content: [{ type: "text", text: await warn(await remind(text)) }, ...nudge], ...meta });
       } catch (e) {
         if (!(e instanceof Refused)) console.error(e);
         const text = e instanceof Refused ? e.message : `Error: ${(e as Error).message}`;
         const meta = cards && badge
           ? await card({ tool: name, args: msg.params?.arguments ?? {}, text, error: true, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope })
           : null;
-        return result(id, { content: [{ type: "text", text: await remind(text) }, ...nudge], isError: true, ...meta });
+        return result(id, { content: [{ type: "text", text: await warn(text) }, ...nudge], isError: true, ...meta });
       }
     }
     default:
@@ -877,13 +1078,14 @@ export async function handle(req: Request, who: Principal): Promise<Response> {
     return Response.json(error(null, -32700, "Parse error"), { status: 400 });
   }
   const session = req.headers.get("mcp-session-id");
+  const userAgent = req.headers.get("user-agent");
   const minted: { id?: string } = {};
   const batch = Array.isArray(body);
   const replies = [];
   for (const msg of batch ? body as RpcMessage[] : [body as RpcMessage]) {
     let reply;
     try {
-      reply = await answer(msg, session, minted, who);
+      reply = await answer(msg, session, minted, who, userAgent);
     } catch (e) {
       if (e instanceof limits.Limited) return e.response;
       throw e;

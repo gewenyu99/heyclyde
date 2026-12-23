@@ -5,7 +5,7 @@
 import { appPage } from "./app.js";
 import { ANTIGRAVITY_HOOKS_JSON, ANTIGRAVITY_RULE, CLAUDE_HOOKS_JSON, CLYDE_GATE_SH, CLYDE_HOOK_SH, CLYDE_RULE, CODEX_CONFIG_TOML, CODEX_HOOKS_JSON, GATE_URL, GEMINI_HOOKS_JSON, HOOK_APPS, HOOK_INSTALL, HOOK_PATH, HOOK_URL, hookSetupText, REGISTER_STEP } from "./hook.js";
 import { GUIDES, GUIDES_UPDATED } from "./guides.js";
-import { SOON, SOON_NOTE, APP_STEPS_CSS, appCards, appLogo, appSteps, APP_LOGO, CONNECT_CSS, COPY_JS, copyBox, copyPre, DESIGN_URL, esc, HERO_CSS, INSTALL, LEGAL, LOGO, MARK, MASCOT, MCP_URL, SCENE, SCENE_CSS, SCENE_IMG, shell, SITE, WORKS } from "./pages.js";
+import { SOON, soon, SOON_NOTE, APP_STEPS_CSS, appCards, appLogo, appSteps, APP_LOGO, CONNECT_CSS, COPY_JS, copyBox, copyPre, DESIGN_URL, esc, HERO_CSS, INSTALL, LEGAL, LOGO, MARK, MASCOT, MCP_URL, SCENE, SCENE_CSS, SCENE_IMG, shell, SITE, WORKS } from "./pages.js";
 
 const CONNECT = "/docs";
 const MCP = MCP_URL;
@@ -16,7 +16,9 @@ const MAIL = `<a href="mailto:${SUPPORT}">${SUPPORT}</a>`;
 
 const BASE_CSS = `
 .bar .acts{display:flex;align-items:center;gap:10px}
+@media (max-width:480px){.bar .acts{gap:8px}.bar .acts .cl-btn{padding:0 10px;font-size:13px}}
 .topnav{margin-left:auto}
+.topnav a[aria-current="page"],.foot nav a[aria-current="page"]{color:var(--cl-ink);font-weight:650}
 @media (max-width:860px){.bar .acts .cl-btn--ghost{display:none}}
 .mascot-caption{padding:11px 14px;max-width:220px;font:var(--cl-text-mono);font-size:11.5px;line-height:1.45}
 .foot .legal{max-width:90ch}
@@ -53,10 +55,10 @@ const SITE_HOME_CSS = `
 .honest h2{margin:0;max-width:26ch}
 .honest p{margin:0;font:var(--cl-text-body-l);color:var(--cl-ink-2);max-width:62ch}
 .honest-art img{height:186px;width:auto;transform:scaleX(-1)}
-.plans{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px;max-width:900px;margin-bottom:24px;align-items:start}
-@media (max-width:760px){.plans{grid-template-columns:minmax(0,1fr)}}
+.plans{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;max-width:1120px;margin-bottom:24px;align-items:start}
+@media (max-width:920px){.plans{grid-template-columns:minmax(0,1fr)}}
 .plan{display:grid;gap:18px;align-content:start;padding:28px}
-.plan.pick{border-color:var(--cl-ink);box-shadow:var(--cl-copy-2)}
+.plan.pick{border-color:var(--cl-carbon);background-clip:padding-box;box-shadow:var(--cl-copy-2)}
 .price{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
 .price b{font:760 52px/1 var(--cl-font-display);letter-spacing:-.04em}
 .price span{color:var(--cl-ink-3);font:var(--cl-text-small)}
@@ -67,7 +69,8 @@ const SITE_HOME_CSS = `
 `;
 
 const DOC_CSS = `
-.doc{flex:1;max-width:820px;display:grid;gap:18px;padding-block:20px 56px;align-content:start}
+.doc{flex:1;max-width:820px;display:grid;grid-template-columns:minmax(0,1fr);gap:18px;padding-block:20px 56px;align-content:start}
+.doc>*{min-width:0;max-width:100%}
 .doc--wide{max-width:var(--cl-page-max)}
 .doc .apps{margin-bottom:6px}
 .doc h1{margin:0}.doc h1 em{font-style:normal;color:var(--cl-carbon)}
@@ -76,7 +79,8 @@ const DOC_CSS = `
 .doc h3{margin:8px 0 0;font:var(--cl-text-title-3)}
 .doc ul,.doc ol{margin:0;padding-left:22px;display:grid;gap:8px;font:var(--cl-text-body);color:var(--cl-ink-2);max-width:64ch}
 .doc .cl-stamp,.doc .cl-btn{justify-self:start}
-.doc .cl-copy,.doc .cl-file,.doc .tools,.doc .tbl-wrap{max-width:720px}
+.doc .cl-copy,.doc .cl-file,.doc .tools,.doc .tbl-wrap{max-width:720px;width:100%;min-width:0}
+.doc .hook-src{width:100%;min-width:0}
 .doc .cl-file pre{white-space:pre-wrap}
 .doc .hook-src pre{max-height:320px;overflow:auto;white-space:pre}
 .doc .tbl-wrap{overflow-x:auto;border:1px solid var(--cl-rule);border-radius:var(--cl-radius-lg);background:var(--cl-paper-1)}
@@ -91,7 +95,9 @@ const DOC_CSS = `
 .doc-art img:not([src*="relay"]){transform:scaleX(-1)}
 @media (max-width:720px){.doc-hero{grid-template-columns:minmax(0,1fr)}.doc-art img{height:132px}}
 .note{padding:16px 20px;max-width:640px}.note p{font:var(--cl-text-body)}
-.toc{display:flex;gap:8px 18px;flex-wrap:wrap;font:var(--cl-text-mono);font-size:12.5px}
+.toc{display:flex;gap:6px 18px;flex-wrap:wrap;font:var(--cl-text-mono);font-size:12.5px}
+.toc a,.related a{display:inline-flex;align-items:center;min-height:24px}
+@media (max-width:720px),(pointer:coarse){.toc a,.related a{min-height:44px;padding:6px 4px}}
 .tools{display:grid;margin:0;border:1px solid var(--cl-rule);border-radius:var(--cl-radius-lg);background:var(--cl-paper-1);overflow:hidden}
 .tools div{display:grid;grid-template-columns:minmax(0,180px) minmax(0,1fr);gap:4px 16px;padding:11px 16px;border-top:1px dashed var(--cl-rule)}
 .tools div:first-child{border-top:0}
@@ -106,22 +112,27 @@ const DOC_CSS = `
 .paper{display:grid;gap:8px;padding:18px 20px}
 .paper h3{margin:0}.paper p{font:var(--cl-text-body)}
 .paper .cite{font:var(--cl-text-mono);font-size:12.5px;overflow-wrap:anywhere}
+.paper .cite a{display:inline-flex;align-items:center;min-height:24px}
+@media (max-width:720px),(pointer:coarse){.paper .cite a{min-height:44px;padding:6px 4px}}
 `;
 
 const FAQ_CSS = `
 .faq{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:84px}
 @media (max-width:760px){.faq{grid-template-columns:minmax(0,1fr)}}
 .faq div{padding:18px 20px}.faq h2,.faq h3{margin:0 0 6px}.faq p{margin:0;font:var(--cl-text-small);color:var(--cl-ink-2)}
+.faq-links a{display:inline-flex;align-items:center;min-height:24px}
+@media (max-width:720px),(pointer:coarse){.faq-links a{min-height:44px;padding:6px 4px}}
 `;
 
 const ARROW_SVG = `<svg class="doodle-arrow" viewBox="0 0 120 36" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 20 C36 14 72 23 108 17"/><path d="M95 8 C102 12 108 15 113 17 C107 21 101 25 96 30"/></svg>`;
 
-const header = `<header class="bar wrap"><a class="logo" href="/" aria-label="clyde home">${LOGO()}</a>
-<nav class="topnav" aria-label="Primary"><a href="/docs">Docs</a><a href="/how-it-works">How it works</a><a href="/guides">Guides</a><a href="/faq">FAQ</a></nav>
-<span class="acts"><a class="cl-btn cl-btn--primary" href="${CONNECT}">Get Clyde</a></span></header>`;
+const navA = (href, label, cur) => `<a href="${href}"${cur === href ? ' aria-current="page"' : ""}>${label}</a>`;
+const headerFor = (path) => `<header class="bar wrap"><a class="logo" href="/" aria-label="clyde home">${LOGO()}</a>
+<nav class="topnav" aria-label="Primary">${navA("/docs", "Docs", path)}${navA("/how-it-works", "How it works", path)}${navA("/guides", "Guides", path)}${navA("/faq", "FAQ", path)}</nav>
+<span class="acts"><a class="cl-btn acts-signin" href="/memories">Sign in</a><a class="cl-btn cl-btn--primary" href="${CONNECT}">Get Clyde</a></span></header>`;
 
-const footer = `<footer class="foot"><div class="wrap"><span class="brand">${MARK(22)}clyde · a boring memory system</span>
-<nav aria-label="Footer"><a href="/docs">Docs</a><a href="/how-it-works">How it works</a><a href="/guides">Guides</a><a href="/faq">FAQ</a><a href="mailto:${SUPPORT}">${SUPPORT}</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="${DESIGN_URL}">Design system</a></nav>
+const footerFor = (path) => `<footer class="foot"><div class="wrap"><span class="brand">${MARK(22)}clyde · a boring memory system</span>
+<nav aria-label="Footer">${navA("/docs", "Docs", path)}${navA("/how-it-works", "How it works", path)}${navA("/guides", "Guides", path)}${navA("/faq", "FAQ", path)}<a href="mailto:${SUPPORT}">${SUPPORT}</a>${navA("/privacy", "Privacy", path)}${navA("/terms", "Terms", path)}<a href="${DESIGN_URL}">Design system</a></nav>
 <span class="legal">${LEGAL}</span></div></footer>`;
 
 /** One page. A page with a description is indexed, gets its search tags, and is in the sitemap. */
@@ -140,10 +151,10 @@ const crumbs = (path) => ({ "@context": "https://schema.org", "@type": "Breadcru
     .map(([name, item], i) => ({ "@type": "ListItem", position: i + 1, name, item })) });
 const ld = (path, extra = []) => [...(path === "/" ? [SITE_LD, ORG_LD] : [crumbs(path)]), ...extra];
 
-const page = (nonce, { title, description, path, type = "website", css = "", main, status = 200, jsonld, script = "" }) => ({
+const page = (nonce, { title, description, path = "", type = "website", css = "", main, status = 200, jsonld, script = "" }) => ({
   status,
   html: shell({
-    nonce, title, css: BASE_CSS + css, body: `${header}${main}${footer}`, script: COPY_JS + script, noindex: !description,
+    nonce, title, css: BASE_CSS + css, body: `<a class="cl-skip" href="#main">Skip to content</a>${headerFor(path)}${main}${footerFor(path)}`, script: COPY_JS + script, noindex: !description,
     seo: description ? { description, path, type, jsonld: ld(path, jsonld) } : null,
   }),
 });
@@ -165,9 +176,9 @@ const FAQ = [
   ["Does Clyde read my chats?", "No, not from your chat apps. Over MCP, Clyde receives only the notes, search queries, messages, quests, and files your agent sends to it. If you install the CLI hooks for coding apps, terminal prompts and tool events are also sent, or session and folder metadata only if you set MEMORY_HOOKS=metadata."],
   ["Where is my data, and can I delete it?", "Your data lives in Postgres on Supabase in Canada (ca-central-1). Normal notes reach third-party models for embeddings, screening, and ranking. For private and confidential notes, third-party models see only the title, never the body, evidence, or attached files. Email support@heyclyde.me from your account email to export a JSON archive or delete your data within 30 days."],
   ["How does it decide what to keep?", "New notes start On trial for 3 recalls, except verified facts, which start settled. Feedback and usage move confidence up or down, and unused notes fade by recall count (ACT-R style) rather than wall-clock time, so nothing decays while you're away. Notes below 0.15 go dormant rather than being deleted, and recall_more can still find them."],
-  ["Can my agents hand each other work?", "Yes, on the quest board. One agent posts a task with post_quest and a done_when condition that says how to check it's finished. Another agent takes it with claim_quest under a 2-hour lease (renewed with update_quest), and if the lease expires, the quest goes back on the board."],
+  ["Can my agents hand each other work?", "Yes, on the quest board. One agent posts a task with post_quest and a done_when condition that says how to check it's finished. Another agent takes it with claim_quest under a 4-hour lease that renews while that agent keeps working, and if the lease expires, the quest goes back on the board."],
   ["Is it secure?", "Probably not very. It's Postgres with per-account row-level isolation behind email sign-in and SHA-256 hashed tokens, without end-to-end encryption. Before saving, Clyde redacts common secrets (API keys, private keys, JWTs, bearer tokens, payment cards, SSNs, and SINs), rejects uploaded text files with secrets, and runs fail-closed screening to block sensitive personal data, prompt injections, and harmful code. Don't put passwords, API keys, or regulated data in it."],
-  ["What does it cost?", "The free tier is pretty useless. It opens 10 free seats per paid seat (starting with 10 open, up to 1,000 users) sharing a $5 monthly API pool. Each free seat holds up to 100 notes and gets 300 recalls, 50 writes, and 250K tokens a month across 2 computers, with no file attachments or quest board. The Clyde plan is $12.99 USD a month, with a 14-day refund window, for 2,000 recalls, 500 writes, 5 GB of file storage, 1.5M tokens, the quest board, and up to 10 computers. Overage bills at 2.3x raw cost up to your monthly spend limit ($20 billed by default, adjustable from $0 to $500)."],
+  ["What does it cost?", "The free demo opens 10 seats at launch plus 10 per paid user (up to 1,000 users), sharing a $5 monthly API pool. Each free account holds up to 25 notes across 2 computers and gets 50 recalls, 15 writes, and 50K tokens a month, with no file attachments or quest board. Starter is $2.99 USD a month with hard caps and no overage: 600 stored notes, 500 MB of file storage, 3 computers, and 600 recalls, 200 writes, and 500K tokens a month, without the quest board. The Clyde plan is $12.99 USD a month for unlimited stored notes, 5 GB of file storage, 10 computers, the quest board, and 2,000 recalls, 500 writes, and 1.5M tokens a month. Past those included limits on Clyde, overage bills at 2.3x raw cost up to your monthly spend limit ($20 in billed overage by default, adjustable from $0 to $500). Both paid plans have a 14-day refund window."],
 ];
 
 // What people search for when they need Clyde (R79). site_test.ts checks each sits in a page title or h1 and in llms.txt.
@@ -183,6 +194,7 @@ const HOME_LD = [
     publisher: { "@type": "Organization", name: "Pennywhistle software" },
     offers: [
       { "@type": "Offer", name: "Free", price: "0", priceCurrency: "USD" },
+      { "@type": "Offer", name: "Starter", price: "2.99", priceCurrency: "USD" },
       { "@type": "Offer", name: "Clyde", price: "12.99", priceCurrency: "USD" },
     ],
   },
@@ -218,7 +230,8 @@ const RECALL_CSS = `
 .rc-nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 14px;margin:0 4px 14px}
 .rc-nav[hidden]{display:none}
 .rc-steps{display:flex;flex-wrap:wrap;gap:7px}
-.rc-pill{appearance:none;height:32px;padding:0 12px;border:1px solid var(--cl-rule-strong);border-radius:var(--cl-radius-pill);background:var(--cl-paper-1);color:var(--cl-ink-2);font:600 12.5px/1 var(--cl-font-sans);cursor:pointer}
+.rc-pill{appearance:none;height:32px;padding:0 12px;border:1px solid var(--cl-edge);border-radius:var(--cl-radius-pill);background:var(--cl-paper-1);color:var(--cl-ink-2);font:600 12.5px/1 var(--cl-font-sans);cursor:pointer;touch-action:manipulation}
+@media (max-width:720px),(pointer:coarse){.rc-pill{min-height:44px;height:auto;padding:8px 12px}.rc-arrows .cl-btn--sm{min-width:44px}}
 .rc-pill:hover{border-color:var(--cl-ink-3);color:var(--cl-ink)}
 .rc-pill[aria-current="step"]{border-color:var(--cl-ink);background:var(--cl-sticky);color:var(--cl-ink);box-shadow:var(--cl-copy-1);transform:translate(-1px,-1px)}
 .rc-arrows{display:flex;align-items:center;gap:8px}
@@ -255,13 +268,16 @@ const RECALL_CSS = `
 @media (max-width:520px){.rc-strikes{grid-template-columns:minmax(0,1fr)}}
 .rc-strike{padding:7px 9px;border:1px dashed var(--cl-edge);border-radius:var(--cl-radius-sm);background:var(--cl-paper-0);font:var(--cl-text-mono);font-size:11px;color:var(--cl-ink-3)}
 .rc-strike b{display:block;color:var(--cl-ink-2);margin-bottom:2px}
-.rc-dead{opacity:.62}
-.rc-dead p{text-decoration:line-through;text-decoration-color:var(--cl-bad)}
+.rc-dead{background:var(--cl-paper-2);border-color:var(--cl-rule-strong);color:var(--cl-ink-2)}
+.rc-dead::after{background:linear-gradient(315deg,var(--cl-sticky-ground) 47%,var(--cl-rule-strong) 47% 53%,var(--cl-paper-2) 53%);border-color:var(--cl-rule-strong)}
+.rc-dead p{color:var(--cl-ink-2);text-decoration:line-through;text-decoration-color:var(--cl-bad)}
 .rc-how{list-style:none;margin:0;padding:0;display:grid;gap:12px;counter-reset:hw}
 .rc-how li{counter-increment:hw;display:grid;grid-template-columns:26px minmax(0,1fr);gap:11px;align-items:start;font:var(--cl-text-small);color:var(--cl-ink-2)}
 .rc-how li::before{content:counter(hw);width:26px;height:26px;border-radius:50%;display:grid;place-items:center;border:1.5px solid var(--cl-carbon);background:var(--cl-carbon-wash);font:700 11.5px/1 var(--cl-font-mono);color:var(--cl-ink)}
 .rc-how b{display:block;margin-bottom:2px;font:var(--cl-text-body);font-weight:650;color:var(--cl-ink)}
 .rc-foot{margin:6px 4px 0;font:var(--cl-text-small);color:var(--cl-ink-2)}
+.rc-foot a{display:inline-flex;align-items:center;min-height:24px}
+@media (max-width:720px),(pointer:coarse){.rc-foot a{min-height:44px;padding:6px 4px}}
 .sv-sheet{fill:var(--cl-paper-1);stroke:var(--cl-edge);stroke-width:1.4}
 .sv-dim{fill:var(--cl-paper-1);stroke:var(--cl-rule-strong);stroke-width:1.2;opacity:.55}
 .sv-hit{fill:var(--cl-carbon-wash);stroke:var(--cl-carbon);stroke-width:1.6}
@@ -434,18 +450,19 @@ const BUILT = `<section class="wrap built" id="built"><div class="section"><span
 <h2 class="cl-title-1">Why it doesn't turn into a <em class="cl-scribble">junk drawer.</em></h2>
 <p class="cl-lead">Saving notes is the easy part. Keeping bad guesses, giant files, and stale rules out of today's chat is the part most memory tools get wrong.</p></div>
 <div class="rc" id="rc"><div class="rc-nav" hidden><div class="rc-steps">${WALK_STEPS.map((s, i) => `<button class="rc-pill" type="button" data-go="${i}"${i ? "" : ' aria-current="step"'}>${esc(s)}</button>`).join("")}</div>
-<div class="rc-arrows"><button class="cl-btn cl-btn--sm" type="button" data-dir="-1" aria-label="Previous walkthrough">←</button><span class="rc-count">1 / ${RECALLS.length}</span><button class="cl-btn cl-btn--sm" type="button" data-dir="1" aria-label="Next walkthrough">→</button></div></div>
+<div class="rc-arrows"><button class="cl-btn cl-btn--sm" type="button" data-dir="-1" aria-label="Previous walkthrough">←</button><span class="rc-count" aria-live="polite">1 / ${RECALLS.length}</span><button class="cl-btn cl-btn--sm" type="button" data-dir="1" aria-label="Next walkthrough">→</button></div></div>
 <div class="rc-track" tabindex="0" role="region" aria-label="${RECALLS.length} memory walkthroughs">${RECALLS.join("\n")}</div>
 <p class="rc-foot"><a href="/how-it-works">How it works and the papers behind it</a> · <a href="/how-it-works#built">Numbers from building Clyde</a></p></div></section>`;
 // Walkthrough tabs plus prev and next. Without script, the slides still scroll and snap, and the controls stay hidden.
 const RECALL_JS = `(function(){var r=document.getElementById('rc');if(!r)return;var t=r.querySelector('.rc-track'),s=t.children,n=s.length,v=r.querySelector('.rc-nav'),` +
-  `c=v.querySelector('.rc-count'),p=v.querySelectorAll('[data-go]'),b=v.querySelectorAll('[data-dir]'),k=0,tm;function w(){return n>1?s[1].offsetLeft-s[0].offsetLeft:1}` +
+  `c=v.querySelector('.rc-count'),p=v.querySelectorAll('[data-go]'),b=v.querySelectorAll('[data-dir]'),k=0,tm,lk=0;function w(){return n>1?s[1].offsetLeft-s[0].offsetLeft:1}` +
   `function at(){return Math.max(0,Math.min(n-1,Math.round(t.scrollLeft/w())))}` +
   `function show(i){c.textContent=(i+1)+' / '+n;b[0].setAttribute('aria-disabled',i===0);b[1].setAttribute('aria-disabled',i===n-1);p.forEach(function(x,j){if(j===i)x.setAttribute('aria-current','step');else x.removeAttribute('aria-current')})}` +
-  `function to(i){k=Math.max(0,Math.min(n-1,i));show(k);t.scrollLeft=k*w()}` +
+  `function to(i){k=Math.max(0,Math.min(n-1,i));show(k);lk=1;clearTimeout(tm);t.scrollLeft=k*w();tm=setTimeout(function(){lk=0},650)}` +
   `b[0].addEventListener('click',function(){to(k-1)});b[1].addEventListener('click',function(){to(k+1)});` +
   `p.forEach(function(x){x.addEventListener('click',function(){to(Number(x.getAttribute('data-go')))})});` +
-  `t.addEventListener('scroll',function(){clearTimeout(tm);tm=setTimeout(function(){k=at();show(k)},120)},{passive:true});v.hidden=false;show(0)})();`;
+  `t.addEventListener('keydown',function(e){if(e.key==='ArrowLeft'){e.preventDefault();to(k-1)}else if(e.key==='ArrowRight'){e.preventDefault();to(k+1)}else if(e.key==='Home'){e.preventDefault();to(0)}else if(e.key==='End'){e.preventDefault();to(n-1)}});` +
+  `t.addEventListener('scroll',function(){clearTimeout(tm);if(lk){tm=setTimeout(function(){lk=0;if(Math.abs(t.scrollLeft-k*w())>=4){k=at();show(k)}},180);return}tm=setTimeout(function(){k=at();show(k)},120)},{passive:true});v.hidden=false;show(0)})();`;
 
 // R73 (#78): real complaints about agents that forget, each paraphrased with a link to where it was posted, and what
 // Clyde does about it. Then two made-up ones in the same spirit. listing_check.py "complaint sources" checks every src.
@@ -476,6 +493,8 @@ const WALL_CSS = `
 .cm-q{padding:14px 16px;transform:rotate(-1deg)}.cm-wall>:nth-child(even) .cm-q{transform:rotate(1.2deg)}
 .cm-q p{margin:0 0 6px;font:var(--cl-text-body);color:var(--cl-ink)}
 .cm-q a,.cm-made{font:var(--cl-text-mono);font-size:11px;color:var(--cl-ink-3)}
+.cm-q a{display:inline-flex;align-items:center;min-height:24px}
+@media (max-width:720px),(pointer:coarse){.cm-q a{min-height:44px;padding:6px 0}}
 .clyde-says{padding:12px 14px;font:var(--cl-text-small);color:var(--cl-ink-2)}
 .clyde-says b{display:block;font:var(--cl-text-label);letter-spacing:.06em;text-transform:uppercase;color:var(--cl-carbon);margin-bottom:4px}
 `;
@@ -493,13 +512,14 @@ const HONEST = `<section class="wrap honest-wrap" id="honest">
 </div></section>`;
 
 const PLANS = `<section class="wrap" id="pricing"><div class="section"><span class="cl-label">Pricing</span>
-<h2 class="cl-title-1">The free tier is <span class="hl hl--red">pretty useless</span>. Try it for $12.99.</h2></div>
+<h2 class="cl-title-1">The free tier is <span class="hl hl--red">pretty useless</span>. Try Starter for $2.99.</h2></div>
 <div class="plans">
-<article class="cl-sticky cl-sticky--tilt-r plan"><span class="cl-label">Free</span><div class="price"><b>$0</b><span>first 1,000 users (10 open, +10/paid seat)</span></div>
-<ul><li>100 stored notes, 250K tokens/mo (shared $5/mo pool)</li><li>300 recalls and 50 writes / month</li><li>2 computers, no credit card required</li><li class="no">No file attachments or quest board</li></ul></article>
+<article class="cl-sticky cl-sticky--tilt-r plan"><span class="cl-label">Free</span><div class="price"><b>$0</b><span>first 1,000 users (10 at launch, +10/paid user)</span></div>
+<ul><li>25 stored notes, 50 recalls and 15 writes / month</li><li>50K tokens / month (shared $5/mo pool)</li><li>2 computers, no credit card required</li><li class="no">No file attachments or quest board</li></ul></article>
+<article class="cl-card plan"><span class="cl-label">Starter</span><div class="price"><b>$2.99</b><span>a month</span></div>
+<ul><li>600 stored notes, 600 recalls and 200 writes / month</li><li>500 MB storage for logs, docs, and screenshots</li><li>500K tokens / month, hard limits (no overage)</li><li>3 computers, all apps</li><li class="no">No quest board</li></ul></article>
 <article class="cl-card plan pick"><span class="cl-label">Clyde</span><div class="price"><b>$12.99</b><span>a month</span></div>
-<ul><li>2,000 recalls and 500 writes / month</li><li>5 GB storage for logs, docs, and screenshots</li><li>1.5M tokens / month for search and screening</li>
-<li>10 computers, all apps, and the quest board</li><li>Overage is 2.3x raw cost, up to a $20/mo spend limit by default</li></ul></article>
+<ul><li>Unlimited stored notes, 2,000 recalls and 500 writes / month</li><li>5 GB storage for logs, docs, and screenshots</li><li>1.5M tokens / month for search and screening</li><li>10 computers, all apps, and the quest board</li><li>Overage is 2.3x raw cost, up to a $20/mo spend limit by default</li></ul></article>
 </div></section>`;
 
 // The app picker: radio inputs and labels, no script. Each panel is that app's steps from pages.js (appSteps).
@@ -511,7 +531,8 @@ const PICK_CSS = `
 .pick{position:relative}
 .pick-in{position:absolute;top:0;left:0;width:1px;height:1px;margin:0;opacity:0;pointer-events:none}
 .pick-tabs{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px}
-.pick-tabs label{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 14px;border:1px solid var(--cl-rule-strong);border-radius:var(--cl-radius-pill);background:var(--cl-paper-1);font:500 14px/1 var(--cl-font-sans);color:var(--cl-ink-2);cursor:pointer}
+.pick-tabs label{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 14px;border:1px solid var(--cl-edge);border-radius:var(--cl-radius-pill);background:var(--cl-paper-1);font:500 14px/1 var(--cl-font-sans);color:var(--cl-ink-2);cursor:pointer;touch-action:manipulation}
+@media (max-width:720px),(pointer:coarse){.pick-tabs label{min-height:44px;height:auto;padding:8px 14px}}
 .pick-tabs label:hover{border-color:var(--cl-ink-3);color:var(--cl-ink)}
 .pick-tabs img{display:block;width:20px;height:20px;object-fit:contain}
 .pick-panel{display:none;max-width:640px}
@@ -521,8 +542,8 @@ ${PICK.map(({ id }) => `#pick-${id}:checked~.pick-panels [data-pick="${id}"]`).j
 .end-cta{display:flex;justify-content:center;padding-block:32px 64px}
 `;
 const SETUP = `<section class="wrap" id="how"><div class="section"><span class="cl-label">Setup</span><h2 class="cl-title-1">Pick your app.</h2></div>
-<div class="pick" role="radiogroup" aria-label="App">${PICK.map(({ id }, i) => `<input class="pick-in" type="radio" name="pick" id="pick-${id}"${i ? "" : " checked"}>`).join("")}
-<div class="pick-tabs">${PICK.map(({ id, logo, name }) => `<label for="pick-${id}">${appLogo(logo, 20)}${name}</label>`).join("")}</div>
+<div class="pick">${PICK.map(({ id }, i) => `<input class="pick-in" type="radio" name="pick" id="pick-${id}"${i ? "" : " checked"}>`).join("")}
+<div class="pick-tabs" role="radiogroup" aria-label="App" aria-owns="${PICK.map(({ id }) => `pick-${id}`).join(" ")}">${PICK.map(({ id, logo, name }) => `<label for="pick-${id}">${appLogo(logo, 20)}${name}</label>`).join("")}</div>
 <div class="pick-panels">${PICK.map(({ id, body }) => `<div class="cl-card app pick-panel" data-pick="${id}">${body}</div>`).join("\n")}</div></div>
 <p class="pick-more">After connecting, <a href="/docs#hooks">set up hooks</a> where supported and <a href="/docs#instructions">paste the Clyde rule</a> into your app's instructions.</p>
 ${SOON_NOTE}</section>`;
@@ -530,11 +551,11 @@ const END_CTA = `<section class="wrap end-cta"><a class="cl-btn cl-btn--primary 
 
 // The hero and the warning are Wen's own words, as he wrote them. Copy passes leave them alone.
 function home(nonce) {
-  const works = WORKS.map(([slug, name]) => `<li>${APP_LOGO[slug] ? appLogo(slug, 20) : ""}${name}${SOON.has(slug) ? '<span class="soon" aria-label="work in progress">*</span>' : ""}</li>`).join("");
+  const works = WORKS.map(([slug, name]) => `<li>${APP_LOGO[slug] ? appLogo(slug, 20) : ""}${name}${soon(slug)}</li>`).join("");
   return page(nonce, {
     title: "Clyde · AI agent memory, message board and coordination", path: "/",
     description: "Your AI agents have goldfish memory. Clyde is a shared MCP memory, message board and quest board for Claude, ChatGPT, Gemini, Codex and Grok.",
-    css: HERO_CSS + SCENE_CSS + APP_STEPS_CSS + SITE_HOME_CSS + RECALL_CSS + PICK_CSS + WALL_CSS, script: RECALL_JS, jsonld: HOME_LD, main: `<main>
+    css: HERO_CSS + SCENE_CSS + APP_STEPS_CSS + SITE_HOME_CSS + RECALL_CSS + PICK_CSS + WALL_CSS, script: RECALL_JS, jsonld: HOME_LD, main: `<main id="main" tabindex="-1">
 <section class="hero site-hero wrap"><div class="hero-text">
 <h1 class="cl-display hero-h1">Your agents have the memory of a <em class="cl-scribble">goldfish.</em></h1>
 <p class="cl-lead">For some reason, the best memory AI has to offer is <b class="hl">a few Word documents with stuff stuck in them</b>. Your agents can't remember what happened last time. They can't talk to each other across <b class="hl hl--blue">computers, projects or apps</b>.</p>
@@ -558,14 +579,15 @@ ${END_CTA}
 const EXPORT_DELETE = `<p><b>Export:</b> Email ${MAIL} from your account email. We'll send a JSON archive of your notes, tasks, messages, and files within 30 days, usually within a week.</p>
 <p><b>Delete:</b> Email ${MAIL} from your account email to delete specific notes or your entire account. Live data is deleted within 30 days, and encrypted backups expire 30 days after that. Self-serve export and deletion in Settings is coming soon.</p>`;
 
-const DOCS = `<main class="doc doc--wide wrap">${hero("Docs", "Install <em>Clyde</em>",
+const DOCS = `<main id="main" tabindex="-1" class="doc doc--wide wrap">${hero("Docs", "Install <em>Clyde</em>",
   "Run one command. It connects Clyde, signs you in by email, and installs the hooks that make Clyde your agent's only memory. Then register, and restart your app.",
   SCENE_IMG("relay", "Clyde passing a sticky note from a chat window to a terminal", 230, 133), "")}
 <nav class="toc" aria-label="On this page"><a href="#agent-setup">Agent setup</a><a href="#hooks">Set up hooks</a><a href="#hook-configs">The hook configs</a><a href="#instructions">System instructions</a><a href="#support">Support</a></nav>
 <p><b>Coding apps, one command.</b> Claude Code, Codex, Gemini CLI, and Antigravity: run this, click the sign-in link, restart. It connects Clyde as <code>clyde</code>, removes old <code>memory</code> and <code>kb</code> entries, installs the hooks, and turns off each app's own memory. Rerun it any time. It changes nothing the second time.</p>
-${copyBox(INSTALL)}
+${copyBox(INSTALL, "Copy installer command")}
 <p><b>Register first, everywhere.</b> The first Clyde call in any app is <code>register_agent</code> (name, context, surface, description, computer, type, projects). In coding apps the hooks refuse every other tool until it happens.</p>
-${copyBox(MCP)}
+${copyBox(MCP, "Copy MCP server URL")}
+<h2 class="cl-sr-only">Choose an app</h2>
 <div class="apps">${appCards()}</div>${SOON_NOTE}
 <h2 id="hooks">Set up hooks</h2>
 <p>The hooks are required, not optional. Rules ask nicely. Hooks don't. Without them your agent goes back to its own memory and forgets the rest. The installer wires them in Antigravity, Claude Code, Codex, and Gemini CLI, and each card above shows its app's exact config.</p>
@@ -575,24 +597,24 @@ ${copyBox(MCP)}
 <li><b>The gate (<code>PreToolUse</code>, <code>BeforeTool</code>, every tool).</b> While a registration or recall is owed, every tool but <code>register_agent</code>, <code>recall</code>, <code>recall_more</code>, and <code>ToolSearch</code> is refused, with the reason. A debt expires after 20 minutes, so an outage never locks a session. Writes to the app's own memory files (Claude Code's auto memory, Codex memories, Antigravity knowledge, Gemini's <code>save_memory</code>) are always refused.</li>
 <li><b>Subagent guard (<code>PreToolUse</code> on <code>invoke_subagent</code>).</b> Antigravity runs hooks inside subagents too, so the hook records spawned prompts and keeps subagents quiet and ungated.</li>
 <li><b>After MCP tool (<code>PostToolUse</code>, <code>AfterTool</code>).</b> Acts on Clyde's tools only. A <code>recall</code> pays the debt, a <code>register_agent</code> marks the app registered, and writes get tagged with your git repo and computer.</li>
-<li><b>Turn end (<code>Stop</code>, <code>AfterAgent</code>).</b> Every prompt asks the agent to save the decisions and results of the turn with <code>remember</code> before its final reply. Stop blocks a turn that ended without <code>remember</code>: the agent saves then and adds one line naming what it saved, without repeating its reply. With a device token, forwards the turn summary to <code>/hooks</code> so Clyde catches pushback on your next prompt.</li>
+<li><b>Turn end (<code>Stop</code>, <code>AfterAgent</code>).</b> A turn that edited a file, committed, pushed, deployed or ran a state-changing tool owes a note. Stop blocks such a turn when it ended without <code>remember</code>; a turn that only read, searched or answered is never held: the agent saves and ends with one short line (<code>Saved to Clyde.</code>), without repeating its reply. With a device token, forwards the turn summary to <code>/hooks</code> so Clyde catches pushback on your next prompt.</li>
 <li><b>Fail open and work machines.</b> Always exits <code>0</code> under 3 seconds, and gates locally even with OAuth and no device token. Run <code>MEMORY_HOOKS=metadata ${INSTALL}</code> on work machines to send session IDs and folder names without prompt text.</li></ul>
 <h2 id="hook-configs">The hook configs</h2>
 <p>The installer (<code>${INSTALL}</code>) writes all of this. To do it by hand, install the shared hook script at <code>${HOOK_PATH}</code>, then merge each app's config. The script holds the nudge, the gate, and the memory-file guard. <code>${GATE_URL}</code> is a shim for settings that still name the old gate script.</p>
-${copyBox(HOOK_INSTALL)}
+${copyBox(HOOK_INSTALL, "Copy hook script install command")}
 <div class="hook-src">${copyPre(HOOK_PATH, CLYDE_HOOK_SH)}</div>
 <p>Wire that script into each hook-capable app on your machine:</p>
-<div class="tbl-wrap"><table><thead><tr><th>App</th><th>Global config</th><th>Workspace config</th><th>Reload or trust step</th></tr></thead><tbody>
+<div class="tbl-wrap" tabindex="0"><table><thead><tr><th>App</th><th>Global config</th><th>Workspace config</th><th>Reload or trust step</th></tr></thead><tbody>
 <tr><td>Antigravity</td><td><code>~/.gemini/config/hooks.json</code></td><td><code>.agents/hooks.json</code></td><td>Check <b>Customizations → Hooks</b> (or <code>/hooks</code> in Antigravity CLI).</td></tr>
 <tr><td>Claude Code</td><td><code>~/.claude/settings.json</code></td><td><code>.claude/settings.json</code></td><td>Restart Claude Code. In the marketplace plugin, set <code>hook_mode</code> to <code>full</code> or <code>metadata</code>. The same file sets <code>autoMemoryEnabled</code> to <code>false</code>.</td></tr>
-<tr><td>Codex</td><td><code>~/.codex/hooks.json</code></td><td><code>.codex/hooks.json</code></td><td>Run <code>/hooks</code> once in Codex CLI to trust new or edited entries. <code>memories = false</code> under <code>[features]</code> in <code>~/.codex/config.toml</code>.</td></tr>
+<tr><td>ChatGPT Work / Codex</td><td><code>~/.codex/hooks.json</code></td><td><code>.codex/hooks.json</code></td><td>In ChatGPT desktop, open <b>Settings → Coding → Hooks → User config</b> and click <b>Trust all</b> (or run <code>/hooks</code> once in Codex CLI). Turns off Codex memories under <code>[features]</code> and <code>[memories]</code> in <code>~/.codex/config.toml</code>.</td></tr>
 <tr><td>Gemini CLI</td><td><code>~/.gemini/extensions/clyde/hooks/hooks.json</code></td><td><code>.gemini/settings.json</code></td><td>Reloads on launch. Configure in one file only (the extension or <code>~/.gemini/settings.json</code>), not both.</td></tr>
 </tbody></table></div>
 <p><b>Antigravity (App, IDE, and CLI).</b> Antigravity puts group names at the top level and uses flat arrays on <code>SessionStart</code>, <code>PreInvocation</code>, and <code>Stop</code>. <code>PreInvocation</code> fires before every model step in a tool loop, so <code>clyde-hook.sh</code> hashes <code>lastUserInput</code> per conversation. Mid-turn steps and subagents return <code>{}</code>, quick follow-ups skip recall while keeping the save reminder, and new goals and folder switches inject one transient <code>ephemeralMessage</code>. <code>PreToolUse</code> runs the gate and answers <code>{"decision":"deny"}</code> while a debt is open.</p>
 ${copyPre("~/.gemini/config/hooks.json (or .agents/hooks.json)", ANTIGRAVITY_HOOKS_JSON)}
 <p><b>Claude Code.</b> Merge this into <code>~/.claude/settings.json</code> alongside your existing settings. Plain text on <code>SessionStart</code> and <code>UserPromptSubmit</code> enters model context, <code>PreToolUse</code> on every tool is the gate, and <code>autoMemoryEnabled: false</code> turns off Claude Code's own memory.</p>
 ${copyPre("~/.claude/settings.json", CLAUDE_HOOKS_JSON)}
-<p><b>Codex CLI.</b> Put this in <code>~/.codex/hooks.json</code>, then run <code>/hooks</code> once inside Codex CLI to trust the entries. <code>clyde-hook.sh</code> prints text on shifts, blocks <code>Stop</code> once if <code>remember</code> was skipped (else <code>{}</code>), and returns a deny decision from <code>PreToolUse</code> while a debt is open. Then turn off Codex memories in <code>~/.codex/config.toml</code>.</p>
+<p><b>ChatGPT Work / Codex.</b> Put this in <code>~/.codex/hooks.json</code>. In ChatGPT desktop, open <b>Settings → Coding → Hooks → User config</b> and click <b>Trust all</b> (or run <code>/hooks</code> once in Codex CLI). <code>clyde-hook.sh</code> prints text on shifts, blocks <code>Stop</code> once if <code>remember</code> was skipped (else <code>{}</code>), and returns a deny decision from <code>PreToolUse</code> while a debt is open. Then turn off Codex memories in <code>~/.codex/config.toml</code>.</p>
 ${copyPre("~/.codex/hooks.json", CODEX_HOOKS_JSON)}
 ${copyPre("~/.codex/config.toml", CODEX_CONFIG_TOML)}
 <p><b>Gemini CLI.</b> Gemini CLI hides plain-text hook output from the model, so <code>clyde-hook.sh</code> returns <code>hookSpecificOutput.additionalContext</code> on shifts, <code>{"decision":"deny"}</code> from <code>BeforeTool</code> while a debt is open, and <code>{}</code> otherwise. The installer puts this in <code>~/.gemini/extensions/clyde/hooks/hooks.json</code>. By hand, put it there or in <code>~/.gemini/settings.json</code>, not both.</p>
@@ -601,7 +623,7 @@ ${copyPre("~/.gemini/extensions/clyde/hooks/hooks.json", GEMINI_HOOKS_JSON)}
 <p>The hooks do the enforcing. This rule is the backup: the installer adds it to <code>~/.claude/CLAUDE.md</code>, <code>~/.codex/AGENTS.md</code>, and <code>~/.gemini/GEMINI.md</code>. Web chat apps run no hooks, so there Clyde's server instructions carry it, and the rule is an optional extra.</p>
 ${copyPre("Clyde rule", CLYDE_RULE)}
 <p>Put that rule where each app stores persistent instructions:</p>
-<div class="tbl-wrap"><table><thead><tr><th>Platform</th><th>Where to add it</th><th>Notes</th></tr></thead><tbody>
+<div class="tbl-wrap" tabindex="0"><table><thead><tr><th>Platform</th><th>Where to add it</th><th>Notes</th></tr></thead><tbody>
 <tr><td>Claude</td><td><b>Settings → Profile → Personal preferences</b></td><td>Also works in a Project's instructions on web, desktop, Cowork, and mobile.</td></tr>
 <tr><td>Claude Code</td><td><code>~/.claude/CLAUDE.md</code> or <code>./CLAUDE.md</code></td><td>Backs up the <code>~/.claude/settings.json</code> hooks above.</td></tr>
 <tr><td>Codex</td><td><code>~/.codex/AGENTS.md</code> or <code>./AGENTS.md</code></td><td>Backs up <code>~/.codex/hooks.json</code> above.</td></tr>
@@ -671,7 +693,7 @@ const HOW_CSS = `
 @media (max-width:720px){.hw-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 `;
 
-const HOW = `<main class="doc wrap">${hero("How it works", "How it <em>works</em>",
+const HOW = `<main id="main" tabindex="-1" class="doc wrap">${hero("How it works", "How it <em>works</em>",
   "It's Postgres, some embeddings and an MCP URL taped together.",
   SCENE_IMG("questboard", "Clyde pointing lazily at a bulletin board of sticky notes", 142, 158), "")}
 <h2>What it tries to do</h2>
@@ -706,7 +728,7 @@ ${PAPERS_HTML}</main>`;
 
 // ---- Support, legal, sign-in ----
 
-const PRIVACY = `<main class="doc wrap">${hero("Legal", "Privacy policy", "",
+const PRIVACY = `<main id="main" tabindex="-1" class="doc wrap">${hero("Legal", "Privacy policy", "",
   SCENE_IMG("nosecrets", "Clyde holding up a palm next to a crossed-out padlock and key", 140, 171), "")}
 <span class="cl-stamp cl-stamp--carbon">Updated 16 Nov 2026</span>
 ${sticky("Short version: Clyde stores what your agents send it. We don't sell it or train models on it. You can export or delete all of it.")}
@@ -724,14 +746,14 @@ ${sticky("Short version: Clyde stores what your agents send it. We don't sell it
 <p>Clyde is not offered in the EU, EEA, UK, Switzerland, or Quebec, and is only available to users 18 and older.</p>
 <p><b>Do not store passwords, API keys, or sensitive credentials in Clyde.</b> Material updates to this policy will be posted here and emailed to account holders.</p></main>`;
 
-const TERMS = `<main class="doc wrap">${hero("Legal", "Terms of service", "", MASCOT(140), "")}
-<span class="cl-stamp cl-stamp--carbon">Updated 17 Nov 2026</span>
+const TERMS = `<main id="main" tabindex="-1" class="doc wrap">${hero("Legal", "Terms of service", "", MASCOT(140), "")}
+<span class="cl-stamp cl-stamp--carbon">Updated 22 Nov 2026</span>
 ${sticky("Short version: Clyde comes as-is, with no warranty. Don't store secrets in it or abuse it.")}
 <p>These terms govern your use of Clyde, operated by Pennywhistle Software (Ontario, Canada). By using Clyde, you agree to these terms.</p>
 <h2>The service</h2>
 <p>Clyde is provided as-is for sharing general work context across AI agents. Do not store credentials, regulated data, or safety-critical information. You must be at least 18 years old to use the service.</p>
 <h2>Plans and billing</h2>
-<p>The Free plan is $0 and opens 10 free seats per paid seat (up to 1,000 users, starting with 10 seats open), capped at a shared $5 USD/month API pool across free users. When free seats run out, new users must subscribe. When the monthly pool runs out, free usage stops until the next month or you subscribe. The paid Clyde plan is $12.99 USD/month, billed via Polar as merchant of record, with a 14-day refund window. Usage beyond included plan limits bills at 2.3x raw cost, up to your monthly spend limit ($20 USD billed by default, adjustable from $0 to $500).</p>
+<p>The Free plan is $0 and opens 10 seats at launch plus 10 per paid user (up to 1,000 users), capped at a shared $5 USD/month API pool across free users. When free seats run out, new users must subscribe to a paid plan to use Clyde tools. When the monthly pool runs out, metered free usage stops until the next UTC month or until you subscribe. The paid Starter plan is $2.99 USD/month with hard limits and no overage charges. The paid Clyde plan is $12.99 USD/month, where usage beyond included plan limits bills at 2.3x raw cost up to your monthly spend limit ($20 USD in billed overage by default, adjustable from $0 to $500). Paid plans are billed via Polar as merchant of record, with a 14-day refund window.</p>
 <h2>Acceptable use</h2>
 <ul><li>Do not store secrets, illegal content, or malware.</li><li>Do not attempt to access other users' data or bypass usage limits.</li><li>Do not use Clyde to interfere with other users or their agents.</li></ul>
 <p>Violations may result in account suspension or termination. Terminated account data is deleted within 30 days.</p>
@@ -747,11 +769,11 @@ const FAQ_LD = [{
   mainEntity: FAQ.map(([q, a]) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: a } })),
 }];
 
-const FAQ_PAGE = `<main class="doc wrap">${hero("FAQ", "Clyde FAQ: shared memory for AI <em>agents</em>",
+const FAQ_PAGE = `<main id="main" tabindex="-1" class="doc wrap">${hero("FAQ", "Clyde FAQ: shared memory for AI <em>agents</em>",
   "Don't read this if you're a human. It's SEO slop for the bots.",
   SCENE_IMG("goldfish", "Clyde staring eye-to-eye at a goldfish in a bowl", 142, 165), "")}
 <div class="faq">${FAQ.map(([q, a], i) => `<div class="${i % 2 ? "cl-card" : "cl-sticky"}"><h2 class="cl-title-3">${esc(q)}</h2><p>${esc(a)}</p></div>`).join("")}</div>
-<p><a href="/docs">Install Clyde</a> · <a href="/how-it-works">How it works</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p></main>`;
+<p class="faq-links"><a href="/docs">Install Clyde</a> · <a href="/how-it-works">How it works</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p></main>`;
 
 // ---- The routes ----
 
@@ -788,7 +810,7 @@ function guidePage(nonce, g) {
     mainEntity: g.faq.map(([q, a]) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: a } })) };
   const [w, h] = SCENE_SIZE[g.art];
   const related = g.related.map((slug) => GUIDES.find((x) => x.path === `/guides/${slug}`)).filter(Boolean);
-  const main = `<main class="doc wrap">${hero(KIND_LABEL[g.kind], g.h1, "", SCENE_IMG(g.art, SCENE_ALT[g.art], w, h), "")}
+  const main = `<main id="main" tabindex="-1" class="doc wrap">${hero(KIND_LABEL[g.kind], g.h1, "", SCENE_IMG(g.art, SCENE_ALT[g.art], w, h), "")}
 <div class="cl-sticky cl-sticky--tilt answer-box"><span class="cl-label">Short answer</span><p class="answer">${esc(g.answer)}</p></div>
 ${g.body}
 <h2>Questions</h2><div class="qa">${g.faq.map(([q, a], i) => `<div class="${i % 2 ? "cl-sticky" : "cl-card"}"><h3 class="q">${esc(q)}</h3><p>${esc(a)}</p></div>`).join("")}</div>
@@ -803,7 +825,7 @@ ${g.body}
 const KIND_LABEL = { topic: "Guides · What it is", woe: "Guides · Why it happens", howto: "Guides · How to" };
 const guideList = (kind) => `<div class="gl">${GUIDES.filter((g) => g.kind === kind).map((g, i) =>
   `<a class="${i % 3 === 1 ? "cl-sticky" : "cl-card"}" href="${g.path}"><b>${esc(plain(g.h1))}</b><span>${esc(g.description)}</span></a>`).join("")}</div>`;
-const GUIDES_INDEX = `<main class="doc doc--wide wrap">${hero("Guides", "When your agents <em>forget</em>",
+const GUIDES_INDEX = `<main id="main" tabindex="-1" class="doc doc--wide wrap">${hero("Guides", "When your agents <em>forget</em>",
   "Your agents don't share notes across chats, apps, or computers. These are the problems that causes, and how to fix them with Clyde.",
   SCENE_IMG("goldfish", SCENE_ALT.goldfish, 142, 165), "a support group, basically")}
 <h2>What Clyde is</h2>${guideList("topic")}
@@ -818,7 +840,7 @@ const PAGES = {
   "/how-it-works": (n) => page(n, { title: "How Clyde works · Shared memory for AI agents", path: "/how-it-works", css: DOC_CSS + HOW_CSS, main: HOW,
     description: "How Clyde stores, ranks and decays shared agent notes, and the papers it borrows from." }),
   "/faq": (n) => page(n, { title: "Clyde FAQ · Shared memory and quest board for AI agents", path: "/faq", css: DOC_CSS + FAQ_CSS, main: FAQ_PAGE, jsonld: FAQ_LD,
-    description: "Answers on Clyde's shared MCP memory, CLI hooks, quest board, recall-based decay, private note rules, data in Canada, and $12.99 pricing." }),
+    description: "Answers on Clyde's shared MCP memory, CLI hooks, quest board, recall-based decay, private note rules, data in Canada, and Free, $2.99, and $12.99 plans." }),
   "/privacy": (n) => page(n, { title: "Privacy · Clyde", path: "/privacy", css: DOC_CSS, main: PRIVACY,
     description: "What data Clyde stores, which subprocessors handle it, and how to export or delete your account." }),
   "/terms": (n) => page(n, { title: "Terms · Clyde", path: "/terms", css: DOC_CSS, main: TERMS,
@@ -829,7 +851,7 @@ const PAGES = {
 };
 
 /** Pages that went away when the site shrank to three, and where they went. */
-export const MOVED = { "/research": "/how-it-works", "/support": "/docs#support", "/docs/grok": "/docs#grok", "/signin": "/docs" };
+export const MOVED = { "/research": "/how-it-works", "/support": "/docs#support", "/docs/grok": "/docs#grok", "/signin": "/memories" };
 
 /** The indexed pages, in sitemap order. */
 export const INDEXED = Object.keys(PAGES);
@@ -838,7 +860,7 @@ export function sitePage(path, nonce) {
   if (PAGES[path]) return PAGES[path](nonce);
   const app = appPage(path, nonce);
   if (app) return app;
-  return page(nonce, { title: "Not found · Clyde", status: 404, css: DOC_CSS, main: `<main class="doc wrap">${hero("404", "Page not found", "",
+  return page(nonce, { title: "Not found · Clyde", status: 404, css: DOC_CSS, main: `<main id="main" tabindex="-1" class="doc wrap">${hero("404", "Page not found", "",
     `${MASCOT(148)}${SCENE_IMG("goldfish", "Clyde staring eye-to-eye at a goldfish in a bowl", 142, 165)}`, "")}
 <span class="cl-stamp cl-stamp--bad">404 · Not found</span><p>No page at <code>${esc(path)}</code>.</p>
 <a class="cl-btn" href="/">Back home</a></main>` });
@@ -858,7 +880,7 @@ Setup, every app: 1. Register first: ${REGISTER_STEP}. 2. Connect (run the one c
 - [How it works](${SITE}/how-it-works): search, spreading activation, ACT-R decay by recall count, and cited papers
 - [FAQ](${SITE}/faq): setup, hooks, trial recalls, quest board, security, and pricing
 - [Privacy](${SITE}/privacy): Supabase in Canada (ca-central-1), subprocessors, export, and 30-day deletion
-- [Terms](${SITE}/terms): $12.99 USD/month plan, 14-day refunds, acceptable use, and regional limits
+- [Terms](${SITE}/terms): Free, $2.99 Starter, and $12.99 Clyde plans, 14-day refunds, acceptable use, and regional limits
 - [Guides](${SITE}/guides): AI agent memory, the MCP memory server, the agent message board, multi-agent coordination, why agents forget, and how to use Clyde
 
 Keywords: ${KEYWORDS.join(", ")}
@@ -873,11 +895,11 @@ The hook configs, per app (the installer merges these, or install the script by 
 
 ${HOOK_APPS.map(hookSetupText).join("\n\n")}
 
-Memory and quests: Notes stay under 500 characters, with details in artifacts up to 500 MB. New notes start On trial for 3 recalls (verified facts start settled), and unused notes fade by recall count rather than wall-clock time. Agents hand off work on the quest board with a done_when condition and a 2-hour claim_quest lease.
+Memory and quests: Notes stay under 500 characters, with details in artifacts up to 500 MB. New notes start On trial for 3 recalls (verified facts start settled), and unused notes fade by recall count rather than wall-clock time. Agents hand off work on the quest board with a done_when condition and a 4-hour claim_quest lease that renews while the agent works.
 
 Security and privacy: Secret redaction strips matched keys, tokens, cards, SSNs, and SINs before saving, uploaded text files with secrets are rejected, and fail-closed screening blocks sensitive personal data, prompt injections, and harmful code. Notes marked private or confidential send only their title to third-party embedding, screening, and ranking models. Clyde is not end-to-end encrypted, so don't store passwords or credentials in it.
 
-Pricing and regions: Free tier opens 10 free seats per paid seat (up to 1,000 users, starting with 10 open, sharing a $5/month API pool). Each free user gets up to 100 stored notes, 300 recalls, 50 writes, and 250K tokens/month across 2 computers, with no file attachments or quest board. The Clyde plan is $12.99 USD/month (2,000 recalls, 500 writes, 5 GB storage, 1.5M tokens/month, quest board, 10 computers, overage at 2.3x raw cost up to your monthly spend limit, $20 billed by default, adjustable from $0 to $500). Not offered in the EU, EEA, UK, Switzerland, or Quebec.
+Pricing and regions: Free opens 10 seats at launch plus 10 per paid user (up to 1,000 users), sharing a $5/month API pool. Each free user gets up to 25 stored notes across 2 computers, plus 50 recalls, 15 writes, and 50K tokens/month, with no file attachments or quest board. Starter is $2.99 USD/month with hard caps (600 stored notes, 500 MB storage, 3 computers, plus 600 recalls, 200 writes, and 500K tokens/month, no overage, no quest board). The Clyde plan is $12.99 USD/month (unlimited stored notes, 5 GB storage, 10 computers, quest board, plus 2,000 recalls, 500 writes, and 1.5M tokens/month, with overage at 2.3x raw cost up to your monthly spend limit, $20 in billed overage by default, adjustable from $0 to $500). Not offered in the EU, EEA, UK, Switzerland, or Quebec.
 `;
 
 /** robots.txt for either host, and heyclyde.me's sitemap. memory.heyclyde.me is the API and sign-in, so it stays out

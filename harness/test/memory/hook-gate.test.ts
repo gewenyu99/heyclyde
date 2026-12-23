@@ -79,6 +79,23 @@ test('R78 a new task is blocked before recall and allowed after', () => {
   assert.equal(g.decide('gemini', 'run_shell_command', { command: 'ls' }, 'g1', T0 + 3), 'allow')
 })
 
+// R82 (like-vincent #87): a subagent's tool calls (Claude Code sends agent_id) are never held for the parent's recall debt,
+// while the memory-file guard still binds them.
+test('R82 subagents are never gated', () => {
+  const g = env()
+  g.decide('claude', 'mcp__clyde__register_agent', {}, 's0', T0)
+  assert.match(g.run('claude', 'UserPromptSubmit', { session_id: 's1', prompt: 'plan the billing webhook retry work for stripe' }, T0), /recall comes first/)
+  const sub = (tool: string, input: Record<string, unknown>, now: number) => {
+    const out = g.run('claude', 'PreToolUse', { session_id: 's1', agent_id: 'sub-1', agent_type: 'Explore', tool_name: tool, tool_input: input }, now)
+    if (!out) return 'allow'
+    return JSON.parse(out).hookSpecificOutput?.permissionDecision ?? 'allow'
+  }
+  const calls: [string, Record<string, unknown>][] = [['Bash', { command: 'ls' }], ['Read', { file_path: '/tmp/x' }], ['WebFetch', { url: 'https://example.com' }]]
+  assert.deepEqual(calls.map(([t, i], k) => sub(t, i, T0 + 1 + k)), ['allow', 'allow', 'allow'])
+  assert.deepEqual(calls.map(([t, i], k) => g.decide('claude', t, i, 's1', T0 + 10 + k)), ['deny', 'deny', 'deny'])
+  assert.equal(sub('Write', { file_path: '/Users/x/.claude/projects/p/memory/MEMORY.md', content: 'x' }, T0 + 20), 'deny')
+})
+
 test('R78 a debt expires after 20 minutes', () => {
   const g = env()
   g.decide('claude', 'mcp__clyde__register_agent', {}, 's0', T0)
@@ -132,6 +149,21 @@ test("Antigravity's recall through call_mcp_tool pays the debt; other tools wait
   assert.equal(g.decide('antigravity', 'call_mcp_tool', { ServerName: 'clyde', ToolName: 'list_quests' }, 'a1', T0 + 2), 'deny')
   assert.equal(g.decide('antigravity', 'call_mcp_tool', { ServerName: 'clyde', ToolName: 'recall', Arguments: { query: 'invoices schema' } }, 'a1', T0 + 3), 'allow')
   assert.equal(g.decide('antigravity', 'run_command', { CommandLine: 'ls' }, 'a1', T0 + 4), 'allow')
+})
+
+test('Claude Desktop UUID connector tool names pay registration, recall, and remember gates', () => {
+  const g = env()
+  const cid = 'mcp__b49facd9-22e8-4aab-9606-3ce6c6a7d959'
+  g.run('claude', 'SessionStart', { session_id: 'u1' }, T0)
+  assert.equal(g.decide('claude', 'Bash', { command: 'ls' }, 'u1', T0 + 1), 'deny')
+  assert.equal(g.decide('claude', `${cid}__register_agent`, {}, 'u1', T0 + 2), 'allow')
+  g.run('claude', 'UserPromptSubmit', { session_id: 'u1', prompt: 'explore the medical venture server read only' }, T0 + 3)
+  assert.equal(g.decide('claude', 'Bash', { command: 'ls' }, 'u1', T0 + 4), 'deny')
+  assert.equal(g.decide('claude', `${cid}__list_quests`, {}, 'u1', T0 + 5), 'deny')
+  assert.equal(g.decide('claude', `${cid}__recall`, { query: 'medical venture server' }, 'u1', T0 + 6), 'allow')
+  assert.equal(g.decide('claude', 'Bash', { command: 'ls' }, 'u1', T0 + 7), 'allow')
+  g.run('claude', 'PostToolUse', { session_id: 'u1', tool_name: `${cid}__remember`, tool_input: { title: 't', body: 'b' }, tool_response: {} }, T0 + 8)
+  assert.equal(g.run('claude', 'Stop', { session_id: 'u1' }, T0 + 9), '')
 })
 
 test('Clyde down: nothing is owed or blocked, and the agent hears Clyde is busy', () => {

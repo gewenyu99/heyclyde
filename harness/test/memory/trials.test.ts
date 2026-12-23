@@ -337,7 +337,7 @@ test('R33: tools/list feedback takes retrieval_id, entries and nothing_useful, a
 // R53 (#58) moved "after every recall" into the plugin's skill. The server's text still names feedback and what it takes.
 test('R33: server instructions and the recall description name feedback and the retrieval id it takes', { skip: SKIP }, async () => {
   const { init, rpc } = await mcp()
-  assert.match(init.instructions, /feedback takes the same id/i)
+  assert.match(init.instructions, /feedback takes the retrieval id/i)
   const recall = (await rpc('tools/list', {})).result.tools.find((t: any) => t.name === 'recall')
   assert.match(recall.description, /feedback/i)
   assert.match(recall.description, /retrieval id/i)
@@ -465,52 +465,92 @@ test('R33: every MCP packet ends with a feedback line naming its retrieval, stor
   }
 })
 
-test('R33: every tool reply after an unanswered recall ends with a one-line reminder naming it; feedback and nothing else clears it', { skip: SKIP }, async () => {
+// Amended 2026-12-19 (audit item 3): a recall is reminded once, on the session's next recall or remember reply, never on a
+// feedback reply; a recall that delivered nothing owes nothing; and a reminder lapses 30 minutes after its recall.
+const memo = (w: string) => ({ pattern: 'observations', title: `${w} reminder memo ${nonce()}`, body: `${w} was noted.`, evidence: 'the test' })
+
+test('R33: one reminder per recall, on the next recall or remember', { skip: SKIP }, async () => {
   const a = await delivered(2)
-  for (const [name, args] of [['get_entry', { id: a.ids[0] }], ['check_messages', {}], ['get_blob', { sha256: 'nope' }], ['remember', { pattern: 'bogus', title: 't', body: 'b', evidence: 'e' }]] as const) {
-    const r = await a.raw(name, args as Record<string, unknown>)
-    const text = r.result.content[0].text as string
-    const last = lines(text).at(-1)!
-    assert.ok(last.includes(a.rid) && last.includes('feedback'), `${name}: ${last}`)
-    assert.ok(last.length <= 300)
+  const bad = await a.raw('remember', { pattern: 'bogus', title: 't', body: 'b', evidence: 'e' })
+  assert.equal(bad.result.isError, true)
+  assert.equal(count(bad.result.content[0].text, a.rid), 0, 'an error reply carries no reminder and spends none')
+  for (const [name, args] of [['get_entry', { id: a.ids[0] }], ['check_messages', {}], ['get_blob', { sha256: 'nope' }]] as const) {
+    const text = (await a.raw(name, args as Record<string, unknown>)).result.content[0].text as string
+    assert.equal(count(text, a.rid), 0, `${name}: ${text}`)
   }
+  const first = await a.tool('remember', memo(a.w))
+  const last = lines(first).at(-1)!
+  assert.ok(last.includes(a.rid) && last.includes('feedback'), first)
+  assert.ok(last.length <= 300)
+  const again = await a.tool('recall', { query: `${a.w} entry` })
+  assert.equal(count(again, a.rid), 0, again)
+  assert.equal(count(await a.tool('remember', memo(a.w)), a.rid), 0)
   const unknown = await a.raw('nope', {})
   assert.equal(unknown.error.code, -32602)
   assert.equal(unknown.result, undefined)
-  // Wen's verdict doesn't clear it, an agent verdict does.
-  sql(`insert into memory.feedback (retrieval_id, source, verdict) values ('${a.rid}', 'wen', 'helpful')`)
-  assert.equal(count(await a.tool('get_entry', { id: a.ids[0] }), a.rid), 1)
-  assert.match(await a.tool('feedback', { retrieval_id: a.rid, nothing_useful: true }), /^Logged/)
-  assert.equal(count(await a.tool('get_entry', { id: a.ids[0] }), a.rid), 0)
-  // Straight SQL clears it too: the reminder reads the database.
-  const b = await delivered(2)
-  sql(`insert into memory.feedback (retrieval_id, source, verdict) values ('${b.rid}', 'agent', 'helpful')`)
-  assert.equal(count(await b.tool('get_entry', { id: b.ids[0] }), b.rid), 0)
 })
 
-test('R33: the reminder names the newest 3 unanswered recalls, a second recall keeps its prefix, and no other session is named', { skip: SKIP }, async () => {
+test('R33: agent feedback clears the reminder, and Wen\'s verdict does not', { skip: SKIP }, async () => {
   const a = await delivered(2)
-  const r2 = rid(await a.tool('recall', { query: `${a.w} entry` }))
-  const r3 = rid(await a.tool('recall', { query: `${a.w} entry` }))
-  const r4 = rid(await a.tool('recall', { query: `${a.w} entry` }))
-  const last = lines(await a.tool('get_entry', { id: a.ids[0] })).at(-1)!
-  for (const id of [r4, r3, r2]) assert.ok(last.includes(id))
-  assert.ok(!last.includes(a.rid), 'the oldest is dropped')
-  await a.tool('feedback', { retrieval_id: r4, nothing_useful: true })
-  const next = lines(await a.tool('get_entry', { id: a.ids[0] })).at(-1)!
-  for (const id of [r3, r2, a.rid]) assert.ok(next.includes(id))
-  assert.ok(!next.includes(r4))
-  // A new recall: line 1 is its own prefix, and the reminder, last, doesn't name it.
-  const text = await a.tool('recall', { query: `${a.w} entry` })
-  const mine = rid(text)
-  assert.equal(lines(text)[0], `retrieval ${mine}`)
-  assert.ok(lines(text).some((l) => l.startsWith('feedback(') && l.includes(mine)) || lines(text).some((l) => l.includes('feedback(') && l.includes(mine)))
-  assert.ok(!lines(text).at(-1)!.includes(mine))
+  assert.match(await a.tool('feedback', { retrieval_id: a.rid, nothing_useful: true }), /^Logged/)
+  assert.equal(count(await a.tool('remember', memo(a.w)), a.rid), 0)
+  const b = await delivered(2)
+  sql(`insert into memory.feedback (retrieval_id, source, verdict) values ('${b.rid}', 'wen', 'helpful')`)
+  assert.equal(count(await b.tool('remember', memo(b.w)), b.rid), 1)
+  // Straight SQL clears it too: the reminder reads the database.
+  const c = await delivered(2)
+  sql(`insert into memory.feedback (retrieval_id, source, verdict) values ('${c.rid}', 'agent', 'helpful')`)
+  assert.equal(count(await c.tool('remember', memo(c.w)), c.rid), 0)
+})
+
+test('R33: each recall is reminded once, newest first, and no other session is named', { skip: SKIP }, async () => {
+  const a = await delivered(2)
+  const rids = [a.rid]
+  for (let i = 0; i < 3; i++) {
+    const text = await a.tool('recall', { query: `${a.w} entry` })
+    const mine = rid(text)
+    // Line 1 is its own prefix, its feedback line names it, and the reminder, last, names only the recall before it.
+    assert.equal(lines(text)[0], `retrieval ${mine}`)
+    assert.ok(lines(text).some((l) => l.includes('feedback(') && l.includes(mine)))
+    const tail = lines(text).at(-1)!
+    assert.ok(!tail.includes(mine), tail)
+    assert.deepEqual(rids.filter((r) => tail.includes(r)), [rids.at(-1)], tail)
+    rids.push(mine)
+  }
+  const next = lines(await a.tool('remember', memo(a.w))).at(-1)!
+  assert.deepEqual(rids.filter((r) => next.includes(r)), [rids[3]], next)
+  const none = await a.tool('remember', memo(a.w))
+  assert.equal(rids.filter((r) => none.includes(r)).length, 0, none)
   // Another session and a header-less call hear nothing about them.
   const b = await mcp()
-  assert.equal(count(await b.tool('get_entry', { id: a.ids[0] }), 'feedback'), 0)
-  const bare = await b.raw('get_entry', { id: a.ids[0] }, {})
+  assert.equal(count(await b.tool('remember', memo(a.w)), 'Reminder'), 0)
+  const bare = await b.raw('remember', memo(a.w), {})
   assert.equal(count(bare.result.content[0].text, 'feedback'), 0)
+})
+
+test('R33: empty recalls owe no feedback', { skip: SKIP }, async () => {
+  const s = await mcp()
+  const text = await s.tool('recall', { query: `${word()} ${word()}` })
+  const r1 = rid(text)
+  assert.deepEqual(sql(`select delivered, on_trial from memory.retrieval where id = '${r1}'`)[0], { delivered: [], on_trial: [] })
+  assert.equal(count(await s.tool('remember', memo(word())), r1), 0)
+})
+
+test('R33: feedback replies carry no reminder', { skip: SKIP }, async () => {
+  const a = await delivered(2)
+  const r2 = rid(await a.tool('recall', { query: `${a.w} entry` }))
+  // R2 is owed and not yet reminded when the feedback for R1 goes in, and that reply is still exactly "Logged.".
+  assert.equal(await a.tool('feedback', { retrieval_id: a.rid, nothing_useful: true }), 'Logged.')
+  assert.equal(count(await a.tool('remember', memo(a.w)), r2), 1, 'R2 was still owed')
+})
+
+test('R33: reminders expire after 30 minutes', { skip: SKIP }, async () => {
+  const old = await delivered(2)
+  sql(`update memory.retrieval set created_at = now() - interval '31 minutes' where id = '${old.rid}'`)
+  assert.equal(count(await old.tool('remember', memo(old.w)), old.rid), 0)
+  const fresh = await delivered(2)
+  sql(`update memory.retrieval set created_at = now() - interval '29 minutes' where id = '${fresh.rid}'`)
+  assert.equal(count(await fresh.tool('remember', memo(fresh.w)), fresh.rid), 1)
 })
 
 test('R33: an HTTP recall carries no feedback line and no reminder', { skip: SKIP }, async () => {

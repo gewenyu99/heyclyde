@@ -27,7 +27,7 @@ async function get(url: string) {
 const BASE = ['/', '/docs', '/how-it-works', '/faq', '/privacy', '/terms']
 const INDEXED = [...BASE, '/guides', ...GUIDES.map((g) => g.path)]
 // Pages the site dropped when it shrank, and where each one went.
-const REDIRECTS: Record<string, string> = { '/research': '/how-it-works', '/support': '/docs#support', '/docs/grok': '/docs#grok', '/signin': '/docs' }
+const REDIRECTS: Record<string, string> = { '/research': '/how-it-works', '/support': '/docs#support', '/docs/grok': '/docs#grok', '/signin': '/memories' }
 const SUPPORT = 'support@heyclyde.me'
 // No page has a byte cap (R79, like-vincent #84). Wen, 2026-11-17: the size of the site doesn't matter.
 const h1s = (html: string) => [...html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/g)].map((m) => m[1].replace(/<[^>]+>/g, '').trim())
@@ -39,7 +39,9 @@ Deno.test('the home page has the logo, pricing and its links', async () => {
   assert.match(String(r.headers.get('content-type')), /^text\/html/)
   assert.equal(calls, 0, 'the home page needs nothing from the function')
   assert.deepEqual(h1s(html), ['Your agents have the memory of a goldfish.'])
+  assert.ok(text(html).includes('$2.99'))
   assert.ok(text(html).includes('$12.99'))
+  assert.ok(/\bStarter\b/.test(text(html)))
   assert.ok(/\bFree\b/.test(text(html)))
   assert.ok(/<a[^>]*href="\/docs"[^>]*>[^<]*Get Clyde/.test(html), 'a Get Clyde link to the docs')
   for (const href of ['/docs', '/how-it-works', '/faq', '/privacy', '/terms']) assert.ok(html.includes(`href="${href}"`), href)
@@ -111,7 +113,7 @@ Deno.test('the home page has an app picker, a recall carousel and one bottom but
   assert.ok(/<div class="rc-nav" hidden>/.test(built), 'step controls stay hidden without script')
   assert.deepEqual(attr(built, /<button class="rc-pill"[^>]*data-go="(\d+)"/g), ['0', '1', '2', '3', '4', '5'], 'a pill button for each walkthrough')
   assert.equal((built.match(/<button[^>]*data-dir="-?1"[^>]*aria-label="[^"]+"/g) ?? []).length, 2, 'a labelled prev and next button')
-  assert.ok(/<span class="rc-count">1 \/ 6<\/span>/.test(built), 'a walkthrough count')
+  assert.ok(/<span class="rc-count"[^>]*>1 \/ 6<\/span>/.test(built), 'a walkthrough count')
   assert.ok(built.includes('href="/how-it-works#built"'), 'a link to /how-it-works#built')
   assert.ok(/<script nonce="[A-Za-z0-9]{16,}">[^<]*getElementById\('rc'\)/.test(html), 'the walkthrough script carries the nonce')
   assert.ok(!html.includes('built-nums') && !html.includes('rc-works'), 'the old text blocks are gone')
@@ -131,17 +133,32 @@ Deno.test('the home page has an app picker, a recall carousel and one bottom but
 })
 
 Deno.test('pricing matches memory.plan', async () => {
-  const sql = Deno.readTextFileSync(new URL('../../../memory/supabase/migrations/20261115120000_billing.sql', import.meta.url))
-  const row = (id: string) => new RegExp(`\\('${id}', '[^']+', (\\d+), \\w+, \\w+, [\\d.]+, (\\d+), (\\d+), \\w+, \\w+, (\\d+)[^\\n]*?, (\\w+)\\)`).exec(sql)!
-  const clyde = row('clyde'), free = row('free')
+  const baseSql = Deno.readTextFileSync(new URL('../../../memory/supabase/migrations/20261115120000_billing.sql', import.meta.url))
+  const tierSql = Deno.readTextFileSync(new URL('../../../memory/supabase/migrations/20261122010000_starter_plan_and_free_limits.sql', import.meta.url))
+  const clyde = /\('clyde', '[^']+', (\d+), \w+, \w+, [\d.]+, (\d+), (\d+), \w+, \w+, (\d+)[^\n]*?, (\w+)\)/.exec(baseSql)!
+  const starter = /'starter', 'Starter', (\d+), true, true, [\d.]+,\s*(\d+), (\d+), \d+, \d+,\s*(\d+), \d+, \d+, false, null,\s*null, true, false, (\d+)/.exec(tierSql)!
+  const freeEntries = /entries_total = (\d+)/.exec(tierSql)![1]
+  const freeRecalls = /recalls_month = (\d+)/.exec(tierSql)![1]
+  const freeWrites = /remembers_month = (\d+)/.exec(tierSql)![1]
+  const freeAgents = /connected_agents = (\d+)/.exec(tierSql)![1]
+  const freeSeats = /seats = (\d+)/.exec(tierSql)![1]
+
   const t = text((await get('https://heyclyde.me/')).html)
-  assert.ok(t.includes(`$${(Number(clyde[1]) / 1e6).toFixed(2)}`), 'price')
   const n = (v: string) => Number(v).toLocaleString('en-US')
+  assert.ok(t.includes(`$${(Number(clyde[1]) / 1e6).toFixed(2)}`), 'clyde price')
+  assert.ok(t.includes(`$${(Number(starter[1]) / 1e6).toFixed(2)}`), 'starter price')
   for (const [label, v] of [['recalls', clyde[2]], ['writes', clyde[3]], ['computers', clyde[4]]]) {
     assert.ok(t.includes(`${n(v)} ${label}`), `clyde: ${n(v)} ${label}`)
   }
-  for (const [label, v] of [['recalls', free[2]], ['writes', free[3]], ['computers', free[4]]]) assert.ok(t.includes(`${n(v)} ${label}`), `free: ${n(v)} ${label}`)
-  assert.ok(t.includes(`first ${n(free[5])} users`), `free: first ${n(free[5])} users`)
+  for (const [label, v] of [['recalls', starter[2]], ['writes', starter[3]], ['computers', starter[4]]]) {
+    assert.ok(t.includes(`${n(v)} ${label}`), `starter: ${n(v)} ${label}`)
+  }
+  assert.ok(t.includes(`${n(starter[5])} stored notes`), `starter: ${n(starter[5])} stored notes`)
+  for (const [label, v] of [['recalls', freeRecalls], ['writes', freeWrites], ['computers', freeAgents]]) {
+    assert.ok(t.includes(`${n(v)} ${label}`), `free: ${n(v)} ${label}`)
+  }
+  assert.ok(t.includes(`${n(freeEntries)} stored notes`), `free: ${n(freeEntries)} stored notes`)
+  assert.ok(t.includes(`first ${n(freeSeats)} users`), `free: first ${n(freeSeats)} users`)
   const plans = /<section[^>]*id="pricing"[\s\S]*?<\/section>/.exec((await get('https://heyclyde.me/')).html)?.[0] ?? ''
   assert.ok(plans && !/\bremembers\b/.test(plans), 'plans count writes, not remembers')
 })
@@ -162,7 +179,7 @@ Deno.test('the other pages, the 404 and the www redirect', async () => {
   assert.ok(nope.html.includes('href="/"'), 'the 404 links home')
   assert.equal(calls, 0)
   const terms = text((await get('https://heyclyde.me/terms')).html)
-  for (const place of ['European Union', 'Iceland', 'Liechtenstein', 'Norway', 'United Kingdom', 'Switzerland', 'Quebec', '14-day refund window', '$12.99']) {
+  for (const place of ['European Union', 'Iceland', 'Liechtenstein', 'Norway', 'United Kingdom', 'Switzerland', 'Quebec', '14-day refund window', 'Starter', '$2.99', '$12.99']) {
     assert.ok(terms.includes(place), `terms mentions ${place}`)
   }
   const termsHtml = (await get('https://heyclyde.me/terms')).html
@@ -371,7 +388,7 @@ Deno.test('structured data', async () => {
   assert.deepEqual(blocks.map((b) => b['@type']).sort(), ['Organization', 'SoftwareApplication', 'WebSite'], 'home: WebSite, Organization and SoftwareApplication')
   const app = blocks.find((b) => b['@type'] === 'SoftwareApplication')
   const offers = (app.offers ?? []).map((o: { price: string; priceCurrency: string }) => `${o.price} ${o.priceCurrency}`).sort()
-  assert.deepEqual(offers, ['0 USD', '12.99 USD'])
+  assert.deepEqual(offers, ['0 USD', '12.99 USD', '2.99 USD'])
   const site = blocks.find((b) => b['@type'] === 'WebSite'), org = blocks.find((b) => b['@type'] === 'Organization')
   assert.equal(site.url, 'https://heyclyde.me')
   assert.equal(org.url, 'https://heyclyde.me')
@@ -591,10 +608,29 @@ Deno.test('mobile nav, workspace accessibility, and accurate docs hook claims', 
   assert.ok(graph.includes('aria-current="page"'), 'active workspace nav link marks aria-current="page"')
   assert.ok(graph.includes('role="group" aria-label="Note neighborhood graph"'), 'graph SVG exposes interactive links with role="group"')
   assert.ok(graph.includes('role="status" aria-live="polite"'), 'graph status announces updates politely')
-  assert.ok(graph.includes('for="sup-id"'), 'superseded replacement input has an associated label')
-  assert.ok(graph.includes('for="ag-nick-'), 'agent form inputs have associated labels')
+  assert.ok(graph.includes('Connect new agent') && graph.includes('View agents'), 'workspace header exposes Connect new agent and View agents actions')
+  assert.ok(graph.includes('/auth/v1/logout?scope=local'), 'browser sign-out uses local scope so MCP sessions stay active')
   assert.ok(graph.includes("el.setAttribute('aria-live'"), 'workspace notices announce via aria-live')
   assert.ok(graph.includes('<nav aria-label="Footer">'), 'workspace footer nav has accessible label')
+})
+
+Deno.test('Round 1B: skip links, Sign in header CTA, dark/light theme-color, /docs wrap, and carousel keys', async () => {
+  for (const path of [...INDEXED, '/nope']) {
+    const { html } = await get(`https://heyclyde.me${path}`)
+    assert.ok(html.includes('<a class="cl-skip" href="#main">Skip to content</a>'), `${path}: skip link`)
+    assert.ok(/<main id="main" tabindex="-1"/.test(html), `${path}: main landmark target`)
+    assert.ok(html.includes('<meta name="theme-color" content="#f4f4f1" media="(prefers-color-scheme: light)">'), `${path}: light theme-color`)
+    assert.ok(html.includes('<meta name="theme-color" content="#121311" media="(prefers-color-scheme: dark)">'), `${path}: dark theme-color`)
+    assert.ok(!html.includes('content="#f3f1ea"'), `${path}: no stale theme-color`)
+    assert.ok(html.includes('<span class="acts"><a class="cl-btn acts-signin" href="/memories">Sign in</a><a class="cl-btn cl-btn--primary" href="/docs">Get Clyde</a></span>'), `${path}: Sign in button before Get Clyde`)
+  }
+  const home = (await get('https://heyclyde.me/')).html
+  assert.ok(home.includes('<span class="rc-count" aria-live="polite">1 / 6</span>'), 'carousel count is polite live region')
+  assert.ok(home.includes("e.key==='ArrowLeft'") && home.includes("e.key==='ArrowRight'"), 'carousel track wires Left/Right arrow keys')
+  assert.ok(home.includes('Work in progress: Clyde is still finishing this integration.'), 'clarified SOON_NOTE copy')
+  const docs = (await get('https://heyclyde.me/docs')).html
+  assert.ok(docs.includes('grid-template-columns:minmax(0,1fr)') && docs.includes('.doc>*{min-width:0;max-width:100%}'), '/docs grid prevents mobile overflow')
+  assert.ok(docs.includes('.cl-file__head>span{min-width:0;overflow-wrap:anywhere;}'), 'long file headings wrap cleanly')
 })
 
 // R79 (like-vincent #84), Wen 2026-11-17: "memory, message board, agent coordination, all the keywords". Each phrase someone
@@ -618,4 +654,19 @@ Deno.test('keywords', async () => {
   }
   const title = attr(home, /<title>([^<]*)<\/title>/g)[0].toLowerCase()
   for (const k of ['memory', 'message board', 'coordination']) assert.ok(title.includes(k), `the home title says ${k}`)
+})
+
+Deno.test('Phase B: docs inline code wrap, descriptive copyBox labels, aria-current, carousel keys, radiogroup, and agent CTA', async () => {
+  const docs = (await get('https://heyclyde.me/docs')).html
+  assert.ok(docs.includes('code{font-family:var(--cl-font-mono);font-size:.9em;overflow-wrap:anywhere}pre code{overflow-wrap:normal}'), '/docs wraps long inline code while keeping pre code scrollable')
+  assert.ok(docs.includes('<pre tabindex="0">') && docs.includes('<div class="tbl-wrap" tabindex="0">'), '/docs makes scrollable code and table blocks keyboard focusable')
+  assert.ok(docs.includes('aria-current="page"') && docs.includes('aria-label="Copy MCP server URL"') && docs.includes('aria-label="Copy installer command"'), '/docs marks active nav link and descriptive copy buttons')
+
+  const home = (await get('https://heyclyde.me/')).html
+  assert.ok(home.includes("e.key==='Home'") && home.includes("e.key==='End'"), 'carousel track supports Home and End keys')
+  assert.ok(home.includes('<div class="pick-tabs" role="radiogroup" aria-label="App"'), 'home app picker scopes radiogroup to tabs')
+  assert.ok(home.includes('aria-label="Copy Antigravity installer command"'), 'home app card copy box has descriptive aria-label')
+
+  const agents = (await get('https://heyclyde.me/agents')).html
+  assert.ok(agents.includes('href="/agents?connect=1">Connect new agent</a>') && !agents.includes('href="/agents">View agents</a>'), '/agents omits redundant View agents button')
 })

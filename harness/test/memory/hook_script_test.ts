@@ -9,6 +9,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { AUTOMATED_PROMPTS, ID_PROMPTS, ID_TOKEN, WRAPPED_PROMPT } from './automated.ts'
 import { ANTIGRAVITY_HOOKS_JSON, CLAUDE_HOOKS_JSON, CLYDE_HOOK_SH, CLYDE_VERIFY_SH, CODEX_HOOKS_JSON, GEMINI_HOOKS_JSON } from '../../../memory/proxy/hook.js'
 
 function makeEnv() {
@@ -113,16 +115,15 @@ Deno.test('Antigravity lifecycle: deduplicates mid-turn PreInvocation, skips fol
     }, 1010))
     assert.deepEqual(post, {})
 
-    // 5. A turn that ended without remember gets one check; Antigravity hides the earlier text, so it replies again.
+    // 5. R16 (amended 2026-12-19): a turn that only read and recalled is not held at Stop.
     const stop = JSON.parse(h.run('antigravity', 'Stop', {
       conversationId: 'conv-1',
       workspacePaths: ['/work/billing'],
       fullyIdle: true,
     }, 1020))
-    assert.equal(stop.decision, 'continue')
-    assert.match(stop.reason, /without Clyde remember.*write your reply again/)
+    assert.deepEqual(stop, { decision: 'allow' })
 
-    // 6. Quick follow-ups ("push it", "fix line 12 and show me a screenshot") skip recall but get the save reminder.
+    // 6. Quick follow-ups ("push it", "fix line 12 and show me a screenshot") skip recall, and no prompt carries a save line.
     for (const [i, follow] of ['push it', 'fix line 12 and show me a screenshot'].entries()) {
       const out = JSON.parse(h.run('antigravity', 'PreInvocation', {
         invocationNum: 4 + i,
@@ -132,7 +133,7 @@ Deno.test('Antigravity lifecycle: deduplicates mid-turn PreInvocation, skips fol
       }, 1150 + i * 40))
       const msg = out.injectSteps?.[0]?.ephemeralMessage ?? ''
       assert.doesNotMatch(msg, /recall/, `follow-up "${follow}" must not ask for recall`)
-      assert.match(msg, /final reply.*remember/, `follow-up "${follow}" gets the save reminder`)
+      assert.doesNotMatch(msg, /final reply/, `follow-up "${follow}" carries no save line`)
     }
 
     // 6b. R78: the session started unregistered, so the gate holds every tool until register_agent runs.
@@ -140,6 +141,14 @@ Deno.test('Antigravity lifecycle: deduplicates mid-turn PreInvocation, skips fol
     assert.equal(gated.decision, 'deny')
     const reg = JSON.parse(h.run('antigravity', 'PreToolUse', { conversationId: 'conv-1', toolCall: { name: 'mcp_clyde_register_agent', args: {} } }, 1291))
     assert.deepEqual(reg, { decision: 'allow' })
+
+    // 6c. R16: a turn that wrote a file and ended without remember gets one Stop check telling it not to repeat the reply.
+    const wrote = JSON.parse(h.run('antigravity', 'PreToolUse', { conversationId: 'conv-1', toolCall: { name: 'write_to_file', args: { TargetFile: '/work/billing/a.ts' } } }, 1292))
+    assert.deepEqual(wrote, { decision: 'allow' })
+    const held = JSON.parse(h.run('antigravity', 'Stop', { conversationId: 'conv-1', workspacePaths: ['/work/billing'], fullyIdle: true }, 1293))
+    assert.equal(held.decision, 'continue')
+    assert.match(held.reason, /without Clyde remember.*do not repeat or summarize it/i)
+    assert.doesNotMatch(held.reason, /write your reply again|hides the text/i)
 
     // 7. Spawning a subagent via invoke_subagent suppresses both SessionStart and PreInvocation inside the subagent!
     const preSub = JSON.parse(h.run('antigravity', 'PreToolUse', {
@@ -199,7 +208,9 @@ Deno.test('Claude Code, Codex, and Gemini CLI output contracts', () => {
     assert.equal(h.run('claude', 'PostToolUse', { session_id: 'c1', cwd: '/repo', tool_name: 'mcp__clyde__recall', tool_input: { query: 'OAuth callback' } }, 110), '')
     const shipIt = h.run('claude', 'UserPromptSubmit', { session_id: 'c1', cwd: '/repo', prompt: 'ship it' }, 150)
     assert.doesNotMatch(shipIt, /recall/)
-    assert.match(shipIt, /final reply.*remember/)
+    assert.doesNotMatch(shipIt, /final reply/)
+    h.run('claude', 'PreToolUse', { session_id: 'c1', cwd: '/repo', tool_name: 'mcp__clyde__register_agent', tool_input: {} }, 154)
+    h.run('claude', 'PreToolUse', { session_id: 'c1', cwd: '/repo', tool_name: 'Bash', tool_input: { command: 'git push origin main' } }, 155)
     const cstop = JSON.parse(h.run('claude', 'Stop', { session_id: 'c1', cwd: '/repo' }, 160))
     assert.equal(cstop.decision, 'block')
     assert.match(cstop.reason, /do not repeat or summarize it/)
@@ -208,6 +219,9 @@ Deno.test('Claude Code, Codex, and Gemini CLI output contracts', () => {
     assert.match(h.run('codex', 'SessionStart', { session_id: 'x1', cwd: '/repo' }, 200), /register_agent/)
     assert.match(h.run('codex', 'UserPromptSubmit', { session_id: 'x1', cwd: '/repo', prompt: 'Set up nightly Postgres backups' }, 205), /recall/)
     assert.doesNotMatch(h.run('codex', 'UserPromptSubmit', { session_id: 'x1', cwd: '/repo', prompt: 'looks good' }, 240), /recall/)
+    h.run('codex', 'PreToolUse', { session_id: 'x1', cwd: '/repo', tool_name: 'mcp__clyde__register_agent', tool_input: {} }, 241)
+    h.run('codex', 'PostToolUse', { session_id: 'x1', cwd: '/repo', tool_name: 'mcp__clyde__recall', tool_input: { query: 'nightly backups' } }, 242)
+    h.run('codex', 'PreToolUse', { session_id: 'x1', cwd: '/repo', tool_name: 'apply_patch', tool_input: { input: '*** Begin Patch' } }, 245)
     assert.equal(JSON.parse(h.run('codex', 'Stop', { session_id: 'x1', cwd: '/repo' }, 250)).decision, 'block')
 
     // Gemini CLI: mandatory JSON with hookSpecificOutput.additionalContext on nudges, {} when silent.
@@ -219,39 +233,115 @@ Deno.test('Claude Code, Codex, and Gemini CLI output contracts', () => {
     assert.match(gb1.hookSpecificOutput.additionalContext, /recall/)
     assert.deepEqual(JSON.parse(h.run('gemini', 'AfterTool', { session_id: 'g1', cwd: '/repo', tool_name: 'mcp_clyde_recall', tool_input: { query: 'CSP headers' } }, 310)), {})
     assert.doesNotMatch(h.run('gemini', 'BeforeAgent', { session_id: 'g1', cwd: '/repo', prompt: 'push it' }, 350), /recall/)
+    h.run('gemini', 'BeforeTool', { session_id: 'g1', cwd: '/repo', tool_name: 'mcp_clyde_register_agent', tool_input: {} }, 354)
+    h.run('gemini', 'BeforeTool', { session_id: 'g1', cwd: '/repo', tool_name: 'run_shell_command', tool_input: { command: 'git push' } }, 355)
     assert.equal(JSON.parse(h.run('gemini', 'AfterAgent', { session_id: 'g1', cwd: '/repo', prompt_response: 'Done.' }, 360)).decision, 'deny')
   } finally {
     h.cleanup()
   }
 })
 
-Deno.test('changed scope after recall, a save reminder on every prompt, and one Stop check when remember was skipped', () => {
+// R16 (amended 2026-12-19, like-vincent#19): no prompt carries a save line. A turn that edited a file, committed, pushed or
+// deployed is held once at Stop until it remembers; a turn that only read is not.
+const WORK: Record<string, [string, Record<string, unknown>][]> = {
+  claude: [['Edit', { file_path: '/repo/a.ts' }], ['Bash', { command: 'git commit -m x' }]],
+  codex: [['apply_patch', { input: '*** Begin Patch' }], ['shell', { command: ['git', 'push', 'origin', 'main'] }]],
+  gemini: [['write_file', { file_path: '/repo/a.ts' }], ['run_shell_command', { command: './deploy.sh' }]],
+  antigravity: [['write_to_file', { TargetFile: '/repo/a.ts' }], ['run_command', { CommandLine: 'gh pr merge 12' }]],
+}
+
+Deno.test('changed scope after recall, no save line on prompts, and one Stop check when a work turn skipped remember', () => {
   const h = makeEnv()
   try {
-    for (const [client, submit, post, stop] of [
-      ['claude', 'UserPromptSubmit', 'PostToolUse', 'Stop'],
-      ['codex', 'UserPromptSubmit', 'PostToolUse', 'Stop'],
-      ['gemini', 'BeforeAgent', 'AfterTool', 'AfterAgent'],
-      ['antigravity', 'PreInvocation', 'PostToolUse', 'Stop'],
+    for (const [client, submit, post, stop, pre] of [
+      ['claude', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'PreToolUse'],
+      ['codex', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'PreToolUse'],
+      ['gemini', 'BeforeAgent', 'AfterTool', 'AfterAgent', 'BeforeTool'],
+      ['antigravity', 'PreInvocation', 'PostToolUse', 'Stop', 'PreToolUse'],
     ]) {
       const call = (event: string, data: Record<string, unknown>) =>
-        h.run(client, event, { session_id: 'scope', ...data })
-      call(submit, { prompt: 'Document webhook retries' })
+        h.run(client, event, { session_id: 'scope', conversationId: 'scope', ...data })
+      const tool = (name: string, args: Record<string, unknown>) =>
+        call(pre, client === 'antigravity' ? { toolCall: { name, args } } : { tool_name: name, tool_input: args })
+      const [edit, shell] = WORK[client]
+      call(submit, { prompt: 'Document webhook retries', lastUserInput: 'Document webhook retries' })
       call(post, { tool_name: 'mcp__clyde__recall' })
-      assert.match(call(submit, { prompt: 'Also log headers' }), /scope.*information.*final reply.*remember/s)
-      assert.match(call(submit, { prompt: 'Switch to billing' }), /recall comes first.*final reply.*remember/s)
+      const also = call(submit, { prompt: 'Also log headers', lastUserInput: 'Also log headers' })
+      assert.match(also, /scope.*information/s)
+      assert.doesNotMatch(also, /final reply/)
+      const sw = call(submit, { prompt: 'Switch to billing', lastUserInput: 'Switch to billing' })
+      assert.match(sw, /recall comes first/)
+      assert.doesNotMatch(sw, /final reply/)
       call(post, { tool_name: 'mcp__clyde__recall' })
+      assert.doesNotMatch(call(stop, {}), /remember/, `${client}: a turn that only recalled is not held`)
+      call(submit, { prompt: 'Now change the billing retry', lastUserInput: 'Now change the billing retry' })
+      call(post, { tool_name: 'mcp__clyde__recall' })
+      tool(...edit)
       const reminder = JSON.parse(call(stop, {}))
-      assert.match(reminder.reason, /without Clyde remember/)
-      call(submit, { prompt: reminder.reason })
+      assert.match(reminder.reason, /without Clyde remember/, client)
+      call(submit, { prompt: reminder.reason, lastUserInput: reminder.reason })
       assert.doesNotMatch(call(stop, {}), /remember/)
-      assert.match(call(submit, { prompt: 'push it' }), /final reply.*remember/s)
+      call(submit, { prompt: 'push it', lastUserInput: 'push it' })
+      tool(...shell)
       call(post, { tool_name: 'mcp__clyde__remember', tool_response: { isError: true } })
-      assert.match(call(stop, {}), /without Clyde remember/)
-      call(submit, { prompt: 'commit it' })
+      assert.match(call(stop, {}), /without Clyde remember/, `${client}: a failed remember still owes one`)
+      call(submit, { prompt: 'commit it', lastUserInput: 'commit it' })
+      tool(...shell)
       call(post, { tool_name: 'mcp__clyde__remember' })
       assert.doesNotMatch(call(stop, {}), /remember/)
     }
+  } finally {
+    h.cleanup()
+  }
+})
+
+Deno.test('R16 read-only turns are not held', () => {
+  const h = makeEnv()
+  try {
+    const ups = h.run('claude', 'UserPromptSubmit', { session_id: 'ro', cwd: '/repo', prompt: "what's the status of Pennywhistle?" }, 100)
+    assert.equal(ups.split('Before writing your final reply').length - 1, 0, ups)
+    h.run('claude', 'PostToolUse', { session_id: 'ro', cwd: '/repo', tool_name: 'mcp__memory__recall', tool_input: { query: 'Pennywhistle status' } }, 101)
+    for (const [name, input] of [['Read', { file_path: '/repo/README.md' }], ['Grep', { pattern: 'status' }], ['mcp__memory__recall', { query: 'x' }],
+      ['Bash', { command: 'ls -la' }], ['Bash', { command: 'git status && git log --oneline -5' }]] as const) {
+      assert.equal(h.run('claude', 'PreToolUse', { session_id: 'ro', cwd: '/repo', tool_name: name, tool_input: input }, 102), '', name)
+    }
+    const stop = h.run('claude', 'Stop', { session_id: 'ro', cwd: '/repo' }, 110)
+    assert.equal(stop.split('decision').length - 1, 0, stop)
+  } finally {
+    h.cleanup()
+  }
+})
+
+Deno.test('R16 work turns are held until saved', () => {
+  const h = makeEnv()
+  try {
+    const cases: [string, Record<string, unknown>][] = [
+      ['Edit', { file_path: '/repo/a.ts', old_string: 'a', new_string: 'b' }], ['Write', { file_path: '/repo/b.ts', content: 'x' }],
+      ['Bash', { command: 'git commit -m x' }], ['MultiEdit', { file_path: '/repo/c.ts', edits: [] }], ['NotebookEdit', { notebook_path: '/repo/n.ipynb' }],
+      ['Bash', { command: 'git push origin main' }], ['Bash', { command: 'supabase functions deploy memory' }], ['Bash', { command: 'gh pr merge 3 --merge' }],
+    ]
+    let held = 0
+    cases.forEach(([name, input], i) => {
+      const sid = `work-${i}`
+      h.run('claude', 'UserPromptSubmit', { session_id: sid, cwd: '/repo', prompt: 'Fix the login redirect bug' }, 100)
+      h.run('claude', 'PostToolUse', { session_id: sid, cwd: '/repo', tool_name: 'mcp__memory__recall', tool_input: { query: 'login redirect' } }, 101)
+      assert.equal(h.run('claude', 'PreToolUse', { session_id: sid, cwd: '/repo', tool_name: name, tool_input: input }, 102), '', name)
+      const out = JSON.parse(h.run('claude', 'Stop', { session_id: sid, cwd: '/repo' }, 110))
+      if (out.decision === 'block') held++
+    })
+    assert.equal(held, cases.length, `${held} of ${cases.length} work turns held`)
+    // Saved afterwards: not held. Work after the save: held again.
+    h.run('claude', 'UserPromptSubmit', { session_id: 'saved', cwd: '/repo', prompt: 'Fix the login redirect bug' }, 200)
+    h.run('claude', 'PostToolUse', { session_id: 'saved', cwd: '/repo', tool_name: 'mcp__memory__recall', tool_input: { query: 'login' } }, 201)
+    h.run('claude', 'PreToolUse', { session_id: 'saved', cwd: '/repo', tool_name: 'Edit', tool_input: { file_path: '/repo/a.ts' } }, 202)
+    h.run('claude', 'PostToolUse', { session_id: 'saved', cwd: '/repo', tool_name: 'mcp__memory__remember', tool_input: { title: 't' }, tool_response: {} }, 203)
+    assert.equal(h.run('claude', 'Stop', { session_id: 'saved', cwd: '/repo' }, 204), '')
+    // A subagent's edit belongs to the parent's turn, and a gated (denied) tool never ran, so it marks nothing.
+    h.run('claude', 'UserPromptSubmit', { session_id: 'sub', cwd: '/repo', prompt: 'Fix the login redirect bug' }, 300)
+    h.run('claude', 'PreToolUse', { session_id: 'sub', cwd: '/repo', tool_name: 'Edit', tool_input: { file_path: '/repo/a.ts' } }, 301)
+    assert.equal(stateOf(h.dir, 'claude', 'sub').did_work, undefined, 'the Edit was refused by the recall gate, so it marks no work')
+    h.run('claude', 'PreToolUse', { session_id: 'sub', cwd: '/repo', tool_name: 'Write', agent_id: 'sub-1', tool_input: { file_path: '/repo/z.ts' } }, 303)
+    assert.equal(JSON.parse(h.run('claude', 'Stop', { session_id: 'sub', cwd: '/repo' }, 304)).decision, 'block')
   } finally {
     h.cleanup()
   }
@@ -466,6 +556,9 @@ Deno.test('Antigravity call_mcp_tool normalizes ServerName+ToolName for remember
       conversationId: 'agy-1',
       toolCall: { name: 'call_mcp_tool', args: { ServerName: 'other', ToolName: 'remember', Arguments: { title: 'x' } } },
     }, 2005, paseoEnv)
+    // R16: the turn changed a file, so it owes a note.
+    h.run('antigravity', 'PostToolUse', { conversationId: 'agy-1', toolCall: { name: 'call_mcp_tool', args: { ServerName: 'clyde', ToolName: 'recall', Arguments: { query: 'hook pinning' } } } }, 2005, paseoEnv)
+    h.run('antigravity', 'PreToolUse', { conversationId: 'agy-1', toolCall: { name: 'replace_file_content', args: { TargetFile: '/work/clyde/hook.js' } } }, 2005, paseoEnv)
     const held = JSON.parse(h.run('antigravity', 'Stop', { conversationId: 'agy-1' }, 2006, paseoEnv))
     assert.equal(held.decision, 'continue')
     assert.equal(JSON.parse(readFileSync(join(h.dir, 'state', 'paseo-agy-worker-1.json'), 'utf8')).outcome, 'held')
@@ -519,3 +612,106 @@ Deno.test('Antigravity call_mcp_tool normalizes ServerName+ToolName for remember
   }
 })
 
+
+// R82 (like-vincent #87): prompts the app sends on its own owe nothing, markup around a real prompt is stripped, and ids never
+// reach a recall query.
+function stateOf(dir: string, client: string, sid: string): Record<string, unknown> {
+  const name = createHash('sha256').update(`${client}:${sid}`).digest('hex').slice(0, 24)
+  try {
+    return JSON.parse(readFileSync(join(dir, 'state', `${name}.json`), 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+Deno.test('R82 automated prompts owe nothing', () => {
+  const h = makeEnv()
+  try {
+    AUTOMATED_PROMPTS.forEach((prompt, i) => {
+      const sid = `auto-${i}`
+      assert.equal(h.run('claude', 'UserPromptSubmit', { session_id: sid, cwd: '/repo', prompt }, 100 + i), '', prompt)
+      const st = stateOf(h.dir, 'claude', sid)
+      assert.equal('debt' in st, false, JSON.stringify(st))
+      assert.notEqual(st.check_before_reply, true, JSON.stringify(st))
+    })
+    // A real turn that saved, then a background task finishes: nothing is refused and Stop holds nothing.
+    h.run('claude', 'UserPromptSubmit', { session_id: 'turn', cwd: '/repo', prompt: 'Add OAuth callback validation' }, 200)
+    h.run('claude', 'PostToolUse', { session_id: 'turn', cwd: '/repo', tool_name: 'mcp__clyde__recall', tool_input: { query: 'OAuth callback' } }, 201)
+    h.run('claude', 'PostToolUse', { session_id: 'turn', cwd: '/repo', tool_name: 'mcp__clyde__remember', tool_input: { title: 't' }, tool_response: {} }, 202)
+    assert.equal(h.run('claude', 'Stop', { session_id: 'turn', cwd: '/repo' }, 203), '')
+    assert.equal(h.run('claude', 'UserPromptSubmit', { session_id: 'turn', cwd: '/repo', prompt: AUTOMATED_PROMPTS[0] }, 300), '')
+    assert.equal(h.run('claude', 'PreToolUse', { session_id: 'turn', cwd: '/repo', tool_name: 'Bash', tool_input: { command: 'ls' } }, 301), '')
+    assert.ok(!h.run('claude', 'Stop', { session_id: 'turn', cwd: '/repo' }, 302).includes('decision'))
+    // An unclosed notice with 100,000 characters after it: still nothing, still quick.
+    const t0 = performance.now()
+    const huge = h.run('claude', 'UserPromptSubmit', { session_id: 'huge', cwd: '/repo', prompt: '<task-notification>\n' + 'x '.repeat(50_000) }, 400)
+    const took = performance.now() - t0
+    assert.equal(huge, '')
+    assert.ok(took <= 2_000, `took ${took.toFixed(0)} ms`)
+  } finally {
+    h.cleanup()
+  }
+})
+
+Deno.test('R82 markup is stripped and the real prompt still nudges', () => {
+  const h = makeEnv()
+  try {
+    const out = h.run('claude', 'UserPromptSubmit', { session_id: 'wrapped', cwd: '/repo', prompt: WRAPPED_PROMPT }, 100)
+    assert.match(out, /recall/)
+    const debt = stateOf(h.dir, 'claude', 'wrapped').debt as { query?: string } | undefined
+    assert.ok(debt?.query?.includes('billing'), JSON.stringify(debt))
+    assert.ok(!debt?.query?.includes('system-reminder'), JSON.stringify(debt))
+  } finally {
+    h.cleanup()
+  }
+})
+
+Deno.test('R82 debt queries carry no ids', () => {
+  const h = makeEnv()
+  try {
+    let bad = 0
+    ID_PROMPTS.forEach((prompt, i) => {
+      h.run('claude', 'UserPromptSubmit', { session_id: `ids-${i}`, cwd: '/repo', prompt }, 100 + i)
+      const q = String((stateOf(h.dir, 'claude', `ids-${i}`).debt as { query?: string } | undefined)?.query ?? '')
+      if (q.split(' ').some((t) => ID_TOKEN.test(t))) bad++
+    })
+    assert.equal(bad, 0)
+  } finally {
+    h.cleanup()
+  }
+})
+
+Deno.test('R82 automated prompts skip the network', async () => {
+  const h = makeEnv()
+  let hits = 0
+  const srv = createServer((_req, res) => {
+    hits++
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('') }, 5_000)
+  })
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const port = (srv.address() as { port: number }).port
+  try {
+    const t0 = performance.now()
+    const out = await new Promise<string>((resolve, reject) => {
+      const child = spawn(h.script, ['claude', 'UserPromptSubmit'], {
+        env: {
+          ...process.env, CLYDE_CONFIG_DIR: join(h.dir, 'cfg'), CLYDE_HOOK_STATE_DIR: join(h.dir, 'state'), CLYDE_HOOK_NOW: '500',
+          CLYDE_PASEO_AGENT: '', MEMORY_TOKEN: 'tok-test', MEMORY_URL: `http://127.0.0.1:${port}`, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+        },
+      })
+      let stdout = ''
+      child.stdout.on('data', (d) => { stdout += d })
+      child.on('error', reject)
+      child.on('close', (code) => code === 0 ? resolve(stdout) : reject(new Error(`exit ${code}`)))
+      child.stdin.end(JSON.stringify({ session_id: 'net', cwd: '/repo', prompt: AUTOMATED_PROMPTS[0] }))
+    })
+    const took = performance.now() - t0
+    assert.equal(out, '')
+    assert.equal(hits, 0)
+    assert.ok(took <= 1_500, `took ${took.toFixed(0)} ms`)
+  } finally {
+    srv.closeAllConnections?.()
+    srv.close()
+    h.cleanup()
+  }
+})

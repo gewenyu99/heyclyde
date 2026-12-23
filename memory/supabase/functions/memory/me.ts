@@ -6,7 +6,9 @@ import { entitlementOf, forgetOwners } from "./auth.ts";
 import { OverBudget } from "./budget.ts";
 import { chargeFor, includedCostMicroUsd, METERED_KINDS, PLANNED, SUPABASE_PRO } from "./billing/cost.ts";
 import { forget, type Plan } from "./billing/entitlement.ts";
+import { PROVIDERS } from "./billing/index.ts";
 import { deleteOwnerAccount, OwnerProtectedError } from "./billing/lapse.ts";
+import { ProviderError } from "./billing/provider.ts";
 import { EXPORT_BLOB_MAX, EXPORT_STORED_TOTAL, get as getBlob, storageOn } from "./blobs.ts";
 import { asTenant, root as rootSql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
@@ -67,7 +69,7 @@ function includedQuotaFor(plan: Plan, kind: typeof METERED_KINDS[number]): numbe
     case "egress_bytes":
       return plan.price_micro_usd_month > 0 ? Math.round(SUPABASE_PRO.egress_bytes.included / PLANNED.supabaseUsers) : 0;
     case "requests":
-      return plan.price_micro_usd_month > 0
+      return plan.price_micro_usd_month > 0 && plan.overage
         ? Math.round(SUPABASE_PRO.invocations.included / PLANNED.supabaseUsers)
         : (plan.recalls_month ?? 0) + (plan.remembers_month ?? 0);
     case "db_bytes":
@@ -78,6 +80,75 @@ function includedQuotaFor(plan: Plan, kind: typeof METERED_KINDS[number]): numbe
 /** Owner-scoped /me endpoints. */
 export async function handle(req: Request, path: string, owner: string): Promise<Response> {
   const url = new URL(req.url);
+
+  // ---------------------------------------------------------------- onboarding & partner invite redeem
+  if (path === "/me/invite/redeem" && req.method === "POST") {
+    const body = await readJsonObject(req);
+    const code = typeof body?.code === "string" ? body.code.trim() : "";
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/.test(code)) {
+      return json({ error: "That isn't a valid invite code." }, 400);
+    }
+    const result = await rootSql.begin(async (tx) => {
+      const [inv] = await tx`select code, plan, label, invited_by, note, max_uses, uses, expires_at, revoked_at
+        from memory.invite where code = ${code} for update`;
+      if (!inv) return { status: 404, body: { error: "That invite link doesn't exist." } };
+      const [already] = await tx`select 1 from memory.invite_redemption
+        where code = ${code} and owner_id = ${owner}::uuid`;
+      if (already) {
+        return {
+          status: 200,
+          body: { redeemed: true, already: true, plan: String(inv.plan), unlimited: inv.plan === "partner" || inv.plan === "owner", label: String(inv.label), invited_by: String(inv.invited_by) },
+        };
+      }
+      if (inv.revoked_at) return { status: 410, body: { error: "That invite link has been revoked." } };
+      if (inv.expires_at && new Date(inv.expires_at).getTime() <= Date.now()) {
+        return { status: 410, body: { error: "That invite link has expired." } };
+      }
+      if (inv.max_uses !== null && Number(inv.uses) >= Number(inv.max_uses)) {
+        return { status: 410, body: { error: "That invite link has reached its limit." } };
+      }
+      const [acct] = await tx`select email from memory.account where owner_id = ${owner}::uuid`;
+      const email = String(acct?.email || "");
+      await tx`insert into memory.invite_redemption (code, owner_id, email)
+        values (${code}, ${owner}::uuid, ${email})`;
+      await tx`update memory.invite set uses = uses + 1 where code = ${code}`;
+      await tx`insert into memory.entitlement (owner_id, provider, plan, state, event_at, updated_at)
+        values (${owner}::uuid, 'invite', ${String(inv.plan)}, 'comp', now(), now())
+        on conflict (owner_id) do update set
+          plan = case when memory.entitlement.plan = 'owner' then 'owner' else excluded.plan end,
+          state = case when memory.entitlement.plan = 'owner' then memory.entitlement.state else 'comp' end,
+          provider = case when memory.entitlement.plan = 'owner' then memory.entitlement.provider else 'invite' end,
+          event_at = now(),
+          updated_at = now()`;
+      await tx`update memory.account set free_slot = false where owner_id = ${owner}::uuid and free_slot`;
+      return {
+        status: 200,
+        body: { redeemed: true, already: false, plan: String(inv.plan), unlimited: inv.plan === "partner" || inv.plan === "owner", label: String(inv.label), invited_by: String(inv.invited_by) },
+      };
+    });
+    if (result.status === 200) forget(owner);
+    return json(result.body, result.status);
+  }
+
+  if (path === "/me/onboarding" && req.method === "GET") {
+    const [counts] = await sql`select
+      (select count(*)::int from memory.agent) as agents,
+      (select count(*)::int from memory.device where revoked_at is null) as devices,
+      (select count(*)::int from memory.entry) as entries,
+      (select count(*)::int from memory.retrieval where parent_id is null) as recalls`;
+    const [latestAgent] = await sql`select name, surface, harness, created_at
+      from memory.agent order by created_at desc nulls last, name limit 1`;
+    const [latestEntry] = await sql`select id, title, pattern, created_at
+      from memory.entry order by created_at desc nulls last, id limit 1`;
+    return json({
+      agents: Number(counts?.agents ?? 0),
+      devices: Number(counts?.devices ?? 0),
+      entries: Number(counts?.entries ?? 0),
+      recalls: Number(counts?.recalls ?? 0),
+      latest_agent: latestAgent ?? null,
+      latest_entry: latestEntry ?? null,
+    });
+  }
 
   // ---------------------------------------------------------------- usage & billing (R60 #65)
   if (path === "/me/usage" && req.method === "GET") {
@@ -98,7 +169,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       const costMicro = Number(r?.cost_micro_usd ?? 0);
       const includedCost = includedCostMicroUsd(v.plan, kind);
       const overageMicro = Number.isFinite(includedCost) ? Math.max(0, costMicro - includedCost) : 0;
-      const overageCents = v.metered && overageMicro > 0 ? Math.ceil(chargeFor(overageMicro) / 10_000) : 0;
+      const overageCents = v.metered && v.plan.overage && overageMicro > 0 ? Math.ceil(chargeFor(overageMicro) / 10_000) : 0;
       return {
         kind,
         included: includedQuotaFor(v.plan, kind),
@@ -106,7 +177,8 @@ export async function handle(req: Request, path: string, owner: string): Promise
         overage_cents: overageCents,
       };
     });
-    const [ent] = await rootSql`select (to_jsonb(e)->>'spend_limit_cents')::int as spend_limit_cents
+    const [ent] = await rootSql`select (to_jsonb(e)->>'spend_limit_cents')::int as spend_limit_cents,
+        cancel_at_period_end
       from memory.entitlement e where e.owner_id = ${owner}::uuid`;
     const spendLimitCents = ent?.spend_limit_cents === null || ent?.spend_limit_cents === undefined
       ? v.spendLimitCents
@@ -114,6 +186,8 @@ export async function handle(req: Request, path: string, owner: string): Promise
     return json({
       plan: v.plan.id,
       state: v.state,
+      overage: Boolean(v.plan.overage),
+      cancel_at_period_end: Boolean(ent?.cancel_at_period_end),
       spend_limit_cents: spendLimitCents,
       period,
       meters,
@@ -138,6 +212,47 @@ export async function handle(req: Request, path: string, owner: string): Promise
     return json({ spend_limit_cents: Number(updated.spend_limit_cents) });
   }
 
+  if (path === "/me/billing/upgrade" && req.method === "POST") {
+    const body = await readJsonObject(req);
+    const targetPlanId = typeof body?.plan === "string" && body.plan.trim() ? body.plan.trim().toLowerCase() : "clyde";
+    const [ent] = await rootSql`select provider, subscription_id, plan, state, cancel_at_period_end, current_period_end
+      from memory.entitlement where owner_id = ${owner}::uuid`;
+    const activeSub = ent && ent.state === "paid" && ent.subscription_id &&
+      (!ent.cancel_at_period_end || !ent.current_period_end || new Date(ent.current_period_end).getTime() > Date.now());
+    if (!activeSub) return json({ error: "No active paid subscription to upgrade." }, 409);
+
+    const [currentPlan] = await rootSql`select price_micro_usd_month from memory.plan where id = ${String(ent.plan)}`;
+    const [targetPlan] = await rootSql`select id, price_micro_usd_month, product_ids
+      from memory.plan where id = ${targetPlanId} and open and listed`;
+    if (!targetPlan || !currentPlan || Number(targetPlan.price_micro_usd_month) <= Number(currentPlan.price_micro_usd_month)) {
+      return json({ error: "Choose a higher-tier listed plan to upgrade." }, 400);
+    }
+
+    const p = PROVIDERS[String(ent.provider)];
+    if (!p) return json({ error: "Upgrade isn't supported for this billing provider." }, 400);
+    const productId = (targetPlan.product_ids as Record<string, unknown> | null)?.[p.name];
+    if (typeof productId !== "string" || !productId || !(await p.configured())) {
+      return json({ error: "Upgrade isn't available right now." }, 503);
+    }
+
+    try {
+      await p.upgrade(String(ent.subscription_id), productId);
+    } catch (e) {
+      if (e instanceof ProviderError) {
+        return json({ error: "Couldn't upgrade your subscription right now. Check your payment method or try again." }, 502);
+      }
+      throw e;
+    }
+    await rootSql`update memory.entitlement
+      set plan = ${targetPlanId}, cancel_at_period_end = false, updated_at = now()
+      where owner_id = ${owner}::uuid`;
+    forget(owner);
+    await sql`insert into memory.admin_audit (action, target, before, after)
+      values ('billing.upgrade', ${"owner:" + owner}, ${sql.json({ plan: ent.plan })},
+        ${sql.json({ from: ent.plan, to: targetPlanId, subscription_id: ent.subscription_id })})`;
+    return json({ plan: targetPlanId, upgraded: true });
+  }
+
   // ---------------------------------------------------------------- entries (R51 #56, R52 #57)
   if (path === "/me/entries" && req.method === "GET") {
     const q = (url.searchParams.get("q") ?? "").trim();
@@ -154,7 +269,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
     const clauses: any[] = [];
     if (q) {
       const lp = likePattern(q);
-      clauses.push(sql`(e.title ilike ${lp} or e.body ilike ${lp} or coalesce(e.search_text, '') ilike ${lp})`);
+      clauses.push(sql`(e.id ilike ${lp} or e.title ilike ${lp} or e.body ilike ${lp} or coalesce(e.search_text, '') ilike ${lp})`);
     }
     if (kindParam && kindParam !== "all") {
       clauses.push(sql`(lower(e.kind) = ${kindParam} or lower(e.pattern) = ${kindParam} or lower(e.pattern) = ${kindParam + "s"})`);
@@ -259,8 +374,16 @@ export async function handle(req: Request, path: string, owner: string): Promise
     const artifacts = await sql`select x.name, x.sha256, x.kind, b.media_type, b.size
       from memory.entry_blob x join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256
       where x.entry_id = ${id} order by x.name`;
-    const linksOut = await sql`select src, dst, type, weight from memory.link where src = ${id} order by type, dst`;
-    const linksIn = await sql`select src, dst, type, weight from memory.link where dst = ${id} order by type, src`;
+    const linksOut = await sql`select l.src, l.dst, l.type, l.weight, d.title
+      from memory.link l
+      left join memory.entry d on d.owner_id = l.owner_id and d.id = l.dst
+      where l.src = ${id}
+      order by l.type, l.dst`;
+    const linksIn = await sql`select l.src, l.dst, l.type, l.weight, s.title
+      from memory.link l
+      left join memory.entry s on s.owner_id = l.owner_id and s.id = l.src
+      where l.dst = ${id}
+      order by l.type, l.src`;
     const [provenance] = await sql`select device, agent, agent_context, session, cwd, repo, created_at
       from memory.entry_provenance where entry_id = ${id}`;
     const confidenceHistory = await sql`select id, at, before, after, reason, retrieval_id, event_id
@@ -445,22 +568,37 @@ export async function handle(req: Request, path: string, owner: string): Promise
       if (!ID.test(center)) return json({ error: "That isn't an entry id." }, 400);
       const [hit] = await sql`select id from memory.entry where id = ${center}`;
       if (!hit) return json({ error: `No entry ${center}.` }, 404);
-    } else {
-      const [top] = await sql`select e.id from memory.entry e
-        order by (select count(*) from memory.link l where l.src = e.id or l.dst = e.id) desc, e.created_at desc, e.id
-        limit 1`;
-      if (!top) return json({ center: null, depth, nodes: [], edges: [] });
-      center = top.id;
     }
 
     const links = await sql`select src, dst, type, weight from memory.link order by weight desc nulls last, type, src, dst`;
     const adj = new Map<string, string[]>();
+    const deg = new Map<string, number>();
     for (const l of links) {
       const s = String(l.src), d = String(l.dst);
       if (!adj.has(s)) adj.set(s, []);
       if (!adj.has(d)) adj.set(d, []);
       adj.get(s)!.push(d);
       adj.get(d)!.push(s);
+      deg.set(s, (deg.get(s) ?? 0) + 1);
+      if (s !== d) deg.set(d, (deg.get(d) ?? 0) + 1);
+    }
+
+    if (!center) {
+      let top: { id: string } | undefined;
+      if (links.length > 0 && deg.size > 0) {
+        let maxDeg = 0;
+        for (const c of deg.values()) if (c > maxDeg) maxDeg = c;
+        const tied = [...deg.entries()].filter(([, c]) => c === maxDeg).map(([id]) => id);
+        if (tied.length) {
+          [top] = await sql`select id from memory.entry where id = any(${tied}::text[])
+            order by created_at desc nulls last, id limit 1`;
+        }
+      }
+      if (!top) {
+        [top] = await sql`select id from memory.entry order by created_at desc nulls last, id limit 1`;
+      }
+      if (!top) return json({ center: null, depth, nodes: [], edges: [] });
+      center = top.id;
     }
 
     const MAX_NODES = 300;
@@ -480,13 +618,23 @@ export async function handle(req: Request, path: string, owner: string): Promise
       frontier = next;
     }
 
+    const [{ total_notes }] = await sql`select count(*)::int as total_notes from memory.entry`;
+    if (visited.size < 2) {
+      const recent = await sql`select id from memory.entry order by created_at desc nulls last, id limit 40`;
+      for (const r of recent) {
+        visited.add(String(r.id));
+        if (visited.size >= MAX_NODES) break;
+      }
+    }
+
     const nodeIds = [...visited];
     const entries = nodeIds.length
-      ? await sql`select id, title, pattern, kind, project, confidence from memory.entry where id = any(${nodeIds}::text[])`
+      ? await sql`select id, title, body, pattern, kind, project, context, category, confidence, created_at
+          from memory.entry where id = any(${nodeIds}::text[])`
       : [];
     const present = new Set(entries.map((e) => String(e.id)));
     const edges = links.filter((l) => present.has(String(l.src)) && present.has(String(l.dst)));
-    return json({ center, depth, nodes: entries, edges });
+    return json({ center, depth, total_notes: Number(total_notes ?? entries.length), nodes: entries, edges });
   }
 
   // ---------------------------------------------------------------- agents & devices (R61 #66)
@@ -697,7 +845,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
 
   if (path === "/me/quests" && req.method === "POST") {
     const ent = await entitlementOf(owner);
-    if (!ent.plan.open || !ent.plan.quests) return json({ error: "Quests require a paid Clyde plan." }, 402);
+    if (!ent.plan.open || !ent.plan.quests) return json({ error: "Quests require the Clyde plan ($12.99/mo)." }, 402);
     const body = await readJsonObject(req);
     if (!body) return json({ error: "Body must be a JSON object." }, 400);
 
@@ -841,7 +989,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       "blob", "entry", "entry_blob", "entry_provenance", "entry_embedding", "link", "co_use",
       "confidence_log", "mcp_session", "mcp_client", "retrieval", "shadow_retrieval", "feedback",
       "message", "message_delivery", "board_seen", "quest", "quest_note", "quest_blob",
-      "judge_cache", "upload", "event", "burst", "usage", "admin_audit",
+      "judge_cache", "upload", "event", "burst", "usage", "admin_audit", "access_group",
     ] as const;
     const enc = new TextEncoder();
     let cancelled = false;

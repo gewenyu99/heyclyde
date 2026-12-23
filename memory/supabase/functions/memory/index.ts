@@ -2,18 +2,20 @@
 // nightly export and the embed sync. auth.ts decides who a request is before anything here runs.
 import "jsr:@supabase/functions-js@2/edge-runtime.d.ts";
 import * as admin from "./admin.ts";
+import { sweepAllColdArchives } from "./archive.ts";
 import { servingArms } from "./allocation.ts";
 import { allowed, authenticate, baseOf, type Principal, viaProxy } from "./auth.ts";
 import * as billing from "./billing/index.ts";
 import * as limits from "./billing/limits.ts";
 import { config } from "./config.ts";
-import { asTenant, hold, setting, sql, wen } from "./db.ts";
+import { asTenant, hold, root, setting, sql, wen } from "./db.ts";
 import { learn } from "./learn.ts";
 import * as mcp from "./mcp.ts";
 import * as me from "./me.ts";
 import * as oauth from "./oauth.ts";
 import * as service from "./service.ts";
 import * as quests from "./quests.ts";
+import { unregisteredScope } from "./access.ts";
 import * as store from "./blobs.ts";
 import { CLIENT_VERSION, clientStatus, fromClydeHook, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
@@ -30,7 +32,7 @@ const MAX_HOOK_BODY = 2_000_000;
 const MAX_ENTRY_BODY = 12 * 1024 * 1024;
 const WRITE_DEADLINE_MS = 1500;
 // Tables the export carries, parents first, so a restore can load them in order. Embeddings are rebuilt, not kept.
-const EXPORT = ["source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "mcp_session",
+const EXPORT = ["source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "access_group", "mcp_session",
   "mcp_client", "retrieval",
   "event", "feedback", "message", "message_delivery", "admin_audit", "link_type_weight", "embed_usage", "param_set", "allocation",
   "openai_usage", "quest", "quest_note", "quest_blob"];
@@ -113,7 +115,7 @@ async function httpRemember(req: Request, who: Principal) {
       return json({ error: "write temporarily unavailable; retry the same entry" }, 503);
     }
     await limits.countBlobs(who.entitlement, result.blobs ?? []);
-    return json(result);
+    return json({ id: result.id, blobs: result.blobs, embedded: result.embedded });
   } catch (e) {
     if (e instanceof Refused) return json({ error: e.message }, 400);
     throw e;
@@ -140,7 +142,9 @@ async function httpRecall(req: Request, who: Principal) {
   await limits.charge(who.entitlement, "recalls_month");
   try {
     // Each scope is its own session, so a run draws one arm and keeps it.
-    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, "http", "packet", null, filter));
+    // An HTTP caller is no registered agent: the readers rule (access groups) holds it, under the name its writes carry.
+    const reader = await unregisteredScope(sql, "http", who.device ?? who.role);
+    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, "http", "packet", reader, filter));
   } catch (e) {
     if (e instanceof Refused) return json({ error: e.message }, 400);
     throw e;
@@ -151,7 +155,7 @@ async function httpRecall(req: Request, who: Principal) {
 const ORDER: Record<string, string> = {
   source: "owner_id, id", entry: "owner_id, id", link: "owner_id, src, dst, type", co_use: "owner_id, src, dst", question: "id",
   qrel: "question_id, entry_id", blob: "owner_id, sha256", entry_blob: "owner_id, entry_id, name", entry_provenance: "owner_id, entry_id",
-  agent: "owner_id, name", agent_binding: "owner_id, principal, client", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
+  agent: "owner_id, name", agent_binding: "owner_id, principal, client", access_group: "owner_id, name", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
   retrieval: "created_at, id", event: "id",
   feedback: "id", message: "id", message_delivery: "id", quest: "id", quest_note: "id", quest_blob: "quest_id, name", admin_audit: "id", link_type_weight: "src_pattern, link_type, dst_pattern", device: "id",
   embed_usage: "month", param_set: "id", allocation: "param_set", openai_usage: "month, kind",
@@ -205,6 +209,9 @@ async function exportBlobs(offset: number) {
  * table as NDJSON, one {table, row} per line, and its row count in x-rows. Pages keep each request inside the
  * function's limits, so the export can't be cut off mid-stream. bytea goes out as base64. */
 async function exportPage(url: URL) {
+  await root`insert into memory.setting (name, value)
+    values ('export_active_until', (now() + interval '20 minutes')::text)
+    on conflict (name) do update set value = excluded.value`.catch(() => {});
   const table = url.searchParams.get("table");
   if (!table) {
     const tables = [];
@@ -340,6 +347,8 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
     const asJson = (req.headers.get("accept") ?? "").includes("application/json") && await viaProxy(req);
     return oauth.handle(req, await baseOf(req), path, url, asJson);
   }
+  if (m === "GET" && path === "/invite/info") return oauth.inviteInfo(url);
+  if (m === "POST" && path === "/invite/signup") return oauth.inviteSignup(req);
   if (path === "/install" || path.startsWith("/install/")) return install(req, path, url);
   if (m === "POST" && path === "/devices/claim") {
     const data = await admin.readJson(req);
@@ -371,12 +380,12 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
   }
   if (m === "POST" && path === "/entries") return httpRemember(req, who);
   if (m === "GET" && (match = /^\/entries\/([^/]+)$/.exec(path))) {
-    const entry = await service.getEntry("http", decodeURIComponent(match[1]));
+    const entry = await service.getEntry("http", decodeURIComponent(match[1]), null, await unregisteredScope(sql, "http", who.device ?? who.role));
     return entry === null ? json({ error: "no such entry" }, 404) : text(entry);
   }
   if (m === "GET" && (match = /^\/blobs\/([^/]+)$/.exec(path))) {
     await limits.assertArtifacts(who.entitlement);
-    const blob = await service.readBlob(match[1]);
+    const blob = await service.readBlob(match[1], await unregisteredScope(sql, "http", who.device ?? who.role));
     if (!blob) return json({ error: "no such blob" }, 404);
     if (!blob.public) return json({ error: service.PRIVATE_BLOB }, 403);
     if (blob.stored === "storage") {
@@ -395,9 +404,17 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
   }
   if (m === "POST" && path === "/blobs/sweep") {
     // Uploads nobody cited in two hours: the file in incoming/, and the row that says it is expected.
+    // Cold-archive cleanup runs asynchronously via waitUntil (unless ?sync=1 is passed by tests) so pg_cron never times out.
     const files = store.storageOn() ? await store.sweepIncoming() : 0;
     const rows = await sql`delete from memory.upload where created_at < now() - make_interval(secs => ${store.UPLOAD_TTL_SECONDS}) returning 1`;
-    return json({ swept: files, uploads: rows.length });
+    if (url.searchParams.get("sync") === "1") {
+      const cold = await sweepAllColdArchives(undefined, { ignoreBackupWindow: true });
+      return json({ swept: files, uploads: rows.length, cold });
+    }
+    if (store.storageOn()) {
+      EdgeRuntime.waitUntil(sweepAllColdArchives().catch((e) => console.error("cold archive sweep failed:", e)));
+    }
+    return json({ swept: files, uploads: rows.length, cold_started: store.storageOn() });
   }
   if (m === "POST" && path === "/recall") return httpRecall(req, who);
   if (m === "GET" && path === "/export") return exportPage(url);

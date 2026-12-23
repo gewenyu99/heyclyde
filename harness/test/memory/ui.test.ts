@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { repoRoot } from '../../src/config.ts'
-import { readUiResource, uiResources, uriOf, wantsUi, UI_EXTENSION, UI_MIME } from '../../../memory/supabase/functions/memory/ui/apps.ts'
+import { readUiResource, requestWantsUi, uiResources, uriOf, wantsUi, UI_EXTENSION, UI_MIME } from '../../../memory/supabase/functions/memory/ui/apps.ts'
 import { CARDS, cardHtml } from '../../../memory/supabase/functions/memory/ui/cards.ts'
 import { CARD_CSS } from '../../../memory/supabase/functions/memory/ui/style.ts'
 import { COMPONENTS_CSS, LOGO_LOCKUP, TOKENS_CSS } from '../../../memory/supabase/functions/memory/ui/design.ts'
@@ -50,6 +50,10 @@ test('R67 only card-rendering clients get cards', () => {
   }
   assert.equal(right, 10)
   assert.equal(wantsUi({ clientInfo: { name: 'r67-any' }, capabilities: ext([UI_MIME]) }), true)
+  assert.equal(requestWantsUi({ _meta: { 'io.modelcontextprotocol/clientCapabilities': ext([UI_MIME]) } }), true)
+  assert.equal(requestWantsUi({ _meta: { 'openai/userAgent': 'Mozilla/5.0' } }), true)
+  assert.equal(requestWantsUi({}, 'openai-mcp/1.0.0'), true)
+  assert.equal(requestWantsUi({}, 'claude-code/1.0'), false)
 })
 
 test('R67 cards are self-contained', () => {
@@ -84,7 +88,7 @@ test('R67 the cards use only the design tokens', () => {
   assert.equal((CARD_CSS.match(/#[0-9a-f]{3,8}\b|rgb\(/gi) ?? []).length, 0, 'the card CSS has no literal colors')
 })
 
-test('R67 cards label confidence and agent-filed, and escape everything', { skip: NO_CHROME }, () => {
+test('R67 cards stay lean, drop noise, and escape everything', { skip: NO_CHROME }, () => {
   const ids = Object.keys(FIXTURES)
   assert.equal(ids.length, 7)
   const report = run(frames('light', 640))
@@ -94,18 +98,32 @@ test('R67 cards label confidence and agent-filed, and escape everything', { skip
     assert.equal(f.injected, 0, `${id} made no element from data`)
     assert.ok(f.text.includes('<b class="injected">'), `${id} shows the markup as text`)
   }
-  for (const id of ['recall', 'entry', 'remembered'] as const) {
-    assert.match(report.frames[id].text, /\d+% confidence/, `${id} labels confidence`)
+  for (const id of ['recall', 'entry'] as const) {
+    assert.match(report.frames[id].text, /\d+%/, `${id} shows confidence percentage`)
+    assert.ok(!report.frames[id].text.includes('% confidence'), `${id} drops verbose confidence label`)
     assert.ok(!report.frames[id].text.includes('unreviewed'), `${id} drops unreviewed label`)
-    assert.equal(report.frames[id].memoryPadding, '14px 16px 12px', `${id} keeps .cl-memory padding when open`)
+    assert.ok(!report.frames[id].text.includes('agent-filed'), `${id} drops agent-filed label`)
+    assert.equal(report.frames[id].memoryPadding, '10px 12px', `${id} keeps lean .cl-memory padding when open`)
   }
-  assert.match(report.frames.recall.text, /\bagent-filed\b/, 'draft memory renders as agent-filed')
-  assert.match(report.frames.remembered.text, /\bSaved\b/i, 'remembered card stamps Saved')
+  const rem = report.frames.remembered
+  assert.equal(rem.memoryPadding, '10px 12px', 'remembered keeps lean .cl-memory padding when open')
+  assert.ok(report.sizes.remembered.height <= 200, `remembered card height ${report.sizes.remembered.height}px <= 200px at 640px`)
+  assert.match(rem.text, /\bSaved\b/, 'remembered card marks Saved')
+  assert.ok(rem.text.includes('a4c6f84') && !rem.text.includes('`a4c6f84`'), 'remembered renders inline code without raw backticks')
+  for (const noise of ["won't forget", 'unreviewed', 'agent-filed', '% confidence', 'oauth:', 'Copy id', 'Notes by ', 'you wrote this']) {
+    assert.ok(!rem.text.includes(noise), `remembered omits "${noise}"`)
+  }
+  assert.deepEqual(rem.buttons, ['Open', 'Collapse'], 'remembered has only Open and one collapse toggle')
+  assert.ok(report.frames.entry.text.includes('The version guard'), 'entry shows real supports link')
+  for (const noise of ['Notes by ', 'oauth:', 'you wrote this', 'Copy id']) {
+    assert.ok(!report.frames.entry.text.includes(noise), `entry strips "${noise}"`)
+  }
+  assert.ok(report.frames.entry.text.includes('from codex in repo:like-vincent (work)'), 'entry keeps clean provenance')
   assert.equal(report.frames.agent.memoryPadding, null, 'agent card has no .cl-memory wrapper')
   assert.equal(report.xss, 0)
   // Compact stays one click away.
   const compact = run(frames('light', 640, { entry: ['button.c-toggle'], remembered: ['button.c-toggle'], artifact: ['button.c-toggle'] }))
-  for (const id of ['entry', 'remembered', 'artifact'] as const) assert.ok(compact.frames[id].compactItems >= 1, `${id} folds on Compact`)
+  for (const id of ['entry', 'remembered', 'artifact'] as const) assert.ok(compact.frames[id].compactItems >= 1, `${id} folds on Collapse`)
   assert.equal(compact.xss, 0)
 })
 
@@ -183,7 +201,7 @@ test('R67 card buttons call the tools, and degrade cleanly when host tool IPC is
     assert.ok(!noIpcReport.frames[id].text.includes('IPC not available'), `${id} hides raw IPC error`)
   }
   assert.match(noIpcReport.frames['recall-noipc'].text, /Feedback can't send from this card right now/)
-  assert.match(noIpcReport.frames['recall-noipc'].text, /\be-1\b/, 'Open falls back to local entry details without IPC')
+  assert.ok(noIpcReport.frames['recall-noipc'].buttons.includes('Hide details') && noIpcReport.frames['recall-noipc'].buttons.includes('Details') && noIpcReport.frames['recall-noipc'].buttons.includes('Open'), 'Details falls back to local entry details without IPC')
   assert.match(noIpcReport.frames['quests-noipc'].text, /Actions can't send from this card right now/)
 })
 
@@ -224,4 +242,137 @@ test('an empty recall offers no feedback action', { skip: NO_CHROME }, () => {
   const report = run([{ id: 'empty', card: 'recall', html: cardHtml('recall'), theme: 'dark', result: empty, width: 375 }])
   assert.match(report.frames.empty.text, /Nothing in Clyde matches/)
   assert.ok(!report.frames.empty.buttons.some(label => /That helped|That didn/.test(label)))
+})
+
+test('ChatGPT hybrid host with window.openai still completes MCP Apps handshake and renders', { skip: NO_CHROME }, () => {
+  const report = run([
+    {
+      id: 'chatgpt-hybrid', card: 'recall', html: cardHtml('recall'), theme: 'dark', result: FIXTURES.recall, width: 640,
+      withOpenAi: true, clicks: ['div.c-foot button.cl-btn--primary'],
+    },
+    {
+      id: 'chatgpt-meta-oa', card: 'recall', html: cardHtml('recall'), theme: 'light', result: FIXTURES.recall, width: 640,
+      withOpenAi: true, stripMeta: true,
+    },
+  ])
+  for (const id of ['chatgpt-hybrid', 'chatgpt-meta-oa'] as const) {
+    assert.equal(report.initialized[id], true, `${id} completes ui/initialize + initialized despite window.openai`)
+    assert.equal(report.frames[id].ready, 'recall', `${id} renders the recall card`)
+    assert.ok(report.sizes[id]?.height > 0, `${id} sends ui/notifications/size-changed`)
+    assert.ok(report.frames[id].oaHeights.length > 0, `${id} notifies window.openai intrinsic height too`)
+  }
+  assert.equal(report.frames['chatgpt-hybrid'].oaCalls, 0, 'hybrid MCP Apps host sends tools/call over MCP bridge')
+  assert.deepEqual(report.calls.map((c: any) => ({ frame: c.frame, name: c.name })), [
+    { frame: 'chatgpt-hybrid', name: 'feedback' },
+  ])
+})
+
+test('Round 1B: MCP card button targets, degraded fallback copy, and Open in Clyde', { skip: NO_CHROME }, () => {
+  for (const sel of ['.c-toggle', '.c-fold', '.c-more', '.c-art']) {
+    assert.match(CARD_CSS, new RegExp(`\\${sel}\\{[^}]*min-height:28px`), `CARD_CSS includes ${sel} min-height:28px`)
+  }
+  assert.match(CARD_CSS, /@media \(pointer:coarse\)\{[^}]*min-height:44px/, 'CARD_CSS bumps touch targets to 44px on coarse pointers')
+  assert.ok(CARD_CSS.includes('touch-action:manipulation'), 'touch-action in CARD_CSS')
+  assert.ok(!CARD_CSS.includes('.c-sum .cl-state{font-size:0'), 'collapsed state text stays visible at <= 460px')
+  const degradedRecall = structuredClone(FIXTURES.recall) as any
+  degradedRecall._meta['clyde/card'].degraded = 'embed_timeout'
+  const degradedFilter = structuredClone(FIXTURES.recall) as any
+  degradedFilter._meta['clyde/card'].degraded = 'filter_failed'
+  const report = run([
+    { id: 'recall-deg', card: 'recall', html: cardHtml('recall'), theme: 'light', result: degradedRecall, width: 375, clicks: ['article[data-id="e-1"] button.c-open'] },
+    { id: 'recall-filter', card: 'recall', html: cardHtml('recall'), theme: 'light', result: degradedFilter, width: 375 },
+    { id: 'entry-open', card: 'entry', html: cardHtml('entry'), theme: 'dark', result: FIXTURES.entry, width: 375, clicks: ['button.c-ext'] },
+    { id: 'rem-card', card: 'remembered', html: cardHtml('remembered'), theme: 'light', result: FIXTURES.remembered, width: 375, clicks: ['button.c-ext'] },
+  ])
+  assert.ok(report.frames['recall-deg'].text.includes('Keyword search fallback active.'), 'plain-English degraded banner')
+  assert.ok(!report.frames['recall-deg'].text.includes('embed_timeout'), 'raw degraded code kept out of visible text')
+  assert.ok(report.frames['recall-filter'].text.includes('Relevance filter failed, so results are unfiltered.'), 'filter degraded banner explains unfiltered results')
+  assert.ok(!report.frames['recall-filter'].text.includes('filter_failed'), 'raw filter_failed code kept out of visible text')
+  for (const id of ['recall-deg', 'entry-open', 'rem-card'] as const) {
+    assert.ok(!report.frames[id].buttons.includes('Copy id'), `${id} drops Copy id`)
+    assert.ok(report.frames[id].buttons.includes('Open'), `${id} shows Open link button`)
+    assert.equal(report.frames[id].overflow, false, `${id} zero horizontal overflow at 375px`)
+  }
+  assert.ok(report.requests.some((r: any) => r.frame === 'entry-open' && r.method === 'ui/open-link' && r.params?.url === 'https://heyclyde.me/entries/e-4'), 'entry Open opens entry URL via ui/open-link')
+  assert.ok(report.requests.some((r: any) => r.frame === 'rem-card' && r.method === 'ui/open-link' && r.params?.url === 'https://heyclyde.me/entries/e-5'), 'remembered Open opens entry URL via ui/open-link')
+})
+
+test('lean card interactions: long body More/Less, safe inline code XSS, collapsed mobile state, and quest form validation', { skip: NO_CHROME }, () => {
+  const longRem = structuredClone(FIXTURES.remembered) as any
+  longRem._meta['clyde/card'].entry.body = 'Line one with `ui/script.ts` and `<img src=x>`.\nLine two.\nLine three.\nLine four.\nLine five.\n' + 'Detail '.repeat(60)
+  const report = run([
+    { id: 'rem-long', card: 'remembered', html: cardHtml('remembered'), theme: 'light', result: longRem, width: 640 },
+    { id: 'rem-long-open', card: 'remembered', html: cardHtml('remembered'), theme: 'light', result: longRem, width: 640, clicks: ['button.c-body-more'] },
+    { id: 'recall-360-collapsed', card: 'recall', html: cardHtml('recall'), theme: 'dark', result: FIXTURES.recall, width: 360, clicks: ['button.c-toggle'] },
+    {
+      id: 'quest-empty-submit', card: 'quests', html: cardHtml('quests'), theme: 'light', result: FIXTURES.quests, width: 640,
+      clicks: ['article[data-quest="13"] button.c-complete-btn', 'article[data-quest="13"] form.c-complete button[type="submit"]'],
+    },
+  ])
+  assert.ok(report.frames['rem-long'].buttons.includes('More'), 'long remembered body shows More toggle')
+  assert.ok(report.frames['rem-long'].text.includes('ui/script.ts') && !report.frames['rem-long'].text.includes('`ui/script.ts`'), 'inline code strips backticks')
+  assert.ok(report.frames['rem-long'].text.includes('<img src=x>') && report.frames['rem-long'].injected === 0, 'backticked HTML stays escaped')
+  assert.ok(report.frames['rem-long-open'].buttons.includes('Less'), 'clicking More flips to Less')
+  assert.ok(report.sizes['rem-long-open'].height > report.sizes['rem-long'].height, 'expanding long body grows height')
+  assert.equal(report.frames['recall-360-collapsed'].compactItems, 3, 'recall collapses all 3 rows at 360px')
+  assert.equal(report.frames['recall-360-collapsed'].overflow, false, 'collapsed recall fits 360px')
+  assert.ok(report.frames['recall-360-collapsed'].text.includes('on trial'), 'collapsed recall keeps state label legible at 360px')
+  assert.equal(report.calls.length, 0, 'whitespace-only quest completion does not call complete_quest')
+  assert.match(report.frames['quest-empty-submit'].text, /Add evidence showing done-when holds/, 'empty quest submit shows inline validation error')
+
+  const dualDegraded = structuredClone(FIXTURES.recall) as any
+  dualDegraded._meta['clyde/card'].degraded = 'embed-failed,filter-failed'
+  const morePage = structuredClone(FIXTURES.recall) as any
+  morePage._meta['clyde/card'].page = 'more'
+  morePage._meta['clyde/card'].query = 'deploy'
+  const moreEmpty = structuredClone(morePage) as any
+  moreEmpty._meta['clyde/card'].items = []
+  const pdfArt = structuredClone(FIXTURES.artifact) as any
+  pdfArt._meta['clyde/card'].artifact = { sha256: 'b'.repeat(64), name: 'spec.pdf', media_type: 'application/pdf', size: 8192, url: 'https://storage.example/spec.pdf', text: null }
+  const report2 = run([
+    { id: 'recall-dual', card: 'recall', html: cardHtml('recall'), theme: 'light', result: dualDegraded, width: 375 },
+    { id: 'recall-more', card: 'recall', html: cardHtml('recall'), theme: 'light', result: morePage, width: 640 },
+    { id: 'recall-more-empty', card: 'recall', html: cardHtml('recall'), theme: 'light', result: moreEmpty, width: 640 },
+    { id: 'art-pdf', card: 'artifact', html: cardHtml('artifact'), theme: 'dark', result: pdfArt, width: 375 },
+  ])
+  assert.match(report2.frames['recall-dual'].text, /keyword-only\s*·\s*unfiltered/i, 'dual degraded banner keeps both chips')
+  assert.ok(report2.frames['recall-more'].text.includes('3 more memories for') && !report2.frames['recall-more'].text.includes('more for 3'), 'recall_more uses clean grammar')
+  assert.ok(report2.frames['recall-more-empty'].text.includes('Nothing more in Clyde matches that.'), 'empty recall_more states no more matches')
+  assert.ok(report2.frames['art-pdf'].text.includes('expires in 10 minutes') && report2.frames['art-pdf'].buttons.includes('Download') && !report2.frames['art-pdf'].buttons.includes('Expand'), 'binary artifact card shows expiry and omits dead toggle')
+})
+
+test('Round 3: card CSS contracts and transient get_entry / get_blob retries recover cleanly', () => {
+  const recallHtml = cardHtml('recall')
+  assert.ok(recallHtml.includes('data-loaded'), 'openEntry and preview track successful loads via data-loaded')
+  assert.match(CARD_CSS, /\.c-art\{[^}]*border:1px solid var\(--cl-edge\)/, '.c-art uses 3:1 --cl-edge border')
+  assert.match(CARD_CSS, /\.c-body-more\{[^}]*min-height:24px/, '.c-body-more meets 24px desktop target')
+  assert.match(CARD_CSS, /@media \(pointer:coarse\)\{[\s\S]*\.c-toggle,\.c-fold\{min-width:44px\}/, '.c-toggle and .c-fold meet 44px width on coarse pointers')
+  assert.match(CARD_CSS, /@media \(pointer:coarse\)\{[\s\S]*\.c-body-more\{padding:4px 10px\}/, '.c-body-more gets coarse touch padding')
+})
+
+test('Round 3: transient get_entry and get_blob errors retry and recover on second click', { skip: NO_CHROME }, () => {
+  const report = run([
+    {
+      id: 'entry-retry', card: 'recall', html: cardHtml('recall'), theme: 'light', result: FIXTURES.recall, width: 640,
+      calls: { get_entry: [{ error: { code: -32000, message: 'Transient 503' } }, FIXTURES.entry] },
+      clicks: ['article[data-id="e-1"] button.c-open'],
+      laterClicks: ['article[data-id="e-1"] button.c-open'],
+    },
+    {
+      id: 'blob-retry', card: 'entry', html: cardHtml('entry'), theme: 'dark', result: FIXTURES.entry, width: 640,
+      calls: { get_blob: [{ error: { code: -32000, message: 'Blob timeout' } }, FIXTURES.artifact] },
+      clicks: ['button.c-art'],
+      laterClicks: ['button.c-art'],
+    },
+  ])
+  const entryCalls = report.calls.filter((c: any) => c.frame === 'entry-retry' && c.name === 'get_entry')
+  assert.equal(entryCalls.length, 2, 'second Details click re-invokes get_entry after failure')
+  assert.ok(report.frames['entry-retry'].text.includes('The version guard'), 'second Details click renders entry links')
+  assert.ok(!report.frames['entry-retry'].text.includes('Transient 503'), 'stale get_entry error is cleared on retry')
+  assert.ok(report.frames['entry-retry'].buttons.includes('Hide details') && report.frames['entry-retry'].buttons.includes('Open'), 'Details button flips to Hide details and shows Open')
+
+  const blobCalls = report.calls.filter((c: any) => c.frame === 'blob-retry' && c.name === 'get_blob')
+  assert.equal(blobCalls.length, 2, 'second artifact click re-invokes get_blob after failure')
+  assert.ok(report.frames['blob-retry'].text.includes('Run the guard.'), 'second artifact click renders artifact preview')
+  assert.ok(!report.frames['blob-retry'].text.includes('Blob timeout'), 'stale get_blob error is cleared on retry')
 })

@@ -147,7 +147,7 @@ test('R19: register_agent refuses bad names, contexts, empty fields and reserved
     [{ name: 'x' }, NAME_ERR], [{ name: 'a'.repeat(41) }, NAME_ERR], [{ name: '-lead' }, NAME_ERR], [{ name: 'has space' }, NAME_ERR],
     [{ context: 'invalid-realm' }, 'context must be work, home, hobby, personal or both.'],
     [{ surface: '' }, 'surface is required: where you run, like claude-code or claude.ai.'],
-    [{ description: '' }, 'description is required: what you do for Wen.'],
+    [{ description: '' }, 'description is required: what you do for the owner.'],
     ...['claude', 'codex', 'all', 'wen', 'memory'].map((name): [Record<string, unknown>, string] => [{ name }, `${name} is reserved. Pick a name of your own.`]),
   ]
   assert.equal(cases.length, 12)
@@ -172,7 +172,7 @@ test('R19: register_agent accepts names at the edges and refuses blank or non-st
   assert.equal(agents(), a + 4)
   const bad: [Record<string, unknown>, string][] = [
     [{ surface: '   ' }, 'surface is required: where you run, like claude-code or claude.ai.'],
-    [{ description: '\t' }, 'description is required: what you do for Wen.'],
+    [{ description: '\t' }, 'description is required: what you do for the owner.'],
     [{ name: 123 }, NAME_ERR],
     [{ context: null }, 'context must be work, home, hobby, personal or both.'],
   ]
@@ -579,7 +579,10 @@ test('R41: one function words provenance for every arm\'s packet', { skip: SKIP 
     assert.ok(!/you wrote this|`from \$\{|in repo:/.test(code), `${f} words provenance itself`)
   }
   assert.ok(/provenanceLines\(/.test(readFileSync(join(dir, 'service.ts'), 'utf8')), 'service.ts loads the lines through provenance.ts')
-  for (const f of ['search.ts', 'trial.ts']) assert.ok(/\.provenance\b/.test(readFileSync(join(dir, f), 'utf8')), `${f} prints the line it was given`)
+  for (const [wrapper, core] of [['search.ts', 'core/ranking.ts'], ['trial.ts', 'core/trial.ts']] as const) {
+    const combined = readFileSync(join(dir, wrapper), 'utf8') + '\n' + readFileSync(join(dir, core), 'utf8')
+    assert.ok(/\.provenance\b/.test(combined), `${wrapper} prints the line it was given`)
+  }
 })
 
 // ----------------------------------------------------------------------------------------------------- backup and routes

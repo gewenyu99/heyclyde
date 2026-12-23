@@ -10,13 +10,16 @@ import { test } from 'node:test'
 import { call, LINK_TYPE_WEIGHTS, scenario } from './golden.ts'
 import { SKIP, sql } from './server.ts'
 
-/** The packet without the labels R27 and R15 added (kind, confidence, unverified, unreviewed), which the golden capture
- * predates. Everything else in it, the order, the ids, the titles and the text, must be the old packet. */
+/** The packet without the labels R27 and R15 added (kind, confidence, unverified, unreviewed), and with R83's owner label
+ * mapped back to the name the golden capture used. Everything else in it, the order, the ids, the titles and the text, must be the old packet. */
 const unlabeled = (packet: string) => packet
   .replace(/^( {4})(?:fact|wen|observation|plan)(?: · unverified)? · confidence [01]\.\d\d · /gm, '$1')
   .replace(/\[(?:fact|wen|observation|plan)(?: unverified)?, [01]\.\d\d, /g, '[')
   .replaceAll(' · unreviewed', '')
   .replaceAll(', unreviewed', '')
+  // R83 (like-vincent #88): the owner label is "the owner" now, not Wen. Only the label changed.
+  .replaceAll('    the owner: “', '    Wen: “')
+  .replaceAll('[private entry: ask the owner]', '[private entry: ask Wen]')
 
 test('v1 ranks exactly like today on every arm: same candidates and scores, same order, same delivered list, same packet', { skip: SKIP }, async () => {
   const golden = JSON.parse(readFileSync(join(import.meta.dirname, 'golden-v1.json'), 'utf8'))

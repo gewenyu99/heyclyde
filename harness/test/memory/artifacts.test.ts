@@ -9,6 +9,7 @@ import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
 import { bearer, bedFor, countOf, idOf, marker, nonce, note, sha256, words, type Answer } from './bed.ts'
 import { apply, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { OVERFLOW_BODIES } from './overflow-bodies.ts'
 
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -63,22 +64,68 @@ test('artifacts: recall lists artifacts without their content', { skip: SKIP }, 
   assert.ok(!packet.includes(m))
 })
 
-test('artifacts: long bodies need long:true', { skip: SKIP }, async () => {
-  const t = `long ${nonce()}`, body = words(900)
-  const refused = await tool('remember', note(t, { body }))
-  assert.equal(refused.error, true)
-  assert.ok(refused.text.includes('artifact'), refused.text)
-  assert.equal(entriesTitled(t), 0)
-  const allowed = await tool('remember', note(t, { body, long: true }))
-  assert.match(allowed.text, /^Remembered/, allowed.text)
-  assert.equal(entriesTitled(t), 1)
+// R42, amended 2026-12-19 (like-vincent#46, audit item 4): a long body is no longer refused. It is trimmed at a boundary and
+// the full text moves to <id>-detail.md. long: true keeps it whole, and 4,000 characters stays the hard cap.
+const detailOf = (id: string) => sql(`select x.name, x.kind, convert_from(b.content, 'UTF8') as text from memory.entry_blob x
+  join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256 where x.entry_id = '${id}' order by x.name`)
+const bodyOf = (id: string) => String(sql(`select body from memory.entry where id = '${id}'`)[0].body)
+
+test('artifacts: overflow moves to an artifact', { skip: SKIP }, async () => {
+  const t = `overflow ${nonce()}`, body = words(536)
+  const r = await tool('remember', note(t, { body }))
+  assert.equal(r.error, false, r.text)
+  const id = idOf(r.text)
+  assert.ok(bodyOf(id).length <= 500, `${bodyOf(id).length}`)
+  const blobs = detailOf(id)
+  assert.deepEqual(blobs.map((b) => [b.name, b.kind]), [[`${id}-detail.md`, 'document']])
+  assert.equal(blobs[0].text, body)
+  assert.ok(r.text.includes(`${id}-detail.md`), r.text)
+  assert.match(r.text, /Body trimmed to \d+ characters; the full text is in /)
+})
+
+test('artifacts: overflow cuts at a boundary', { skip: SKIP }, async () => {
+  assert.equal(OVERFLOW_BODIES.length, 10)
+  for (const original of OVERFLOW_BODIES) {
+    const r = await tool('remember', note(`boundary ${nonce()}`, { body: original }))
+    assert.equal(r.error, false, r.text)
+    const stored = bodyOf(idOf(r.text))
+    assert.ok(stored.endsWith('…') && stored.length <= 500, stored.slice(-20))
+    const head = stored.slice(0, -1)
+    assert.ok(original.startsWith(head))
+    assert.ok(/[.!?]$/.test(head) || /\s/.test(original[head.length] ?? '') || !/\s/.test(original.slice(0, 500)), head.slice(-30))
+  }
+})
+
+test('artifacts: hard cap still refuses, and long:true keeps a body whole', { skip: SKIP }, async () => {
   const t2 = `longer ${nonce()}`
-  const hard = await tool('remember', note(t2, { body: words(4001), long: true }))
-  assert.equal(hard.error, true)
-  assert.ok(hard.text.includes('The limit is 4000'), hard.text)
+  for (const extra of [{}, { long: true }]) {
+    const hard = await tool('remember', note(t2, { body: words(4001), ...extra }))
+    assert.equal(hard.error, true)
+    assert.ok(hard.text.includes('The limit is 4000'), hard.text)
+  }
   assert.equal(entriesTitled(t2), 0)
-  const exact = await tool('remember', note(`exact ${nonce()}`, { body: words(500) }))
+  const body = words(900)
+  const whole = await tool('remember', note(`whole ${nonce()}`, { body, long: true }))
+  assert.match(whole.text, /^Remembered/, whole.text)
+  assert.equal(bodyOf(idOf(whole.text)), body)
+  assert.equal(detailOf(idOf(whole.text)).length, 0)
+  // words(500) ends in a space, which the store trims, so the 500-character body ends in a period instead.
+  const exact = await tool('remember', note(`exact ${nonce()}`, { body: words(499) + '.' }))
   assert.match(exact.text, /^Remembered/, exact.text)
+  assert.equal(bodyOf(idOf(exact.text)).length, 500)
+  assert.equal(exact.text.includes('-detail.md'), false, exact.text)
+})
+
+test('artifacts: overflow is redacted', { skip: SKIP }, async () => {
+  const secret = 'sk-proj-' + 'Ab3'.repeat(14).slice(0, 40)
+  const body = words(560) + ' and the key ' + secret + ' ' + words(100)
+  const r = await tool('remember', note(`redact ${nonce()}`, { body }))
+  assert.equal(r.error, false, r.text)
+  const id = idOf(r.text)
+  const [detail] = detailOf(id)
+  assert.equal(detail.text.includes(secret), false, 'the detail artifact never holds the secret')
+  assert.ok(detail.text.includes('[redacted:'), detail.text.slice(-200))
+  assert.equal(bodyOf(id).includes(secret), false)
 })
 
 test('artifacts: blobs still works as an alias', { skip: SKIP }, async () => {

@@ -17,6 +17,7 @@ const FROM = "Clyde <clyde@send.heyclyde.me>";
 
 /** Owned tables ordered child-to-parent across FKs so deleting an owner leaves zero rows anywhere. */
 export const OWNED_DELETE_ORDER = [
+  "access_group",
   "agent_binding",
   "board_seen",
   "burst",
@@ -98,6 +99,8 @@ export async function deleteOwnerAccount(owner: string, actor = "owner"): Promis
       await tx`delete from ${tx("memory." + table)} where owner_id = ${owner}::uuid`;
     }
     await tx`delete from memory.billing_event where owner_id = ${owner}::uuid`;
+    // A partner invite's redemption holds the owner's id and email. The invite keeps its use count.
+    await tx`delete from memory.invite_redemption where owner_id = ${owner}::uuid`;
     await tx`delete from memory.billing_action where target = ${owner} or target like ${owner + ":%"} or (${subId}::text is not null and target = ${subId})`;
     if (email) {
       // Scrub PII while keeping hourly IP rate-limit rows intact until their 24h TTL expires.

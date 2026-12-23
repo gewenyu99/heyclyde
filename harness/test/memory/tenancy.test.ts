@@ -1,6 +1,6 @@
 /**
  * Tier 3: R48 (#53), Clyde's tables get an owner, and Wen's notes become tenant one. Against schema memory rebuilt from the
- * migrations: 31 owned tables carry owner_id under forced row-level security for role memory_tenant, the 16 global ones
+ * migrations: 31 owned tables carry owner_id under forced row-level security for role memory_tenant, the 18 global ones
  * don't, and the tenancy migration gives every row that existed before it to Wen's Supabase Auth user.
  *
  * R49 (#54): every request runs as its tenant, against the real memory function. Owners A and B each hold notes, a blob, a
@@ -17,7 +17,7 @@ import { request } from '../../src/request.ts'
 import { waitFor } from '../helpers.ts'
 import { bearer, bedFor, idOf, marker, nonce, sha256 } from './bed.ts'
 import { apply, asTenant, exec, resetDatabase, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
-import { countsBy, GLOBAL_TABLES, OWNED_TABLES, seedEveryTable, VIEWS, WEN_ID } from './tenants.ts'
+import { AFTER_TENANCY, countsBy, GLOBAL_TABLES, OWNED_TABLES, seedEveryTable, VIEWS, WEN_ID } from './tenants.ts'
 
 const TENANCY = '20261116000000_tenancy.sql'
 const A = randomUUID()
@@ -57,7 +57,7 @@ test('R48: every owned table has owner_id and forced RLS', { skip: SKIP }, () =>
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'memory' and c.relkind in ('r', 'p') order by 1`)
   const owned = tables.filter((r) => !GLOBAL_TABLES.includes(r.t))
-  assert.deepEqual(owned.map((r) => r.t).sort(), [...OWNED_TABLES].sort(), 'the owned tables are exactly the 31')
+  assert.deepEqual(owned.map((r) => r.t).sort(), [...OWNED_TABLES].sort(), 'the owned tables are exactly the 32: the 31 of R48 and access_group')
   const lacking = owned.filter((r) => !(r.rls && r.forced && r.owner_id && r.policy))
   assert.deepEqual(lacking, [], 'every owned table has owner_id uuid not null, RLS, forced RLS and a memory_tenant policy')
   const views = sql(`select c.relname as v, coalesce(c.reloptions, '{}') as options from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -70,7 +70,7 @@ test('R48: every owned table has owner_id and forced RLS', { skip: SKIP }, () =>
 
 test("R48: memory_tenant can't touch the allowlist, settings or entitlements", { skip: SKIP }, () => {
   const privs = sql(`select t, p, has_table_privilege('memory_tenant', 'memory.' || t, p) as has
-    from unnest(array['allowed_email', 'setting', 'entitlement']) t, unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) p`)
+    from unnest(array['allowed_email', 'setting', 'entitlement', 'invite', 'invite_redemption']) t, unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) p`)
   const held = privs.filter((r) => r.has).map((r) => `${r.t}:${r.p}`)
   assert.deepEqual(held, ['entitlement:SELECT'])
 })
@@ -184,6 +184,9 @@ test("R49: no route returns another owner's rows", { skip: SKIP }, async () => {
     complete_quest: { id: Number(bQid), evidence: 'A says so.', entry_id: aId },
     abandon_quest: { id: Number(bQid), reason: 'A gives up.' },
     dispatch_quest: { action: 'peek', areas: ['isolation'] },
+    search_archive: { query: `${MB} B first` },
+    blame: { id: b1 },
+    access_group: { action: 'apply', name: 'open', entries: [b1] },
   }
   const list = JSON.parse((await bed.call('POST', '/mcp', bearer(A.token), { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })).text)
   const tools: string[] = list.result.tools.map((t: { name: string }) => t.name)
@@ -199,6 +202,8 @@ test("R49: no route returns another owner's rows", { skip: SKIP }, async () => {
   assert.equal(claimRes.text, 'null')
   texts.push({ text: `paseo_peek: ${peekRes.text}`, sent: '' }, { text: `paseo_claim: ${claimRes.text}`, sent: bQid })
   texts.push({ text: (await a.tool('get_entry', { id: 'shared-note' })).text, sent: '' })
+  // R84: list_quests defaults to the caller's realm; every realm must still be only A's.
+  texts.push({ text: `list_quests_all: ${(await a.tool('list_quests', { context: 'all' })).text}`, sent: '' })
   for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse']) {
     texts.push({ text: (await http('POST', `/hooks/${event}?agent=claude`, A.token, { session_id: `ra-${nonce()}`, prompt: 'hello', tool_name: 'Read' })).text, sent: '' })
   }
@@ -338,10 +343,11 @@ test('R48: the backfill keeps every row and gives it to Wen', { skip: SKIP }, ()
     asOwner(wen, seedEveryTable('wen'))
     // A device from before R38, which no one claimed.
     exec(`insert into memory.device (name, token_sha256) values ('old-laptop', md5(random()::text));`)
-    const before = new Map(sql(countsBy('', '', false)).map((r) => [r.t, r.n]))
+    const backfilled = OWNED_TABLES.filter((t) => !AFTER_TENANCY.includes(t))
+    const before = new Map(sql(countsBy('', '', false, backfilled)).map((r) => [r.t, r.n]))
     assert.deepEqual([...before].filter(([, n]) => n < 1), [], 'every owned table holds a row before the migration')
     apply(TENANCY)
-    const afterRows = sql(countsBy(wen))
+    const afterRows = sql(countsBy(wen, '', true, backfilled))
     assert.deepEqual(afterRows.filter((r) => r.n !== before.get(r.t)).map((r) => [r.t, before.get(r.t), r.n]), [], 'every count is unchanged')
     assert.deepEqual(afterRows.filter((r) => r.nulls !== 0).map((r) => r.t), [], 'no row lacks an owner')
     assert.deepEqual(afterRows.filter((r) => r.owners !== 1 || r.owner !== wen).map((r) => [r.t, r.owners, r.owner]), [], 'every row is Wen\'s')

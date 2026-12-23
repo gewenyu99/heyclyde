@@ -3,7 +3,7 @@ import {cardVoteReceipt} from "../feedback.ts";
 // redaction, so a card never shows what the text hides: a private entry is its title only, a private blob is withheld, and
 // a recall card lists only what that recall delivered to this MCP session. The text result itself is never touched.
 import { type Row, sql } from "../db.ts";
-import { type AgentScope, canReadEntry, questPermitted } from "../permissions.ts";
+import { type AgentScope, canReadEntry, questReadable } from "../permissions.ts";
 import { provenanceLines, type Viewer } from "../provenance.ts";
 import { fetchEntries, redact } from "../search.ts";
 import { TRIAL_CHANCES } from "../trial.ts";
@@ -77,10 +77,10 @@ async function entryCard(id: string, viewer: Viewer, agentScope: AgentScope = nu
   const rows = await withProvenance([id], viewer, agentScope);
   if (!(id in rows) || !canReadEntry(agentScope, rows[id])) return null;
   const card = memoryCard(rows[id]);
-  const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title,
+  const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
       from memory.link l join memory.entry e on e.owner_id = l.owner_id and e.id = l.dst where l.src = ${id}
-    union all select 'from', l.type, l.src, e.title,
+    union all select 'from', l.type, l.src, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
       from memory.link l join memory.entry e on e.owner_id = l.owner_id and e.id = l.src where l.dst = ${id}
     order by 1, 2, 3`;
@@ -103,7 +103,7 @@ async function artifactCard(c: CardCall) {
   const head = /^Blob ([0-9a-f]{64}): ([^,]+), characters (\d+) to (\d+) of (\d+)\./.exec(c.text);
   const link = /^Blob ([0-9a-f]{64}): ([^,]+), (\d+) bytes\. Download it within 10 minutes: (https:\/\/\S+)$/.exec(c.text);
   if (!head && !link) return null;
-  const candidates = await sql`select x.name, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+  const candidates = await sql`select x.name, e.id, e.readers, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
     from memory.entry_blob x join memory.entry e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = memory.owner_default() and x.sha256 = ${sha} and e.sensitivity <> 'private'
     order by x.name`;
@@ -112,10 +112,12 @@ async function artifactCard(c: CardCall) {
   if (link) return { artifact: { sha256: sha, name, media_type: link[2], size: Number(link[3]), url: link[4], text: null } };
   const body = c.text.slice(c.text.indexOf("\n\n") + 2);
   const [from, to, total] = [Number(head![3]), Number(head![4]), Number(head![5])];
+  const shown = body.length > PREVIEW_MAX ? body.slice(0, PREVIEW_MAX) : body;
+  const actualTo = body.length > PREVIEW_MAX ? from + shown.length : to;
   return {
     artifact: {
-      sha256: sha, name, media_type: head![2], from, to, total, url: null,
-      text: clip(body, PREVIEW_MAX), next: to < total ? to : null,
+      sha256: sha, name, media_type: head![2], from, to: actualTo, total, url: null,
+      text: shown, next: actualTo < total ? actualTo : null,
     },
   };
 }
@@ -133,9 +135,9 @@ async function questsCard(c: CardCall) {
   if (!ids.length && c.args.id !== undefined && /^#?\d{1,15}$/.test(String(c.args.id).trim())) ids.push(Number(String(c.args.id).replace("#", "")));
   const head = c.tool === "list_quests" ? c.text.split("\n")[0] : null;
   if (!ids.length) return { action: c.tool, head: head ?? c.text.split("\n")[0], show: c.args.show ?? "open", quests: [] };
-  const rows = await sql`select * from memory.quest where id = any(${ids}::bigint[])`;
-  const scope = c.agentScope ?? null;
-  const byId = new Map(rows.filter((q) => questPermitted(scope, q).ok).map((q) => [Number(q.id), q]));
+  // Access groups: a quest this agent can't read gets no card.
+  const rows = (await sql`select * from memory.quest where id = any(${ids}::bigint[])`).filter((q) => questReadable(c.agentScope ?? null, q));
+  const byId = new Map(rows.map((q) => [Number(q.id), q]));
   return {
     action: c.tool, head: head ?? c.text.split("\n")[0], show: c.args.show ?? "open",
     quests: ids.filter((id) => byId.has(id)).map((id) => questOf(byId.get(id)!)),

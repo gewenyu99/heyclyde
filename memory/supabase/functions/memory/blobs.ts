@@ -305,8 +305,8 @@ async function deleteStoragePrefix(prefix: string): Promise<number> {
   return removed;
 }
 
-/** Delete every Storage object held under this non-Wen owner's prefix (`<owner>/` and `incoming/<owner>/`). */
+/** Delete every Storage object held under this non-Wen owner's prefix (`<owner>/`, `incoming/<owner>/`, and legacy `cold/<owner>/`). */
 export async function removeOwner(owner: string): Promise<number> {
   if (!storageOn() || !owner || owner === await wen()) return 0;
-  return await deleteStoragePrefix(owner) + await deleteStoragePrefix(`incoming/${owner}`);
+  return await deleteStoragePrefix(owner) + await deleteStoragePrefix(`incoming/${owner}`) + await deleteStoragePrefix(`cold/${owner}`);
 }

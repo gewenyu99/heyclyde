@@ -20,6 +20,7 @@ import {
   questWhereSql,
 } from '../../../memory/supabase/functions/memory/permissions.ts'
 import { TOOLS } from '../../../memory/supabase/functions/memory/mcp.ts'
+import { annotateQuestsForViewer, questLine } from '../../../memory/supabase/functions/memory/quests.ts'
 import { digest, makeId, Refused, resolveEntryDefaults, validate } from '../../../memory/supabase/functions/memory/write.ts'
 
 const agent = (over: Partial<NonNullable<AgentScope>> = {}): NonNullable<AgentScope> => ({
@@ -133,10 +134,16 @@ Deno.test('R70 canReadEntry enforces project and computer isolation and strict_p
   assert.equal(canReadEntry(strictEmpty, clyde), false)
 
   const relaxed = agent({ context: 'hobby', projects: ['clyde'], computer: null, principal: 'mac-mini', strictProjects: false })
-  assert.equal(canReadEntry(relaxed, penny), false, 'declared projects still isolate by default')
-  assert.equal(canReadEntry(relaxed, penny, { project: 'pennywhistle' }), true, 'non-strict allows explicit cross-project filter in allowed realm')
+  assert.equal(canReadEntry(relaxed, penny), true, 'project labels are advisory context when strictProjects is false')
+  assert.equal(canReadEntry(relaxed, penny, { project: 'pennywhistle' }), true, 'explicit project filter still matches in allowed realm')
+  assert.equal(canReadEntry(relaxed, clyde, { project: 'pennywhistle' }), false, 'explicit project filter still narrows')
+  assert.equal(canReadEntry(relaxed, workClyde), false, 'realm ceiling still applies to non-strict agents')
   assert.equal(canReadEntry(relaxed, laptopOnly), false, 'falls back to principal when computer is null')
   assert.equal(canReadEntry(relaxed, miniOnly), true)
+
+  const relaxedSql = entryWhereClauses(fakeDb, 'e', relaxed).map((c: Frag) => c.text).join(' AND ')
+  assert.ok(relaxedSql.includes("e.transferability <> 'project' or e.project_slug is not null"), relaxedSql)
+  assert.ok(!relaxedSql.includes('regexp_replace'), 'non-strict agent projects do not emit SQL project visibility wall')
 
   const withRepo = agent({ context: 'hobby', projects: [], sessionRepo: 'clyde', strictProjects: true })
   assert.equal(canReadEntry(withRepo, clyde), true)
@@ -295,7 +302,7 @@ Deno.test('R70 entryWhereClauses and questWhereSql emit parameterized realm, pro
 })
 
 Deno.test('R70 TOOLS keeps 18 tools and legacy required schemas', () => {
-  assert.equal(TOOLS.length, 19)
+  assert.equal(TOOLS.length, 22)
   const reg = TOOLS.find((t) => t.name === 'register_agent')!
   assert.deepEqual(reg.inputSchema.required, ['name', 'context', 'surface', 'description'])
   for (const prop of ['projects', 'computer', 'type', 'strict_projects']) {
@@ -352,4 +359,63 @@ Deno.test('R70 project/computer transferability with missing identifiers fails c
     resolveEntryDefaults({ pattern: 'observations', scope: 'run:abc' }, 'anyone', null, null),
     { category: 'general', context: 'general', transferability: 'general', project_slug: null, computer: null },
   )
+})
+
+Deno.test('annotateQuestsForViewer keeps all owner quests visible, sorts matches first on open, and tags mismatches', () => {
+  const viewer = {
+    name: 'antigravity',
+    family: 'antigravity',
+    context: 'work',
+    type: 'coding',
+    agentType: 'coding',
+    projects: ['gewenyu99/heyclyde'],
+    repos: ['gewenyu99/heyclyde'],
+    strictProjects: true,
+    computer: 'macbook',
+  }
+  const qOther = {
+    id: 73,
+    title: 'MedDispute task',
+    done_when: 'Fixed.',
+    priority: 'high',
+    context: 'personal',
+    project: 'med-dispute',
+    assignee: 'gemini',
+    posted_by: 'claude',
+    state: 'open',
+    tags: ['gemini'],
+    target: {},
+  }
+  const qMine = {
+    id: 72,
+    title: 'Clyde fix',
+    done_when: 'Green.',
+    priority: 'normal',
+    context: 'work',
+    project: 'gewenyu99/heyclyde',
+    assignee: 'any',
+    posted_by: 'claude',
+    state: 'open',
+    tags: ['clyde'],
+    target: {},
+  }
+
+  // Open listing shows both quests, puts the matching quest first, and tags the non-matching quest as other.
+  const open = annotateQuestsForViewer([qOther, qMine], viewer, { show: 'open' })
+  assert.deepEqual(open.map((x) => x.row.id), [72, 73])
+  assert.equal(open[0].match?.ok, true)
+  assert.equal(open[1].match?.ok, false)
+  const otherLine = questLine(open[1].row, open[1].match)
+  assert.ok(otherLine.includes('#73') && otherLine.includes('other:'), otherLine)
+  const mineLine = questLine(open[0].row, open[0].match)
+  assert.ok(mineLine.includes('#72') && !mineLine.includes('other:'), mineLine)
+
+  // Show=all preserves newest-first order while keeping the advisory tag.
+  const all = annotateQuestsForViewer([qOther, qMine], viewer, { show: 'all' })
+  assert.deepEqual(all.map((x) => x.row.id), [73, 72])
+  assert.equal(all[0].match?.ok, false)
+
+  // Explicit project filter still narrows to that project.
+  const filtered = annotateQuestsForViewer([qOther, qMine], viewer, { show: 'open', projectFilter: 'med-dispute' })
+  assert.deepEqual(filtered.map((x) => x.row.id), [73])
 })

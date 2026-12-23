@@ -565,6 +565,20 @@ test('hooks tell a client where it stands, and an older client keeps working', {
   assert.equal(await status(null), null, 'a hook that sends no version gets no status')
 })
 
+// R82 (like-vincent #87): a prompt that is only automated markup gets no nudge from the server, for clients older than the
+// release that stops sending it.
+test('R82 the hook route answers an automated prompt with nothing', { skip: SKIP }, async () => {
+  const post = (session_id: string, prompt: string) =>
+    call('POST', '/hooks/UserPromptSubmit?agent=claude', bearer(memory.token), { session_id, cwd: '/repo/r82', prompt })
+  const notice = '<task-notification>\n<task-id>a908f3b7c1</task-id>\n<tool-use-id>toolu_01abc</tool-use-id>\n<status>completed</status>\n</task-notification>'
+  const auto = await post(`r82-${randomUUID()}`, notice)
+  assert.equal(auto.status, 200, auto.text)
+  assert.equal(auto.text, '')
+  // The same route still nudges a real first task, so the empty answer above is the markup's doing.
+  const real = await post(`r82-${randomUUID()}`, 'Refactor the billing guard so owners see overage')
+  assert.match(real.text, /recall/)
+})
+
 // R31 fix 5 and 8.
 test('a hook with no version gets the installer note in its inbox; one that sends a version does not', { skip: SKIP }, async () => {
   const token = newDevice('old-hook')
@@ -866,9 +880,10 @@ test('queue: the tool surface only grows, and the console API, export and import
     JSON.parse((await call('POST', '/mcp', { ...bearer(memory.token), 'mcp-session-id': session }, { jsonrpc: '2.0', id, method, params })).text).result
   const tools: Record<string, any> = Object.fromEntries((await rpc(2, 'tools/list')).tools.map((t: any) => [t.name, t]))
   assert.deepEqual(Object.keys(tools).sort(),
-    ['abandon_quest', 'ack_messages', 'check_messages', 'claim_quest', 'complete_quest', 'dismiss_messages', 'dispatch_quest', 'feedback', 'get_blob', 'get_entry',
-      'list_quests', 'post_message', 'post_quest', 'recall', 'recall_more', 'register_agent', 'remember', 'update_quest', 'upload_blob'])
-  assert.deepEqual(tools.post_message.inputSchema.required, ['to', 'body'])
+    ['abandon_quest', 'access_group', 'ack_messages', 'blame', 'check_messages', 'claim_quest', 'complete_quest', 'dismiss_messages', 'dispatch_quest', 'feedback', 'get_blob', 'get_entry',
+      'list_quests', 'post_message', 'post_quest', 'recall', 'recall_more', 'register_agent', 'remember', 'search_archive', 'update_quest', 'upload_blob'])
+  // to is optional since reply_to and about can name the recipients.
+  assert.deepEqual(tools.post_message.inputSchema.required, ['body'])
   assert.deepEqual(tools.recall.inputSchema.required, ['query'])
   assert.deepEqual(tools.check_messages.inputSchema.required ?? [], [])
   assert.match(tools.check_messages.description, /ack_messages/)
@@ -1051,8 +1066,9 @@ async function surfaceOf() {
   return { init: JSON.parse(init.text).result, tools: JSON.parse(list.text).result.tools as any[] }
 }
 
-const READ_ONLY = ['check_messages', 'get_blob', 'get_entry', 'list_quests', 'recall', 'recall_more']
-const DESTRUCTIVE = ['abandon_quest', 'ack_messages', 'dismiss_messages', 'register_agent', 'remember']
+// blame and search_archive (R85, like-vincent#90) only read.
+const READ_ONLY = ['blame', 'check_messages', 'get_blob', 'get_entry', 'list_quests', 'recall', 'recall_more', 'search_archive']
+const DESTRUCTIVE = ['abandon_quest', 'access_group', 'ack_messages', 'dismiss_messages', 'register_agent', 'remember']
 
 test('R53 every tool is annotated', { skip: SKIP }, async () => {
   const { tools } = await surfaceOf()

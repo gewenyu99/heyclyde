@@ -102,7 +102,7 @@ test('R47 post_quest refuses fields past their limits and writes nothing', { ski
   const s = await agent('r47-post2')
   const ok = { title: 'A quest', brief: 'A brief.', done_when: 'It is done.' }
   const bad: Record<string, unknown>[] = [
-    { title: 'x'.repeat(121) }, { brief: 'x'.repeat(501) }, { done_when: '' }, { done_when: 'x'.repeat(301) },
+    { title: 'x'.repeat(121) }, { brief: 'x'.repeat(4001) }, { done_when: '' }, { done_when: 'x'.repeat(301) },
     { priority: 'unrecognized' }, { context: 'invalid-realm' }, { tags: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] }, { for: 'Bad Name' },
   ]
   const before = countOf('quest', 'true')
@@ -114,6 +114,31 @@ test('R47 post_quest refuses fields past their limits and writes nothing', { ski
   const r = await s.send('post_quest', { ...ok, title: 't'.repeat(120), brief: 'b'.repeat(500) })
   assert.equal(r.error, false, r.text)
   assert.match(r.text, QUEST)
+})
+
+// R42, amended 2026-12-19 (like-vincent#46): a brief over 500 characters keeps its first 500 at a boundary, and the full
+// brief becomes the quest's brief.md artifact, which claim_quest lists and get_blob reads.
+test('R42 a long brief overflows to brief.md', { skip: SKIP }, async () => {
+  const s = await agent('r42-brief')
+  const brief = Array.from({ length: 12 }, (_, i) => `Part ${i} of the brief explains one more step to take. `).join('').trim().slice(0, 524)
+  assert.equal(brief.length, 524)
+  const r = await s.send('post_quest', { title: `Long brief ${nonce()}`, brief, done_when: 'The steps are done.' })
+  assert.equal(r.error, false, r.text)
+  assert.match(r.text, /^Posted quest #/)
+  const id = Number((QUEST.exec(r.text) ?? assert.fail(r.text))[1])
+  assert.ok(String(quest(id).brief).length <= 500, `${String(quest(id).brief).length}`)
+  assert.ok(r.text.includes('brief.md'), r.text)
+  const [blob] = sql(`select x.sha256, convert_from(b.content, 'UTF8') as text from memory.quest_blob x
+    join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256 where x.quest_id = ${id} and x.name = 'brief.md' and x.role = 'brief'`)
+  assert.ok(blob, 'brief.md is on the quest')
+  assert.equal(blob.text, brief)
+  const worker = await agent('r42-brief-worker')
+  const claimed = await worker.send('claim_quest', { id })
+  assert.equal(claimed.error, false, claimed.text)
+  assert.ok(claimed.text.includes('brief.md'), claimed.text)
+  const read = await worker.send('get_blob', { sha256: blob.sha256 })
+  assert.equal(read.error, false, read.text)
+  assert.ok(read.text.includes(brief.slice(-60)), read.text)
 })
 
 test('R47 quests pass the judge', { skip: SKIP }, async () => {
@@ -144,13 +169,15 @@ test('R47 claim, update and complete a quest', { skip: SKIP }, async () => {
   assert.equal(claimed.error, false, claimed.text)
   assert.ok(claimed.text.includes(`Claimed quest #${id}`), claimed.text)
   assert.ok(claimed.text.includes(doneWhen), claimed.text)
+  // R86 (like-vincent#91): the default lease is 240 minutes.
+  assert.ok(claimed.text.includes('(240 minutes)'), claimed.text)
   const left = leaseLeft(id)
-  assert.ok(left >= 7190 && left <= 7200, `lease ${left}`)
+  assert.ok(left >= 14390 && left <= 14400, `lease ${left}`)
   sql(`update memory.quest set lease_until = now() + interval '1 minute' where id = ${id}`)
   const updated = await worker.send('update_quest', { id, note: 'Half the links are fixed.' })
   assert.equal(updated.error, false, updated.text)
   const renewed = leaseLeft(id)
-  assert.ok(renewed >= 7190 && renewed <= 7200, `renewed lease ${renewed}`)
+  assert.ok(renewed >= 14390 && renewed <= 14400, `renewed lease ${renewed}`)
   assert.equal(notes(id, 'progress'), 1)
   const done = await worker.send('complete_quest', { id, evidence: 'Every link answers 200 in the link checker.', entry_id: entry })
   assert.equal(done.error, false, done.text)
@@ -192,12 +219,123 @@ test('R47 an expired lease reopens the quest', { skip: SKIP }, async () => {
   assert.equal(q.claimed_by, null)
   assert.equal(notes(id, 'reopen'), 1)
   assert.equal((await b.send('claim_quest', { id })).error, false)
+  // The old claimer's note is only a comment now, and says who holds the claim.
   const upd = await a.send('update_quest', { id, note: 'Still on it.' })
-  assert.equal(upd.error, true, upd.text)
-  assert.ok(upd.text.includes('r47-b4'), upd.text)
+  assert.equal(upd.error, false, upd.text)
+  assert.ok(upd.text.includes('comment') && upd.text.includes('r47-b4'), upd.text)
+  assert.equal(quest(id).claimed_by, 'r47-b4')
   const done = await a.send('complete_quest', { id, evidence: 'Done.', entry_id: await entryBy(a) })
   assert.equal(done.error, true, done.text)
   assert.ok(done.text.includes('r47-b4'), done.text)
+})
+
+// ---------------------------------------------------------------------------------------------------------- R86 (like-vincent#91)
+const leaseAt = (id: number) => String(sql(`select lease_until::text as t from memory.quest where id = ${id}`)[0].t)
+const LEASE_LINE = (id: number) => `Quest #${id}'s lease ends at`
+
+test('R86 any call by the holder renews its lease', { skip: SKIP }, async () => {
+  const poster = await agent('r86-post1')
+  const a = await agent('r86-a1')
+  const b = await agent('r86-b1')
+  const id = await post(poster)
+  assert.equal((await a.send('claim_quest', { id })).error, false)
+  sql(`update memory.quest set lease_until = now() + interval '10 minutes' where id = ${id}`)
+  // Another agent of the same owner renews nothing.
+  const pinned = leaseAt(id)
+  assert.equal((await b.send('recall', { query: 'oolong temperature' })).error, false)
+  assert.equal(leaseAt(id), pinned, "another agent's call leaves the lease alone")
+  // The same name on another device renews nothing either: the claim is the name and the device.
+  // Registering the name there is refused (it is a's), so this session goes by the client name, which resolves to the same name.
+  const elsewhere = await open(newDevice(`r86-dev-${nonce()}`), 'r86-a1')
+  assert.equal((await elsewhere.send('recall', { query: 'oolong temperature' })).error, false)
+  assert.equal(leaseAt(id), pinned, 'the same name on another device leaves the lease alone')
+  // The holder's own call, of a tool that isn't a quest tool, renews it to a full lease.
+  assert.equal((await a.send('recall', { query: 'oolong temperature' })).error, false)
+  const left = leaseLeft(id)
+  assert.ok(left >= 14380 && left <= 14400, `renewed lease ${left}`)
+  assert.equal(quest(id).state, 'claimed')
+})
+
+test('R86 the holder hears before its lease ends', { skip: SKIP }, async () => {
+  const poster = await agent('r86-post2')
+  const a = await agent('r86-a2')
+  const b = await agent('r86-b2')
+  const id = await post(poster)
+  const mine = await entryBy(a)
+  assert.equal((await a.send('claim_quest', { id })).error, false)
+  // Plenty of lease left: no warning.
+  const calm = await a.send('get_entry', { id: mine })
+  assert.equal(calm.text.includes('lease ends'), false, calm.text)
+  // 470 minutes since the claim and 5 left: renewal stops at 480 past the claim, and the reply says so.
+  sql(`update memory.quest_note set created_at = now() - interval '470 minutes' where quest_id = ${id} and kind = 'claim'`)
+  sql(`update memory.quest set claimed_at = now() - interval '470 minutes', lease_until = now() + interval '5 minutes' where id = ${id}`)
+  const warned = await a.send('get_entry', { id: mine })
+  const left = leaseLeft(id)
+  assert.ok(left <= 600, `the 480-minute cap holds: ${left} s left`)
+  assert.equal(warned.text.split(LEASE_LINE(id)).length - 1, 1, warned.text)
+  assert.equal(warned.text.split(`update_quest {id: ${id}, note}`).length - 1, 1, warned.text)
+  // Nobody else hears about A's lease.
+  const other = await b.send('get_entry', { id: mine })
+  assert.equal(other.text.includes('lease ends'), false, other.text)
+  // A progress note starts the cap over, and the warning stops.
+  assert.equal((await a.send('update_quest', { id, note: 'Still on it, half done.' })).error, false)
+  const after = await a.send('get_entry', { id: mine })
+  assert.equal(after.text.includes('lease ends'), false, after.text)
+})
+
+test('R86 an expired lease is not revived', { skip: SKIP }, async () => {
+  const poster = await agent('r86-post3')
+  const a = await agent('r86-a3')
+  const b = await agent('r86-b3')
+  const id = await post(poster)
+  assert.equal((await a.send('claim_quest', { id })).error, false)
+  sql(`update memory.quest set lease_until = now() - interval '1 second' where id = ${id}`)
+  assert.equal((await a.send('recall', { query: 'oolong temperature' })).error, false)
+  assert.equal((await b.send('list_quests', {})).error, false)
+  const q = quest(id)
+  assert.equal(q.state, 'open')
+  assert.equal(q.claimed_by, null)
+  assert.equal(notes(id, 'reopen'), 1)
+})
+
+test('R86 renewal stays cheap with 2,000 claims', { skip: SKIP }, async () => {
+  const poster = await agent('r86-post4')
+  const a = await agent('r86-a4')
+  const id = await post(poster)
+  const mine = await entryBy(a)
+  assert.equal((await a.send('claim_quest', { id })).error, false)
+  sql(`insert into memory.quest (title, brief, done_when, context, posted_by, posted_device, state, claimed_by, claimed_device,
+      claimed_at, lease_minutes, lease_until)
+    select 'Seeded claim ' || g, 'A seeded brief.', 'Seeded done.', 'work', 'r86-seed', 'clyde-test', 'claimed',
+      'r86-seed-' || (g % 50), 'clyde-test', now(), 240, now() + interval '4 hours'
+    from generate_series(1, 2000) g`)
+  sql('analyze memory.quest')
+  try {
+    const times: number[] = []
+    for (let i = 0; i < 21; i++) {
+      const t0 = performance.now()
+      const r = await a.send('get_entry', { id: mine })
+      times.push(performance.now() - t0)
+      assert.equal(r.error, false, r.text)
+    }
+    times.sort((x, y) => x - y)
+    assert.ok(times[10] <= 500, `median ${times[10]} ms`)
+  } finally {
+    sql(`delete from memory.quest where posted_by = 'r86-seed'`)
+  }
+})
+
+test('R86 the instructions and claim_quest describe the renewing lease', { skip: SKIP }, async () => {
+  const init = await bed.call('POST', '/mcp', bearer(memory.token),
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'r86-tools' } } })
+  const instructions: string = JSON.parse(init.text).result.instructions
+  assert.ok(instructions.includes('4-hour lease'), instructions)
+  assert.ok(instructions.includes('renews'), instructions)
+  assert.equal(instructions.includes('2-hour'), false, instructions)
+  const list = await bed.call('POST', '/mcp', { ...bearer(memory.token), 'mcp-session-id': String(init.headers['mcp-session-id']) },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
+  const claim = JSON.parse(list.text).result.tools.find((t: any) => t.name === 'claim_quest')
+  assert.match(claim.inputSchema.properties.lease_minutes.description, /default 240/)
 })
 
 test('R47 only the claimer updates or completes a quest', { skip: SKIP }, async () => {
@@ -207,12 +345,17 @@ test('R47 only the claimer updates or completes a quest', { skip: SKIP }, async 
   const id = await post(poster)
   assert.equal((await a.send('claim_quest', { id })).error, false)
   const before = countOf('quest_note', `quest_id = ${id}`)
-  for (const r of [await b.send('update_quest', { id, note: 'Mine now.' }),
-    await b.send('complete_quest', { id, evidence: 'Done.', entry_id: await entryBy(b) })]) {
-    assert.equal(r.error, true, r.text)
-    assert.ok(r.text.includes('claimed by r47-a5'), r.text)
-  }
-  assert.equal(countOf('quest_note', `quest_id = ${id}`), before)
+  const lease = quest(id).lease_until
+  // Another agent's update is a comment: the claim and lease stay.
+  const comment = await b.send('update_quest', { id, note: 'Mine now.' })
+  assert.equal(comment.error, false, comment.text)
+  assert.ok(comment.text.includes('claimed by r47-a5'), comment.text)
+  assert.deepEqual(quest(id).lease_until, lease)
+  const r = await b.send('complete_quest', { id, evidence: 'Done.', entry_id: await entryBy(b) })
+  assert.equal(r.error, true, r.text)
+  assert.ok(r.text.includes('claimed by r47-a5'), r.text)
+  assert.equal(countOf('quest_note', `quest_id = ${id}`), before + 1)
+  assert.equal(notes(id, 'comment'), 1)
   assert.equal(quest(id).state, 'claimed')
   assert.equal(quest(id).claimed_by, 'r47-a5')
 })
@@ -256,25 +399,36 @@ test('R47 abandon_quest: the claimer releases it, the poster withdraws it', { sk
   assert.ok(late.text.includes('abandoned'), late.text)
 })
 
-test('R47 a quest for an agent or family can be claimed only by it', { skip: SKIP }, async () => {
+test('R47 a quest tagged for an agent or family is annotated in list_quests and claimable with an advisory note', { skip: SKIP }, async () => {
   const poster = await agent('r47-post9')
   await agent('r47-a8')
   const b = await agent('r47-b8')
   const forCodex = await post(poster, { for: 'codex' })
   const forA = await post(poster, { for: 'r47-a8' })
   const claude = await open(memory.token, 'claude-code')
-  const wrong = await claude.send('claim_quest', { id: forCodex })
-  assert.equal(wrong.error, true, wrong.text)
-  assert.ok(wrong.text.includes('for codex'), wrong.text)
+  const listedForClaude = await claude.send('list_quests', {})
+  assert.ok(listed(listedForClaude.text).has(forCodex), listedForClaude.text)
+  assert.ok(listedForClaude.text.includes('other: quest is for codex'), listedForClaude.text)
+  const crossClaim = await claude.send('claim_quest', { id: forCodex })
+  assert.equal(crossClaim.error, false, crossClaim.text)
+  assert.ok(crossClaim.text.includes('quest is for codex'), crossClaim.text)
+  assert.equal((await claude.send('abandon_quest', { id: forCodex, reason: 'handing to codex' })).error, false)
   const codex = await open(memory.token, 'codex-mcp-client')
-  assert.equal((await codex.send('claim_quest', { id: forCodex })).error, false)
-  assert.equal((await b.send('claim_quest', { id: forA })).error, true)
+  const codexClaim = await codex.send('claim_quest', { id: forCodex })
+  assert.equal(codexClaim.error, false, codexClaim.text)
+  assert.ok(!codexClaim.text.includes('tagged for another agent/scope'), codexClaim.text)
+  const bClaim = await b.send('claim_quest', { id: forA })
+  assert.equal(bClaim.error, false, bClaim.text)
+  assert.ok(bClaim.text.includes('quest is for r47-a8'), bClaim.text)
+  assert.equal((await b.send('abandon_quest', { id: forA, reason: 'handing to r47-a8' })).error, false)
   // The same profile again, in a session of its own.
   const a = await open(memory.token, 'r47-a8-app')
-  assert.equal((await a.send('claim_quest', { id: forA })).error, false)
+  const aClaim = await a.send('claim_quest', { id: forA })
+  assert.equal(aClaim.error, false, aClaim.text)
+  assert.ok(!aClaim.text.includes('tagged for another agent/scope'), aClaim.text)
 })
 
-test('R47 list_quests filters by state, mine, tag and context, and defaults to the agent\'s context', { skip: SKIP }, async () => {
+test('R47 list_quests shows all owner quests with advisory tags and honors explicit state, mine, tag and context filters', { skip: SKIP }, async () => {
   const poster = await agent('r47-post10', 'both')
   const a = await agent('r47-a9')
   const home = await agent('r47-home9', 'personal')
@@ -287,15 +441,23 @@ test('R47 list_quests filters by state, mine, tag and context, and defaults to t
   assert.equal((await a.send('claim_quest', { id: d })).error, false)
   const evidence = `Checked ${nonce()} by hand.`
   assert.equal((await a.send('complete_quest', { id: d, evidence, entry_id: await entryBy(a) })).error, false)
-  const mine = listed((await a.send('list_quests', {})).text)
-  assert.ok(mine.has(w) && mine.has(b), [...mine].join(','))
-  assert.ok(!mine.has(p) && !mine.has(d), [...mine].join(','))
-  const theirs = listed((await home.send('list_quests', {})).text)
-  assert.ok(theirs.has(p) && theirs.has(b) && !theirs.has(w), [...theirs].join(','))
+  // R84 (like-vincent #89): with no context, a work agent sees its own realm and is told how many it left out.
+  const defaultList = await a.send('list_quests', {})
+  const mine = listed(defaultList.text)
+  assert.ok(mine.has(w) && mine.has(b) && !mine.has(p), [...mine].join(','))
+  assert.ok(!mine.has(d), [...mine].join(','))
+  assert.match(defaultList.text.split('\n')[0], /[1-9]\d* more in other realms \(context: all\)\./)
+  const bothList = await poster.send('list_quests', {})
+  assert.ok(listed(bothList.text).has(w) && listed(bothList.text).has(p) && listed(bothList.text).has(b), bothList.text)
+  assert.equal(bothList.text.split('more in other realms').length - 1, 0)
+  const workOnly = listed((await a.send('list_quests', { context: 'work' })).text)
+  assert.ok(workOnly.has(w) && workOnly.has(b) && !workOnly.has(p), [...workOnly].join(','))
+  const personalOnly = listed((await home.send('list_quests', { context: 'personal' })).text)
+  assert.ok(personalOnly.has(p) && personalOnly.has(b) && !personalOnly.has(w), [...personalOnly].join(','))
   const all = listed((await poster.send('list_quests', { context: 'all' })).text)
   assert.ok(all.has(w) && all.has(p) && all.has(b), [...all].join(','))
-  const isolated = listed((await a.send('list_quests', { context: 'all' })).text)
-  assert.ok(isolated.has(w) && isolated.has(b) && !isolated.has(p), [...isolated].join(','))
+  const crossVisible = listed((await a.send('list_quests', { context: 'all' })).text)
+  assert.ok(crossVisible.has(w) && crossVisible.has(b) && crossVisible.has(p), [...crossVisible].join(','))
   const tagged = listed((await a.send('list_quests', { tag: 'r47t' })).text)
   assert.ok(tagged.has(w) && !tagged.has(b), [...tagged].join(','))
   const own = listed((await a.send('list_quests', { show: 'mine' })).text)
@@ -303,6 +465,14 @@ test('R47 list_quests filters by state, mine, tag and context, and defaults to t
   const done = await a.send('list_quests', { show: 'done' })
   assert.ok(listed(done.text).has(d), done.text)
   assert.ok(done.text.includes(evidence), done.text)
+})
+
+test('R84 list_quests says its default is the caller\'s realm', { skip: SKIP }, async () => {
+  const s = await open()
+  const r = await bed.call('POST', '/mcp', { ...bearer(memory.token), 'mcp-session-id': s.id }, { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} })
+  const tool = JSON.parse(r.text).result.tools.find((t: { name: string }) => t.name === 'list_quests')
+  assert.ok(tool.description.includes('Default: your own realm'), tool.description)
+  assert.equal(tool.description.split('Default: all').length - 1, 0)
 })
 
 test('R47 recall finds a completed quest', { skip: SKIP }, async () => {
@@ -398,11 +568,11 @@ test('R47 tools/list includes Paseo dispatch and the quest tools and the instruc
   const before: Record<string, string[]> = {
     register_agent: ['name', 'context', 'surface', 'description'], recall: ['query'], recall_more: ['retrieval_id'], get_entry: ['id'],
     get_blob: ['sha256'], upload_blob: ['sha256', 'size'], remember: ['pattern', 'title', 'body', 'evidence'], feedback: ['retrieval_id'],
-    post_message: ['to', 'body'], check_messages: [], ack_messages: ['ids'], dismiss_messages: [],
+    post_message: ['body'], check_messages: [], ack_messages: ['ids'], dismiss_messages: [],
   }
   for (const [name, req] of Object.entries(before)) assert.deepEqual(required(name), req, name)
   assert.deepEqual(required('dispatch_quest'), ['action'])
-  assert.equal(Object.keys(tools).length, 19)
+  assert.equal(Object.keys(tools).length, 22, '19, plus blame and search_archive (R85), and access_group')
 })
 
 test('Paseo dispatchprioritizes urgent work, fences acknowledgements, and recovers the same lease', {skip: SKIP}, async () => {
@@ -441,10 +611,11 @@ test('Paseo dispatchprioritizes urgent work, fences acknowledgements, and recove
   assert.equal((await session.send('abandon_quest', { id: normal, reason: 'done testing exclusivity' })).error, false);
 });
 
-test('Paseo account board sees other projects and claimed jobs while a scoped worker cannot take them', {skip:SKIP}, async()=>{
+test('Paseo account board sees other projects and claimed jobs while auto-dispatch still scopes workers', {skip:SKIP}, async()=>{
   const poster=await agent('paseo-global-author'), assignee=await agent('paseo-global-writer')
   await assignee.send('register_agent',{name:'paseo-global-writer',surface:'paseo',description:'Test writer',context:'work',projects:['owner/one'],strict_projects:true})
-  const outside=await post(poster,{project:'owner/two'}),owned=await post(poster,{project:'owner/one'})
+  const tag=`paseoscope${nonce()}`
+  const outside=await post(poster,{project:'owner/two',tags:[tag]}),owned=await post(poster,{project:'owner/one',tags:[tag]})
   assert.equal((await assignee.send('claim_quest',{id:owned})).error,false)
   const display=await open(memory.token,'clyde-paseo-board')
   const list=await display.send('list_quests',{show:'board',after:outside-1,limit:1})
@@ -453,7 +624,7 @@ test('Paseo account board sees other projects and claimed jobs while a scoped wo
   const second=JSON.parse((await display.send('list_quests',{show:'board',after:first.after})).text.split('\n')[0])
   assert.ok(second.quests.some((q:any)=>q.id===owned && q.state==='claimed'))
   assert.ok((await assignee.send('list_quests',{show:'board'})).error)
-  assert.ok((await assignee.send('claim_quest',{id:outside})).error)
+  assert.equal((await assignee.send('dispatch_quest',{action:'peek',areas:[tag]})).text,'null')
 })
 
 // ------------------------------------------------------------------ the tests below empty tables or reset every quest

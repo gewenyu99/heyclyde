@@ -1,5 +1,5 @@
 /**
- * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 16 global ones and the 31 an owner holds, and
+ * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 18 global ones and the 32 an owner holds, and
  * SQL that writes one row into every owned table for whoever memory.owner names. The SQL never names owner_id except on the
  * four billing tables whose key always was the owner, so it runs both before the tenancy migration (to check its backfill)
  * and after it (where each row's owner comes from memory.owner).
@@ -12,10 +12,12 @@ export const WEN_ID = '7e570000-0000-4000-8000-00000000c1de'
 export const GLOBAL_TABLES = [
   'setting', 'link_type_weight', 'param_set', 'allocation', 'auth_miss', 'question', 'qrel', 'allowed_email', 'plan',
   'billing_event', 'billing_action', 'signup_attempt', 'oauth_consent', 'install_claim', 'openai_usage', 'embed_usage',
+  // Partner invites (20261122020000_partner_invites.sql): service role only, memory_tenant holds no privilege on either.
+  'invite', 'invite_redemption',
 ]
 
 export const OWNED_TABLES = [
-  'account', 'admin_audit', 'agent', 'agent_binding', 'blob', 'board_seen', 'burst', 'co_use', 'confidence_log', 'device',
+  'access_group', 'account', 'admin_audit', 'agent', 'agent_binding', 'blob', 'board_seen', 'burst', 'co_use', 'confidence_log', 'device',
   'entitlement', 'entry', 'entry_blob', 'entry_embedding', 'entry_provenance', 'event', 'feedback', 'judge_cache', 'link',
   'mcp_client', 'mcp_session', 'message', 'message_delivery', 'quest', 'quest_blob', 'quest_note', 'retrieval',
   'shadow_retrieval', 'source', 'upload', 'usage',
@@ -64,12 +66,19 @@ begin
   insert into memory.quest_blob (quest_id, name, sha256) values (qid, 'seed.txt', ${sha(1)});
   insert into memory.quest_note (quest_id, author, kind) values (qid, 'seed-agent', 'post');
   insert into memory.upload (sha256, principal, size, media_type) values (${sha(2)}, 'seed-device', 4, 'text/plain');
+  -- R48's backfill test seeds the schema from before access groups.
+  if to_regclass('memory.access_group') is not null then
+    insert into memory.access_group (name, members, created_by) values ('seed-group', '["agent:seed-agent"]', 'seed-agent');
+  end if;
 end $seed$;`
 }
 
+/** Owned tables made after the tenancy migration, which R48's backfill never saw. */
+export const AFTER_TENANCY = ['access_group']
+
 /** A statement that counts each owned table's rows: total, null owners, and the rows of owner a and of owner b. */
-export function countsBy(a = '', b = '', withOwner = true): string {
-  return OWNED_TABLES.map((t) => withOwner
+export function countsBy(a = '', b = '', withOwner = true, tables = OWNED_TABLES): string {
+  return tables.map((t) => withOwner
     ? `select '${t}' as t, count(*)::int as n, count(*) filter (where owner_id is null)::int as nulls,
         count(distinct owner_id)::int as owners, min(owner_id::text) as owner,
         count(*) filter (where owner_id::text = '${a}')::int as a, count(*) filter (where owner_id::text = '${b}')::int as b from memory.${t}`

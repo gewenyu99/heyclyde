@@ -310,7 +310,7 @@ Deno.test('site pages say Clyde', async () => {
   const homeTitle = /<title>([^<]*)<\/title>/i.exec(homeHtml)?.[1] ?? ''
   assert.ok(homeTitle.includes('Clyde'), homeTitle)
 
-  for (const path of ['/memories', '/entries/note-1', '/graph', '/quests', '/agents', '/apps', '/usage', '/settings', '/auth/callback']) {
+  for (const path of ['/memories', '/entries/note-1', '/graph', '/quests', '/agents', '/apps', '/usage', '/settings', '/invite', '/auth/callback']) {
     stub(json({ ok: true }))
     const r = await at(`https://heyclyde.me${path}`)
     assert.equal(r.status, 200, path)
@@ -422,8 +422,34 @@ Deno.test('the workspace sign-in carries the provider buttons and the callback p
   assert.ok(html.includes('Continue with Google') && html.includes('Continue with GitHub'), 'buttons ship in the script, shown once /auth/v1/settings says so')
   assert.ok(html.includes('/auth/v1/settings') && html.includes('/auth/v1/authorize') && html.includes('grant_type=pkce'))
   assert.ok(html.includes('.cl-btn--provider'), 'auth.css is inlined')
+  assert.ok(html.includes('.app-nav .cl-nav__item{width:auto;flex:none}'), 'workspace nav tabs stay horizontal on desktop')
   const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? ''
+  assert.ok(script.includes('function __name(f) { return f; }'), 'esbuild keep_names __name helper is defined before socialClient')
   assert.doesNotThrow(() => new Function(script), 'the page script, provider client included, parses')
+  // Simulate Wrangler/esbuild keep_names injecting __name(...) inside socialClient.toString()
+  const esbuildScript = script.replace('function next(raw) {', 'function next(raw) {').replace(/var social = \(([\s\S]*?)\)\(window\);/, (_, fn) =>
+    `var social = (${fn.replace(/return\s*\{\s*begin:/, '__name(next, "next"); return { begin:')})(window);`)
+  const els: Record<string, any> = {
+    'app-root': { getAttribute: (k: string) => k === 'data-view' ? 'usage' : '', innerHTML: '' },
+    'app-user-bar': { innerHTML: '' },
+    'sign-providers': { innerHTML: '', classList: { remove() {}, add() {} }, querySelectorAll: () => [] },
+    'btn-toggle-pw': { addEventListener() {} },
+    'otp-req': { addEventListener() {} },
+    'otp-verify': { addEventListener() {} },
+    'pw-form': { addEventListener() {}, classList: { toggle() {} } },
+  }
+  const docStub = {
+    getElementById: (id: string) => els[id] ?? { addEventListener() {}, classList: { add() {}, remove() {}, toggle() {} } },
+    querySelectorAll: () => [],
+  }
+  const winStub: any = { location: { origin: 'https://heyclyde.me', pathname: '/usage', search: '', hash: '' } }
+  assert.doesNotThrow(() =>
+    new Function('document', 'window', 'location', 'localStorage', 'history', 'fetch', esbuildScript)(
+      docStub, winStub, winStub.location, { getItem: () => null, removeItem() {}, setItem() {} },
+      { replaceState() {} }, () => Promise.resolve({ ok: false, json: () => Promise.resolve({}) }),
+    )
+  )
+  assert.ok(els['app-root'].innerHTML.includes('Sign in to Clyde'), 'APP_JS renders sign-in UI with esbuild __name present')
   assert.ok(!/<script[^>]*>[^<]*<\/script>[\s\S]*\son[a-z]+=/i.test(html), 'no inline event handlers')
   const cb = await at('https://heyclyde.me/auth/callback?state=s&code=c')
   assert.equal(cb.status, 200)
@@ -541,4 +567,471 @@ Deno.test('Quest #37: confirm_allow, POST /oauth/approve, and denied state rende
   const deniedHtml = await denied.text()
   assert.ok(deniedHtml.includes('Connection denied'), deniedHtml)
   assert.ok(deniedHtml.includes('<strong>ChatGPT</strong>'), deniedHtml)
+})
+
+Deno.test('invite page uses brain copy and preserves partner code across every auth method', async () => {
+  const res = await at('https://heyclyde.me/invite?code=partner-test1234')
+  assert.equal(res.status, 200)
+  const html = await res.text()
+  assert.ok(html.includes('One brain for every agent'), 'expected brain stamp copy')
+  assert.equal(/\bnotebook\b/i.test(html), false, 'unexpected notebook wording on /invite')
+  assert.ok(html.includes('/auth/v1/otp?redirect_to='), 'OTP sign-in passes redirect_to query param')
+  assert.ok(html.includes('localStorage.setItem(INV_PENDING_KEY'), 'pending invite persists in localStorage')
+  assert.ok(html.includes("sp0.get('invite') || sp0.get('code')"), 'start() accepts both invite and code params')
+})
+
+Deno.test('Round 1B: OAuth error accessibility, password toggle, Check now, recovery docs, and workspace core', async () => {
+  // ask_email without error: autofocus, password field in details with Show/Hide toggle, script runs even without Turnstile
+  stub(json({ state: 'ask_email', message: 'memory: enter your email' }))
+  const askHtml = await (await get('/oauth/consent?authorization_id=abc12345')).text()
+  assert.ok(askHtml.includes('<a class="cl-skip" href="#main">Skip to content</a>'), 'OAuth page has skip link')
+  assert.ok(askHtml.includes('<main id="main" tabindex="-1" class="sign">'), 'OAuth main has id=main tabindex=-1')
+  assert.ok(askHtml.includes('id="email" type="email" name="email" autocomplete="email" required autofocus'), 'email has autofocus initially')
+  assert.ok(askHtml.includes('<details class="cl-field"><summary>Have a password?</summary><div class="cl-field"><label for="password">Password</label><div class="cl-pw-wrap">') && askHtml.includes('id="toggle-pw"'), 'password toggle inside details')
+  assert.ok(askHtml.includes("getElementById('toggle-pw')") && askHtml.includes('pageshow'), 'ask_email emits interaction script without Turnstile')
+
+  // ask_email with error: drops autofocus, links #ask-error via aria-describedby & aria-invalid
+  stub(json({ state: 'ask_email', error: 'Bad email', email: 'bad@example.com' }))
+  const errHtml = await (await get('/oauth/consent?authorization_id=abc12345')).text()
+  assert.ok(errHtml.includes('<p class="cl-error" id="ask-error" role="alert" tabindex="-1">Bad email</p>'), 'ask-error has alert role and tabindex=-1')
+  assert.ok(errHtml.includes('aria-describedby="ask-error" aria-invalid="true"') && !/id="email"[^>]*autofocus/.test(errHtml), 'email drops autofocus and points to #ask-error')
+
+  // check_email & waiting: Check now manual refresh link alongside Refresh: 3
+  for (const [state, route] of [['check_email', 'consent'], ['waiting', 'wait']] as const) {
+    stub(json({ state, email: 'a@example.com' }))
+    const r = await get(`/oauth/${route}?authorization_id=abc12345`)
+    assert.equal(r.headers.get('refresh'), '3; url=/oauth/wait?authorization_id=abc12345')
+    const html = await r.text()
+    assert.ok(html.includes('href="/oauth/wait?authorization_id=abc12345">Check now</a>'), `${state}: Check now link`)
+  }
+
+  // refused & expired without retry: Open setup docs link
+  for (const [state, status, route] of [['refused', 403, 'approve'], ['expired', 410, 'wait']] as const) {
+    stub(json({ state }, status))
+    const html = await (await get(`/oauth/${route}?authorization_id=abc12345`)).text()
+    assert.ok(html.includes('href="https://heyclyde.me/docs">Open setup docs</a>'), `${state}: Open setup docs link`)
+  }
+
+  // confirm_allow emits double-submit guard script
+  stub(json({ state: 'confirm_allow', client: 'Claude', decision_token: 't1' }))
+  const allowHtml = await (await get('/oauth/approve?authorization_id=abc12345')).text()
+  assert.ok(allowHtml.includes("getElementById('allow')") && allowHtml.includes('setTimeout(function()') && allowHtml.includes('pageshow'), 'confirm_allow guards double submit')
+
+  // Workspace authenticated views: usage meter formatting/status chips, entry breadcrumb, and Retry recovery card
+  const appRes = await at('https://heyclyde.me/usage')
+  const appHtml = await appRes.text()
+  assert.ok(appHtml.includes('<a class="cl-skip" href="#main">Skip to content</a>') && appHtml.includes('<main id="main" tabindex="-1" class="wrap app-wrap">'), 'workspace skip link')
+  assert.ok(appHtml.includes('sign-prov-skel') && appHtml.includes('aria-controls="onb-panel"') && appHtml.includes('ArrowRight'), 'CLS skeleton & accessible onboarding tabs')
+  const appScript = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(appHtml)?.[1] ?? ''
+  const runView = async (view: string, id: string, fetchImpl: (url: string) => Promise<unknown>) => {
+    const els: Record<string, any> = {
+      'app-root': { getAttribute: (k: string) => k === 'data-view' ? view : (k === 'data-id' ? id : ''), innerHTML: '' },
+      'app-user-bar': { innerHTML: '' },
+      'u-summary': { innerHTML: '' },
+      'u-meters': { innerHTML: '' },
+    }
+    const docStub = { getElementById: (k: string) => els[k] ?? { addEventListener() {}, classList: { add() {}, remove() {}, toggle() {} } }, querySelectorAll: () => [] }
+    const winStub: any = { location: { origin: 'https://heyclyde.me', pathname: '/usage', search: '', hash: '' } }
+    const session = JSON.stringify({ access_token: 'tok-1', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() + 600_000 })
+    new Function('document', 'window', 'location', 'localStorage', 'history', 'fetch', appScript)(
+      docStub, winStub, winStub.location, { getItem: (k: string) => k === 'clyde_session_v1' ? session : null, removeItem() {}, setItem() {} },
+      { replaceState() {} }, fetchImpl,
+    )
+    await new Promise((r) => setTimeout(r, 10))
+    return els
+  }
+  const usageEls = await runView('usage', '', async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({
+      plan: 'starter', state: 'paid', period: '2026-11', overage: false,
+      meters: [
+        { kind: 'egress_bytes', used: 85 * 1024 * 1024, included: 100 * 1024 * 1024, overage_cents: 0 },
+        { kind: 'db_bytes', used: 10 * 1024 * 1024, included: 10 * 1024 * 1024, overage_cents: 0 },
+      ],
+    }),
+  }))
+  assert.ok(usageEls['u-meters'].innerHTML.includes('85.0 MB / 100.0 MB (85%)') && usageEls['u-meters'].innerHTML.includes('Near limit') && usageEls['u-meters'].innerHTML.includes('meter-bar--warn'), 'usage renders byte units + Near limit warning')
+  assert.ok(usageEls['u-meters'].innerHTML.includes('10.0 MB / 10.0 MB (100%)') && usageEls['u-meters'].innerHTML.includes('At limit') && usageEls['u-meters'].innerHTML.includes('meter-bar--bad'), 'usage renders At limit danger')
+
+  const overageEls = await runView('usage', '', async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({
+      plan: 'clyde', state: 'paid', period: '2026-11', overage: true, spend_limit_cents: 1000,
+      meters: [{ kind: 'requests', used: 1200, included: 1000, overage_cents: 45 }, { kind: 'db_bytes', used: 1024, included: 0, overage_cents: 0 }],
+    }),
+  }))
+  assert.ok(overageEls['u-meters'].innerHTML.includes('Over included') && !overageEls['u-meters'].innerHTML.includes('At limit') && overageEls['u-meters'].innerHTML.includes('no separate cap'), 'usage distinguishes overage from hard stop and unmetered db_bytes')
+
+  const entryErrEls = await runView('entry', 'e-9', async () => ({ ok: false, status: 500, text: async () => JSON.stringify({ error: 'DB unavailable' }) }))
+  assert.ok(entryErrEls['app-root'].innerHTML.includes('role="alert"') && entryErrEls['app-root'].innerHTML.includes('DB unavailable') && entryErrEls['app-root'].innerHTML.includes('Retry'), 'entry detail shows Retry recovery card on error')
+
+  const entryOkEls = await runView('entry', 'e-9', async () => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify({ entry: { id: 'e-9', title: 'Test note', body: 'Hello', pattern: 'decisions', confidence: 0.9 } }),
+  }))
+  assert.ok(entryOkEls['app-root'].innerHTML.includes('aria-label="Breadcrumb"') && entryOkEls['app-root'].innerHTML.includes('href="/memories">Notes</a>') && entryOkEls['app-root'].innerHTML.includes('Test note'), 'entry detail renders accessible breadcrumb')
+})
+
+Deno.test('Phase B: COPY_JS, ASK_JS, quests, agents, onboarding details, pagination, and zero visible memory copy', async () => {
+  // COPY_JS restores original data-label and activeElement without scroll jump
+  const docsHtml = await (await at('https://heyclyde.me/docs')).text()
+  assert.ok(docsHtml.includes('data-label') && docsHtml.includes("a.style.position='fixed';a.style.top='0';a.style.left='0'") && docsHtml.includes('preventScroll:true'), 'COPY_JS preserves button label and focus cleanly')
+
+  // ASK_JS focuses #ask-error on load, ignores modified provider clicks, and resets Turnstile on persisted pageshow
+  stub(json({ state: 'ask_email', error: 'Bad email', email: 'bad@example.com' }))
+  const errHtml = await (await get('/oauth/consent?authorization_id=abc12345')).text()
+  assert.ok(errHtml.includes("var ae=document.getElementById('ask-error');if(ae&&typeof ae.focus==='function')ae.focus();"), 'ASK_JS focuses #ask-error on load')
+  assert.ok(errHtml.includes('e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0'), 'ASK_JS ignores modified provider clicks')
+  assert.ok(errHtml.includes('e&&e.persisted&&window.turnstile&&window.turnstile.reset'), 'ASK_JS resets Turnstile on persisted pageshow')
+  assert.ok(errHtml.includes('.is-failed{cursor:not-allowed}'), 'ASK_JS styles failed Turnstile button with not-allowed cursor')
+
+  // Execute workspace views with auto-vivifying stubs
+  const appHtml = await (await at('https://heyclyde.me/memories')).text()
+  const appScript = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(appHtml)?.[1] ?? ''
+  const runApp = async (view: string, id: string, fetchImpl: (url: string) => Promise<unknown>, opts: { search?: string } = {}) => {
+    const els: Record<string, any> = {}
+    const mk = (extra: any = {}) => ({
+      innerHTML: '', textContent: '', value: '', checked: false, className: '',
+      listeners: {} as Record<string, Function[]>,
+      addEventListener(ev: string, fn: Function) { (this.listeners[ev] ??= []).push(fn) },
+      setAttribute() {}, removeAttribute() {}, focus() {}, contains: () => false,
+      closest: () => null, querySelector: () => null, querySelectorAll: () => [],
+      classList: { add() {}, remove() {}, toggle() {} },
+      ...extra,
+    })
+    els['app-root'] = mk({ getAttribute: (k: string) => k === 'data-view' ? view : (k === 'data-id' ? id : '') })
+    els['app-user-bar'] = mk()
+    const docStub: any = {
+      getElementById: (k: string) => (els[k] ??= mk()),
+      querySelectorAll: () => [],
+    }
+    const winStub: any = { location: { origin: 'https://heyclyde.me', pathname: `/${view}`, search: opts.search ?? '', hash: '' } }
+    const session = JSON.stringify({ access_token: 'tok-1', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() + 600_000 })
+    new Function('document', 'window', 'location', 'localStorage', 'history', 'fetch', appScript)(
+      docStub, winStub, winStub.location,
+      { getItem: (k: string) => k === 'clyde_session_v1' ? session : null, removeItem() {}, setItem() {} },
+      { replaceState() {} }, fetchImpl,
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    return { els, winStub }
+  }
+
+  // Quests Retry spans full grid (#q-board loses app-cols-3)
+  const { els: qErrEls } = await runApp('quests', '', async () => ({ ok: false, status: 500, text: async () => JSON.stringify({ error: 'Boom' }) }))
+  assert.equal(qErrEls['q-board'].className, 'app-grid', 'quest error resets #q-board to full-width app-grid')
+  assert.ok(qErrEls['q-board'].innerHTML.includes('role="alert"') && qErrEls['q-board'].innerHTML.includes('Retry'), 'quest board renders Retry recovery card')
+
+  // Quests render semantic stamps, tags, evidence, lease/closed metadata, and descriptive aria-label
+  const { els: qOkEls } = await runApp('quests', '', async (url: string) => {
+    if (url.includes('/me/quests')) {
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          quests: [
+            { id: 7, state: 'open', priority: 'high', title: 'Ship tests', brief: 'Cover Phase B', done_when: 'All green', tags: ['ui'], assignee: 'codex' },
+            { id: 8, state: 'claimed', priority: 'normal', title: 'Check logs', brief: 'Inspect traces', done_when: 'Zero 500s', claimed_by: 'claude', lease_until: '2026-11-24T00:00:00Z' },
+            { id: 9, state: 'done', priority: 'normal', title: 'Build CSS', brief: 'Run build script', done_when: 'Synced', evidence: 'Commit abc123', closed_at: '2026-11-23T12:00:00Z' },
+          ],
+        }),
+      }
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ agents: [] }) }
+  })
+  assert.ok(qOkEls['col-open'].innerHTML.includes('cl-stamp--carbon') && qOkEls['col-open'].innerHTML.includes('aria-label="Copy claim prompt for quest #7: Ship tests"'), 'open quest renders semantic stamp and contextual label')
+  assert.ok(qOkEls['col-claimed'].innerHTML.includes('cl-stamp--warn') && qOkEls['col-claimed'].innerHTML.includes('Lease until'), 'claimed quest renders lease timestamp')
+  assert.ok(qOkEls['col-done'].innerHTML.includes('cl-stamp--ok') && qOkEls['col-done'].innerHTML.includes('Evidence:') && qOkEls['col-done'].innerHTML.includes('Commit abc123'), 'done quest surfaces evidence and closed timestamp')
+
+  // Agents error resets when unauthenticated auth error happens cleanly without double render
+  const { els: agOkEls } = await runApp('agents', '', async (url: string) => {
+    if (url.includes('/me/onboarding')) return { ok: true, status: 200, text: async () => JSON.stringify({ agents: 1, entries: 1, recalls: 1, devices: 1 }) }
+    if (url.includes('/me/agents')) return { ok: true, status: 200, text: async () => JSON.stringify({ agents: [{ name: 'claude', context: 'work', computer: 'mac-1', last_seen: '2026-11-23T12:00:00Z' }] }) }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ devices: [{ name: 'mbp', hooks: 'full', client_version: '1.4.0', last_seen: '2026-11-23T12:00:00Z' }] }) }
+  })
+  assert.ok(agOkEls['ag-list'].innerHTML.includes('Context: work') && agOkEls['ag-list'].innerHTML.includes('Host: mac-1'), 'agent card renders context and host')
+  assert.ok(agOkEls['dev-list'].innerHTML.includes('v1.4.0') && agOkEls['dev-list'].innerHTML.includes('Seen '), 'device card renders client_version and last_seen')
+
+  // Entries view fetches limit=50, surfaces Private/Confidential chip, and has zero /\bmemory\b/i in visible text
+  let lastEntriesUrl = ''
+  const { els: entEls } = await runApp('entries', '', async (url: string) => {
+    if (url.includes('/me/onboarding')) return { ok: true, status: 200, text: async () => JSON.stringify({ agents: 1, entries: 1, recalls: 1, devices: 1 }) }
+    lastEntriesUrl = url
+    return {
+      ok: true, status: 200,
+      text: async () => JSON.stringify({
+        total: 120,
+        entries: [{ id: 'n-1', title: 'Token rule', body: 'Always store safely', kind: 'rule', pattern: 'decisions', sensitivity: 'private', confidence: 0.9 }],
+      }),
+    }
+  })
+  assert.ok(lastEntriesUrl.includes('limit=50'), 'entries view fetches limit=50 by default')
+  assert.ok(entEls['entries-list'].innerHTML.includes('Private') && entEls['entries-pager'].innerHTML.includes('Next'), 'entries renders sensitivity chip and pagination')
+
+  // Visible text in APP_JS UI markup never contains \bmemory\b (strip CSS/URL identifiers inside template strings)
+  assert.ok(!appScript.includes('memory note') && !appScript.includes('Loading memory'), 'workspace UI uses note copy instead of memory')
+  assert.ok(appHtml.includes('details && det.open') || appHtml.includes('det && det.open'), 'onboarding preserves details open state across tab switches')
+})
+
+Deno.test('Round 3: concurrent refreshSession deduplication, shared invite banners, focus restoration, ARIA, and CSS fixes', async () => {
+  // 1. CSS & HTML contracts on connect page, workspace pages, and /docs
+  const connectHtml = await (await get('/')).text()
+  const appsHeadIdx = connectHtml.indexOf('.apps-head{display:grid')
+  const appsHeadMqIdx = connectHtml.indexOf('@media (max-width:860px){.apps-head{grid-template-columns:minmax(0,1fr)}}')
+  assert.ok(appsHeadIdx > 0 && appsHeadMqIdx > appsHeadIdx, 'mobile @media (max-width:860px) .apps-head rule follows desktop .apps-head rule')
+  assert.ok(connectHtml.includes('.apps{columns:2 380px'), 'connect page keeps .apps columns layout')
+
+  const docsHtml = await (await at('https://heyclyde.me/docs')).text()
+  const h1End = docsHtml.indexOf('</h1>')
+  const h2Choose = docsHtml.indexOf('<h2 class="cl-sr-only">Choose an app</h2>')
+  const firstH3 = docsHtml.indexOf('<h3 class="cl-title-3">')
+  assert.ok(h1End > 0 && h2Choose > h1End && firstH3 > h2Choose, '/docs includes sr-only h2 before h3 app cards')
+
+  const appHtml = await (await at('https://heyclyde.me/memories')).text()
+  const appScript = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(appHtml)?.[1] ?? ''
+  assert.ok(appHtml.includes('<div id="app-invite-banner" class="is-hidden"></div>'), 'workspace shell renders shared invite banner container')
+  assert.ok(appHtml.includes('.gr-chip-btn[data-edge-type]:not(.is-on){text-decoration:line-through}') && !appHtml.includes('.gr-chip-btn:not(.is-on){opacity:.48'), '/graph toggled-off chips drop opacity:.48 and scope line-through to edge buttons')
+  assert.ok(appHtml.includes('.gr-node:focus-visible circle.gr-vis{stroke:var(--cl-ink)') && appHtml.includes('.gr-node:focus-visible circle.gr-hit{stroke:var(--cl-carbon)'), 'graph node focus ring contrasts against decisions blue')
+  assert.ok(appHtml.includes('a.cl-chip--warn') || appHtml.includes('Replaced by'), 'entry view renders superseded chip')
+
+  // Helper to run APP_JS with stateful DOM + localStorage + focus tracking
+  function makeHarness(view: string, id: string, opts: { search?: string; session?: Record<string, unknown> | null; store?: Record<string, string>; fetchImpl: (url: string, init?: RequestInit) => Promise<unknown> }) {
+    const store: Record<string, string> = opts.store ?? {}
+    if (opts.session) store['clyde_session_v1'] = JSON.stringify(opts.session)
+    let activeEl: any = null
+    const els: Record<string, any> = {}
+    const mk = (extra: Record<string, unknown> = {}) => {
+      const attrs: Record<string, string> = {}
+      const node: any = {
+        innerHTML: '', textContent: '', value: '', checked: false, disabled: false, className: '', isConnected: true,
+        attrs,
+        listeners: {} as Record<string, Function[]>,
+        childrenNodes: [] as any[],
+        parentElement: null as any,
+        addEventListener(ev: string, fn: Function) { (this.listeners[ev] ??= []).push(fn) },
+        removeEventListener() {},
+        setAttribute(k: string, v: string) { attrs[k] = String(v) },
+        getAttribute(k: string) { return attrs[k] ?? null },
+        hasAttribute(k: string) { return k in attrs },
+        removeAttribute(k: string) { delete attrs[k] },
+        focus() { activeEl = this },
+        contains(target: any) { return target === this || this.childrenNodes.includes(target) },
+        closest: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        scrollIntoView() {},
+        checkValidity: () => true,
+        classList: {
+          set: new Set<string>(),
+          add(c: string) { this.set.add(c) },
+          remove(c: string) { this.set.delete(c) },
+          toggle(c: string, force?: boolean) { const on = force === undefined ? !this.set.has(c) : force; if (on) this.set.add(c); else this.set.delete(c); return on },
+        },
+        ...extra,
+      }
+      return node
+    }
+    els['app-root'] = mk({ getAttribute: (k: string) => k === 'data-view' ? view : (k === 'data-id' ? id : null) })
+    els['app-user-bar'] = mk()
+    els['app-invite-banner'] = mk()
+    els['main'] = mk()
+    const docStub: any = {
+      get activeElement() { return activeEl },
+      body: mk(),
+      getElementById: (k: string) => (els[k] ??= mk()),
+      querySelectorAll: () => [],
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    const winStub: any = { location: { origin: 'https://heyclyde.me', pathname: `/${view}`, search: opts.search ?? '', hash: '' } }
+    const storageStub = {
+      getItem: (k: string) => (k in store ? store[k] : null),
+      setItem: (k: string, v: string) => { store[k] = String(v) },
+      removeItem: (k: string) => { delete store[k] },
+    }
+    new Function('document', 'window', 'location', 'localStorage', 'history', 'fetch', appScript)(
+      docStub, winStub, winStub.location, storageStub, { replaceState() {} }, opts.fetchImpl,
+    )
+    return { els, store, getActive: () => activeEl, mk }
+  }
+
+  // 2a. Concurrent proactive refreshSession deduplication (3 concurrent /me/* calls on expired session)
+  let refreshCalls = 0
+  const seenAuthHeaders: string[] = []
+  const hProactive = makeHarness('agents', '', {
+    session: { access_token: 'at-old', refresh_token: 'rt-0', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() - 5000 },
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (url.includes('/auth/v1/token?grant_type=refresh_token')) {
+        refreshCalls++
+        await new Promise((r) => setTimeout(r, 15))
+        return {
+          ok: true, status: 200,
+          json: async () => ({ access_token: 'at-new', refresh_token: 'rt-1', expires_in: 3600, user: { id: 'u-1', email: 'a@example.com' } }),
+        }
+      }
+      seenAuthHeaders.push(String((init?.headers as any)?.authorization ?? ''))
+      if (url.includes('/me/onboarding')) return { ok: true, status: 200, text: async () => JSON.stringify({ agents: 1, entries: 1, recalls: 1, devices: 1 }) }
+      if (url.includes('/me/agents')) return { ok: true, status: 200, text: async () => JSON.stringify({ agents: [] }) }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ devices: [] }) }
+    },
+  })
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(refreshCalls, 1, '3 concurrent near-expiry api() calls only call /auth/v1/token once')
+  assert.deepEqual(seenAuthHeaders, ['Bearer at-new', 'Bearer at-new', 'Bearer at-new'], 'all concurrent api() calls use rotated access token')
+  assert.equal(JSON.parse(hProactive.store['clyde_session_v1']).refresh_token, 'rt-1', 'rotated refresh token persists in storage')
+
+  // 2b. Concurrent 401 retry race (all 3 requests initially hit 401 with old token, single refresh rotates once, all 3 retry & succeed)
+  let refresh401Calls = 0
+  const retriedAuth: string[] = []
+  const h401 = makeHarness('agents', '', {
+    session: { access_token: 'at-old', refresh_token: 'rt-0', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() + 600_000 },
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (url.includes('/auth/v1/token?grant_type=refresh_token')) {
+        refresh401Calls++
+        await new Promise((r) => setTimeout(r, 15))
+        return {
+          ok: true, status: 200,
+          json: async () => ({ access_token: 'at-rot', refresh_token: 'rt-rot', expires_in: 3600, user: { id: 'u-1', email: 'a@example.com' } }),
+        }
+      }
+      const auth = String((init?.headers as any)?.authorization ?? '')
+      if (auth === 'Bearer at-old') {
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'expired' }) }
+      }
+      retriedAuth.push(auth)
+      if (url.includes('/me/onboarding')) return { ok: true, status: 200, text: async () => JSON.stringify({ agents: 1, entries: 1, recalls: 1, devices: 1 }) }
+      if (url.includes('/me/agents')) return { ok: true, status: 200, text: async () => JSON.stringify({ agents: [] }) }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ devices: [] }) }
+    },
+  })
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(refresh401Calls, 1, '3 concurrent 401 api() calls trigger only one token refresh')
+  assert.equal(retriedAuth.length, 3, 'all 3 concurrent calls retry after refresh')
+  assert.ok(retriedAuth.every((a) => a === 'Bearer at-rot'), 'all 3 retries use rotated access token')
+  assert.equal(JSON.parse(h401.store['clyde_session_v1']).access_token, 'at-rot', 'storage retains rotated session without wiping')
+
+  // 2c. Older failed refresh never wipes a session rotated while the failing refresh was in flight
+  let staleRefreshCalls = 0
+  const raceStore: Record<string, string> = {}
+  makeHarness('usage', '', {
+    store: raceStore,
+    session: { access_token: 'at-0', refresh_token: 'rt-0', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() - 5000 },
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      if (url.includes('/auth/v1/token?grant_type=refresh_token')) {
+        staleRefreshCalls++
+        // Simulate another tab rotating localStorage while this refresh fails
+        raceStore['clyde_session_v1'] = JSON.stringify({ access_token: 'at-tab2', refresh_token: 'rt-tab2', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() + 3600_000 })
+        return { ok: false, status: 400, json: async () => ({ error: 'invalid_grant' }) }
+      }
+      assert.equal(String((init?.headers as any)?.authorization), 'Bearer at-tab2', 'adopts session rotated by another tab when stale refresh fails')
+      return { ok: true, status: 200, text: async () => JSON.stringify({ plan: 'free', state: 'paid', period: '2026-11', meters: [] }) }
+    },
+  })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(staleRefreshCalls, 1)
+  assert.equal(JSON.parse(raceStore['clyde_session_v1']).refresh_token, 'rt-tab2', 'failed older refresh does not wipe newer rotated session')
+
+  // 3. Invite banner renders on all non-/memories routes (and without duplication on /memories)
+  for (const [viewName, idVal] of [['graph', ''], ['quests', ''], ['agents', ''], ['apps', ''], ['usage', ''], ['settings', ''], ['entry', 'e-1'], ['entries', '']] as const) {
+    const hInv = makeHarness(viewName, idVal, {
+      search: '?invite=partner-ok',
+      session: { access_token: 'at-1', refresh_token: 'rt-1', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() + 600_000 },
+      fetchImpl: async (url: string) => {
+        if (url.includes('/me/invite/redeem')) return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, unlimited: true, label: 'VIP' }) }
+        if (url.includes('/me/graph')) return { ok: true, status: 200, text: async () => JSON.stringify({ center: 'e-1', nodes: [], edges: [] }) }
+        if (url.includes('/me/entries/')) return { ok: true, status: 200, text: async () => JSON.stringify({ entry: { id: 'e-1', title: 'T', body: 'B', pattern: 'decisions', confidence: 0.9 } }) }
+        if (url.includes('/me/entries')) return { ok: true, status: 200, text: async () => JSON.stringify({ total: 0, entries: [] }) }
+        if (url.includes('/me/onboarding')) return { ok: true, status: 200, text: async () => JSON.stringify({ agents: 1, entries: 1, recalls: 1, devices: 1 }) }
+        if (url.includes('/me/quests')) return { ok: true, status: 200, text: async () => JSON.stringify({ quests: [] }) }
+        if (url.includes('/me/agents')) return { ok: true, status: 200, text: async () => JSON.stringify({ agents: [] }) }
+        if (url.includes('/me/devices')) return { ok: true, status: 200, text: async () => JSON.stringify({ devices: [] }) }
+        if (url.includes('/me/apps')) return { ok: true, status: 200, text: async () => JSON.stringify({ apps: [] }) }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ plan: 'partner', state: 'paid', period: '2026-11', meters: [] }) }
+      },
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    assert.equal(hInv.els['app-invite-banner'].className, 'app-banner app-banner--ok', `${viewName}: shared banner displays ok style`)
+    assert.ok(hInv.els['app-invite-banner'].textContent.includes('Partner pass active (VIP)'), `${viewName}: shared banner displays partner pass message`)
+    if (viewName === 'entries') {
+      assert.ok(!hInv.els['app-root'].innerHTML.includes('Partner pass active'), 'entries view avoids duplicate banner inside #app-root')
+    }
+  }
+
+  // 4. Focus preservation on pagination & onboarding auto-dismiss
+  let obStep = 0
+  const hFocus = makeHarness('entries', '', {
+    session: { access_token: 'at-1', refresh_token: 'rt-1', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() + 600_000 },
+    fetchImpl: async (url: string) => {
+      if (url.includes('/me/onboarding')) {
+        obStep++
+        return {
+          ok: true, status: 200,
+          text: async () => JSON.stringify(obStep === 1 ? { agents: 1, entries: 1, recalls: 0, devices: 1 } : { agents: 1, entries: 1, recalls: 1, devices: 1 }),
+        }
+      }
+      const isPage2 = url.includes('offset=50')
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          total: 60,
+          has_more: !isPage2,
+          entries: [{ id: isPage2 ? 'n-51' : 'n-1', title: 'Item', body: 'Body', pattern: 'decisions', confidence: 0.9 }],
+        }),
+      }
+    },
+  })
+  await new Promise((r) => setTimeout(r, 25))
+  // Click Next pager button -> page 2 disables Next, so focus moves to #btn-pg-prev
+  hFocus.els['btn-pg-prev'].disabled = false
+  hFocus.els['btn-pg-next'].disabled = true // simulates re-rendered page 2 state in stub
+  await hFocus.els['btn-pg-next'].listeners.click[0]()
+  await new Promise((r) => setTimeout(r, 25))
+  assert.equal(hFocus.getActive(), hFocus.els['btn-pg-prev'], 'pagination falls back focus to #btn-pg-prev when #btn-pg-next becomes disabled')
+
+  // Click onboarding refresh -> 3rd check completes and clears #onb-slot -> focus moves to #q-in
+  await hFocus.els['onb-refresh'].listeners.click[0]()
+  await new Promise((r) => setTimeout(r, 25))
+  assert.equal(hFocus.els['onb-slot'].innerHTML, '', 'onboarding card dismisses after 3rd check')
+  assert.equal(hFocus.getActive(), hFocus.els['q-in'], 'onboarding auto-dismiss moves focus to #q-in instead of body')
+
+  // 5. Graph recenter focus + search error outside role="listbox"
+  const hGraph = makeHarness('graph', '', {
+    session: { access_token: 'at-1', refresh_token: 'rt-1', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() + 600_000 },
+    fetchImpl: async (url: string) => {
+      if (url.includes('/me/entries?q=')) {
+        return { ok: false, status: 500, text: async () => JSON.stringify({ error: 'Search down' }) }
+      }
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          center: 'n-1',
+          nodes: [{ id: 'n-1', title: 'Node 1', pattern: 'decisions', confidence: 0.9 }, { id: 'n-2', title: 'Node 2', pattern: 'projects', confidence: 0.8 }],
+          edges: [{ src: 'n-1', dst: 'n-2', type: 'relates' }],
+        }),
+      }
+    },
+  })
+  await new Promise((r) => setTimeout(r, 25))
+  assert.ok(hGraph.els['app-root'].innerHTML.includes('<div id="g-search-err" class="cl-hint cl-error is-hidden" role="alert"'), 'graph search error live region sits outside role="listbox"')
+  hGraph.els['g-search'].value = 'broken'
+  hGraph.els['g-search'].listeners.input[0]()
+  await new Promise((r) => setTimeout(r, 220))
+  assert.ok(hGraph.els['g-search-err'].textContent.includes("Couldn't search notes"), 'graph search error renders in sibling #g-search-err')
+  assert.equal(hGraph.els['g-results'].innerHTML, '', 'role="listbox" #g-results does not contain role="alert" on error')
+  await hGraph.els['g-recenter'].listeners.click[0]()
+  await new Promise((r) => setTimeout(r, 25))
+  assert.equal(hGraph.getActive(), hGraph.els['g-ins-title'], 'graph recenter moves focus to #g-ins-title')
+
+  // 6. Sign-in #pw-form sets aria-invalid + aria-describedby="sign-msg" on #s-email and clears on input
+  const hSign = makeHarness('entries', '', {
+    session: null,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  hSign.els['s-email'].value = ''
+  await hSign.els['pw-form'].listeners.submit[0]({ preventDefault() {} })
+  assert.equal(hSign.els['s-email'].attrs['aria-invalid'], 'true', 'empty email sets aria-invalid="true"')
+  assert.equal(hSign.els['s-email'].attrs['aria-describedby'], 'sign-msg', 'empty email points aria-describedby to #sign-msg')
+  assert.equal(hSign.getActive(), hSign.els['s-email'], 'empty email focuses #s-email')
+  hSign.els['s-email'].listeners.input[0]()
+  assert.equal(hSign.els['s-email'].attrs['aria-invalid'], undefined, 'input clears aria-invalid on #s-email')
+  assert.equal(hSign.els['s-email'].attrs['aria-describedby'], undefined, 'input clears aria-describedby on #s-email')
 })

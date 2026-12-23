@@ -14,7 +14,7 @@ import { SKIP, sql, startStorageBed, type RealMemory } from './server.ts'
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
 let tool: (name: string, args: Record<string, unknown>) => Promise<Answer>
-const PRIVATE_BLOB = '[private blob: ask Wen]'
+const PRIVATE_BLOB = '[private blob: ask the owner]'
 
 before(async () => {
   if (SKIP) return
