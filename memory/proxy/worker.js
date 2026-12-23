@@ -252,7 +252,7 @@ export default {
       if (MOVED[url.pathname]) return Response.redirect(`https://heyclyde.me${MOVED[url.pathname]}`, 301);
       const n = nonce();
       const page = sitePage(url.pathname, n);
-      return new Response(page.html, { status: page.status, headers: locked(n, { "cache-control": page.cacheControl ?? "public, max-age=300" }) });
+      return new Response(page.html, { status: page.status, headers: locked(n, { "cache-control": page.cacheControl ?? "public, max-age=300" }, page.turnstile === true) });
     }
     const read = req.method === "GET" || req.method === "HEAD";
     // R76 (#81): sign-in email links live on Clyde's host; forward GET /auth/v1/verify to Supabase Auth unchanged.

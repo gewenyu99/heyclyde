@@ -32,7 +32,8 @@ export const ARCHIVE_RUN_STALE_DAYS = 14;
 export const ARCHIVE_MISS_STREAK_MIN = 5;
 export const ARCHIVE_MIN_AGE_HOURS = 24;
 export const SWEEP_BATCH_LIMIT = 100;
-export const MAX_COLD_BATCHES_SCANNED = 25;
+/** Batches read from Storage at once, and how many bytes of them an instance keeps. */
+const COLD_READS = 10, COLD_CACHE_BYTES = 16 * 1024 * 1024;
 
 const ENTRY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
@@ -280,28 +281,60 @@ function toLosslessColdRecord(
   };
 }
 
-/** Read up to `maxBatches` newest cold-archive blobs for the active DB tenant. */
-export async function loadRecentColdRecords(
-  db: Sql,
-  backend: ColdBlobBackend = defaultBackend,
-  maxBatches = MAX_COLD_BATCHES_SCANNED,
-): Promise<ColdRecord[]> {
-  const blobs = await db`select owner_id::text as owner_id, sha256, stored, content
+// Batches this instance has read, by owner and sha256, oldest first. A batch never changes, so a kept one is always right.
+const coldCache = new Map<string, { records: ColdRecord[]; size: number }>();
+let coldBytes = 0;
+
+function keepBatch(key: string, records: ColdRecord[], size: number) {
+  if (size > COLD_CACHE_BYTES || coldCache.has(key)) return;
+  coldCache.set(key, { records, size });
+  coldBytes += size;
+  for (const [old, b] of coldCache) {
+    if (coldBytes <= COLD_CACHE_BYTES) break;
+    coldCache.delete(old);
+    coldBytes -= b.size;
+  }
+}
+
+/** Every cold-archive record of the active DB tenant, newest batch first (R95). An owner's batches are few and small, since a
+ * sweep writes at most one an hour, so all of them are read, COLD_READS at a time, and only the first time. */
+export async function loadColdRecords(db: Sql, backend: ColdBlobBackend = defaultBackend): Promise<ColdRecord[]> {
+  const blobs = await db`select owner_id::text as owner_id, sha256, stored, size
     from memory.blob
     where owner_id = memory.owner_default() and media_type = ${COLD_ARCHIVE_MEDIA_TYPE}
-    order by created_at desc, sha256 asc
-    limit ${maxBatches}`;
-  const dec = new TextDecoder();
-  const out: ColdRecord[] = [];
-  for (const b of blobs) {
-    let bytes: Uint8Array | null = b.content instanceof Uint8Array ? b.content : null;
-    if (!bytes && b.stored === "storage" && backend.storageOn()) {
-      bytes = await backend.getBlob(String(b.sha256), String(b.owner_id));
+    order by created_at desc, sha256 asc`;
+  const batches: ColdRecord[][] = blobs.map(() => []);
+  const missing: number[] = [], inline: number[] = [];
+  blobs.forEach((b, i) => {
+    const kept = coldCache.get(`${b.owner_id}:${b.sha256}`);
+    if (kept) batches[i] = kept.records;
+    else if (b.stored === "storage") missing.push(i);
+    else inline.push(i);
+  });
+  const read = (i: number, bytes: Uint8Array) => {
+    batches[i] = parseNdjson(new TextDecoder().decode(bytes));
+    keepBatch(`${blobs[i].owner_id}:${blobs[i].sha256}`, batches[i], bytes.byteLength);
+  };
+  if (inline.length) {
+    const rows = await db`select sha256, content from memory.blob
+      where owner_id = memory.owner_default() and sha256 = any(${inline.map((i) => String(blobs[i].sha256))}::text[])`;
+    const bySha = new Map(rows.map((r) => [String(r.sha256), r.content]));
+    for (const i of inline) {
+      const content = bySha.get(String(blobs[i].sha256));
+      if (content instanceof Uint8Array) read(i, content);
     }
-    if (!bytes) continue;
-    out.push(...parseNdjson(dec.decode(bytes)).map((r) => ({ ...r, readers: r.readers ?? null })));
   }
-  return out;
+  if (missing.length && backend.storageOn()) {
+    const queue = [...missing];
+    await Promise.all(Array.from({ length: Math.min(COLD_READS, queue.length) }, async () => {
+      for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
+        const bytes = await backend.getBlob(String(blobs[i].sha256), String(blobs[i].owner_id));
+        if (bytes) read(i, bytes);
+      }
+    }));
+  }
+  // Copies, so no caller can change a kept record.
+  return batches.flat().map((r) => ({ ...r, readers: r.readers ?? null }));
 }
 
 /** Sweep one owner's qualified cold entries into an immutable content-addressed memory.blob (in Supabase Storage when on,
@@ -526,20 +559,26 @@ export async function sweepAllColdArchives(
   try {
     // qrel is a global eval table readable only by postgres (root), never memory_tenant.
     const qrelIds = (await root`select distinct entry_id::text as id from memory.qrel`).map((r) => String(r.id));
-    const owners = await root`select distinct owner_id::text as owner_id from memory.entry`;
-    let archived = 0;
+    const owners = await root`select owner_id::text as owner_id from memory.entry group by owner_id order by random()`;
+    let archived = 0, failed = 0;
     for (const { owner_id } of owners) {
-      const res = await sweepOwnerColdArchive(
-        owner_id,
-        sql,
-        backend,
-        SWEEP_BATCH_LIMIT,
-        qrelIds,
-        (fn) => asTenant(owner_id, () => fn(sql)),
-      );
-      archived += res.archived;
+      // An owner whose rows fail doesn't end the sweep for the ones after it (R92).
+      try {
+        const res = await sweepOwnerColdArchive(
+          owner_id,
+          sql,
+          backend,
+          SWEEP_BATCH_LIMIT,
+          qrelIds,
+          (fn) => asTenant(owner_id, () => fn(sql)),
+        );
+        archived += res.archived;
+      } catch (e) {
+        console.error("cold archive: an owner's sweep failed, going on to the next.", owner_id, e);
+        failed++;
+      }
     }
-    return { owners: owners.length, archived };
+    return { owners: owners.length, archived, ...(failed ? { failed } : {}) };
   } finally {
     await root`update memory.setting set value = now()::text where name = 'cold_archive_lease'`.catch(() => {});
   }
@@ -553,7 +592,7 @@ export async function searchColdStorage(
   entryFilter?: EntryFilter,
   backend: ColdBlobBackend = defaultBackend,
 ): Promise<ScoredColdRecord[]> {
-  const records = await loadRecentColdRecords(db, backend);
+  const records = await loadColdRecords(db, backend);
   return searchColdRecords(records, filter, agentScope, entryFilter);
 }
 
@@ -574,7 +613,7 @@ export async function getColdEntry(
   backend: ColdBlobBackend = defaultBackend,
 ): Promise<string | null> {
   if (!ENTRY_ID_RE.test(id)) return null;
-  const records = await loadRecentColdRecords(db, backend);
+  const records = await loadColdRecords(db, backend);
   const found = records.find((r) => r.id === id);
   // A record this agent can't read (access groups) is no record to it, the same as one that doesn't exist.
   if (!found || !entryReadable(agentScope, found as unknown as Row)) return null;
@@ -638,7 +677,7 @@ export async function blameEntry(
   }
 
   // Also walk cold records whose superseded_by points to `id` or any transitive predecessor.
-  const allCold = await loadRecentColdRecords(db, backend);
+  const allCold = await loadColdRecords(db, backend);
   const coldHeadNote = !cur ? allCold.find((r) => r.id === id) : null;
   if (coldHeadNote && !entryReadable(agentScope, coldHeadNote as unknown as Row)) return nothing;
   if (coldHeadNote && !canReadEntry(agentScope, coldHeadNote as unknown as Row)) {

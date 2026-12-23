@@ -50,8 +50,10 @@ async function used(owner: string, kind: string): Promise<number> {
   return Number(r?.amount ?? 0);
 }
 
+// Counters are written as `root`, outside the request's transaction (R92). Inside it, the row would stay locked until the model
+// answers, and every other call of the same owner would wait in line. So a call that fails after it was counted stays counted.
 async function add(owner: string, kind: string, n: number) {
-  const [r] = await sql`insert into memory.usage as u (owner_id, period, kind, amount) values (${owner}, ${periodOf(kind)}, ${kind}, ${n})
+  const [r] = await root`insert into memory.usage as u (owner_id, period, kind, amount) values (${owner}, ${periodOf(kind)}, ${kind}, ${n})
     on conflict (owner_id, period, kind) do update set amount = u.amount + excluded.amount returning amount`;
   return Number(r.amount);
 }
@@ -184,7 +186,7 @@ export async function charge(v: Verdict | undefined, kind: "recalls_month" | "re
   }
   await assertPoolSpend(v);
   if (cap <= 0) throw await over(v, kind, cap);
-  const rows = await sql`insert into memory.usage as u (owner_id, period, kind, amount)
+  const rows = await root`insert into memory.usage as u (owner_id, period, kind, amount)
       values (${v.owner}, ${periodOf(kind)}, ${kind}, 1)
     on conflict (owner_id, period, kind) do update set amount = u.amount + 1 where u.amount < ${cap}
     returning amount`;
@@ -231,7 +233,7 @@ export async function meterOwner(tokens: number, model?: string) {
   await chargeFreePool(v, callCost);
   let newAiCost = 0;
   if (v.metered) {
-    const [aiRow] = await sql`insert into memory.usage as u (owner_id, period, kind, amount, quantity, cost_micro_usd)
+    const [aiRow] = await root`insert into memory.usage as u (owner_id, period, kind, amount, quantity, cost_micro_usd)
       values (${v.owner}, date_trunc('month', now() at time zone 'utc')::date, 'ai', ${callCost}, ${tokens}, ${callCost})
       on conflict (owner_id, period, kind) do update set
         amount = u.amount + excluded.amount,
@@ -310,19 +312,24 @@ export async function assertRemember(v: Verdict | undefined, payload: Record<str
   await assertTokens(v);
 }
 
-/** Before a remember (R50): why the owner's plan holds no more memories, or null. The plan's entries_total caps every
- * entry the owner holds, counted inside its tenant. A refusal is the tool's answer, with the way to upgrade. */
-export async function entriesFull(v: Verdict | undefined): Promise<string | null> {
+/** Before a remember (R50): why the owner's plan holds no more memories, or null. The plan's entries_total caps the notes the
+ * owner holds, counted inside its tenant. A note a newer one replaced doesn't count, nor do the projects entries Clyde makes
+ * itself, so an account at its cap can still replace a note (R93). A refusal is the tool's answer, with the way to upgrade. */
+export async function entriesFull(v: Verdict | undefined, payload: Record<string, unknown>): Promise<string | null> {
   const cap = v?.plan.entries_total ?? null;
   if (!v || cap === null) return null;
-  const [r] = await sql`select count(*)::int as n from memory.entry where owner_id = ${v.owner}`;
-  if (r.n < cap) return null;
+  const replaces = [payload.supersedes].flat().filter((id): id is string => typeof id === "string");
+  const [r] = await sql`select count(*)::int as n, count(*) filter (where e.id = any(${replaces}::text[]))::int as freed
+    from memory.entry e where e.owner_id = ${v.owner} and coalesce(e.pattern, '') <> 'projects'
+      and not exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes')`;
+  if (r.n - r.freed < cap) return null;
+  const instead = `or replace a note you no longer need by passing its id in supersedes.`;
   if (v.state === "paid") {
     return `Not remembered: Clyde's ${v.plan.name} plan holds ${cap} memories, and you have ${r.n}. ` +
-      `Upgrade to Clyde at ${SITE}/usage for unlimited stored memories, or delete some you no longer need.`;
+      `Upgrade to Clyde at ${SITE}/usage for unlimited stored memories, ${instead}`;
   }
   return `Not remembered: Clyde's ${v.plan.name} plan holds ${cap} memories, and you have ${r.n}. ` +
-    `Upgrade at ${await checkoutLink(v.owner, "starter")} (Starter, $2.99/mo) or ${await checkoutLink(v.owner)} (Clyde, $12.99/mo), or delete some you no longer need.`;
+    `Upgrade at ${await checkoutLink(v.owner, "starter")} (Starter, $2.99/mo) or ${await checkoutLink(v.owner)} (Clyde, $12.99/mo), ${instead}`;
 }
 
 /** After a remember: count the bytes of the blobs it stored, and a month of storage for any past the included limit. */
@@ -355,13 +362,13 @@ export async function assertQuests(v: Verdict | undefined) {
 export async function burst(v: Verdict | undefined) {
   if (!v || v.plan.burst_calls === null || v.plan.burst_seconds === null) return;
   const cap = v.plan.burst_calls, secs = v.plan.burst_seconds;
-  const rows = await sql`insert into memory.burst as b (owner_id, hits) values (${v.owner}, array[clock_timestamp()])
+  const rows = await root`insert into memory.burst as b (owner_id, hits) values (${v.owner}, array[clock_timestamp()])
     on conflict (owner_id) do update
       set hits = array(select h from unnest(b.hits) h where h > clock_timestamp() - make_interval(secs => ${secs}) order by h) || clock_timestamp()
       where (select count(*) from unnest(b.hits) h where h > clock_timestamp() - make_interval(secs => ${secs})) < ${cap}
     returning 1`;
   if (rows.length) return;
-  const [r] = await sql`select greatest(1, least(${secs}, ceil(extract(epoch from
+  const [r] = await root`select greatest(1, least(${secs}, ceil(extract(epoch from
       (select min(h) from unnest(hits) h where h > clock_timestamp() - make_interval(secs => ${secs})) + make_interval(secs => ${secs}) - clock_timestamp()))))::int as wait
     from memory.burst where owner_id = ${v.owner}`;
   const wait = r?.wait ?? secs;
@@ -376,7 +383,7 @@ export async function takeHookBytes(v: Verdict | undefined, payload: unknown): P
   if (!v || cap === null) return true;
   const bytes = new TextEncoder().encode(JSON.stringify(payload)).length;
   if (bytes > cap) return false;
-  const rows = await sql`insert into memory.usage as u (owner_id, period, kind, amount)
+  const rows = await root`insert into memory.usage as u (owner_id, period, kind, amount)
       values (${v.owner}, ${periodOf("hook_bytes_month")}, 'hook_bytes_month', ${bytes})
     on conflict (owner_id, period, kind) do update set amount = u.amount + excluded.amount where u.amount + excluded.amount <= ${cap}
     returning 1`;

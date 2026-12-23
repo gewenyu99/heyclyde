@@ -23,6 +23,8 @@ export type FakeAuth = {
   authorizations: Record<string, { redirect_uri: string; client: { id: string; name: string } }>
   /** When non-null, POST /auth/v1/otp replies with this status and JSON body instead of 200. */
   otpFailure: { status: number; body: unknown } | null
+  /** When non-null, GET /auth/v1/user answers this status, as an outage or a refusal would. */
+  userFailure: number | null
   deletedUsers: Set<string>
   close: () => Promise<void>
 }
@@ -59,6 +61,7 @@ export async function startFakeAuth(extra?: (req: http.IncomingMessage, res: htt
     passwords,
     authorizations,
     otpFailure: null,
+    userFailure: null,
     deletedUsers,
     close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(() => resolve()) }),
   }
@@ -81,6 +84,7 @@ export async function startFakeAuth(extra?: (req: http.IncomingMessage, res: htt
       }
       if (!req.headers.apikey) return reply(401, { msg: 'No API key found in request' })
       if (req.method === 'GET' && path === '/auth/v1/user') {
+        if (state.userFailure) return reply(state.userFailure, { msg: 'fake Supabase Auth says no' })
         const claims = claimsOf(req.headers.authorization ?? '')
         if (!claims?.email) return reply(401, { msg: 'invalid JWT' })
         if (claims.sub && deletedUsers.has(String(claims.sub).toLowerCase())) return reply(401, { msg: 'user deleted' })

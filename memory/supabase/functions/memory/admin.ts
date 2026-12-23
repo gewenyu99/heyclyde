@@ -805,28 +805,31 @@ export async function runEmbeddingSync(trigger: string): Promise<Row | null> {
   try {
     // Inside a request (the console) it embeds that owner's entries. From cron, each owner's inside its own tenant (R49), with
     // the tokens it spends on that owner's counter, and none for an owner whose plan's tokens are spent (R50).
-    let embedded = 0, skipped = 0;
+    let embedded = 0, skipped = 0, failed = 0, inARow = 0, why: string | null = null;
     if (currentOwner()) embedded = await syncEmbeddings();
     else {
-      for (const { owner_id } of await root`select distinct owner_id from memory.entry`) {
-        const v = await entitlementOf(owner_id);
+      // In a different order each run, and past an owner whose rows fail (R92). Three failures in a row are the provider's or the
+      // database's, not an owner's, so the run stops there.
+      for (const { owner_id } of await root`select owner_id from memory.entry group by owner_id order by random()`) {
         try {
+          const v = await entitlementOf(owner_id);
           await limits.assertTokens(v);
-        } catch (e) {
-          if (!(e instanceof limits.Limited)) throw e;
-          skipped++;
-          continue;
-        }
-        // An owner whose tokens run out mid-sync keeps what it embedded, and the next owner goes on.
-        try {
           embedded += await limits.within(v, () => asTenant(owner_id, () => syncEmbeddings()));
+          inARow = 0;
         } catch (e) {
-          if (!(e instanceof OverBudget)) throw e;
-          skipped++;
+          // An owner whose tokens run out mid-sync keeps what it embedded, and the next owner goes on.
+          if (e instanceof limits.Limited || e instanceof OverBudget) {
+            skipped++;
+            continue;
+          }
+          console.error("embedding sync: an owner's notes failed.", owner_id, e);
+          failed++;
+          why ??= `${(e as Error).name}: ${(e as Error).message}`.slice(0, 300);
+          if (++inARow === 3) break;
         }
       }
     }
-    result = { embedded, skipped_owners: skipped };
+    result = { embedded, skipped_owners: skipped, ...(failed ? { failed_owners: failed, error: why } : {}) };
   } catch (e) {
     console.warn("embedding sync failed, hybrid serves keyword ranks until one succeeds:", e);
     result = { error: `${(e as Error).name}: ${(e as Error).message}`.slice(0, 300) };

@@ -151,11 +151,27 @@ type Done = { learned: number; pushback: number; helpful: number; no_reaction: n
  * console. */
 export async function learn(limit = 40): Promise<Done> {
   if (currentOwner()) return await learnOwner(limit);
-  const owners = await root`select distinct owner_id from memory.retrieval where learned_at is null`;
   const done: Done = { learned: 0, pushback: 0, helpful: 0, no_reaction: 0, waiting: 0, failed: 0 };
-  for (const { owner_id } of owners) {
-    const one = await asTenant(owner_id, () => learnOwner(limit));
-    for (const k of Object.keys(done) as (keyof Done)[]) done[k] += one[k];
+  // One run at a time across instances (R92): two at once would learn the same recalls twice. The lease is renewed for each
+  // owner and lapses by itself, so a run that died never blocks the next.
+  const lease = () => root`insert into memory.setting (name, value) values ('learn_lease', (now() + interval '5 minutes')::text)
+    on conflict (name) do update set value = excluded.value where memory.setting.value::timestamptz < now() returning name`;
+  if (!(await lease()).length) return done;
+  try {
+    // In a different order each run, and past an owner whose rows fail, so nobody waits behind the same bad row every time.
+    const owners = await root`select owner_id from memory.retrieval where learned_at is null group by owner_id order by random()`;
+    for (const { owner_id } of owners) {
+      await root`update memory.setting set value = (now() + interval '5 minutes')::text where name = 'learn_lease'`;
+      try {
+        const one = await asTenant(owner_id, () => learnOwner(limit));
+        for (const k of Object.keys(done) as (keyof Done)[]) done[k] += one[k];
+      } catch (e) {
+        console.error("learner: an owner's recalls failed, going on to the next.", owner_id, e);
+        done.failed++;
+      }
+    }
+  } finally {
+    await root`update memory.setting set value = now()::text where name = 'learn_lease'`.catch(() => {});
   }
   return done;
 }

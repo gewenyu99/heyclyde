@@ -5,7 +5,7 @@
 // emails the allowlisted owner a sign-in link, and the waiting window reloads itself
 // until that link is clicked, on this device or any other. The click signs the owner in on the server, approves the
 // request, and the window moves on to the client with its code.
-import { allowed, clientKey, DOMAIN, ensureAccount, entitlementOf, openSignup, viaProxy } from "./auth.ts";
+import { allowed, clientKey, DOMAIN, ensureAccount, entitlementOf, openSignup, viaProxy, welcome } from "./auth.ts";
 import { checkoutLink, geoBlocked, geoOf } from "./billing/entitlement.ts";
 import { REFUSAL } from "./billing/regions.ts";
 import { root, secret, setting, sql } from "./db.ts";
@@ -257,7 +257,7 @@ async function readForm(req: Request): Promise<Form> {
   };
 }
 
-async function signUp(p: Page, req: Request, base: string, id: string, form: Form) {
+async function signUp(p: Page, req: Request, base: string, id: string, form: Form, create = true) {
   let { email } = form;
   const human = form.human;
   email = email.trim().toLowerCase();
@@ -278,7 +278,7 @@ async function signUp(p: Page, req: Request, base: string, id: string, form: For
   if (from >= MAX_PER_CLIENT) return page(p, "error", "too many sign-ins from your address in the last hour. Try again later.", 429);
   await sql`delete from memory.signup_attempt where at < now() - interval '1 day'`;
   await sql`insert into memory.signup_attempt (client, email) values (${client}, ${email})`;
-  return sendLink(p, base, id, email, true);
+  return sendLink(p, base, id, email, create);
 }
 
 const TURNSTILE_URL = () => Deno.env.get("MEMORY_TURNSTILE_URL") || "https://challenges.cloudflare.com/turnstile/v0/siteverify";
@@ -430,7 +430,7 @@ async function finish(p: Page, id: string, jwt: string, user: Record<string, any
   if (!(user?.email && user.email_confirmed_at)) {
     return page(p, "error", "that account has no verified email, so Clyde can't tell whose it is. Verify the email with your provider, or sign in with your email.", 403);
   }
-  if (!(await openSignup() || await allowed(user.email))) {
+  if (!(await openSignup() || await welcome(user.email))) {
     return page(p, "error", "that account isn't on Clyde's allowlist.", 403);
   }
   const details = await auth(`/oauth/authorizations/${encodeURIComponent(id)}`, { jwt });
@@ -680,8 +680,8 @@ export async function handle(req: Request, base: string, path: string, url: URL,
     const [row] = await sql`select created_at > now() - ${FRESH}::interval as fresh from memory.oauth_consent where authorization_id = ${id}`;
     return row?.fresh ? waiting(p, base, id, "check_email", "the sign-in link is in your email.") : emailForm(p, id);
   }
-  // R54: while the door is shut, an allowlisted address still gets its sign-in link; anyone else is told sign-ups are
-  // closed, and nobody is emailed.
+  // R54: while the door is shut, an allowlisted address still gets its sign-in link, and so does someone who already has an
+  // account, under sign-up's own checks (R93). Anyone else is told sign-ups are closed, and nobody is emailed.
   if (path === "/oauth/consent" && form) {
     const email = form.email.trim().toLowerCase();
     if (EMAIL.test(email) && await allowed(email)) {
@@ -689,6 +689,7 @@ export async function handle(req: Request, base: string, path: string, url: URL,
       if (n >= MAX_EMAILS) return page(p, "error", "too many sign-ins in the last 15 minutes. Try again later.", 429);
       return sendLink(p, base, id, email, false);
     }
+    if (EMAIL.test(email) && await welcome(email)) return signUp(p, req, base, id, form, false);
     return page(p, "closed", "Sign-ups are closed. Clyde isn't taking new accounts right now.", 403);
   }
   if (path === "/oauth/consent") return consent(p, base, id);
@@ -710,6 +711,8 @@ const INVITE_CODE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
 export async function inviteInfo(url: URL): Promise<Response> {
   const j = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  // With no code: what the page needs to draw the sign-up form, Turnstile's public site key (R93).
+  if (!url.searchParams.has("code")) return j({ turnstile_site_key: await setting("turnstile_site_key") || null });
   const code = (url.searchParams.get("code") ?? "").trim();
   if (!INVITE_CODE.test(code)) return j({ valid: false, error: "Invalid invite code." }, 404);
   const [inv] = await sql`select code, plan, label, invited_by, note, max_uses, uses, expires_at, revoked_at
@@ -751,21 +754,22 @@ async function signupLimited(req: Request, email: string): Promise<string | null
 }
 
 /** POST /install/check (R89): whether the installer may send this email a sign-in link, and whether that link may create
- * the account. The allowlist always may. Anyone else may while open_signup is on, under the website form's region and
- * rate limits. */
+ * the account. The allowlist always may. Anyone else may while open_signup is on, and someone with an account may after it's
+ * off (R93), under the website form's region and rate limits. */
 export async function installCheck(req: Request, email: string): Promise<Response> {
   email = email.trim().toLowerCase();
   const open = await openSignup();
   if (await allowed(email)) return Response.json({ allowed: true, create_user: open });
-  if (!open) return Response.json({ error: `${email || "That email"} isn't on Clyde's allowlist, and sign-ups are closed right now.` }, { status: 403 });
+  if (!open && !(await welcome(email))) return Response.json({ error: `${email || "That email"} isn't on Clyde's allowlist, and sign-ups are closed right now.` }, { status: 403 });
   if (!EMAIL.test(email)) return Response.json({ error: "Enter a valid email address." }, { status: 400 });
   if (geoBlocked(geoOf(req, await viaProxy(req)))) return Response.json({ error: REFUSAL }, { status: 451 });
   const tooMany = await signupLimited(req, email);
   if (tooMany) return Response.json({ error: tooMany }, { status: 429 });
-  return Response.json({ allowed: true, create_user: true });
+  return Response.json({ allowed: true, create_user: open });
 }
 
-/** Public email sign-up from /invite: geo-checked, rate-limited, and gated on open_signup (or allowed_email or active invite code). */
+/** Public email sign-up from /invite: only through the Worker, with a Turnstile token as `turnstile` (R93), geo-checked,
+ * rate-limited, and gated on open_signup (or an email that's welcome, or an active invite code). */
 export async function inviteSignup(req: Request): Promise<Response> {
   const j = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -779,8 +783,11 @@ export async function inviteSignup(req: Request): Promise<Response> {
   }
   const email = typeof parsed?.email === "string" ? parsed.email.trim().toLowerCase() : "";
   if (!EMAIL.test(email)) return j({ error: "Enter a valid email address." }, 400);
-  const proxied = await viaProxy(req);
-  if (geoBlocked(geoOf(req, proxied))) return j({ error: REFUSAL }, 451);
+  if (!(await viaProxy(req))) return j({ error: "Sign up at https://heyclyde.me/invite, not this address." }, 403);
+  if (geoBlocked(geoOf(req, true))) return j({ error: REFUSAL }, 451);
+  const human = await turnstile(typeof parsed.turnstile === "string" ? parsed.turnstile : "", await clientKey(req));
+  if (human === null) return j({ error: "Sign-up isn't ready yet. Try again later." }, 503);
+  if (!human) return j({ error: "Clyde couldn't tell a person sent that. Wait for the check to finish, then send again." }, 400);
 
   const rawCode = typeof parsed?.code === "string" ? parsed.code.trim() : "";
   let validCode = "";
@@ -794,7 +801,8 @@ export async function inviteSignup(req: Request): Promise<Response> {
     validCode = String(inv.code);
   }
 
-  if (!validCode && !(await openSignup()) && !(await allowed(email))) {
+  const open = await openSignup();
+  if (!validCode && !open && !(await welcome(email))) {
     return j({ error: "Sign-ups are closed right now." }, 403);
   }
   const tooMany = await signupLimited(req, email);
@@ -805,7 +813,7 @@ export async function inviteSignup(req: Request): Promise<Response> {
   const redirect = encodeURIComponent(target);
   const sent = await auth(`/otp?redirect_to=${redirect}`, {
     method: "POST",
-    body: JSON.stringify({ email, create_user: true }),
+    body: JSON.stringify({ email, create_user: open || Boolean(validCode) || await allowed(email) }),
   });
   if (!sent.ok) {
     return j({ error: `Couldn't send the sign-in email (${sent.body.msg ?? sent.body.error_description ?? sent.status}).` }, 502);

@@ -231,8 +231,8 @@ async function keywordRanks(db: Sql, query: string, p: Params, agentScope: Agent
  * because the budget check before that uses the same connection and would queue behind the first search. An embedding that
  * fails (provider down, no key or over budget) comes back as its reason, and keyword ranks still answer.
  *
- * It returns or throws only once the embedding has settled. What the embedding spent is written on the request's transaction,
- * and a write sent after that transaction ended would land on a connection another tenant may hold by then (R49). */
+ * It returns or throws only once the embedding has settled, since the request's transaction refuses what comes after it ends
+ * (db.ts, R92). */
 async function whileEmbedding<T>(query: string, embedQuery: EmbedQuery, work: () => Promise<T>): Promise<[T, QueryVector | string]> {
   let sent = () => {};
   const underway = new Promise<void>((resolve) => sent = resolve);

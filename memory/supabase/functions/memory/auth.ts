@@ -181,10 +181,10 @@ async function resolve(kind: Kind, token: string, seen: Seen, req?: Request): Pr
   return null;
 }
 
-/** Records a signed-in user's account, the owner billing keys on. A new confirmed account outside blocked regions takes
- * one of the free plan's seats while any are left and free is open. True when the account holds a free seat. */
+/** Records a signed-in user's account, the owner billing keys on. A confirmed account outside blocked regions takes one of
+ * the free plan's seats while any are left and free is open, and asks again at each sign-in check until it gets one (R93).
+ * memory.claim_free_seat gives none to a paying account. True when the account holds a free seat. */
 export async function ensureAccount(id: string, email: string, confirmed: boolean, blocked: Geo = null): Promise<boolean> {
-  const [prev] = await sql`select email_confirmed from memory.account where owner_id = ${id}`;
   const [row] = await sql`insert into memory.account as a (owner_id, email, email_confirmed, free_slot, country, region)
     values (${id}, ${email.toLowerCase()}, ${confirmed}, false, ${blocked?.country ?? null}, ${blocked?.region ?? null})
     on conflict (owner_id) do update set
@@ -192,10 +192,9 @@ export async function ensureAccount(id: string, email: string, confirmed: boolea
       email_confirmed = excluded.email_confirmed,
       country = coalesce(a.country, excluded.country),
       region = coalesce(a.region, excluded.region)
-    returning (xmax = 0) as created, free_slot`;
+    returning free_slot`;
   if (!confirmed || blocked) return false;
   if (row?.free_slot) return true;
-  if (!row?.created && prev?.email_confirmed) return false;
   const [{ seat }] = await sql`select memory.claim_free_seat(${id}::uuid) as seat`;
   return Boolean(seat);
 }
@@ -209,6 +208,13 @@ export async function entitlementOf(owner: string): Promise<Verdict> {
 /** Whether an email is on memory's allowlist. Only those emails sign in to connect a computer. */
 export async function allowed(email: string) {
   return (await sql`select 1 from memory.allowed_email where email = ${email.trim().toLowerCase()}`).length > 0;
+}
+
+/** Whether an email may sign in while sign-up is closed (R93): it's on the allowlist, or its account was confirmed while
+ * sign-up was open. Closing sign-up stops new people, not the ones already in. */
+export async function welcome(email: string) {
+  return await allowed(email) ||
+    (await sql`select 1 from memory.account where email = ${email.trim().toLowerCase()} and email_confirmed limit 1`).length > 0;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -235,8 +241,12 @@ export function forgetOwners() {
  * memory: with it off, sign-in is exactly as before, so billing stays dormant. */
 export const openSignup = async () => (await setting("open_signup")) === "on";
 
+/** Supabase Auth didn't answer, or said it can't right now. The caller's sign-in may be fine, so nobody is told to sign in
+ * again and nothing is kept (R94). */
+class AuthDown extends Error {}
+
 /** The token's claims, else null. Supabase Auth checks the token, so a forged, expired or revoked one comes back 401. With
- * sign-in closed, only a confirmed, allowlisted email gets claims. With it open, any user does, and the entitlement check
+ * sign-in closed, only a confirmed email that's welcome gets claims. With it open, any user does, and the entitlement check
  * decides what they may do. The user's id and email are kept in memory.account, the owner billing keys on. */
 async function ownerOf(jwt: string, req?: Request) {
   const key = await sha256(jwt), hit = owners.get(key);
@@ -244,10 +254,16 @@ async function ownerOf(jwt: string, req?: Request) {
   const r = await fetch(`${Deno.env.get("SUPABASE_URL")}/auth/v1/user`, {
     headers: { apikey: Deno.env.get("SUPABASE_ANON_KEY") ?? "", Authorization: `Bearer ${jwt}` },
     signal: AbortSignal.timeout(10_000),
+  }).catch((e) => {
+    throw new AuthDown(`Supabase Auth didn't answer: ${(e as Error).name}`);
   });
+  if (r.status === 429 || r.status >= 500) {
+    await r.body?.cancel().catch(() => {});
+    throw new AuthDown(`Supabase Auth couldn't check a sign-in: ${r.status}`);
+  }
   const user = r.ok ? await r.json() : null;
   const confirmed = Boolean(user?.email && user.email_confirmed_at);
-  const ok = Boolean(user?.email) && (await openSignup() || (confirmed && await allowed(user.email)));
+  const ok = Boolean(user?.email) && (await openSignup() || (confirmed && await welcome(user.email)));
   // Supabase Auth's user ids are uuids. Anything else has no owner, and can't get in with sign-in open.
   const id = UUID.test(String(user?.id ?? "")) ? String(user.id).toLowerCase() : null;
   const claims: Record<string, unknown> | null = ok && (id || !(await openSignup())) ? { ...claimsOf(jwt), sub: id, _confirmed: confirmed } : null;
@@ -287,7 +303,14 @@ export async function authenticate(req: Request, path: string): Promise<Principa
     // The routes a hook calls: its events and its inbox.
     hook: /^\/(hooks|messages)\//.test(path),
   };
-  const who = token ? await resolve(kind, token, seen, req) : null;
+  let who: Principal | null;
+  try {
+    who = token ? await resolve(kind, token, seen, req) : null;
+  } catch (e) {
+    if (!(e instanceof AuthDown)) throw e;
+    console.error(e.message);
+    return json({ error: "Clyde can't check sign-ins right now. Try again in a minute. There's no need to sign in again." }, 503, { "retry-after": "30" });
+  }
   if (!who) {
     // A JWT can't be guessed, and an expired one is how an OAuth client learns to refresh, so it costs no miss.
     if (token && !isJwt(token)) await miss(kind, client);
@@ -311,8 +334,9 @@ export async function authenticate(req: Request, path: string): Promise<Principa
     const blocked = blockedOrigin(req, await viaProxy(req));
     if (!v.plan.open || (blocked && !v.allowlisted)) {
       const refused = blocked ? refusal451() : await refusal(v, geoOf(req, await viaProxy(req)));
+      // Without a plan an owner may still read and delete what's theirs, and redeem the invite that gives them one (R93).
       const meAllowed = refused.status !== 451 && (path === "/me" || path.startsWith("/me/")) &&
-        ["GET", "HEAD", "DELETE"].includes(req.method);
+        (["GET", "HEAD", "DELETE"].includes(req.method) || (req.method === "POST" && path === "/me/invite/redeem"));
       if (!meAllowed) {
         refused.headers.set("server-timing", who.timing);
         if (!path.startsWith("/mcp")) return refused;

@@ -14,6 +14,7 @@ import { apply, exec, SKIP, sql, startRealMemory, type RealMemory } from './serv
 import { WEN_ID } from './tenants.ts'
 
 const MIGRATION = '20261224000000_bounded_logs_r90.sql'
+const SMALL_LOGS = '20261224010000_small_logs_r90.sql'
 const TTL = 1500
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -94,13 +95,31 @@ test('R90: the judge cache expires in 14 days', { skip: SKIP }, () => {
   assert.deepEqual(sql(`select query_sha from memory.judge_cache where query_sha like 'aged-%'`).map((r) => r.query_sha), ['aged-13'])
 })
 
+test('R90: session names, wrong-token counts and sign-up tries expire', { skip: SKIP }, () => {
+  const old = `old-${nonce()}`, used = `used-${nonce()}`, fresh = `new-${nonce()}`, who = `203.0.113.${1 + Math.floor(Math.random() * 250)}`
+  exec(`insert into memory.mcp_client (owner_id, session_id, client, created_at) values
+      ('${WEN_ID}', '${old}', 'claude', now() - interval '91 days'), ('${WEN_ID}', '${used}', 'claude', now() - interval '91 days'),
+      ('${WEN_ID}', '${fresh}', 'claude', now() - interval '89 days');
+    insert into memory.mcp_session (owner_id, id, arm) values ('${WEN_ID}', '${used}', 'hybrid');
+    insert into memory.retrieval (owner_id, id, mcp_session, arm, query) values ('${WEN_ID}', gen_random_uuid(), '${used}', 'hybrid', 'still in use');
+    insert into memory.auth_miss (kind, client, misses, last_miss) values
+      ('agent', '${who}', 3, now() - interval '25 hours'), ('admin', '${who}', 3, now() - interval '1 hour');
+    insert into memory.signup_attempt (client, email, at) values ('${who}', '${old}@example.com', now() - interval '25 hours'), ('${who}', '${fresh}@example.com', now());`)
+  sql('select memory.purge_small_logs()')
+  assert.deepEqual(sql(`select session_id from memory.mcp_client where session_id in ('${old}', '${used}', '${fresh}') order by 1`).map((r) => r.session_id), [fresh, used].sort())
+  assert.deepEqual(sql(`select kind from memory.auth_miss where client = '${who}'`).map((r) => r.kind), ['admin'])
+  assert.deepEqual(sql(`select email from memory.signup_attempt where client = '${who}'`).map((r) => r.email), [`${fresh}@example.com`])
+})
+
 test('R90: one retention job', { skip: SKIP }, () => {
   apply(MIGRATION)
+  apply(SMALL_LOGS)
   try {
     const jobs = sql(`select schedule, command from cron.job where command ~ 'purge_logs|purge_events|variant_retention'`)
     assert.equal(jobs.length, 1, JSON.stringify(jobs))
     assert.match(jobs[0].schedule, /^\d+ \d+ \* \* \*$/)
     assert.match(jobs[0].command, /memory\.purge_logs\(\)/)
+    assert.match(jobs[0].command, /memory\.purge_small_logs\(\)/)
   } finally {
     sql(`select cron.unschedule('memory-log-retention')`)
   }

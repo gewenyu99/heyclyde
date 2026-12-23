@@ -18,8 +18,8 @@ export class FakeStorage {
   /** Object name (a sha256, or incoming/<sha256>) to its content. */
   objects = new Map<string, StoredObject>()
   requests: Recorded[] = []
-  /** status answers every request with it, as an outage would. hang takes the request and never answers. writeDelayMs holds each object write. */
-  mode: { status?: number; hang?: boolean; writeDelayMs?: number } = {}
+  /** status answers every request with it, as an outage would. hang takes the request and never answers. writeDelayMs holds each object write, readDelayMs each read. */
+  mode: { status?: number; hang?: boolean; writeDelayMs?: number; readDelayMs?: number } = {}
 
   serviceKey: string
   syncDb?: (sqlText: string) => void
@@ -100,7 +100,7 @@ export class FakeStorage {
     const serve = (name: string) => {
       const o = this.objects.get(name)
       if (!o) return reply(404, { statusCode: '404', error: 'not_found', message: 'Object not found' })
-      reply(200, o.bytes, { 'content-type': o.contentType })
+      setTimeout(() => reply(200, o.bytes, { 'content-type': o.contentType }), this.mode.readDelayMs ?? 0)
     }
 
     // The signed upload: POST mints it, PUT takes the file with the minted token.

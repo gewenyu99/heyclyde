@@ -37,6 +37,8 @@ export type EmbedDeps = {
   readSecret?: (name: string) => Promise<string>;
   /** Told when the request goes to the provider, after which embed() leaves the database alone until the answer is in. */
   sent?: () => void;
+  /** Ends the provider call early, for a caller that won't wait for it. */
+  signal?: AbortSignal;
 };
 
 export async function sha256(data: string | Uint8Array): Promise<string> {
@@ -86,6 +88,7 @@ export async function embed(texts: string[], deps?: EmbedDeps): Promise<number[]
   const checkBudget = deps?.assertBudget ?? assertBudget;
   const record = deps?.meter ?? meter;
   const readSecret = deps?.readSecret ?? secret;
+  const limit = () => AbortSignal.any([AbortSignal.timeout(60_000), ...(deps?.signal ? [deps.signal] : [])]);
   await checkBudget("embed");
   const gem = await geminiEmbedConfig(readSecret);
   if (gem) {
@@ -101,7 +104,7 @@ export async function embed(texts: string[], deps?: EmbedDeps): Promise<number[]
             outputDimensionality: config.embedDim,
           })),
         }),
-        signal: AbortSignal.timeout(60_000),
+        signal: limit(),
       });
       if (!r.ok) throw new Error(`Gemini embeddings ${r.status}: ${(await r.text()).slice(0, 200)}`);
       return await r.json();
@@ -122,7 +125,7 @@ export async function embed(texts: string[], deps?: EmbedDeps): Promise<number[]
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify({ model: config.embedModel, input: texts, dimensions: config.embedDim }),
-      signal: AbortSignal.timeout(60_000),
+      signal: limit(),
     });
     if (!r.ok) throw new Error(`OpenAI embeddings ${r.status}: ${(await r.text()).slice(0, 200)}`);
     return await r.json();

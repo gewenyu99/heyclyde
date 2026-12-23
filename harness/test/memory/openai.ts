@@ -16,7 +16,11 @@ export const FAKE_IRRELEVANT = 'fake-openai-finds-this-irrelevant'
 export const FAKE_SAFETY = 'fake-gemini-safety-blocks-this'
 const DIM = 1024
 
-export type FakeCall = { path: string; body: any; headers: Record<string, string | string[] | undefined>; tokens: number; api?: 'openai' | 'gemini' }
+export type FakeCall = {
+  path: string; body: any; headers: Record<string, string | string[] | undefined>; tokens: number; api?: 'openai' | 'gemini'
+  /** How long the caller stayed on the line, set once the call ends, and whether it hung up before the answer. */
+  ms?: number; hungUp?: boolean
+}
 export type FakeOpenAI = { url: string; geminiUrl: string; calls: FakeCall[]; options: FakeOptions; close: () => Promise<void> }
 /** embedTokens, when set, is the usage every embedding answer reports (tokens covers the rest).
  * delayMs holds every /decisions answer that long, and embedDelayMs every embedding answer. failShadow answers 500 to every
@@ -108,6 +112,8 @@ export async function startFakeOpenAI(options: FakeOptions = {}): Promise<FakeOp
         tokens: out?.usage?.input_tokens ?? out?.usage?.total_input_tokens ?? out?.usage?.total_tokens ?? out?.usageMetadata?.totalTokenCount ?? 0,
         api: gemini ? 'gemini' : 'openai',
       })
+      const call = calls[calls.length - 1], from = performance.now()
+      res.on('close', () => Object.assign(call, { ms: performance.now() - from, hungUp: !res.writableEnded }))
       const send = () => {
         if (down) {
           res.writeHead((gemini && options.geminiStatus) || 500, { 'content-type': 'application/json' })
