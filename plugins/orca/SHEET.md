@@ -8,11 +8,20 @@ A sheet shows one quest's work to the person, in a `.clyde` file. It's JSON, and
   "quest": 75,
   "launch": "3f9a1c22b0de",
   "title": "Two chats can take the same quest.",
+  "impact": "Two agents do the same work, and the second result overwrites the first.",
+  "status": "The fix is written and its 6 tests pass. It isn't pushed.",
+  "needs": "Pick who owns a claim.",
   "blocks": []
 }
 ```
 
-- `title` states the finding in one short sentence.
+The person reads the first four lines and may stop there. Write each as one or two plain sentences, with no names from the code.
+
+- `title` states the finding in one short sentence: what's wrong, or what you found.
+- `impact` says how bad it is and for whom. A number helps: "It has happened twice this week."
+- `status` says whether the work is finished and what's left.
+- `needs` says what the person has to do. Say "Nothing yet." when that's true. The page marks it while a decision or action waits.
+- Use words the person knows without reading the code, in every name and note. "The insert that works", not "control". "Migration file", not "Risk 4/5".
 - `quest` and `launch` come from your prompt. Without the right `launch`, nobody can answer the sheet.
 - Show code with real values from a run. Leave out anything the person doesn't need for the next click.
 - Keep it to one screen when you can: one code block, one decision.
@@ -41,13 +50,16 @@ Lines of code with what each case got there. Up to three `traces` run down the l
 }
 ```
 
+A value is shown whole, and a long one wraps. Keep values to a few words so a line stays a line.
+
 - `circle` names the trace whose value gets a pen circle, and `say` is the pen note beside it. `say` also works alone.
 - `stops` ends a trace on that line with a stamp: `["", "REFUSED"]`. One entry for each trace.
 - `new` marks a line the change adds. `gap` puts space above a line.
 - `end` is a note where the traces that didn't stop arrive.
+- `"passed": true` folds the block to one line that says it passed. Use it for a check that found nothing wrong, so only the bug gets a full panel.
 - `states` replaces `lines` to show before and after: `[{ "name": "Now", "lines": [...] }, { "name": "With the fix", "lines": [...] }]`. The person switches between them.
 
-The person can click any line and write on it.
+The person can click any line and write on it. Their note sits in the margin beside the line.
 
 ### `strips`
 
@@ -77,7 +89,7 @@ What's done, what's running and what's still to come. A list inside `steps` runs
 }
 ```
 
-`state` is `done`, `now` or `next`. A click on a point shows its code.
+`state` is `done`, `now` or `next`, and the page says it in words. A `stamp` that counts, like `"7/10"`, is drawn as "7 of 10" with a bar. A step takes up to 12 points, and a click on one shows its code.
 
 ### `decision`
 

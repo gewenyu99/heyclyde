@@ -1,0 +1,39 @@
+{
+  "kind": "sheet", "quest": 75, "launch": "3f9a1c22b0de",
+  "title": "Two chats can take the same quest.",
+  "impact": "Two agents do the same work, and the second one's result overwrites the first. It has happened twice this week.",
+  "status": "The fix is written and its 6 tests pass. It isn't pushed.",
+  "needs": "Pick who owns a claim, then approve the push.",
+  "blocks": [
+    { "type": "decision", "question": "Who owns a claim?", "options": [{ "label": "One chat per quest", "text": "Use the fix" }, { "label": "Leave it", "text": "Sharing is fine" }] },
+    { "type": "action", "command": "git push -u origin HEAD", "why": "Puts the branch on GitHub. Nothing is opened yet." },
+    { "type": "code", "name": "claimQuest", "file": "quests.ts",
+      "traces": [{ "name": "Chat A", "note": "claims first" }, { "name": "Chat B", "note": "claims a second later" }, { "name": "Chat C", "note": "another agent name" }],
+      "states": [
+        { "name": "Now", "lines": [
+          { "code": "const mine =" },
+          { "code": "  q.state === \"claimed\"", "values": ["false", "true", "true"] },
+          { "code": "  && q.claimed_by === who.name", "values": ["", "true", "false"], "circle": "Chat B", "say": "Same name, so Clyde thinks B is A." },
+          { "code": "if (q.state === \"claimed\" && !mine) throw new Refused(`quest ${q.id} is already claimed by ${q.claimed_by}`)", "gap": true, "stops": ["", "", "REFUSED"] },
+          { "code": "update quest set state = \"claimed\"", "values": ["1 row", "1 row, the same quest", ""] }
+        ] },
+        { "name": "With the fix", "lines": [
+          { "code": "const mine = q.claimed_chat === who.chat", "new": true, "values": ["false", "false", "false"] },
+          { "code": "if (q.state === \"claimed\" && !mine) throw", "stops": ["", "REFUSED", "REFUSED"] },
+          { "code": "update quest set state = \"claimed\"", "values": ["1 row", "", ""] }
+        ] }
+      ],
+      "end": { "title": "Schema experiment", "text": "one quest, taken twice" } },
+    { "type": "progress", "steps": [
+      { "name": "Plan", "state": "done", "note": "you said yes" },
+      [
+        { "name": "API", "state": "done", "stamp": "6 PASS", "points": [{ "name": "usage.ts", "code": "export const byDay = ..." }] },
+        { "name": "Page", "state": "now", "stamp": "3/8", "points": [{ "name": "chart.tsx", "code": "<Bar height={scale(d.count)} />" }] }
+      ],
+      { "name": "Tests", "state": "next" }
+    ] },
+    { "type": "strips", "unit": "lines", "items": [{ "name": "Engine", "size": 9054, "cut": true }, { "name": "Quest board", "size": 2307 }] },
+    { "type": "code", "passed": true, "name": "A chat can still take a free quest", "file": "quests.test.ts", "traces": [{ "name": "Chat A" }], "lines": [{ "code": "await claimQuest(7, a)", "values": ["claimed"] }] },
+    { "type": "text", "text": "Nothing else changed." }
+  ]
+}
