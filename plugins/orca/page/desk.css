@@ -20,9 +20,15 @@ body { margin: 0 }
 }
 :where(.desk button) { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left }
 .desk :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px }
-.top { display: flex; align-items: baseline; gap: 18px; padding: 14px 0 10px; border-bottom: 1px solid var(--rules); margin-bottom: clamp(20px, 2.6vw, 32px) }
-.word { font: 800 21px/1 var(--disp); letter-spacing: -.04em }
-.top .age { margin-left: auto; color: var(--ink3); font-size: 13px }
+.top { display: flex; align-items: center; gap: 14px; padding: 12px 0 11px; border-bottom: 1px solid var(--rules); margin-bottom: clamp(20px, 2.6vw, 32px) }
+.face { flex: none; width: 50px; height: 50px; margin-left: -3px }
+.face .p { fill: var(--p1) } .face .s { fill: var(--sty) } .face .i { fill: var(--ink) } .face .c { fill: var(--blue) }
+.news b { display: block; font: 700 19px/1.2 var(--disp); letter-spacing: -.02em; text-wrap: balance } .news span { display: block; margin-top: 1px; color: var(--ink2); font-size: 13px }
+.side { flex: none; margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px }
+/* The brand's button: it lies on its own blue copy, and pressing it puts it back down. */
+.lift { padding: 5px 12px; font-weight: 600; font-size: 13px; background: var(--p1); border: 1.5px solid var(--ink); border-radius: 7px; box-shadow: 3px 3px 0 var(--copy); transition: transform .09s, box-shadow .09s }
+.lift:hover { transform: translate(-1px, -1px); box-shadow: 4px 4px 0 var(--copy) } .lift:active { transform: translate(3px, 3px); box-shadow: none } .lift[disabled] { opacity: .5; cursor: default }
+.top .age { color: var(--ink3); font-size: 12px }
 .top .age.old { color: var(--bad) }
 .top .num { font: 13px var(--mono); color: var(--ink2) }
 h1 { font: 700 clamp(24px, 3vw, 36px)/1.12 var(--disp); letter-spacing: -.025em; margin: 0 0 20px; text-wrap: balance }
@@ -37,39 +43,45 @@ h1 { font: 700 clamp(24px, 3vw, 36px)/1.12 var(--disp); letter-spacing: -.025em;
 .says { border-left: 3px solid var(--bad); padding: 2px 0 2px 12px; margin: 0 0 20px; max-width: 70ch }
 
 /* Wall */
-.wall { display: grid; grid-template-columns: minmax(0, 1fr) clamp(208px, 24vw, 290px); gap: clamp(20px, 3vw, 44px); align-items: start }
-.tape { display: inline-block; background: color-mix(in srgb, var(--strip) 82%, transparent); font-weight: 600; padding: 3px 17px 3px 15px; transform: rotate(-1.4deg); margin: 0 0 9px -4px; clip-path: polygon(0 0, 3px 25%, 0 50%, 4px 75%, 0 100%, 100% 100%, calc(100% - 4px) 75%, 100% 50%, calc(100% - 3px) 25%, 100% 0) }
-.bins { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px 18px }
-.bin { min-height: 96px; border-radius: 5px }
-.bin.high { grid-column: 1 / -1 }
-.bin.over .zone, .pile.over { outline: 2px dashed var(--blue); outline-offset: 5px }
-.zone { min-height: 60px }
-.high .zone { columns: 3; column-gap: 16px }
-.n { margin: 0 0 13px; break-inside: avoid; touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; font-size: 13px }
-.n:nth-child(5n+1) { transform: rotate(-1.7deg) } .n:nth-child(5n+2) { transform: rotate(1.3deg) translateX(3px) } .n:nth-child(5n+3) { transform: rotate(-.5deg) translateX(-3px) } .n:nth-child(5n+4) { transform: rotate(1.9deg) } .n:nth-child(5n) { transform: rotate(-1.1deg) translateX(2px) }
+.wall { display: grid; grid-template-columns: minmax(0, 1fr) clamp(208px, 22vw, 280px); gap: clamp(28px, 4vw, 64px); align-items: start }
+.tape { display: inline-flex; align-items: baseline; gap: 8px; background: color-mix(in srgb, var(--strip) 82%, transparent); font: 700 15px/1.3 var(--disp); letter-spacing: -.01em; padding: 4px 17px 4px 15px; transform: rotate(-1.2deg); margin: 0 0 16px -4px; clip-path: polygon(0 0, 3px 25%, 0 50%, 4px 75%, 0 100%, 100% 100%, calc(100% - 4px) 75%, 100% 50%, calc(100% - 3px) 25%, 100% 0) }
+.tape small { font: 500 12px var(--mono); letter-spacing: 0; color: var(--ink2) }
+/* Each bin is as wide as its notes, so small bins sit side by side and a full one takes the row. */
+.bins { display: flex; flex-wrap: wrap; gap: 38px 40px }
+.bin { box-sizing: border-box; border-radius: 5px; width: calc(var(--notes) * 272px - 24px); max-width: 100% }
+.bin:has(.n.open) { width: max(calc(var(--notes) * 272px - 24px), 520px) }
+.bin.over .zone, .pile.over, .bare-bins .bin.over { outline: 2px dashed var(--blue); outline-offset: 7px }
+.bin .zone { display: grid; grid-template-columns: repeat(auto-fill, minmax(214px, 1fr)); gap: 22px 24px; align-items: start; min-height: 60px }
+/* Empty bins share one line. */
+.bare-bins { display: flex; flex-wrap: wrap; gap: 14px 30px; width: 100% } .bare-bins .bin { width: auto } .bare-bins .tape { margin-bottom: 0; background: var(--p2); color: var(--ink2); font-weight: 600 } .bare-bins .zone { min-height: 0; display: block } .bare-bins .gap { width: 150px; height: 56px !important; margin-top: 10px }
+/* A closed note says three things: its number, its repo and what the work is. The rest waits for a click. */
+.n { padding: 11px 16px 18px; touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab }
+.n b { font: 600 14.5px/1.42 var(--sans); letter-spacing: -.004em; overflow-wrap: anywhere; text-wrap: pretty }
+.from { display: flex; align-items: baseline; gap: 9px; margin-bottom: 7px; font: 500 11.5px/1.4 var(--mono); color: var(--ink2) }
+.s .from span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.from em { margin-left: auto; font: 700 10px/1 var(--mono); letter-spacing: .1em; color: var(--blue) } .from em.red { color: var(--bad) }
+.n:nth-child(4n+1) { transform: rotate(-.8deg) } .n:nth-child(4n+2) { transform: rotate(.6deg) translateY(5px) } .n:nth-child(4n+3) { transform: rotate(-.3deg) translateY(-2px) } .n:nth-child(4n) { transform: rotate(.9deg) translateY(3px) }
 .n:hover { box-shadow: 3px 10px 18px -8px var(--sh) }
-.n b { overflow-wrap: anywhere }
-.n .done { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere }
-.high .n b { font: 700 16px/1.2 var(--disp); letter-spacing: -.012em; margin-bottom: 4px }
-.low .n .done, .pile .n .done { display: none }
-.n .when { margin-top: 7px; font: 11.5px/1.4 var(--mono); color: var(--ink2) }
-.low .n { padding-bottom: 9px }
+/* Lower bins are quieter paper, so the eye lands on High first. */
+.high .n b { font-size: 15.5px; line-height: 1.38 }
+.normal .n { --sty: light-dark(#fefbe9, #23221a); --sedge: light-dark(#ddd3a0, #4a452f) }
+.low .n { --sty: var(--p1); --strip: var(--p2); --sedge: var(--rules) } .low .n b { font-weight: 500; font-size: 13.5px }
 .you .n { --sty: var(--wash); --strip: var(--copy); --sedge: var(--blue) }
+.n .when { margin-top: 12px; font: 11.5px/1.4 var(--mono); color: var(--ink2) }
 /* Inside the note: a stamp that hangs over the edge is cut off at the end of a column. */
-.n.stamped { padding-bottom: 34px }
-.n > .stamp { position: absolute; right: 15px; bottom: 6px }
-.n.open { transform: none; cursor: default; user-select: text; -webkit-user-select: text; z-index: 2 }
-.n.open .done { display: block }
-.n .more { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--sedge); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto }
-.n .do { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 9px }
+.n.stamped { padding-bottom: 42px }
+.n > .stamp { position: absolute; right: 16px; bottom: 11px }
+.n.open { transform: none; cursor: default; user-select: text; -webkit-user-select: text; z-index: 2; grid-column: span 2 }
+.n .more { margin-top: 12px; padding-top: 11px; border-top: 1px dashed var(--sedge); font-size: 13.5px; line-height: 1.5; color: var(--ink2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto } .more strong { color: var(--ink); font-weight: 600 }
+.n .do { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 14px; font-size: 13.5px }
 .do button { font-weight: 600; color: var(--blue) }
 .n.drag { position: fixed; z-index: 9; pointer-events: none; transform: rotate(3deg); box-shadow: 6px 18px 28px -10px var(--sh); cursor: grabbing; transition: scale .16s cubic-bezier(.23, 1, .32, 1) }
 /* Small enough to see the trash behind it. */
 .n.drag.going { scale: .42; opacity: .85 }
-.gap { background: var(--p2); border-radius: 3px; break-inside: avoid; margin: 0 0 13px }
+.gap { background: var(--p2); border-radius: 3px }
 .none { color: var(--ink3); font-size: 13px; padding-left: 2px }
 /* The right side stays in sight, so a note can be dragged to it from any bin. */
-aside { position: sticky; top: 12px; display: flex; flex-direction: column; gap: 14px; max-height: calc(100vh - 24px) }
+aside { position: sticky; top: 16px; display: flex; flex-direction: column; gap: 26px; max-height: calc(100vh - 24px) }
 .pile { flex: 0 1 auto; min-height: 0; overflow: hidden auto; padding: 2px 10px 0; margin: 0 -10px; border-radius: 6px }
 .cap { display: flex; align-items: center; justify-content: space-between; gap: 12px }
 .pile h2 { font: 700 21px/1.2 var(--disp); letter-spacing: -.02em; margin: 0 }
@@ -85,14 +97,13 @@ aside { position: sticky; top: 12px; display: flex; flex-direction: column; gap:
 .spike { padding-top: 8px }
 .tip { width: 20px; height: 44px; margin: 0 auto -15px; position: relative; z-index: 60; pointer-events: none }
 .foot { width: 170px; height: 40px; margin: -5px auto 0; max-width: 100%; position: relative }
-.pile .n { margin: 0 0 -9px; padding-top: 14px; --under: var(--sty); box-shadow: 1px 6px 9px -5px var(--sh) }
-.pile .n:first-child { padding-top: 16px }
+.pile .n { margin: 0 0 -9px; padding: 15px 14px 20px; --under: var(--sty); box-shadow: 1px 6px 9px -5px var(--sh) }
+.pile .n:first-child { padding-top: 18px } .pile .n b { font-size: 13.5px }
 .pile .n:first-child::before { content: ""; position: absolute; left: calc(50% - 6px); top: 5px; width: 12px; height: 5px; border-radius: 50%; background: var(--ink) }
-.pile .n:first-child .done { display: -webkit-box; -webkit-line-clamp: 2 }
+.pile .n.stamped { padding-bottom: 44px }
 .pile .n:last-child { margin-bottom: 0; --under: var(--p0) }
 .pile .n.open { z-index: 50 !important; margin-bottom: 4px } .n.drag { z-index: 90 !important }
 .pile .gap { margin: 0 0 -9px }
-.next { float: right; margin: 3px 0 0 8px; font: 700 10px/1 var(--mono); letter-spacing: .1em; color: var(--blue) }
 .bare .tip { height: 92px; width: 42px; margin-bottom: -6px } .bare .zone { position: absolute; left: calc(50% + 22px); right: 0; top: 14px } .bare { position: relative }
 .trash { flex: none; border-radius: 6px }
 .can { display: flex; align-items: center; gap: 14px; width: 100% }
@@ -114,7 +125,7 @@ aside { position: sticky; top: 12px; display: flex; flex-direction: column; gap:
 .rows { margin-bottom: 16px }
 .wall .no { font: 500 .82em var(--mono); letter-spacing: 0; color: var(--ink2) }
 .red { position: relative }
-.red::after { content: ""; position: absolute; left: 0; right: 12%; bottom: -3px; height: 5px; border-bottom: 2.4px solid var(--bad); border-radius: 50%; transform: rotate(-.8deg) }
+.red::after { content: ""; position: absolute; left: 0; right: 4%; bottom: -6px; height: 5px; border-bottom: 2.4px solid var(--bad); border-radius: 50%; transform: rotate(-.8deg) }
 .repo { margin-top: 8px; font-size: 12px }
 .repo em { font-style: normal; color: var(--ink2); display: block; margin-bottom: 5px }
 .repo div { max-height: 116px; overflow: auto }
@@ -190,11 +201,11 @@ button.l:hover { background: var(--p2) }
   .two > .call > .ask > * { flex: none; width: 100%; box-sizing: border-box }
   .l { font-size: 13.5px; line-height: 29px }
 }
-@media (max-width: 900px) { .high .zone { columns: 2 } }
 @media (max-width: 640px) {
-  .wall { grid-template-columns: 1fr } aside { order: -1; position: static; max-height: none }
-  .trash { position: fixed; right: 12px; bottom: 12px; z-index: 8; background: var(--p0); padding: 6px 10px; border: 1px solid var(--rules); max-width: 260px } .bins { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .wall { grid-template-columns: 1fr } .bare .tip { height: 44px } aside { order: -1; position: static; max-height: none }
+  .trash { position: fixed; right: 12px; bottom: 12px; z-index: 8; background: var(--p0); padding: 6px 10px; border: 1px solid var(--rules); max-width: 260px }
 }
+@media (max-width: 560px) { .n.open { grid-column: auto } }
 @container (max-width: 620px) {
   .hd, .l { grid-template-columns: minmax(0, 1fr) var(--narrow) }
   .say { grid-column: 1 / -1 }

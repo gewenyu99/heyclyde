@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "base": "light",
+  "tokens": {
+    "--background": "#f4f4f1",
+    "--foreground": "#20211f",
+    "--card": "#ffffff",
+    "--card-foreground": "#20211f",
+    "--popover": "#ffffff",
+    "--popover-foreground": "#20211f",
+    "--primary": "#2f5fd0",
+    "--primary-foreground": "#ffffff",
+    "--secondary": "#ebece7",
+    "--secondary-foreground": "#20211f",
+    "--muted": "#ebece7",
+    "--muted-foreground": "#686b65",
+    "--accent": "#eaf0fd",
+    "--accent-foreground": "#234ea9",
+    "--border": "#e1e2dc",
+    "--input": "#c9cbc3",
+    "--ring": "#2f5fd0"
+  },
+  "tokenColors": [
+    {
+      "scope": "comment",
+      "settings": {
+        "foreground": "#686b65",
+        "fontStyle": "italic"
+      }
+    },
+    {
+      "scope": [
+        "keyword",
+        "storage"
+      ],
+      "settings": {
+        "foreground": "#2f5fd0"
+      }
+    },
+    {
+      "scope": "string",
+      "settings": {
+        "foreground": "#1d7a42"
+      }
+    },
+    {
+      "scope": [
+        "constant.numeric",
+        "constant.language"
+      ],
+      "settings": {
+        "foreground": "#915200"
+      }
+    },
+    {
+      "scope": [
+        "entity.name.type",
+        "entity.name.class",
+        "support.type"
+      ],
+      "settings": {
+        "foreground": "#0d7266"
+      }
+    },
+    {
+      "scope": [
+        "entity.name.function",
+        "support.function"
+      ],
+      "settings": {
+        "foreground": "#6a44c4"
+      }
+    },
+    {
+      "scope": [
+        "entity.name.tag",
+        "invalid"
+      ],
+      "settings": {
+        "foreground": "#b8382c"
+      }
+    }
+  ]
+}

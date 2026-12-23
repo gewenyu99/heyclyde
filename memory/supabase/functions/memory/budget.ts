@@ -7,6 +7,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { hasOwnTokens, meterOwner, ownerTokensSpent } from "./billing/limits.ts";
 import { root, setting, sql } from "./db.ts";
+import { stage } from "./stages.ts";
 
 export type Kind = "embed" | "judge_write" | "judge_recall" | "shadow" | "research";
 export const KINDS: Kind[] = ["embed", "judge_write", "judge_recall", "shadow", "research"];
@@ -65,8 +66,14 @@ export async function budget() {
   return { used, cap: c.general, reserve: { used: kinds.judge_write, cap: c.reserve }, kinds };
 }
 
+/** A recall times what the database takes on each side of a provider call apart from the call itself (R87): embed_budget and
+ * embed_meter, judge_budget and judge_meter. */
+const stageOf = (kind: Kind, part: string) => `${kind === "embed" ? "embed" : "judge"}_${part}`;
+
 /** Throws OverBudget unless this kind of call may spend now. */
-export async function assertBudget(kind: Kind) {
+export const assertBudget = (kind: Kind) => stage(stageOf(kind, "budget"), () => assertWithin(kind));
+
+async function assertWithin(kind: Kind) {
   // The plan of the owner this request runs for has its own cap (R38). Shadows and research are memory's spend, not theirs.
   const theirs = kind !== "shadow" && kind !== "research";
   const why = (theirs && hasOwnTokens() ? null : verdict(kind, await usage(), await caps(kind))) ??
@@ -84,7 +91,9 @@ export function tallied<T>(work: (spent: { tokens: number }) => Promise<T>): Pro
   return tally.run(spent, () => work(spent));
 }
 
-export async function meter(kind: Kind, tokens: number, model?: string) {
+export const meter = (kind: Kind, tokens: number, model?: string) => stage(stageOf(kind, "meter"), () => record(kind, tokens, model));
+
+async function record(kind: Kind, tokens: number, model?: string) {
   if (!tokens) return;
   const spent = kind === "shadow" || kind === "research" ? undefined : tally.getStore();
   if (spent) spent.tokens += tokens;

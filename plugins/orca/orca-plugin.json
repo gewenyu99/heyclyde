@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "clyde",
   "name": "Clyde",
-  "version": "0.1.4",
-  "description": "Your Clyde quests on a wall, and each quest's work on a sheet you answer by clicking.",
+  "version": "0.2.2",
+  "description": "Your Clyde quests on a wall, each quest's work on a sheet you answer by clicking, and what needs you in the status bar.",
   "icon": "icon.png",
   "engines": { "orca": ">=1.4.248" },
   "execution": "trusted-worker",
@@ -15,6 +15,24 @@
     ],
     "newFiles": [
       { "id": "wall", "title": "Clyde wall", "extension": ".clyde", "template": "page/wall.clyde" }
+    ],
+    "commands": [
+      { "id": "wall", "title": "Clyde: open the wall" },
+      { "id": "chat", "title": "Clyde: talk to Clyde" }
+    ],
+    "keybindings": [
+      { "command": "wall", "key": "Mod+Alt+K" }
+    ],
+    "statusBarItems": [
+      { "id": "clyde", "text": "Clyde", "icon": "bot", "tooltip": "Open Clyde's wall", "command": "wall" }
+    ],
+    "themes": [
+      { "id": "paper", "title": "Clyde paper", "path": "themes/paper.json" },
+      { "id": "night", "title": "Clyde night", "path": "themes/night.json" }
+    ],
+    "terminalThemes": [
+      { "id": "paper", "title": "Clyde paper", "path": "themes/paper-terminal.json" },
+      { "id": "night", "title": "Clyde night", "path": "themes/night-terminal.json" }
     ]
   },
   "capabilities": [{ "kind": "storage:own" }]

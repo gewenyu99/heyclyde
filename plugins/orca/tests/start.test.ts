@@ -151,10 +151,10 @@ test("every reason nothing started is one plain line", async () => {
   assert.equal(await pickup(d.deps), "The pile is empty.");
   const e = desk([quest(1, { pile_rank: 1, project: null })]);
   e.home.change((s) => void (s.pickup.automation = "auto-1"));
-  assert.equal(await pickup(e.deps), "Every quest in the pile still needs a repo on this computer.");
+  assert.equal(await pickup(e.deps), "Nothing in the pile can start here: each quest needs a repo on this computer, or is for another agent.");
   const f = desk([quest(1, { pile_rank: 1, project: "a/other" })]);
   f.home.change((s) => void (s.pickup.automation = "auto-1"));
-  assert.equal(await pickup(f.deps), "Every quest in the pile still needs a repo on this computer.");
+  assert.equal(await pickup(f.deps), "Nothing in the pile can start here: each quest needs a repo on this computer, or is for another agent.");
   const g = pickup({ ...e.deps, clyde: async () => { throw new Error("Clyde answered\nwith HTTP 500."); } });
   assert.equal(await g, "The check failed. Clyde answered with HTTP 500.");
 });
@@ -170,6 +170,17 @@ test("pickup passes over a quest whose repo has no checkout here", async () => {
 test("starting it by hand says there's no checkout", async () => {
   const d = desk([quest(1, { project: "a/other" })]);
   assert.match((await start(d.deps, { from: "desk", id: 1 })).reason, /no checkout of a\/other/);
+});
+
+// It once opened Claude on a quest meant for Codex, and the wrong agent did the work.
+test("a quest for another agent never opens Claude, by hand or from the pile, and keeps its place there", async () => {
+  const d = desk([quest(1, { assignee: "codex", pile_rank: 1 }), quest(2, { pile_rank: 2 })]);
+  d.home.change((s) => void (s.pickup.automation = "a"));
+  assert.match((await start(d.deps, { from: "desk", id: 1 })).reason, /^#1 Quest 1 didn't start\. It's for codex/);
+  assert.deepEqual([d.orca.count("worktree create"), d.orca.count("agent launch"), d.launches().length], [0, 0, 0]);
+  assert.deepEqual([d.clyde.by(1).started_at, d.clyde.by(1).pile_rank], [null, 1]);
+  assert.match(await pickup(d.deps), /^Started #2/);
+  assert.match(await pickup(d.deps), /another agent/);
 });
 
 test("a lock left by a dead process is cleared", async () => {

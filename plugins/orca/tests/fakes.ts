@@ -1,5 +1,5 @@
 // A Clyde that follows pile.ts's rules in memory, and an Orca that makes workspaces and chats out of nothing.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Orca, Reply } from "../core/cli.ts";
@@ -53,6 +53,7 @@ export function fakeClyde(quests: Quest[], now = () => Date.now()) {
 
 export function fakeOrca(answers: { launch?: () => Reply; create?: () => Reply; send?: (args: string[]) => Reply } = {}) {
   const calls: string[][] = [], agents: { orcaSessionId: string; kind: string; state: string; worktreeId: string }[] = [], automations: { id: string; name: string }[] = [];
+  const plugins = [{ pluginKey: "local.other", version: "1.0.0", status: "running" }, { pluginKey: "someone.clyde", version: "9.9.9", status: "running" }];
   const flag = (args: string[], name: string) => args[args.indexOf(name) + 1];
   const orca: Orca = async (args) => {
     calls.push(args);
@@ -80,11 +81,13 @@ export function fakeOrca(answers: { launch?: () => Reply; create?: () => Reply; 
         automations.splice(automations.findIndex((a) => a.id === args[2]), 1);
         return ok({});
       }
+      case "plugin list": return ok({ plugins: structuredClone(plugins) });
+      case "bot chats": return ok({ chats: [{ id: "side", home: false }, { id: "main", home: true }] });
       default: return ok({});
     }
   };
   const count = (start: string) => calls.filter((a) => a.join(" ").startsWith(start)).length;
-  return { orca, calls, count, agents, automations };
+  return { orca, calls, count, agents, automations, plugins };
 }
 
 /** Refuses what Orca refuses between a page and its worker: a field that's there but undefined, a date, a function. */
@@ -103,4 +106,11 @@ export function tempDir(): string {
   return dir;
 }
 export const tempHome = () => openHome(tempDir());
+/** A bot's folder, as Orca makes it. */
+export function botFolder(root: string, avatar = "mascot:J1"): string {
+  const folder = join(root, "clyde");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "bot.json"), JSON.stringify({ id: "b", name: "Clyde", avatar }));
+  return folder;
+}
 export const REPOS = async () => [{ slug: "a/b", path: "/code/b", orca: "repo-1" }];

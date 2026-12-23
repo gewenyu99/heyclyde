@@ -4,6 +4,7 @@
 import { config } from "./config.ts";
 import { assertBudget, type Kind, meter } from "./budget.ts";
 import { type Row, secret, type Sql, sql } from "./db.ts";
+import { stage } from "./stages.ts";
 
 export const GEMINI_EMBED_MODEL = "gemini-embedding-001";
 const DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -34,6 +35,8 @@ export type EmbedDeps = {
   assertBudget?: (kind: Kind) => Promise<void>;
   meter?: (kind: Kind, tokens: number, model?: string) => Promise<void>;
   readSecret?: (name: string) => Promise<string>;
+  /** Told when the request goes to the provider, after which embed() leaves the database alone until the answer is in. */
+  sent?: () => void;
 };
 
 export async function sha256(data: string | Uint8Array): Promise<string> {
@@ -86,20 +89,23 @@ export async function embed(texts: string[], deps?: EmbedDeps): Promise<number[]
   await checkBudget("embed");
   const gem = await geminiEmbedConfig(readSecret);
   if (gem) {
-    const r = await fetch(`${gem.url}/models/${GEMINI_EMBED_MODEL}:batchEmbedContents`, {
-      method: "POST",
-      headers: { "x-goog-api-key": gem.key, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        requests: texts.map((text) => ({
-          model: `models/${GEMINI_EMBED_MODEL}`,
-          content: { parts: [{ text }] },
-          outputDimensionality: config.embedDim,
-        })),
-      }),
-      signal: AbortSignal.timeout(60_000),
+    deps?.sent?.();
+    const body = await stage("embed_http", async () => {
+      const r = await fetch(`${gem.url}/models/${GEMINI_EMBED_MODEL}:batchEmbedContents`, {
+        method: "POST",
+        headers: { "x-goog-api-key": gem.key, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          requests: texts.map((text) => ({
+            model: `models/${GEMINI_EMBED_MODEL}`,
+            content: { parts: [{ text }] },
+            outputDimensionality: config.embedDim,
+          })),
+        }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!r.ok) throw new Error(`Gemini embeddings ${r.status}: ${(await r.text()).slice(0, 200)}`);
+      return await r.json();
     });
-    if (!r.ok) throw new Error(`Gemini embeddings ${r.status}: ${(await r.text()).slice(0, 200)}`);
-    const body = await r.json();
     const tokens = Number(body.usageMetadata?.totalTokenCount ?? body.usageMetadata?.promptTokenCount ?? 0)
       || Math.max(1, Math.ceil(texts.reduce((sum, t) => sum + t.length, 0) / 4));
     await record("embed", tokens, GEMINI_EMBED_MODEL);
@@ -110,14 +116,17 @@ export async function embed(texts: string[], deps?: EmbedDeps): Promise<number[]
     return vecs;
   }
   const { url, key } = await openai();
-  const r = await fetch(`${url}/embeddings`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: config.embedModel, input: texts, dimensions: config.embedDim }),
-    signal: AbortSignal.timeout(60_000),
+  deps?.sent?.();
+  const body = await stage("embed_http", async () => {
+    const r = await fetch(`${url}/embeddings`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: config.embedModel, input: texts, dimensions: config.embedDim }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!r.ok) throw new Error(`OpenAI embeddings ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    return await r.json();
   });
-  if (!r.ok) throw new Error(`OpenAI embeddings ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  const body = await r.json();
   await record("embed", body.usage.total_tokens, config.embedModel);
   const vecs = body.data.sort((a: Row, b: Row) => a.index - b.index).map((d: Row) => d.embedding);
   if (vecs.length !== texts.length || vecs.some((v: number[]) => v.length !== config.embedDim)) {
@@ -130,40 +139,48 @@ export function toPgvector(vec: number[]) {
   return "[" + vec.map((x) => x.toFixed(6)).join(",") + "]";
 }
 
+/** entryText in SQL, so Postgres can hash a note's text where it lies. Keep the two the same: a difference would re-embed the note
+ * on every sync. */
+const entryTextSql = (db: Sql) => db`case when e.sensitivity in ('private', 'confidential') then coalesce(e.title, '')
+  else coalesce(nullif(e.search_text, ''), concat_ws(chr(10), nullif(e.title, ''), nullif(e.body, ''), nullif(e.evidence, ''))) end`;
+
 /** Embed every hot entry whose text or model changed, and evict vectors for cold entries (superseded, dormant, stale run
  * scratch, or repeatedly-missed weak drafts). Evicted entries remain permanently in memory.entry and searchable via
- * search_archive. Returns the count embedded. */
+ * search_archive. Returns the count embedded.
+ *
+ * It runs every few minutes and mostly finds nothing to do, so Postgres compares the hashes (contentSha's) and sends no text
+ * (R87). Only the entries to embed are read whole. */
 export async function syncEmbeddings(db: Sql = sql, batch = 64): Promise<number> {
   const model = await activeEmbedModel();
-  const rows = await db`select e.id, e.title, e.body, e.evidence, e.search_text, e.sensitivity,
-      e.origin, e.pattern, e.confidence, e.scope, e.authority, e.miss_streak, e.created_at,
+  const rows = await db`select e.id, e.origin, e.pattern, e.confidence, e.scope, e.authority, e.miss_streak, e.created_at,
       exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes') as superseded,
-      x.entry_id is not null as has_embedding, x.content_sha256, x.model
+      x.entry_id is not null as has_embedding,
+      coalesce(x.model = ${model}::text and x.content_sha256 =
+        encode(sha256(convert_to(${model}::text || chr(10) || ${entryTextSql(db)}, 'UTF8')), 'hex'), false) as fresh
     from memory.entry e
     left join memory.entry_embedding x on x.owner_id = e.owner_id and x.entry_id = e.id`;
-  const evict: string[] = [];
-  const stale: [Row, string, string][] = [];
+  const evict: string[] = [], changed: string[] = [];
   const nowMs = Date.now();
   for (const r of rows) {
     if (isColdForVector(r, nowMs)) {
       if (r.has_embedding) evict.push(String(r.id));
-      continue;
-    }
-    const text = entryText(r), sha = await contentSha(text, model);
-    if (r.content_sha256 !== sha || r.model !== model) stale.push([r, text, sha]);
+    } else if (!r.fresh) changed.push(String(r.id));
   }
   if (evict.length) {
     await db`delete from memory.entry_embedding where entry_id = any(${evict}::text[])`;
   }
-  for (let i = 0; i < stale.length; i += batch) {
-    const chunk = stale.slice(i, i + batch);
-    const vecs = await embed(chunk.map(([, t]) => t.slice(0, 8000)));
-    for (const [[r, , sha], v] of chunk.map((c, j) => [c, vecs[j]] as const)) {
+  for (let i = 0; i < changed.length; i += batch) {
+    const chunk = await db`select id, title, body, evidence, search_text, sensitivity from memory.entry
+      where id = any(${changed.slice(i, i + batch)}::text[]) order by id`;
+    if (!chunk.length) continue; // Deleted since.
+    const texts = chunk.map(entryText);
+    const vecs = await embed(texts.map((t) => t.slice(0, 8000)));
+    for (const [j, r] of chunk.entries()) {
       await db`insert into memory.entry_embedding (entry_id, model, content_sha256, embedding)
-        values (${r.id}, ${model}, ${sha}, ${toPgvector(v)}::extensions.halfvec)
+        values (${r.id}, ${model}, ${await contentSha(texts[j], model)}, ${toPgvector(vecs[j])}::extensions.halfvec)
         on conflict (owner_id, entry_id) do update set model = excluded.model, content_sha256 = excluded.content_sha256,
           embedding = excluded.embedding, updated_at = now()`;
     }
   }
-  return stale.length;
+  return changed.length;
 }

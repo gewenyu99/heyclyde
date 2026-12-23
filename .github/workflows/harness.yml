@@ -63,10 +63,16 @@ jobs:
           fi
           rm -rf "$pkg_dir"
 
+  # Tier 3 runs its files one at a time, since each rebuilds schema memory, so four jobs share them, each with its own
+  # Postgres. --test-shard gives every file to exactly one job. Job 1 also runs the unit tests.
   memory:
-    name: Memory and tier 3
+    name: Memory and tier 3 (${{ matrix.shard }} of 4)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.only && '[1]' || '[1, 2, 3, 4]') }}
     services:
       postgres:
         # Supabase's own image, for the extensions the migrations need: pgvector, pgroonga, pg_cron and pg_net.
@@ -92,10 +98,10 @@ jobs:
       - name: Cache the function's imports
         run: deno cache --node-modules-dir=none harness/test/memory/edge.ts harness/test/memory/database.ts
       - name: The function's unit tests
-        if: inputs.only == ''
+        if: inputs.only == '' && matrix.shard == 1
         run: deno test --allow-env --allow-read --allow-write --allow-run --allow-net=127.0.0.1 --node-modules-dir=none harness/test/memory/*_test.ts
       - name: The eval and research scripts' unit tests
-        if: inputs.only == ''
+        if: inputs.only == '' && matrix.shard == 1
         run: python3 -m unittest memory/eval/test_retrieval_eval.py memory/eval/test_margin_check.py memory/research/test_research.py
       - uses: actions/setup-node@v4
         with:
@@ -108,5 +114,5 @@ jobs:
           if [ -n "$ONLY" ]; then
             node --test --test-concurrency=1 $(for t in $ONLY; do printf 'test/memory/%s.test.ts ' "$t"; done)
           else
-            npm run test:memory
+            node --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/4 test/memory/*.test.ts
           fi

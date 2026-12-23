@@ -12,7 +12,20 @@ You need Orca 1.4.248 or newer on a Mac, and Clyde signed in on this computer (`
 orca plugin install "$PWD/plugins/orca"
 ```
 
-Orca lists what the plugin may do and gives you the command that approves it. It runs its own code as you, so read that list first. Then choose **+ → Clyde wall** in any workspace.
+Orca lists what the plugin may do and gives you the command that approves it. It runs its own code as you, so read that list first. Then click **Clyde** in the status bar, or press Cmd+Option+K, to open the wall.
+
+To see what a computer still needs, run this from the checkout. It names each missing part and what fixes it:
+
+```sh
+ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/core/bot.ts doctor
+```
+
+## Where Clyde shows up in Orca
+
+- **The status bar** says the one thing that needs you most, like "Clyde: 1 waits for you". Click it for the wall. It reads the board every 5 minutes, and along with the wall while that's open.
+- **The wall** opens as a tab beside the bot's chat, or in a place of its own while Clyde isn't a bot.
+- **The command palette** has "Clyde: open the wall" and "Clyde: talk to Clyde".
+- **Themes.** "Clyde paper" and "Clyde night" color Orca and its terminals like the desk. Pick them in Orca's Settings.
 
 ## The wall
 
@@ -20,9 +33,12 @@ Orca lists what the plugin may do and gives you the command that approves it. It
 - **Each bin** puts the highest priority first, then the quest that changed last. The number on a note is the one agents use, like #96.
 - **The pickup pile** starts from the top. Urgent quests land there by themselves. Drag to reorder, or press P on a note. Press H, N or L to move it to a bin.
 - **NEEDS A REPO** marks a quest in the pile whose repo has no checkout on this computer. Pickup passes it over until you pick one.
-- **Click a note** to read it and to start it now.
+- **A note shows its number, its repo and its title.** Click it for the brief, what done looks like, and to start it now.
+- **An empty bin** is only its label. You can still drop a note on it.
 - **The trash** takes any note you drop on it, or press Backspace on the note. No agent can take a quest in the trash. Click the bin to take one back. It holds the last 30.
 - **Pickup is off** until you flip the switch on the pile. Turning it on makes one Orca automation, "Clyde pickup", that checks the pile every 10 minutes. Turning it off removes it. The pile shows the last check and why nothing started.
+
+The desk only starts Claude, because the guard below doesn't work in other agents yet. A quest for another agent says so on its note, and the pile passes it over.
 
 Two quests from the pile run at once. One that waits for you frees its place, up to five waiting. Nothing starts with less than 10 GB free. After three refused starts in a row, pickup pauses and says why.
 
@@ -41,15 +57,17 @@ An agent writes its sheet to `.clyde/quest-<number>.clyde` in its workspace. [SH
 
 ## The bot
 
-Clyde can also be a bot in Orca. It offers the urgent quests this computer can start, starts one when you say yes, and gives you a brief on weekday mornings. Make a bot called Clyde in Orca's Bots, then run this once:
+Clyde can also be a bot in Orca. It offers the urgent quests this computer can start, starts one when you say yes, and gives you a brief on weekday mornings. Make a bot called Clyde in Orca's Bots, then press **Make Clyde a bot** on the wall, or run this from the checkout:
 
 ```sh
-ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca ~/.clyde/orca/app/core/bot.ts setup Clyde
+ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/core/bot.ts setup Clyde
 ```
 
-It writes the bot's `SOUL.md` ([bot/SOUL.md](bot/SOUL.md)), puts the guard below in its folder, sets its model, and makes two automations: a check every 10 minutes that wakes the bot only for a new urgent quest, and the brief at 09:00. Change any of them in Orca. While pickup is on, urgent quests start by themselves and the bot offers none.
+For Clyde's face, click the bot's picture, press **Upload** and pick [bot/clyde.png](bot/clyde.png). Orca has no command for that part.
 
-The bot starts a quest only after your yes in its chat. That is its instruction, and the guard can't check it. What it starts still can't send anything out without your click.
+It writes the bot's `SOUL.md` ([bot/SOUL.md](bot/SOUL.md)), puts the guard below in its folder, sets its model, and makes two automations: a check every 10 minutes that wakes the bot only for a new urgent quest, and the brief at 09:00. Change any of them in Orca. While pickup is on, urgent quests start by themselves and the bot offers none. Each offer is also an item on the bot's Home page with **Start it** and **Not now**, and it counts as "needs you" in the sidebar.
+
+The bot starts a quest only after your yes in its chat or on its item. That is its instruction, and the guard can't check it. What it starts still can't send anything out without your click.
 
 ## Nothing leaves without your click
 

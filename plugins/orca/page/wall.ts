@@ -1,8 +1,8 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
-import { type Bin, Board, moved, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
+import { type Bin, Board, forClaude, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
 import type { WallData } from "../worker.ts";
 import { basket, spikeFoot, spikeTip } from "./doodles.ts";
-import { ask, clock, day, h, svg } from "./dom.ts";
+import { ask, clock, day, face, h, svg } from "./dom.ts";
 
 const TITLES: Record<Exclude<Bin, "pile">, string> = { high: "High", normal: "Normal", low: "Low", you: "Only you" };
 const BAD: Stamp[] = ["DIDN'T START", "COULDN'T CONFIRM"];
@@ -17,7 +17,8 @@ const START_MS = 120_000;
 
 export function showWall(root: HTMLElement): () => void {
   const age = h("span", { class: "age" }), says = h("div", { role: "status" }), body = h("div", { class: "wall" });
-  root.replaceChildren(h("div", { class: "top" }, h("span", { class: "word" }, "clyde"), age), says, body);
+  const news = h("div", { class: "news" }), talk = h("button", { class: "lift", hidden: true, onclick: () => (board.value?.bot ? act("bot.chat", {})() : makeBot()) });
+  root.replaceChildren(h("div", { class: "top" }, face(), news, h("div", { class: "side" }, talk, age)), says, body);
 
   let open: number | null = null, dragging = false;
   /** Whether the trash shows what's in it, and the last quest thrown there, until something else moves. */
@@ -66,6 +67,11 @@ export function showWall(root: HTMLElement): () => void {
       .finally(() => (starting.delete(id), board.refresh()));
   }
   const act = (name: string, input: object) => () => (tell(), ask(name, input, START_MS).then(() => board.refresh(), fail));
+  /** Turns the bot called Clyde into Clyde. Only the person can make the bot itself, in Orca's Bots. */
+  function makeBot() {
+    talk.setAttribute("disabled", "");
+    ask<{ said: string }>("bot.setup", {}, START_MS).then(({ said }) => (tell(said), board.refresh()), fail).finally(() => talk.removeAttribute("disabled"));
+  }
   const button = (text: string, onclick: () => void) => h("button", { onclick: (e: Event) => (e.stopPropagation(), onclick()) }, text);
 
   /** The quest under this one in the pile, so it can keep its place. */
@@ -86,16 +92,16 @@ export function showWall(root: HTMLElement): () => void {
     // Pickup passes these over, so the pile says which ones they are.
     const away = note.bin === "pile" && !stamp && board.value!.homeless.includes(quest.id);
     const el = h("div", { class: `s n${isOpen ? " open" : ""}${stamp || away ? " stamped" : ""}`, tabindex: 0, role: "button", "aria-expanded": String(isOpen), "data-id": quest.id },
-      next ? h("i", { class: "next", style: "font-style:normal" }, "NEXT") : null,
-      h("b", null, tag(quest.id), h("span", { class: note.urgent ? "red" : undefined, style: "color:inherit" }, quest.title)),
-      h("span", { class: "done" }, quest.done_when),
+      h("div", { class: "from" }, `#${quest.id}`, h("span", null, [quest.project?.split("/").at(-1), forClaude(quest) ? "" : `for ${quest.assignee}`].filter(Boolean).join(", ")), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
+      h("b", null, quest.title),
+      isOpen ? h("div", { class: "more" }, h("strong", null, "Done when "), quest.done_when) : null,
       isOpen && quest.brief ? h("div", { class: "more" }, quest.brief) : null,
       isOpen && stamp && HINTS[stamp] ? h("div", { class: "more" }, HINTS[stamp]!) : null,
       isOpen && away ? h("div", { class: "more" }, `Pickup passes it over: ${quest.project ? `there's no checkout of ${quest.project} here` : "it names no repo"}.`) : null,
       isOpen ? h("div", { class: "when" }, `Posted ${day(quest.created_at)}. Changed ${day(quest.updated_at)}.`) : null,
       isOpen ? h("div", { class: "do" },
         away ? button("Pick a repo", () => move(note, "pile", after(quest.id))) : null,
-        note.bin !== "you" ? button("Start now", () => begin(note)) : null,
+        note.bin !== "you" && forClaude(quest) ? button("Start now", () => begin(note)) : null,
         note.bin !== "you" && note.bin !== "pile" ? button("Move to the pile", () => move(note, "pile")) : null,
         note.launch?.workspace ? button("Look for its chat", act("quest.open", { launch: note.launch.id })) : null,
         button("Throw away", () => throwAway(note))) : null,
@@ -209,10 +215,15 @@ export function showWall(root: HTMLElement): () => void {
     age.className = `age${value && (error || old) ? " old" : ""}`;
     age.textContent = !value ? "" : error ? `Read at ${clock(at)}. Clyde can't be reached now.` : `Read at ${clock(at)}`;
     age.title = error;
-    if (!value) return body.replaceChildren(h("p", { class: "none" }, error ? `Clyde's board can't be read. ${error}` : "Reading the board."));
-    const { bins, busy, finished, trash } = wallOf(value.quests, value.launches, value.chats, Date.now());
-    const zone = (bin: Bin, empty: string) => h("div", { class: "zone" }, ...(bins[bin].length ? bins[bin].map((n) => noteEl(n)) : [h("p", { class: "none" }, empty)]));
-    const pickup = value.pickup.on && !value.pickup.paused, first = pickup && bins.pile.find((n) => !value.homeless.includes(n.quest.id));
+    if (!value) return news.replaceChildren(h("b", null, error ? "I can't reach the board." : "Reading the board.")), body.replaceChildren(h("p", { class: "none" }, error ? `Clyde's board can't be read. ${error}` : ""));
+    const wall = wallOf(value.quests, value.launches, value.chats, Date.now()), { bins, busy, finished, trash } = wall, { lead, rest } = newsOf(wall);
+    news.replaceChildren(h("b", null, lead), rest ? h("span", null, rest) : "");
+    talk.hidden = false, talk.textContent = value.bot ? "Talk to Clyde" : "Make Clyde a bot";
+    // A bin with nothing in it is only its tape, so it takes no room from the notes but still takes a drop.
+    const named = Object.keys(TITLES) as (keyof typeof TITLES)[], full = named.filter((b) => bins[b].length), bare = named.filter((b) => !bins[b].length);
+    const binEl = (bin: keyof typeof TITLES) => h("section", { class: `bin ${bin}`, "data-bin": bin, style: `--notes:${bins[bin].length}` },
+      h("div", { class: "tape" }, TITLES[bin], bins[bin].length ? h("small", null, String(bins[bin].length)) : null), h("div", { class: "zone" }, ...bins[bin].map((n) => noteEl(n))));
+    const pickup = value.pickup.on && !value.pickup.paused, first = pickup && bins.pile.find((n) => !value.homeless.includes(n.quest.id) && forClaude(n.quest));
     // The top note lies over the ones under it.
     const stack = bins.pile.map((n, i) => {
       const el = noteEl(n, n === first);
@@ -221,14 +232,13 @@ export function showWall(root: HTMLElement): () => void {
     });
     const keep = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.id : undefined;
     body.replaceChildren(
-      h("div", { class: "bins" }, ...(Object.keys(TITLES) as (keyof typeof TITLES)[]).map((bin) =>
-        h("section", { class: `bin ${bin}`, "data-bin": bin }, h("div", { class: "tape" }, TITLES[bin]), zone(bin, "Nothing here.")))),
+      h("div", { class: "bins" }, ...full.map(binEl), bare.length ? h("div", { class: "bare-bins" }, ...bare.map(binEl)) : null),
       h("aside", null, h("section", { class: "pile", "data-bin": "pile" }, ...pickupEl(value.pickup),
         busy.length || finished.length ? h("div", { class: "rows" }, ...busy.map(busyRow), ...finished.map((l) =>
           h("div", { class: "row" }, h("button", { onclick: act("quest.open", { launch: l.id }) }, squiggle("--ok"), h("b", null, tag(l.quest), l.title), h("small", { class: "dim" }, "CLOSED")),
             h("div", { class: "do" }, button("Clear away its workspace", act("quest.clear", { launch: l.id })))))) : null,
         h("div", { class: `spike${stack.length ? "" : " bare"}` }, spikeTip(),
-          h("div", { class: "zone" }, ...(stack.length ? stack : [h("p", { class: "none" }, "Stick notes here. Urgent ones arrive by themselves.")])), spikeFoot())), trashEl(trash)));
+          h("div", { class: "zone" }, ...(stack.length ? stack : [h("p", { class: "none" }, "Stick notes here.")])), spikeFoot())), trashEl(trash)));
     if (keep) body.querySelector<HTMLElement>(`[data-id="${keep}"]`)?.focus({ preventScroll: true });
   }
 
