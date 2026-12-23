@@ -722,8 +722,10 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
         if (await landed(tx, e)) return;
         await ensureNotesProject(tx, e);
         await check(tx, e, origin?.agentScope ?? null);
-        // One cap for the whole memory: the check and the insert take turns.
-        if (e.blobs.some((b: Row) => !b.existing)) await tx`select pg_advisory_xact_lock(hashtext('memory-blob-quota'))`;
+        // One cap for the owner's whole memory: the check and the insert take turns, one owner at a time (R92).
+        if (e.blobs.some((b: Row) => !b.existing)) {
+          await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext('memory-blob-quota'))`;
+        }
         await settle(tx);
         if (!(await insert(tx, e))) throw new Retry();
       });

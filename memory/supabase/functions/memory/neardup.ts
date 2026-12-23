@@ -27,7 +27,7 @@ function cosine(a: number[], b: number[]): number {
   return na && nb ? dot / Math.sqrt(na * nb) : 0;
 }
 
-async function check(db: Sql, id: string, agentScope: AgentScope): Promise<NearDup | null> {
+async function check(db: Sql, id: string, agentScope: AgentScope, signal: AbortSignal): Promise<NearDup | null> {
   const [me] = await db`select e.id, e.title, e.body, e.evidence, e.search_text, e.sensitivity, e.project, e.pattern
     from memory.entry e where e.owner_id = memory.owner_default() and e.id = ${id}`;
   if (!me || me.pattern === "projects" || !me.project || me.project === me.id) return null;
@@ -39,7 +39,8 @@ async function check(db: Sql, id: string, agentScope: AgentScope): Promise<NearD
   const fresh: Row[] = await db`select e.id, e.title, e.body, e.evidence, e.search_text, e.sensitivity from memory.entry e
     where ${window()} and not exists (select 1 from memory.entry_embedding x where x.owner_id = e.owner_id and x.entry_id = e.id)
     order by e.created_at desc limit ${NEAR_DUP_FRESH}`;
-  const vecs = await embed([entryText(me), ...fresh.map(entryText)].map((t) => t.slice(0, 8000)));
+  const vecs = await embed([entryText(me), ...fresh.map(entryText)].map((t) => t.slice(0, 8000)), { signal });
+  signal.throwIfAborted();
   const mine = vecs[0];
   let best: NearDup | null = null;
   fresh.forEach((r, i) => {
@@ -56,13 +57,20 @@ async function check(db: Sql, id: string, agentScope: AgentScope): Promise<NearD
   return best;
 }
 
-/** The recent note this one nearly repeats, or null. Never throws. */
+/** The recent note this one nearly repeats, or null. Never throws. Past TIMEOUT_MS the check is stopped, not just left
+ * behind (R92): the reply commits the transaction, and what ran on after it would write in another request's. */
 export async function nearDuplicate(id: string, agentScope: AgentScope = null, db: Sql = sql): Promise<NearDup | null> {
+  const stop = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      check(db, id, agentScope),
-      new Promise<null>((resolve) => timer = setTimeout(() => resolve(null), TIMEOUT_MS)),
+      check(db, id, agentScope, stop.signal),
+      new Promise<null>((resolve) =>
+        timer = setTimeout(() => {
+          stop.abort();
+          resolve(null);
+        }, TIMEOUT_MS)
+      ),
     ]);
   } catch (err) {
     console.warn(`near-duplicate check skipped for ${id}: ${(err as Error).message.slice(0, 160)}`);

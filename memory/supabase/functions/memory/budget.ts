@@ -101,6 +101,7 @@ async function record(kind: Kind, tokens: number, model?: string) {
     await meterOwner(tokens, model);
     if (hasOwnTokens()) return;
   }
-  await sql`insert into memory.openai_usage (month, kind, tokens) values (date_trunc('month', now())::date, ${kind}, ${tokens})
+  // Outside the request's transaction (R92): this row is everyone's, and a lock on it would last until the model answers.
+  await root`insert into memory.openai_usage (month, kind, tokens) values (date_trunc('month', now())::date, ${kind}, ${tokens})
     on conflict (month, kind) do update set tokens = memory.openai_usage.tokens + excluded.tokens`;
 }

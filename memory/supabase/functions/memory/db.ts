@@ -40,16 +40,30 @@ type Scope = {
   timings: string[];
   /** Work the request answered without waiting for (a write past its deadline), which still commits with it. */
   held: Promise<unknown>[];
+  /** Set once the transaction is over. Its connection is someone else's from then on. */
+  ended?: boolean;
 };
 const scope = new AsyncLocalStorage<Scope>();
+
+/** The running request's scope. Work it left behind gets an error once the transaction is over (R92): its query would run
+ * inside whichever request holds the connection next. Work that must outlive the answer goes through later() or hold(). */
+function live(): Scope | undefined {
+  const s = scope.getStore();
+  if (s?.ended) throw new Error("A query started after its request's transaction ended.");
+  return s;
+}
+
+/** How long a tenant transaction may wait: for a lock, on one statement, and between statements while a model or Storage
+ * answers (their own timeouts are shorter). Past it Postgres ends the wait, so one stuck request can't hold up the rest. */
+const WAITS = { lock_timeout: "8s", statement_timeout: "60s", idle_in_transaction_session_timeout: "150s" };
 
 /** The request's tenant transaction while one runs, else postgres. A begin inside a tenant transaction is a savepoint. */
 export const sql = new Proxy(root, {
   apply(_target, thisArg, args) {
-    return Reflect.apply(scope.getStore()?.tx ?? root, thisArg, args);
+    return Reflect.apply(live()?.tx ?? root, thisArg, args);
   },
   get(_target, prop) {
-    const s = scope.getStore();
+    const s = live();
     if (s && prop === "begin") {
       return (...args: unknown[]) => (s.tx.savepoint as (...a: unknown[]) => unknown)(...args.filter((a) => typeof a === "function"));
     }
@@ -70,16 +84,22 @@ export function asTenant<T>(owner: string, fn: () => Promise<T>, opts: { console
     let answered = false;
     const done = tenants.begin(async (tx) => {
       await tx.unsafe(opts.console ? "set local role memory_console" : "set local role memory_tenant");
-      await tx`select set_config('memory.owner', ${owner}, true)`;
+      await tx`select set_config('memory.owner', ${owner}, true), set_config('lock_timeout', ${WAITS.lock_timeout}, true),
+        set_config('statement_timeout', ${WAITS.statement_timeout}, true),
+        set_config('idle_in_transaction_session_timeout', ${WAITS.idle_in_transaction_session_timeout}, true)`;
       s.tx = tx;
-      const result = await scope.run(s, fn);
-      // A request that answered before its work was done (hold) answers now, and the transaction commits when the work ends.
-      if (s.held.length) {
-        answered = true;
-        resolve(result);
-        for (let i = 0; i < s.held.length; i++) await s.held[i].catch(() => {});
+      try {
+        const result = await scope.run(s, fn);
+        // A request that answered before its work was done (hold) answers now, and the transaction commits when the work ends.
+        if (s.held.length) {
+          answered = true;
+          resolve(result);
+          for (let i = 0; i < s.held.length; i++) await s.held[i].catch(() => {});
+        }
+        return result;
+      } finally {
+        s.ended = true;
       }
-      return result;
     }).then((result) => {
       if (!answered) resolve(result as T);
       for (const work of s.later) {
@@ -115,7 +135,7 @@ export function later(work: () => Promise<unknown>) {
 /** A statement that may fail without failing the request: inside a tenant transaction it runs in a savepoint, so its error
  * leaves the rest of the transaction usable. */
 export async function attempt<T>(fn: (db: Sql) => Promise<T>): Promise<T> {
-  const s = scope.getStore();
+  const s = live();
   return s ? await s.tx.savepoint((sp) => fn(sp)) as T : await fn(root);
 }
 

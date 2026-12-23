@@ -976,6 +976,7 @@ async function renderInvite(focusId) {
           '<div id="inv-providers" class="app-grid" aria-busy="true">' + PROV_SKEL + '</div>' +
           '<form id="inv-email-form" class="app-grid">' +
             '<div class="cl-field"><label for="inv-email">Email</label><input id="inv-email" class="cl-input" type="email" required placeholder="you@example.com" autocomplete="email"></div>' +
+            '<div id="inv-human" class="is-hidden"></div>' +
             '<button type="submit" class="cl-btn cl-btn--primary" id="btn-inv-send">Send sign-up link</button>' +
           '</form>' +
           '<form id="inv-otp-form" class="app-grid is-hidden">' +
@@ -1007,6 +1008,7 @@ async function renderInvite(focusId) {
   wireOtpInput(document.getElementById('inv-code'));
   afterSignIn = redeemUrl;
   showProviders(document.getElementById('inv-providers'), banner);
+  var human = drawHuman(document.getElementById('inv-human'), banner);
 
   document.getElementById('inv-email-form').addEventListener('submit', async function(e) {
     e.preventDefault();
@@ -1014,9 +1016,13 @@ async function renderInvite(focusId) {
     if (btn && btn.disabled) return;
     clearNotice(banner);
     var email = emailEl.value.trim();
+    if (human.key && !human.token) {
+      notice(banner, 'bad', "Clyde is still checking that a person is here. Wait for the check to finish, then send again.");
+      return;
+    }
     setBusy(btn, true, 'Sending…');
     try {
-      var payload = { email: email };
+      var payload = { email: email, turnstile: human.token };
       if (validCode) payload.code = validCode;
       var r = await fetch('/invite/signup', {
         method: 'POST',
@@ -1032,6 +1038,7 @@ async function renderInvite(focusId) {
     } catch (err) {
       notice(banner, 'bad', err.message);
     } finally {
+      human.again();
       setBusy(btn, false);
     }
   });
@@ -1064,6 +1071,40 @@ async function renderInvite(focusId) {
 if (window.addEventListener) window.addEventListener('popstate', function() {
   if (view === 'invite') renderInvite();
 });
+
+// R93: Cloudflare Turnstile tells Clyde that a person is sending the sign-up form. A token works once, so again() asks for
+// a new one after each send.
+function drawHuman(box, banner) {
+  var human = { key: '', token: '', id: null, again: function() {
+    human.token = '';
+    if (human.id !== null && window.turnstile) window.turnstile.reset(human.id);
+  } };
+  function draw() {
+    if (!box || box.isConnected === false || human.id !== null) return;
+    box.className = '';
+    human.id = window.turnstile.render(box, {
+      sitekey: human.key,
+      callback: function(token) { human.token = token; },
+      'expired-callback': function() { human.token = ''; },
+      'error-callback': function() {
+        human.token = '';
+        notice(banner, 'bad', "The check that a person is here didn't load. Reload the page, or sign up with Google or GitHub.");
+        return true;
+      }
+    });
+  }
+  fetch('/invite/info').then(function(r) { return r.ok ? r.json() : {}; }).then(function(d) {
+    human.key = d && typeof d.turnstile_site_key === 'string' ? d.turnstile_site_key : '';
+    if (!human.key) return;
+    if (window.turnstile) { draw(); return; }
+    window.clydeTurnstile = draw;
+    var s = document.createElement('script');
+    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=clydeTurnstile';
+    s.async = true;
+    document.head.appendChild(s);
+  }).catch(function() {});
+  return human;
+}
 
 async function showProviders(box, banner) {
   var on = [];
@@ -2854,6 +2895,8 @@ export function appPage(path, nonce) {
   return {
     status: 200,
     cacheControl: "no-store",
+    // R93: only the sign-up form asks Cloudflare Turnstile, so only its page may load it.
+    turnstile: view === "invite",
     html: shell({ nonce, title: spec.title, css: APP_CSS + AUTH_CSS, body: `<a class="cl-skip" href="#main">Skip to content</a>` + header + main + footer, script: APP_JS, noindex: true }),
   };
 }

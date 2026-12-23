@@ -275,7 +275,7 @@ async function deleteStoragePrefix(prefix: string): Promise<number> {
     });
     if (!r.ok) {
       await r.body?.cancel().catch(() => {});
-      return removed;
+      throw new Error(`Storage refused to list files to delete (${r.status}).`);
     }
     const items: Row[] = await r.json();
     if (!items.length) return removed;
@@ -298,7 +298,7 @@ async function deleteStoragePrefix(prefix: string): Promise<number> {
       method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ prefixes: files }),
     });
     await del.body?.cancel().catch(() => {});
-    if (!del.ok) return removed;
+    if (!del.ok) throw new Error(`Storage refused to delete files (${del.status}).`);
     removed += files.length;
     if (items.length < 100) return removed;
   }
