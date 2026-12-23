@@ -1,13 +1,18 @@
 # Auto-deploy the memory Supabase Edge Function (project wlhlncmgjqyidosunugv) on main.
 # The offline RSA-3072 signing key never enters CI: this workflow verifies that client/files.ts already carries a valid
 # signature under client/signing-pub.pem for CLIENT_VERSION (baked locally via `memory/deploy.sh --bake` whenever client
-# files change), runs the version surface guard, checks migrations, and deploys the function when SUPABASE_ACCESS_TOKEN is set.
+# files change), runs the version surface guard, applies pending migrations, and deploys the function.
+#
+# It starts when harness passes on main, on the commit harness tested, so nothing untested reaches production. Migrations
+# go before the function, and only when Supabase's own daily backup is less than 36 hours old. Run by hand on another
+# branch, it deploys the function but never migrates.
 name: deploy-memory
 
 on:
-  push:
+  workflow_run:
+    workflows: [harness]
+    types: [completed]
     branches: [main]
-    paths: ['memory/supabase/functions/memory/**', 'memory/sync-client.mjs', '.github/workflows/deploy-memory.yml']
   workflow_dispatch:
 
 permissions:
@@ -20,25 +25,48 @@ concurrency:
 jobs:
   deploy:
     name: Verify and deploy memory function
+    # A pull request from a fork can have a branch called main too, so only a push to this repository counts.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      # A newer push to main gets its own harness run and its own deploy, so an older one finishing late must not undo it.
+      - name: Is this still the newest tested code?
+        id: newest
+        run: |
+          git fetch -q origin main
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] ||
+            git diff --quiet HEAD origin/main -- harness memory plugins .idx scripts .github/workflows/harness.yml; then
+            echo "deploy=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main has newer code, and its own run deploys it."
+            echo "deploy=no" >> "$GITHUB_OUTPUT"
+          fi
       - uses: denoland/setup-deno@v2
+        if: steps.newest.outputs.deploy == 'yes'
         with:
           deno-version: v2.x
       - uses: actions/setup-node@v4
+        if: steps.newest.outputs.deploy == 'yes'
         with:
           node-version: '22'
       - name: Version surface guard
+        if: steps.newest.outputs.deploy == 'yes'
         env:
           MEMORY_REQUIRE_DENO: '1'
         run: node --test harness/test/memory/version.test.ts
       - name: Client files match memory/proxy/hook.js
+        if: steps.newest.outputs.deploy == 'yes'
         run: node memory/sync-client.mjs --check
       - name: Verify offline-signed client bundle
+        if: steps.newest.outputs.deploy == 'yes'
         run: |
           python3 - <<'PY'
           import base64, hashlib, json, re, subprocess, sys, tempfile
@@ -78,38 +106,60 @@ jobs:
                   sys.exit("client/files.ts manifest.sig failed verification under signing-pub.pem.")
           PY
       - uses: supabase/setup-cli@v1
+        if: steps.newest.outputs.deploy == 'yes'
         with:
           version: 2.122.0
       - name: Deploy memory Edge Function
+        if: steps.newest.outputs.deploy == 'yes'
         working-directory: memory
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
+          MIGRATE: ${{ github.event_name == 'workflow_run' || github.ref == 'refs/heads/main' }}
         run: |
           set -euo pipefail
           if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
-            msg="Set SUPABASE_ACCESS_TOKEN in GitHub repository secrets to auto-deploy the memory Edge Function."
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              echo "::error::$msg" >&2
-              exit 1
-            fi
-            echo "::warning::$msg Skipping deploy until secret is set."
-            exit 0
+            echo "::error::Set SUPABASE_ACCESS_TOKEN in GitHub repository secrets." >&2
+            exit 1
           fi
           supabase link --project-ref wlhlncmgjqyidosunugv
-          listing=$(supabase migration list --linked --output-format json)
-          pending=$(printf '%s' "$listing" | python3 -c '
+          pending() {
+            supabase migration list --linked --output-format json | python3 -c '
           import json, sys
-          entries = json.load(sys.stdin)["migrations"]
-          for e in entries:
-              if isinstance(e, dict) and e.get("local") and not e.get("remote"):
-                  print(e["local"])
-          ')
-          if [ -n "$pending" ]; then
-            echo "::error::Pending migrations must be applied before deploying the function: $pending" >&2
-            exit 1
+          print(" ".join(e["local"] for e in json.load(sys.stdin)["migrations"] if e.get("local") and not e.get("remote")))
+          '
+          }
+          todo=$(pending)
+          if [ -n "$todo" ]; then
+            if [ "$MIGRATE" != true ]; then
+              echo "::error::Pending migrations, and only main applies them: $todo" >&2
+              exit 1
+            fi
+            supabase backups list --project-ref wlhlncmgjqyidosunugv --output-format json | python3 -c '
+          import json, sys
+          from datetime import datetime, timedelta, timezone
+          done = [datetime.fromisoformat(b["inserted_at"].replace("Z", "+00:00"))
+                  for b in json.load(sys.stdin)["backups"] if b["status"] == "COMPLETED"]
+          if not done or datetime.now(timezone.utc) - max(done) > timedelta(hours=36):
+              sys.exit("::error::No finished Supabase backup in the last 36 hours, so no migration ran.")
+          print("Newest Supabase backup:", max(done).isoformat())
+          '
+            echo "Applying migrations: $todo"
+            supabase db push --linked --yes
+            left=$(pending)
+            if [ -n "$left" ]; then
+              echo "::error::Still pending after db push: $left" >&2
+              exit 1
+            fi
           fi
           supabase functions deploy memory --project-ref wlhlncmgjqyidosunugv --no-verify-jwt --use-api --yes
           expected=$(python3 -c 'import re, pathlib; print(re.search(r"SERVER_VERSION = \"(\d{8}\.\d+)\"", pathlib.Path("supabase/functions/memory/version.ts").read_text()).group(1))')
-          live=$(curl -fsS https://memory.heyclyde.me/healthz | python3 -c 'import json, sys; print(json.load(sys.stdin).get("version", ""))')
-          echo "Deployed SERVER_VERSION=$expected (live healthz=$live)"
+          for _ in $(seq 12); do
+            live=$(curl -fsS -m 10 https://memory.heyclyde.me/healthz | python3 -c 'import json, sys; print(json.load(sys.stdin).get("version", ""))' || true)
+            if [ "$live" = "$expected" ]; then
+              echo "Live: $live"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::healthz says ${live:-nothing}, expected $expected" >&2
+          exit 1

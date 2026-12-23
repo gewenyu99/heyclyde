@@ -257,7 +257,7 @@ A computer installs only files of a release signed by an offline key. When `depl
 
 ## Ship a change
 
-Pushes to `main` touching `memory/supabase/functions/memory/**` trigger [deploy-memory.yml](../.github/workflows/deploy-memory.yml), which checks the version surface guard, verifies `client/files.ts` against `client/signing-pub.pem`, checks pending migrations, and deploys the function when `SUPABASE_ACCESS_TOKEN` is set (or link `memory/supabase` in Supabase's GitHub integration for Action-free deploys). When `CLIENT_VERSION` changes, bake and sign `client/files.ts` locally first with `memory/deploy.sh --bake`, or deploy straight from your Mac:
+Push to `main` and it releases itself. When the harness workflow passes, [deploy-memory.yml](../.github/workflows/deploy-memory.yml) takes the commit it tested, checks the version surface guard, verifies `client/files.ts` against `client/signing-pub.pem`, applies any pending migration, deploys the function and waits for healthz to report the new version. It migrates only when Supabase's own daily backup is less than 36 hours old. If a newer push has landed, the older run skips and the newer one deploys. When `CLIENT_VERSION` changes, bake and sign `client/files.ts` locally first with `memory/deploy.sh --bake`, or deploy straight from your Mac:
 
 ```bash
 memory/deploy.sh
@@ -265,7 +265,7 @@ memory/deploy.sh
 
 In order, it: runs the version guard; bakes the installer's files from `supabase/functions/memory/client/` into `client/files.ts` with a signed manifest (`memory/deploy.sh --bake` does only that); stops if any migration is still pending (`supabase migration list --linked --output-format json`, so `supabase login` and `supabase link --project-ref wlhlncmgjqyidosunugv` once per computer); then deploys with the Supabase CLI. `--no-verify-jwt` is right: the function checks its own tokens in [auth.ts](supabase/functions/memory/auth.ts).
 
-**Migrations go before the function.** Apply them with `supabase db push --linked` first. `deploy.sh` parses the CLI's JSON (`{"migrations":[{"local":"...","remote":"..."}]}`) and stops, listing them, if any entry has a `local` version and no `remote`. It also stops if the output isn't that JSON, or lists nothing while `supabase/migrations/` holds files, since then it can't tell. The function also tolerates a database that lacks the R31 device columns (auth catches Postgres error 42703 and falls back to the plain `last_seen` update), so a deploy that races its migration can't lock a computer out.
+**Migrations go before the function.** CI applies them on `main`. By hand, run `supabase db push --linked` first. `deploy.sh` parses the CLI's JSON (`{"migrations":[{"local":"...","remote":"..."}]}`) and stops, listing them, if any entry has a `local` version and no `remote`. It also stops if the output isn't that JSON, or lists nothing while `supabase/migrations/` holds files, since then it can't tell. The function also tolerates a database that lacks the R31 device columns (auth catches Postgres error 42703 and falls back to the plain `last_seen` update), so a deploy that races its migration can't lock a computer out.
 
 Bump the version first when the change is client-visible, as above. Not every migration is safe to rerun on a database that has the later ones: `dashboard_views` fails once `dashboard_confidence` has added its columns.
 
