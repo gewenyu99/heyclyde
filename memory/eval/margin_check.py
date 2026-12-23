@@ -18,7 +18,7 @@ MIGRATIONS_DIR = ROOT / "memory/supabase/migrations"
 
 # Wen's measured monthly baseline from CLYDE-DESIGN.md (L2: capacity and margin).
 WEN_BASELINE = {
-    "database": 900_000_000,         # 0.9 GB projected at 12 months with 180-day event retention
+    "database": 1_500_000_000,       # 0.98 GB measured 2026-12-23, and 137 MB of events a month kept for 180 days (R90)
     "storage": 10 * 1024 ** 3,       # 10 GiB cap
     "egress": 4_000_000_000,         # 4 GB (nightly backups + reads)
     "invocations": 100_000,          # ~100k function calls/month
@@ -114,7 +114,7 @@ def load_free_plan(migrations_dir: Path = MIGRATIONS_DIR) -> dict[str, int | boo
             for k, v in assign_re.findall(um.group("sets")):
                 free[k.lower()] = decode(v)
 
-    required = ("entries_total", "recalls_month", "remembers_month", "blob_bytes_total", "seats")
+    required = ("entries_total", "recalls_month", "remembers_month", "blob_bytes_total", "seats", "hook_bytes_month")
     missing = [k for k in required if k not in free]
     if missing:
         raise ValueError(f"missing free plan fields from migrations: {', '.join(missing)}")
@@ -130,12 +130,17 @@ def evaluate(free_count: int, cost_path: Path = COST_TS, migrations_dir: Path = 
     recalls_month = int(plan["recalls_month"] or 0)
     remembers_month = int(plan["remembers_month"] or 0)
     blob_bytes_total = int(plan["blob_bytes_total"] or 0)
+    if plan["hook_bytes_month"] is None:
+        raise ValueError("the free plan has no hook_bytes_month, so its logs have no worst case")
+    hook_bytes_month = int(plan["hook_bytes_month"])
 
-    # Per-user worst-case monthly footprint under 180d retention and halfvec(1024):
-    # ~6.2 KB/entry+halfvec+index, ~10.5 KB/retrieval+context, ~4.6 KB/remember write+events (= 4.0 MB at 100/300/50).
-    free_db_per_user = entries_total * 6_200 + recalls_month * 10_500 + remembers_month * 4_600
+    # Per-user worst case, from production's averages on 2026-12-23: ~6.2 KB/entry+halfvec+index, ~14 KB/retrieval,
+    # ~4.6 KB/remember write+events. Hook events are the bulk. The free window is a week, and a week over a month's end can
+    # hold two months' caps.
+    free_db_per_user = entries_total * 6_200 + recalls_month * 14_000 + remembers_month * 4_600 + 2 * hook_bytes_month
     free_egress_per_user = recalls_month * 8_000 + remembers_month * 4_000
-    free_invocations_per_user = recalls_month * 2 + remembers_month * 8
+    # A hook event averages 6,550 bytes. Hooks past the cap are still calls: the cost guard counts those as they come.
+    free_invocations_per_user = recalls_month * 2 + remembers_month * 8 + hook_bytes_month // 6_550
 
     free_usage = {
         "database": free_count * free_db_per_user,
@@ -168,7 +173,7 @@ def evaluate(free_count: int, cost_path: Path = COST_TS, migrations_dir: Path = 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify N capped free accounts + Wen fit within Supabase Pro quotas.")
-    parser.add_argument("--free", type=int, default=1000, help="Number of capped free accounts (default: 1000)")
+    parser.add_argument("--free", type=int, default=100, help="Number of capped free accounts (default: 100, the free plan's seats)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     args = parser.parse_args(argv)
     if args.free < 0:

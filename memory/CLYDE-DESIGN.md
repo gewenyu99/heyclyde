@@ -36,7 +36,7 @@ Agents forget. A conversation ends, a tool switches, a laptop changes, and the d
 
 Who gains: anyone running agents in more than one app. Who loses: nobody. Wen's routes, tokens and data keep working, now under his owner id. What Wen owns after: listings in six stores, a privacy policy and terms, a support inbox, Polar payouts, and a Supabase bill that the free allocation never pushes past Pro's included usage.
 
-Success is observable as four things. A stranger installs Clyde from a store and recalls a note written in another app. No tenant reads another tenant's row through any route, tested. 1,000 free accounts at their caps plus Wen fit inside Pro's included quotas. Every paid account at its included limits costs at most 25% of its price.
+Success is observable as four things. A stranger installs Clyde from a store and recalls a note written in another app. No tenant reads another tenant's row through any route, tested. Every free seat (100 since R90) at its caps plus Wen fits inside Pro's included quotas. Every paid account at its included limits costs at most 25% of its price.
 
 ## Non-goals
 
@@ -185,19 +185,18 @@ One rule bills every overage: `chargeFor(cost)` in `billing/cost.ts` charges cos
 
 Measured on 2026-11-15 from `/api/v1/overview` and the database: 1,082 entries, 384 MB database (`event` 85 MB, `entry_embedding` 15 MB, `entry` 11 MB), 7 MB in Storage, and 17.7M OpenAI tokens from November 1 to 15 (`judge_recall` 12.1M, `embed` 5.0M), about $1.90. 219 recalls in 7 days. Prices are from each vendor's page on the same day.
 
-**Free plus Wen against Pro's included usage.** 1,000 free accounts all at their caps, plus Wen.
+**Free plus Wen against Pro's included usage (R90, 2026-12-23).** All 100 free seats at their caps, plus Wen. `python3 memory/eval/margin_check.py` prints it from the migrations, and CI holds it for 200. The first version of this table said 1,000 seats fit. It left out hook events, which are most of what an account stores.
 
-| Resource | Pro includes | 1,000 free at caps | Wen | Total | Headroom |
+| Resource | Pro includes | 100 free at caps | Wen | Total | Headroom |
 |---|---|---|---|---|---|
-| Database | 8 GB | 4.0 GB (4 MB each) | 0.9 GB at 12 months with 180-day event retention | 4.9 GB | 3.1 GB |
+| Database | 8 GB | 2.1 GB (21 MB each, 20 MB of it hook events) | 1.5 GB, from 0.98 GB today | 3.6 GB | 4.4 GB |
 | Storage | 100 GB | 0 | 10 GiB cap | 10.7 GB | 89 GB |
-| Egress | 250 GB | 2.6 GB | 4 GB (nightly backups) | 6.6 GB | 243 GB |
-| Function invocations | 2M | 1.0M | about 100k | 1.1M | 0.9M |
-| MAU | 100,000 | 1,000 | 1 | 1,001 | 98,999 |
-| Compute | Micro, covered by the $10 credit | 100,000 vectors, about 200 MB as `halfvec` | 1,082 | about 200 MB on disk, scanned per owner | Load-tested in C2 |
-| OpenAI (not Supabase) | none | $14 a month worst case | about $4 a month | $18 | Wen's OpenAI limit, $10 today, goes to $60 before C7 |
+| Egress | 250 GB | 0.05 GB | 4 GB (nightly backups) | 4.1 GB | 246 GB |
+| Function invocations | 2M | 0.17M | about 100k | 0.27M | 1.7M |
+| MAU | 100,000 | 100 | 1 | 101 | 99,899 |
+| AI tokens (not Supabase) | none | $4.50 a month worst case, in a $5 pool | about $4 a month | $8.50 | The guard closes free sign-up at the pool's cap |
 
-Free accounts cost Wen about $0.014 each in OpenAI, $14 a month if all 1,000 hit every cap, and nothing on Supabase while the totals sit inside Pro.
+The database is the first to run out, at about 310 free accounts at their caps. Hooks past an account's cap store nothing but still count as calls, which `memory.cost_reading()` watches.
 
 **A paid account at its included limits.** One cost model, `costOf()` in `billing/cost.ts`, which CI runs over every row of `memory.plan`. Its planned case shares Supabase Pro's $25 and Polar's payout fee across 20 paying users, prices every token at the most expensive model, and counts every sale as a non-US card.
 
@@ -384,7 +383,7 @@ Each slice is one pull request and one requirement issue, listed in [the index, 
 | C16 | [R63](https://github.com/gewenyu99/like-vincent/issues/68) | Graph view | C5 | A user explores links from any note |
 | C17 | [R64](https://github.com/gewenyu99/like-vincent/issues/69) | Quest board page | C15 | Users post and watch quests on the site |
 | C18 | [R65](https://github.com/gewenyu99/like-vincent/issues/70) | Connected apps, settings, export and delete | C7 | A user revokes an app and deletes their account |
-| C19 | [R66](https://github.com/gewenyu99/like-vincent/issues/71) | Capacity guardrails: event retention, halfvec, load test | C2 | 1,000 free accounts at caps fit Pro, measured |
+| C19 | [R66](https://github.com/gewenyu99/like-vincent/issues/71) | Capacity guardrails: event retention, halfvec, load test | C2 | Every free seat at its caps fits Pro, measured |
 
 C9 to C11 run side by side once C8 lands. C12 to C19 run beside the listings, in any order their dependencies allow.
 
