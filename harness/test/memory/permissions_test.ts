@@ -301,8 +301,8 @@ Deno.test('R70 entryWhereClauses and questWhereSql emit parameterized realm, pro
   assert.ok(qFrag.vals.includes('clyde'), JSON.stringify(qFrag.vals))
 })
 
-Deno.test('R70 TOOLS keeps 18 tools and legacy required schemas', () => {
-  assert.equal(TOOLS.length, 22)
+Deno.test('R70 TOOLS keeps 23 tools and legacy required schemas', () => {
+  assert.equal(TOOLS.length, 23)
   const reg = TOOLS.find((t) => t.name === 'register_agent')!
   assert.deepEqual(reg.inputSchema.required, ['name', 'context', 'surface', 'description'])
   for (const prop of ['projects', 'computer', 'type', 'strict_projects']) {
