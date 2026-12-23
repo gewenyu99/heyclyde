@@ -4,5 +4,5 @@
 export const ONLY_YOU_TAGS = ["wen", "person"];
 export const onlyYou = (tags: string[] | null | undefined): boolean => Boolean(tags?.some((t) => ONLY_YOU_TAGS.includes(t)));
 
-/** The pile starts Claude chats, so it takes quests for anyone, for Claude, or for a Claude agent by name. */
-export const startable = (assignee: string): boolean => assignee === "any" || /^claude(-|$)/.test(assignee);
+/** The desk can start Claude and Codex, so the pile takes quests for anyone, for either one, or for an agent of theirs by name. */
+export const startable = (assignee: string): boolean => assignee === "any" || /^(claude|codex)(-|$)/.test(assignee);

@@ -16,7 +16,7 @@ const script = (home: Desk) => join(home.dir, "codex-guard"), folders = (home: D
 /** Codex trusts these exact words, so a change here asks the person again. The script they run may change freely. */
 const command = (home: Desk) => `[ ! -f ${quote(script(home))} ] || /bin/sh ${quote(script(home))}`;
 
-const UNTRUSTED = "Codex doesn't trust Clyde's guard yet, so nothing would stop this chat from pushing. In a terminal run: codex. Then type /hooks and trust \"Clyde's guard\". You only do this once";
+const UNTRUSTED = "Codex doesn't trust Clyde's guard yet, so nothing would stop this chat from pushing. In a terminal run codex, and when it says hooks need review, pick Review hooks and trust \"Clyde's guard\". You only do this once";
 
 /** Puts the hook into the person's Codex settings, after whatever is there. */
 export function installHook(home: Desk, dir = codexHome()): void {

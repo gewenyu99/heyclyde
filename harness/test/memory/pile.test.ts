@@ -88,6 +88,16 @@ test('only-you quests and quests for other agents stay out of the pile', { skip:
   assert.deepEqual(pile(), [forClaude])
 })
 
+// The desk could start Codex, and the board still turned its quests away, so none ever reached the pile.
+test('a quest for Codex goes in the pile, by itself when urgent, and the desk can start it', { skip: SKIP }, async () => {
+  const poster = await chat('pile-codex'), d = await desk()
+  const urgent = await post(poster, { priority: 'urgent', for: 'codex' }), dragged = await post(poster, { for: 'codex' })
+  assert.deepEqual(pile(), [urgent])
+  assert.equal((await d.send('move_quest', { id: dragged, to: 'pile' })).error, false)
+  assert.deepEqual(pile(), [urgent, dragged])
+  assert.equal(JSON.parse((await d.send('start_quest', { from: 'pile' })).text).quest.id, urgent)
+})
+
 // Dragging had nowhere to go: no call could change a posted quest. The order must be the one the person made.
 test('moving a quest sets its bin or its place in the pile, and leaves the others alone', { skip: SKIP }, async () => {
   const poster = await chat('pile-post3'), d = await desk()
