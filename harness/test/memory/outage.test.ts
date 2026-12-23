@@ -59,10 +59,10 @@ test('R94: a bad token is still refused', { skip: SKIP }, async () => {
 test("R94: a deletion that can't finish doesn't start", { skip: SKIP }, async () => {
   const id = randomUUID(), device = `device-${nonce()}${nonce()}`
   exec(`insert into memory.account (owner_id, email, email_confirmed) values ('${id}', 'o-${id.slice(0, 8)}@example.com', true);
-    insert into memory.entitlement (owner_id, provider, plan, state) values ('${id}', 'invite', 'clyde', 'comp');
+    insert into memory.entitlement (owner_id, provider, plan, state, event_at) values ('${id}', 'invite', 'clyde', 'comp', now());
     insert into memory.device (name, token_sha256, owner_id) values ('box-${nonce()}', '${sha256(device)}', '${id}');`)
   const s = await bedFor(memory).mcp(device)
-  const kept = await s.tool('remember', note(`With a file ${nonce()}`, { artifacts: [{ name: 'a.txt', text: `file ${nonce()}` }] }))
+  const kept = await s.tool('remember', note(`With a file ${nonce()}`, { artifacts: [{ name: 'a.bin', base64: Buffer.from(`\0file ${nonce()}`).toString('base64') }] }))
   assert.match(kept.text, /^Remembered/, kept.text)
   const files = () => [...memory.storage!.objects.keys()].filter((k) => k.startsWith(`${id}/`)).length
   const accounts = () => Number(sql(`select count(*)::int as n from memory.account where owner_id = '${id}'`)[0].n)

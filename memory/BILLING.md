@@ -52,7 +52,7 @@ On a plan without overage, a paid owner past a cap gets **429**, naming the cap 
 
 The seeded rows follow memory/CLYDE-DESIGN.md (R50 #55, R59 #64) and migration `20261122010000`:
 
-- **free** has 100 seats (R90), sharing a $5/month API pool. Each account holds up to 25 notes, with 50 recalls, 15 remembers, and 300K tokens a month across 2 computers, no artifacts, no quest board, and no overage.
+- **free** has 100 seats (R90), sharing a $5/month API pool. Each account holds up to 25 notes (one that a newer note replaced doesn't count, so a full account can still replace), with 50 recalls, 15 remembers, and 300K tokens a month across 2 computers, no artifacts, no quest board, and no overage.
 - **starter** costs $2.99 a month and includes hard monthly caps: up to 600 stored notes, 600 recalls, 200 remembers, 500 MB of artifacts (`524288000` bytes), 500K OpenAI tokens, and 3 computers, with 20 calls per 10 s, no quest board, and no overage. It is `listed`, with a `margin_floor` of 0.20 (23.4% net margin under `PLANNED`).
 - **clyde** costs $12.99 and includes unlimited stored notes, 2,000 recalls, 500 remembers, 5 GiB of artifacts, 1.5M OpenAI tokens, the quest board, and 10 computers, with 20 calls per 10 s. Past that, overage is billed up to a ceiling of $20 a month. It is `listed`, with a `margin_floor` of 0.75.
 - **owner** has no limits.
@@ -131,8 +131,13 @@ The country comes from Cloudflare. The Worker at memory.heyclyde.me overwrites `
 - **3 emails an hour** to one address, from anywhere.
 - **5 sign-ins an hour** from one client address.
 - A sign-up straight to the function, not through memory.heyclyde.me, is refused with 403 unless the email is allowlisted.
+- The website's form (`/invite`, POST `/invite/signup`) has the same limits and takes a Cloudflare Turnstile token too (R93). It answers only the Worker.
 
-Approving then works for any confirmed user. With `open_signup` off, the consent page emails only the single allowlisted address, as before.
+Approving then works for any confirmed user. Turning `open_signup` off stops new people. Allowlisted addresses and everyone who already has a confirmed account still get a sign-in link and keep working (R93).
+
+A person past the last free seat asks for one again at each sign-in check, so a seat that opens goes to the next of them who comes back. Without a seat or a plan they can still read, export and delete what's theirs, and redeem an invite.
+
+Counters (`memory.usage`, `memory.burst`, `memory.openai_usage`) are written outside the request's own transaction, so nobody waits in line behind a row while a model answers (R92). A call that fails after it was counted stays counted.
 
 ## Checkout
 

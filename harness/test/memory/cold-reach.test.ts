@@ -80,7 +80,7 @@ test('R95: batches are read side by side', { skip: SKIP }, async () => {
 test('R95: the cache keeps owners apart', { skip: SKIP }, async () => {
   const id = randomUUID(), device = `device-${nonce()}${nonce()}`
   exec(`insert into memory.account (owner_id, email, email_confirmed) values ('${id}', 'c-${nonce()}@example.com', true);
-    insert into memory.entitlement (owner_id, provider, plan, state) values ('${id}', 'invite', 'clyde', 'comp');
+    insert into memory.entitlement (owner_id, provider, plan, state, event_at) values ('${id}', 'invite', 'clyde', 'comp', now());
     insert into memory.device (name, token_sha256, owner_id) values ('box-${nonce()}', '${sha256(device)}', '${id}');`)
   const [theirs] = archive(id, 1), [mine] = archive(WEN_ID, 1)
   const them = await bedFor(memory).mcp(device), me = await bedFor(memory).mcp()

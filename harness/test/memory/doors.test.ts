@@ -34,9 +34,12 @@ const app = (p: Person) => jwt({ sub: p.id, email: p.email, client_id: 'claude-t
 const own = (p: Person) => jwt({ sub: p.id, email: p.email, jti: randomUUID() })
 const tools = (token: string, url = memory.url) =>
   request('POST', `${url}/mcp`, { headers: { ...proxied(), ...bearer(token) }, body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, timeoutMs: 30_000 })
+/** Whether a recall is answered. Without a seat or a plan, tools/list still shows what's there and a call answers 402. */
 const works = async (token: string, url = memory.url) => {
-  const r = await tools(token, url)
-  return r.status === 200 && Boolean(JSON.parse(r.text).result?.tools?.length)
+  const r = await request('POST', `${url}/mcp`, { headers: { ...proxied(), ...bearer(token) }, timeoutMs: 30_000,
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recall', arguments: { query: 'anything at all' } } } })
+  assert.ok([200, 401, 402].includes(r.status), `${r.status} ${r.text}`)
+  return r.status === 200 && !/"isError":true|"error"/.test(r.text)
 }
 const slot = (p: Person) => sql(`select free_slot from memory.account where owner_id = '${p.id}'`)[0]?.free_slot
 const taken = () => Number(sql('select count(*)::int as n from memory.account where free_slot')[0].n)
@@ -61,7 +64,7 @@ test('R93: a paying account takes no free seat', { skip: SKIP }, async () => {
   for (const state of ['paid', 'comp', 'past_due']) {
     const p = person()
     exec(`insert into memory.account (owner_id, email, email_confirmed) values ('${p.id}', '${p.email}', true);
-      insert into memory.entitlement (owner_id, provider, plan, state) values ('${p.id}', 'polar', 'clyde', '${state}');`)
+      insert into memory.entitlement (owner_id, provider, plan, state, event_at) values ('${p.id}', 'polar', 'clyde', '${state}', now());`)
     assert.equal(await works(app(p)), true, state)
     assert.equal(slot(p), false, state)
   }
@@ -128,7 +131,7 @@ test('R93: a full free account can still replace a note', { skip: SKIP }, async 
   const p = person(), token = `device-${nonce()}${nonce()}`
   exec(`insert into memory.account (owner_id, email, email_confirmed, free_slot) values ('${p.id}', '${p.email}', true, true);
     insert into memory.device (name, token_sha256, owner_id) values ('box-${nonce()}', '${sha256(token)}', '${p.id}');`)
-  sql(`update memory.plan set remembers_month = 1000 where id = 'free'`)
+  sql(`update memory.plan set remembers_month = 1000, burst_calls = null where id = 'free'`)
   try {
     const s = await bedFor(memory).mcp(token)
     const ids: string[] = []
@@ -150,6 +153,6 @@ test('R93: a full free account can still replace a note', { skip: SKIP }, async 
     // Naming a note that isn't there, or one already replaced, makes no room.
     for (const old of [`nothing-${nonce()}`, ids[0]]) assert.ok((await s.tool('remember', note(`Sneaky ${nonce()}`, { supersedes: [old] }))).error, old)
   } finally {
-    sql(`update memory.plan set remembers_month = 15 where id = 'free'`)
+    sql(`update memory.plan set remembers_month = 15, burst_calls = 20 where id = 'free'`)
   }
 })
