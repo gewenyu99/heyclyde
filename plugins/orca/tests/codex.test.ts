@@ -80,7 +80,7 @@ test("an approved command passes once, with nothing said", () => {
   assert.equal(c.run("git push -u origin HEAD").code, 2);
 });
 
-// Codex skips a hook that isn't trusted without a word, so anything short of a yes must stop the start.
+// Codex skips a hook that isn't trusted without a word, so anything short of a yes must count as no guard.
 test("Codex needs the person's trust, and any doubt counts as no", async () => {
   const c = codex(), command = c.groups()[0].hooks[0].command;
   const says = (...hooks: { command?: string; enabled: boolean; trustStatus: string }[]) => codexNeeds(c.home, async () => hooks, c.settings);

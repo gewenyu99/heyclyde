@@ -96,7 +96,7 @@ test("doctor names what's still missing, and passes once setup and the picture a
   const done = await doctor(d, "9.9.9");
   assert.equal(done.ok, true, done.text);
   assert.match(done.text, /^note {2}No checkout here of a\/elsewhere\./m);
-  assert.match(done.text, /^note {2}Codex quests won't start here\./m);
+  assert.match(done.text, /^note {2}Codex chats start without Clyde's guard here\./m);
   codex = "Codex doesn't trust Clyde's guard yet";
   assert.deepEqual(await left(), ["todo  Codex doesn't trust Clyde's guard yet."]);
   codex = null;

@@ -185,16 +185,29 @@ for (const from of ["desk", "pile"] as const) {
   });
 }
 
-// Codex skips a hook nobody trusted, so a start here would run with no guard at all.
-test("Codex without a trusted guard starts nothing, says what to do, and doesn't hold up the rest of the pile", async () => {
-  const d = desk([quest(1, { assignee: "codex", pile_rank: 1 }), quest(2, { pile_rank: 2 })], {}, { codex: "Codex doesn't trust Clyde's guard yet" });
-  d.home.change((s) => void (s.pickup.automation = "a"));
-  assert.equal((await start(d.deps, { from: "desk", id: 1 })).reason, "#1 Quest 1 didn't start. Codex doesn't trust Clyde's guard yet.");
-  assert.deepEqual([d.orca.count("worktree create"), d.launches().length, d.clyde.by(1).pile_rank], [0, 0, 1]);
-  assert.match(await pickup(d.deps), /^Started #2/);
-  assert.equal(await pickup(d.deps), "#1 Quest 1 waits. Codex doesn't trust Clyde's guard yet.");
-  assert.equal(d.home.read().pickup.refusals, 0, "waiting for the person never pauses pickup");
-});
+// A Codex quest was refused until the person trusted a hook by hand, and the pile passed it over. Check that it starts on Astra,
+// says the guard is off, and tells that chat to hold the rule itself. A Claude start beside it must read as before.
+for (const from of ["desk", "pile"] as const) {
+  for (const why of ["Codex doesn't trust Clyde's guard yet", "Codex can't be asked about Clyde's guard: no codex here"]) {
+    test(`a Codex quest starts from the ${from} without its guard, and says so: ${why}`, async () => {
+      const d = desk([quest(1, { assignee: "codex", pile_rank: 1 }), quest(2, { pile_rank: 2 })], {}, { codex: why });
+      const outcomes = [];
+      for (const id of [1, 2]) outcomes.push(await start(d.deps, from === "pile" ? { from } : { from, id }));
+      assert.deepEqual(outcomes.map((o) => [o.state, o.reason]), [
+        ["started", "Started #1 Quest 1. This chat runs without Clyde's guard."],
+        ["started", "Started #2 Quest 2."],
+      ]);
+      const [codex, claude] = d.orca.calls.filter((a) => a[1] === "launch");
+      assert.deepEqual([codex[codex.indexOf("--agent") + 1], codex[codex.indexOf("--model") + 1]], ["codex", "gpt-6.3-astra"]);
+      assert.deepEqual(d.agents, ["codex", "claude"], "the hook still goes in, so the guard works once it's trusted");
+      const prompt = (args: string[]) => args[args.indexOf("--prompt") + 1];
+      assert.match(prompt(codex), /No guard checks this chat.*never push, post, publish or deploy without the person's yes/);
+      assert.doesNotMatch(prompt(codex), /A guard stops/);
+      assert.match(prompt(claude), /A guard stops such commands/);
+      assert.doesNotMatch(prompt(claude), /No guard/);
+    });
+  }
+}
 
 test("a quest for an agent without a guard never opens another one, by hand or from the pile, and keeps its place there", async () => {
   const d = desk([quest(1, { assignee: "gemini", pile_rank: 1 }), quest(2, { pile_rank: 2 })]);
