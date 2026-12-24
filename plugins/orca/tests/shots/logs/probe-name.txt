@@ -1,0 +1,2 @@
+chat A is claude-work, chat B is claude-home, 10 runs
+10 of 10 runs refused chat B: quest 7 is already claimed by claude-work

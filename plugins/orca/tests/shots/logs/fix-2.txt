@@ -1,0 +1,3 @@
+ok 1 - a second chat with the same name can't take the quest
+# pass 6
+# fail 0

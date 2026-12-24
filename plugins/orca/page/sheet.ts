@@ -33,7 +33,7 @@ export function showSheet(root: HTMLElement, first: string) {
   let sheet: Sheet | null = null, broken = "", raw = "";
   let data: SheetData = { linked: false, stamp: null, answers: {} };
   /** Which state each code block shows, which line is being written on, the person's own marks on strips, and the point shown. */
-  const shown = new Map<number, number>(), marks = new Map<string, boolean>(), points = new Map<number, string>(), unfolded = new Set<number>(), flipped = new Set<string>();
+  const shown = new Map<number, number>(), marks = new Map<string, boolean>(), points = new Map<number, string>(), unfolded = new Set<number>(), flipped = new Set<string>(), logs = new Map<string, { text: string; cut: boolean }>();
   let writing: { key: string; draft: string } | null = null, says = "", later = true;
   const live = () => data.linked && Boolean(sheet?.launch);
   const answered = (key: string) => data.answers[key];
@@ -227,8 +227,9 @@ export function showSheet(root: HTMLElement, first: string) {
 
   // ---- Questions
 
+  const decisionKey = (b: Decision) => answerKey("decision", b.question, ...b.options.flatMap((o) => [o.label, o.text]));
   function decisionEl(block: Decision, n: number, num = 0) {
-    const key = answerKey("decision", block.question, ...block.options.flatMap((o) => [o.label, o.text])), now = answered(key), asked = block.question ? `"${block.question}" ` : "";
+    const key = decisionKey(block), now = answered(key), asked = block.question ? `"${block.question}" ` : "";
     const own = now && !block.options.some((o) => o.label === now.said);
     return h("div", { class: "s ask" }, block.question ? h("h2", null, num ? nr(num) : null, visible(block.question)) : null,
       block.at || block.by.length ? h("p", { class: "by" }, block.at ? h("code", null, visible(block.at)) : null, block.by.length ? `Found by ${block.by.join(" and ")}` : null) : null,
@@ -255,56 +256,100 @@ export function showSheet(root: HTMLElement, first: string) {
       sent ? null : h("button", { class: "lift go", disabled: busy, onclick: () => sendPlan(true) }, "Start")];
   }
 
-  function draw() {
-    const focus = document.activeElement?.getAttribute("data-focus");
-    const state = data.stamp && !(sheet?.plan.length && !started()) ? stamp(data.stamp, data.stamp === "DONE" ? "ok" : data.stamp === "WAITING FOR YOU" ? "" : "dim") : null;
-    if (!sheet) return root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, broken))), h("pre", { class: "snip" }, raw)));
-    const { plan, blocks } = sheet, going = started();
+  // ---- Laying it out
+
+  type Laid = Record<"pairs" | "call" | "main" | "side", HTMLElement[]>;
+  /** `base` keeps the ids of one step's blocks apart from another's. In a finished step nothing can be answered any more. */
+  function layout(blocks: Block[], base: number, past: boolean): Laid {
     const main: HTMLElement[] = [], side: HTMLElement[] = [], folded: HTMLElement[] = [], call: HTMLElement[] = [], pairs: HTMLElement[] = [], used = new Set<Block>();
     // Questions and findings about lines of one code block stand beside it. The same number is on the finding and on its line.
-    const about = blocks.flatMap((b, n) => (b.type === "decision" && b.at ? [{ b, n, at: [b.at] }] : b.type === "findings" ? [{ b, n, at: b.items.map((f) => f.at).filter(Boolean) }] : []));
+    const about = blocks.flatMap((b, n) => (b.type === "decision" && b.at && !past ? [{ b, n, at: [b.at] }] : b.type === "findings" ? [{ b, n, at: b.items.map((f) => f.at).filter(Boolean) }] : []));
     const c = blocks.findIndex((x) => x.type === "code" && !x.passed && about.some((a) => a.at.some((p) => x.states.some((_, k) => placeOf(x, p, k) >= 0))));
     if (c >= 0) {
       const code = blocks[c] as Code, tags = new Map<number, number[]>(), left: HTMLElement[] = [], asks = about.some((a) => a.b.type === "decision");
       let num = 1;
       for (const { b, n, at } of about.sort((x, y) => Number(x.b.type === "findings") - Number(y.b.type === "findings"))) {
-        left.push(b.type === "decision" ? decisionEl(b, n, num) : findingsEl(b as Findings, asks, num));
+        left.push(b.type === "decision" ? decisionEl(b, base + n, num) : findingsEl(b as Findings, asks, num));
         at.forEach((p, k) => {
-          const i = placeOf(code, p, shown.get(c) ?? 0);
+          const i = placeOf(code, p, shown.get(base + c) ?? 0);
           if (i >= 0) tags.set(i, [...(tags.get(i) ?? []), num + k]);
         });
         num += at.length, used.add(b);
       }
-      used.add(code), pairs.push(h("div", { class: "pair asks" }, h("div", null, ...left), codeEl(code, c, tags)));
+      used.add(code), pairs.push(h("div", { class: "pair asks" }, h("div", null, ...left), codeEl(code, base + c, tags)));
     }
     blocks.forEach((b, n) => {
       if (used.has(b)) return;
       const next = blocks[n + 1];
-      if (b.type === "code" && next?.type === "agents" && !b.passed) used.add(next), main.push(h("div", { class: "pair" }, codeEl(b, n), agentsEl(next, b, n + 1)));
+      if (b.type === "code" && next?.type === "agents" && !b.passed) used.add(next), main.push(h("div", { class: "pair" }, codeEl(b, base + n), agentsEl(next, b, base + n + 1)));
       else if (b.type === "text") main.push(h("p", null, visible(b.text)));
-      else if (b.type === "code") (b.passed ? folded : main).push(codeEl(b, n));
-      else if (b.type === "agents") main.push(agentsEl(b, null, n));
+      else if (b.type === "code") (b.passed ? folded : main).push(codeEl(b, base + n));
+      else if (b.type === "agents") main.push(agentsEl(b, null, base + n));
       else if (b.type === "findings") main.push(findingsEl(b, false, 0));
       else if (b.type === "strips") main.push(stripsEl(b));
-      else if (b.type === "progress") side.push(progressEl(b, n));
-      else call.push(b.type === "decision" ? decisionEl(b, n) : actionEl(b));
+      else if (b.type === "progress") side.push(progressEl(b, base + n));
+      else if (past) main.push(askedEl(b));
+      else call.push(b.type === "decision" ? decisionEl(b, base + n) : actionEl(b));
     });
+    main.push(...folded);
+    return { pairs, call, main, side };
+  }
+  const laid = ({ pairs, call, main, side }: Laid) => [...pairs, call.length ? h("div", { class: "call" }, ...call) : null,
+    main.length || side.length ? h("div", { class: `work${side.length && main.length ? " two" : ""}` }, side.length ? h("div", { class: "rail" }, ...side) : null, main.length ? h("div", { class: "main" }, ...main) : null) : null].filter((e) => e !== null);
+
+  /** A question or an action from a finished step, with what the person said. */
+  function askedEl(b: Decision | Action) {
+    const said = answered(b.type === "decision" ? decisionKey(b) : answerKey("action", b.text))?.said;
+    return h("div", { class: "asked" }, b.type === "decision" ? h("p", null, visible(b.question)) : h("code", null, visible(b.text)), h("p", { class: said ? "mine" : "" }, !said ? "No answer on this sheet" : b.type === "decision" ? said : said === "approve" ? "You approved it" : "You said no"));
+  }
+
+  // ---- Logs
+
+  /** What happened in a step, one line each. A line opens on the command and its whole output. */
+  function logEl(s: Stage) {
+    return h("section", { class: "log" }, h("h2", null, "Log"), h("ol", null, ...s.log.map((e, i) => {
+      const id = `log.${s.id}.${i}`, open = flipped.has(id), out = logs.get(e.file);
+      const line = [h("time", null, e.at), h("span", null, e.by ? h("b", null, `${visible(e.by)}: `) : null, visible(e.says)), e.stamp ? stamp(e.stamp, e.ok ? "ok" : "dim") : null];
+      return h("li", null, e.cmd || e.file ? h("button", { class: "en nm", "aria-expanded": String(open), "data-focus": id, onclick: () => (flip(id), !open && e.file ? void readLog(e.file) : null) }, ...line) : h("div", { class: "en" }, ...line),
+        open ? h("div", { class: "out" }, e.cmd ? h("pre", null, h("b", null, "$ "), visible(e.cmd)) : null,
+          e.file ? h("pre", { class: "text", tabindex: "0", "data-log": id }, out ? (out.cut ? `This is the end of a long log. All of it is in .clyde/logs/${e.file}\n\n` : "") + (out.text || "It's empty.") : "Reading the log.") : null) : null);
+    })));
+  }
+  /** Read again each time it's opened, since a running command still writes to it. */
+  async function readLog(file: string) {
+    const { launch } = sheet!;
+    const got = await ask<{ text: string; cut: boolean }>("sheet.log", { launch, file }).catch((e: Error) => ({ text: e.message, cut: false }));
+    if (launch !== sheet?.launch) return;
+    logs.set(file, { ...got, text: visible(got.text) });
+    draw();
+  }
+  const flip = (id: string) => (flipped.has(id) ? flipped.delete(id) : flipped.add(id), draw());
+  /** The rest of a step: what it was, and what happened in it. */
+  function insideEl(s: Stage): Node[] {
+    const base = (sheet!.plan.indexOf(s) + 1) * 1000;
+    return [...laid(layout(s.blocks, base, true)), ...(s.log.length ? [logEl(s)] : [])];
+  }
+
+  function draw() {
+    const focus = document.activeElement?.getAttribute("data-focus"), scrolled = [...root.querySelectorAll<HTMLElement>("[data-log]")].map((e) => [e.dataset.log!, e.scrollTop] as const);
+    const state = data.stamp && !(sheet?.plan.length && !started()) ? stamp(data.stamp, data.stamp === "DONE" ? "ok" : data.stamp === "WAITING FOR YOU" ? "" : "dim") : null;
+    if (!sheet) return root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, broken))), h("pre", { class: "snip" }, raw)));
+    const { plan, blocks } = sheet, going = started(), current = layout(blocks, 0, false), { pairs, call, main, side } = current;
     const waiting = [...pairs, ...call].flatMap((e) => (e.matches(".ask") ? [e] : [...e.querySelectorAll(".ask")])).filter((e) => !e.querySelector(".opt .stamp:not(.bad), .said:not(.refused)")).length;
     if (!data.linked && (call.length || pairs.length || plan.length)) call.push(h("p", { class: "aside" }, "This sheet isn't linked to a chat the desk started, so it can't be answered."));
     const needs = sheet.needs || (waiting ? `${waiting > 1 ? `${waiting} questions need` : "1 question needs"} your answer.` : "");
     const now = plan.find((s) => s.state === "now");
-    main.push(...folded);
-    const work = [...pairs, call.length ? h("div", { class: "call" }, ...call) : null,
-      main.length || side.length ? h("div", { class: `work${side.length && main.length ? " two" : ""}` }, side.length ? h("div", { class: "rail" }, ...side) : null, main.length ? h("div", { class: "main" }, ...main) : null) : null,
+    const work = [...laid(current),
       now && live() && !waiting ? field(stepKey(now), "now", "Comment on this step", "Add", (said) => void comment(now, said), whenEl()) : null].filter((e) => e !== null);
-    const flip = (s: Stage) => (flipped.has(s.id) ? flipped.delete(s.id) : flipped.add(s.id), draw());
+    if (now?.blocks.length) work.unshift(...laid(layout(now.blocks, (plan.indexOf(now) + 1) * 1000, true)));
     root.replaceChildren(h("div", { class: "paper" },
       h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, sheet.title || "Untitled sheet"),
         h("p", null, sheet.quest ? `Quest ${sheet.quest}. ` : null, [sheet.impact, sheet.status].filter(Boolean).map(visible).join(" "), " ", needs ? h("b", { class: waiting ? "mine" : undefined }, visible(needs)) : null)), h("div", { class: "side" }, state, ...planButtons())),
       says ? h("p", { class: "says", role: "status" }, says) : "", broken ? h("p", { class: "says" }, `The file can't be read right now, so this is the last version that could. ${broken}`) : "",
-      plan.length ? planEl(plan, { started: going, asks: waiting > 0, work, open: (s) => flipped.has(s.id) !== (s.state === "next" && !NARROW.matches), toggle: flip, more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)) }) : null,
+      plan.length ? planEl(plan, { started: going, asks: waiting > 0, work, open: (s) => flipped.has(s.id) !== (s.state === "next" && !NARROW.matches), toggle: (s) => flip(s.id), log: (s) => ({ open: flipped.has(`log.${s.id}`), toggle: () => flip(`log.${s.id}`), el: logEl }), inside: insideEl, more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)) }) : null,
       // The running step holds the work. With no step running, it stands under the list.
       ...(now ? [] : work)));
+    for (const [id, top] of scrolled) root.querySelector<HTMLElement>(`[data-log="${CSS.escape(id)}"]`)?.scrollTo(0, top);
     if (focus) root.querySelector<HTMLElement>(`[data-focus="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   }
 

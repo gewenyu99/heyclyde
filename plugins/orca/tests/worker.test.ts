@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Reply } from "../core/cli.ts";
@@ -55,6 +55,20 @@ test("the wall gets the 30 quests thrown away last", async () => {
   const got = (await mount(thrown)["wall.read"]()).quests.filter((q) => q.state === "abandoned").map((q) => q.id);
   assert.equal(got.length, 30);
   assert.ok(!got.includes(100) && !got.includes(128), "the two oldest stay out");
+});
+
+// A sheet is written by an agent, so a log's name must never reach a file outside the logs.
+test("the page reads a log from the workspace, and nothing else", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, logs = join(ws, ".clyde/logs"), read = (file: string) => d["sheet.log"]({ launch: "abc", file });
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(join(logs, "a.txt"), "\u001b[32mok\u001b[0m 1\n"), writeFileSync(join(logs, "long.txt"), `first${"x".repeat(70_000)}last`), writeFileSync(join(ws, "secret.txt"), "secret");
+  symlinkSync(join(ws, "secret.txt"), join(logs, "link.txt"));
+  assert.deepEqual(onlyJson(await read("a.txt")), { text: "ok 1\n", cut: false });
+  const long = await read("long.txt");
+  assert.deepEqual([long.cut, long.text.length, long.text.endsWith("last")], [true, 60_000, true]);
+  await assert.rejects(read("link.txt"), /outside the workspace/);
+  for (const file of ["../../secret.txt", join(ws, "secret.txt"), "none.txt"]) await assert.rejects(read(file), /missing/);
+  for (const file of ["", "..", "."]) await assert.rejects(read(file));
 });
 
 test("a click is stored first, and counts as sent once Orca took it", async () => {

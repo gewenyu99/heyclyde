@@ -1,0 +1,6 @@
+2026-03-02 09:14:08  quest 12  claude-work  chat 81f2  claimed
+2026-03-02 09:14:09  quest 12  claude-work  chat c07a  claimed
+2026-03-04 16:40:31  quest 19  claude-work  chat 5d11  claimed
+2026-03-04 16:41:02  quest 19  claude-work  chat 9be3  claimed
+
+10 double claims. Every pair has the same agent name.

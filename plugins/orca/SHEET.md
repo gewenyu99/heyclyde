@@ -47,9 +47,35 @@ The steps you'll take, in order. Write it before you change anything, then wait.
 - `skill` groups steps under the skill they come from. `why` on the first of them says why you use it.
 - `state` is `next`, `now`, `done` or `skipped`. The page is one list of steps. The `now` step is open and holds the blocks. A `done` step is one line with its `note`, and opens on a click. Have one step `now` whenever you work or wait for the person, since without one the blocks stand under the list.
 - `agents` is how many run the step at once, 1 when left out. `0` is a step the person does. `agents_done` counts the finished ones.
-- `note` is the result or the progress, in a few words.
+- `note` is the progress in a few words while the step runs. Once it's done, it's the result in one sentence, with a number: "Two chats took quest 7 in 10 of 10 runs." It's all the person sees of a closed step.
 - When a comment changes a step, change the step and say what changed in `changed`. The comment stays on the step while its `id` stays the same.
 - After Start, a comment on a step says when to read it: now, or after the running step.
+
+### A step's work and log
+
+A finished step opens on a click. It shows what you leave in it, so leave enough to check the result without asking you.
+
+```json
+{
+  "plan": [
+    {
+      "id": "probe", "skill": "debug", "name": "Test each cause", "how": "One agent per cause, at the same time.", "ends": "One cause explains every result", "agents": 2, "state": "done",
+      "note": "It's the name check. Both chats have the same name.",
+      "blocks": [{ "type": "text", "text": "The claim compares names, and two chats can share one." }],
+      "log": [
+        { "at": "09:15", "by": "Two claims race", "says": "Claimed 5 s apart. It still fails, so it isn't a race.", "cmd": "npm run claim-twice -- --gap 5", "file": "probe-race.txt", "stamp": "RULED OUT" },
+        { "at": "09:18", "by": "Name check", "says": "Gave chat B another name. Chat B is refused.", "cmd": "npm run claim-twice -- --name-b claude-home", "file": "probe-name.txt", "stamp": "CONFIRMED", "ok": true }
+      ]
+    }
+  ]
+}
+```
+
+- `blocks` is the work the step held while it ran. When the step is done, move the sheet's `blocks` into it. Questions and actions show what the person answered.
+- `log` has one entry for each thing you ran, read or tried, failures too. Add it when it happens. The running step has its log behind a "Log" button.
+- `says` is what you did and what came out. `at` is the time, and `by` the agent that did it.
+- `cmd` is the command, and `file` the name of a file in `.clyde/logs` with its whole output: `npm test > .clyde/logs/fix-1.txt 2>&1`. Don't write the output again on the sheet. The page shows the last 60,000 bytes of a file.
+- Keep keys and passwords out of a log.
 
 ## Blocks
 

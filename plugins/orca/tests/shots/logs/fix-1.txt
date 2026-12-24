@@ -1,0 +1,5 @@
+not ok 1 - a second chat with the same name can't take the quest
+  expected: 'Refused'
+  actual: 'claimed'
+# pass 5
+# fail 1

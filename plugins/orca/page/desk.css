@@ -162,17 +162,26 @@ aside { position: sticky; top: 16px; display: flex; flex-direction: column; gap:
 .st { display: grid; grid-template-columns: 1.75em minmax(0, 2.1fr) minmax(0, 1.25fr) 4.8em minmax(5.5em, .9fr); gap: 0 14px; padding: 5px 0; border-top: 1px solid var(--rule) } .st:first-child { border-top: 0 } .st > * { min-width: 0; overflow-wrap: anywhere }
 .st b { font: 700 1.1em/1.25 var(--disp) } .st .does p, .ends, .who { color: var(--ink2) } .ends span { color: var(--ink3) } .paper .who.mine { color: var(--vio); font-weight: 600 }
 .nm::after { content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 0 3px 9px; border: solid var(--ink3); border-width: 0 1.8px 1.8px 0; transform: rotate(-45deg) } .nm[aria-expanded=true]::after { transform: rotate(45deg); margin-bottom: 4px } .nm:hover b { text-decoration: underline; text-underline-offset: 3px }
-.st:is(.done, .skipped) b { font: 500 1em/1.3 var(--sans); color: var(--ink2) } .st.skipped b { color: var(--ink3); text-decoration: line-through } .st.skipped .who { visibility: hidden }
-.result { font-weight: 600 } .skipped .result { font-weight: 400; color: var(--ink3) }
+.st:is(.done, .skipped) > .does b { font: 500 1em/1.3 var(--sans); color: var(--ink2) } .st.skipped > .does b { color: var(--ink3); text-decoration: line-through } .st.skipped .who { visibility: hidden }
+.going .st:not(.now) { grid-template-columns: 1.75em minmax(0, 2.05fr) minmax(0, 1.9fr) 4.8em 7.2em } .result { display: block; font-weight: 600 } .skipped .result { font-weight: 400; color: var(--ink3) }
 .pin { position: relative; width: 1.75em; height: 1.75em; margin-top: -2px } .pin svg { display: block; width: 100%; height: 100% } .pin path { fill: none; stroke: var(--ink3); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
 .pin.done svg, .pin.skipped svg { width: 1.2em; height: 1.2em; margin: .22em .28em } .pin.done path { stroke: var(--blue); stroke-width: 3.2 } .pin.skipped path { stroke-width: 2.4 } .pin.person:not(.done, .skipped) path { fill: var(--sty); stroke: var(--sedge) } .pin.now path { fill: var(--blue); stroke: var(--blue) }
-.pin i { position: absolute; inset: 0; text-align: center; font: 600 1em/1.75em var(--sans); color: var(--ink2) } .pin.now i { color: var(--p1) }
-.nt { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 10px } .nt small { font-size: 1em; color: var(--ink2) } .nt .field { flex: 1 1 100% }
+.pin i { position: absolute; inset: 0; text-align: center; font: 600 1em/1.75em var(--sans); color: var(--ink2) } .pin.now:not(.person) i { color: var(--p1) }
+.nt { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 10px } .st > .nt > .peek { margin-left: auto } .peek + .tools { margin-left: 0 } .nt small { font-size: 1em; color: var(--ink2) } .nt .field { flex: 1 1 100% }
 .st.now { grid-template-columns: 1.75em minmax(0, 1fr); padding: 7px 7px 12px 0 } .st.now > .pin { margin-top: 7px }
 .panel { background: var(--p1); --under: var(--p1); border: 1.5px solid var(--ink); border-radius: 3px; box-shadow: 5px 5px 0 var(--copy); padding: 9px 14px 11px } .asks > .panel { box-shadow: 5px 5px 0 var(--sedge) }
 .head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 16px; padding-bottom: 8px } .head b { font-size: 1.3em } .head .result { margin-left: auto; color: var(--blue) } .asks .head .result { color: var(--vio) } .head .nt:empty { display: none } .head .nt { align-self: center }
 .panel > .field { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--rules) }
 .panel .work { margin: 0 } .panel .call { margin: 0 0 10px } .panel .sheet { border-width: 1px 0 }
+
+/* A finished step, opened: its work and its log. */
+.peek { flex: none; color: var(--blue); text-decoration: underline; text-underline-offset: 3px; white-space: nowrap }
+.past { grid-column: 2 / -1; background: var(--p1); --under: var(--p1); border: 1px solid var(--rules); border-radius: 3px; padding: 9px 14px; margin: 7px 0 5px } .past > * + * { margin-top: 12px } .past .sheet { border-width: 1px 0 }
+.asked { display: flex; flex-wrap: wrap; gap: 2px 14px } .asked p { max-width: none } .asked .mine { font-weight: 600 }
+.panel > .log { margin-bottom: 12px }
+.log ol { margin-top: 4px } .log li { border-top: 1px solid var(--rule) }
+.en { display: grid; grid-template-columns: 3.4em minmax(0, 1fr) auto 14px; gap: 0 10px; align-items: baseline; width: 100%; padding: 5px 0; text-align: left } .en > * { min-width: 0; overflow-wrap: anywhere } .en time { color: var(--ink3); font-variant-numeric: tabular-nums } .paper .en b { font: 600 1em/1.35 var(--sans); color: var(--ink) } .en .stamp { grid-column: 3 } .en.nm::after { grid-column: 4; grid-row: 1; margin: 0; align-self: center; justify-self: center } button.en:hover span { text-decoration: underline; text-underline-offset: 3px }
+.out { margin: 0 0 9px calc(3.4em + 10px); border: 1px solid var(--rules); background: var(--p0) } .out pre { margin: 0; padding: 7px 11px; font: max(14px, .95em)/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere } .paper .out pre b { font: inherit; color: var(--ink3) } .out pre + pre { border-top: 1px solid var(--rules) } .out .text { max-height: 24em; overflow: auto; color: var(--ink2) }
 
 /* Code beside what the agents found, or beside the findings about it. */
 .pair { display: grid; grid-template-columns: minmax(0, 2.4fr) minmax(0, 1fr); gap: 12px 26px; align-items: start } .pair.asks { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr) } .paper > .pair { margin: 14px 0 }
@@ -283,8 +292,8 @@ button.ln:hover:not([disabled]) { background: var(--p2) }
   .part { display: block } .paper .part > h2 { padding: 4px 0 0 2.25em } .part > h2 code { display: inline; margin-right: 8px }
   .st, .st:first-child { grid-template-columns: 1.75em minmax(0, 1fr) auto; gap: 0 8px; padding: 4px 0 } .part .st:first-child { border-top: 0 } .pin { grid-row: 1 / 4 }
   .st .does { grid-column: 2; grid-row: 1 } .st .who { grid-column: 3; grid-row: 1 } .st .to { grid-column: 2 } .st > .nt { grid-column: 2 / 4 } .st > .nt:not(:has(.said, .field, .link, small)) { grid-column: 3; grid-row: 2; justify-content: flex-end }
-  /* Once it runs, a closed step is one line: its name, its result and the comment button. */
-  .going .st:not(.now) { grid-template-columns: 1.75em minmax(0, 1fr) auto 21px } .going .st > .nt:not(:has(.said, .field, .link, small)) { grid-column: 4; grid-row: 1 } .going .st > .nt { grid-column: 2 / 5 } .going .st:is(.done, .skipped) .who { display: none } .going .st:is(.done, .skipped):not(.open) .to { grid-column: 3; grid-row: 1 }
+  /* Once it runs, a closed step is its name, with its result under it. */
+  .going .st:not(.now) { grid-template-columns: 1.75em minmax(0, 1fr) auto auto } .going .st > .nt:not(:has(.said, .field, .link, small)) { grid-column: 4; grid-row: 1 } .going .st > .nt { grid-column: 2 / 5 } .going .st:is(.done, .skipped) .who { display: none } .st > .past { grid-column: 1 / -1; padding: 7px 9px } .going .st.skipped:not(.open) .to { grid-column: 3; grid-row: 1 } .going .st.done > .does b { color: var(--ink) } .going .st.done .result { font-weight: 400; color: var(--ink2) } .out { margin-left: 0 }
   .st.now, .st.now:first-child { grid-template-columns: minmax(0, 1fr); padding: 3px 5px 9px 0 } .st.now > .pin { display: none } .panel { padding: 7px 9px 9px } .head { padding-bottom: 5px } .panel > .field { margin-top: 6px; padding-top: 6px }
   .pair, .pair.asks { grid-template-columns: minmax(0, 1fr); gap: 8px } .ag { padding: 3px 0 } .crew ol { margin-top: 1px } .panel .sheet { padding: 3px 0 0 } .finds { margin-top: 7px } .finds li { padding: 4px 0 }
 }

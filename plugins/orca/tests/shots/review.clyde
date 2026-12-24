@@ -15,7 +15,20 @@
    "how": "Start two chats on a local board. Claim quest 7 from both.",
    "ends": "One command fails every time",
    "state": "done",
-   "note": "Fails 10 of 10"
+   "note": "Two chats took quest 7 in 10 of 10 runs.",
+   "log": [
+    {
+     "at": "09:02",
+     "says": "Claimed quest 7 from two chats, 10 times.",
+     "cmd": "npm run claim-twice -- --quest 7 --times 10",
+     "file": "loop-1.txt",
+     "stamp": "10 OF 10 FAILED"
+    },
+    {
+     "at": "09:04",
+     "says": "Tried it on an empty board too. It fails the same way."
+    }
+   ]
   },
   {
    "id": "causes",
@@ -24,7 +37,19 @@
    "how": "Read the claim code and the last 10 double claims in the log.",
    "ends": "3 causes, each with a prediction",
    "state": "done",
-   "note": "3 causes"
+   "note": "3 causes: two claims race, a stale read, the name check.",
+   "log": [
+    {
+     "at": "09:06",
+     "says": "Read the last 10 double claims. Every pair has the same agent name.",
+     "cmd": "npm run claims -- --double --last 10",
+     "file": "causes-1.txt"
+    },
+    {
+     "at": "09:09",
+     "says": "Wrote down 3 causes: two claims race, a stale read, the name check."
+    }
+   ]
   },
   {
    "id": "probe",
@@ -35,7 +60,111 @@
    "agents": 4,
    "changed": "Added a 4th agent",
    "state": "done",
-   "note": "Name check"
+   "note": "It's the name check. Both chats have the same name.",
+   "log": [
+    {
+     "at": "09:15",
+     "by": "Two claims race",
+     "says": "Claimed 5 s apart. It still fails, so it isn't a race.",
+     "cmd": "npm run claim-twice -- --gap 5",
+     "file": "probe-race.txt",
+     "stamp": "RULED OUT"
+    },
+    {
+     "at": "09:18",
+     "by": "Name check",
+     "says": "Gave chat B another name. Chat B is refused.",
+     "cmd": "npm run claim-twice -- --name-b claude-home",
+     "file": "probe-name.txt",
+     "stamp": "CONFIRMED",
+     "ok": true
+    }
+   ],
+   "blocks": [
+    {
+     "type": "code",
+     "name": "Values at each line",
+     "file": "claims.ts",
+     "traces": [
+      {
+       "name": "Chat A"
+      },
+      {
+       "name": "Chat B, 1 s later"
+      }
+     ],
+     "lines": [
+      {
+       "n": 38,
+       "code": "q = read quest 7",
+       "values": [
+        "open",
+        "claimed"
+       ]
+      },
+      {
+       "n": 40,
+       "code": "mine = q.state === \"claimed\"\n  && q.claimed_by === who.name",
+       "values": [
+        "false",
+        "true"
+       ],
+       "wrong": "Chat B, 1 s later",
+       "say": "First wrong value. Both chats are named claude-work."
+      },
+      {
+       "n": 42,
+       "code": "if (q.state === \"claimed\" && !mine) throw",
+       "values": [
+        "skipped",
+        "skipped, should throw"
+       ]
+      },
+      {
+       "n": 45,
+       "code": "update quest set state = \"claimed\"",
+       "values": [
+        "1 row",
+        "1 row, claimed again"
+       ]
+      }
+     ]
+    },
+    {
+     "type": "agents",
+     "items": [
+      {
+       "name": "Two claims race",
+       "state": "done",
+       "says": "Still fails with claims 5 s apart.",
+       "stamp": "RULED OUT",
+       "line": 45
+      },
+      {
+       "name": "Stale read",
+       "state": "done",
+       "says": "It still fails.",
+       "stamp": "RULED OUT",
+       "line": 38
+      },
+      {
+       "name": "Name check",
+       "state": "done",
+       "says": "With a different name, chat B is refused.",
+       "stamp": "CONFIRMED",
+       "ok": true,
+       "line": 40
+      },
+      {
+       "name": "Same name, two computers",
+       "state": "done",
+       "says": "It still fails.",
+       "line": 40,
+       "stamp": "RULED OUT"
+      }
+     ]
+    }
+   ]
   },
   {
    "id": "fix",
@@ -44,7 +173,24 @@
    "how": "Store the chat's id with the claim. Compare the id, not the name.",
    "ends": "The test fails without the fix and passes with it",
    "state": "done",
-   "note": "Test added"
+   "note": "A claim now stores the chat's id. 6 tests pass.",
+   "log": [
+    {
+     "at": "09:31",
+     "says": "Wrote the test first. It fails without the fix.",
+     "cmd": "npm test -- claims",
+     "file": "fix-1.txt",
+     "stamp": "1 FAILED"
+    },
+    {
+     "at": "09:38",
+     "says": "Stored the chat's id with the claim. All 6 tests pass.",
+     "cmd": "npm test -- claims",
+     "file": "fix-2.txt",
+     "stamp": "6 PASS",
+     "ok": true
+    }
+   ]
   },
   {
    "id": "review",
