@@ -1,5 +1,5 @@
 // A review: the parts of the diff that have a comment, each comment under its line, and one answer for each comment.
-import { type Answer, type Answers, type Block, type Comment, decisionOf, type Hunk, type Line, nextUndecided, noteKey as noteKeyOf, postSaid, reviewCount, reviewKey, reviewMessage, reviewNote, reviewParts, tourAsk, tourOf, visible } from "../core/sheet.ts";
+import { type Answer, type Answers, type Block, type Comment, decisionOf, type Hunk, type Line, nextUndecided, noteKey, postSaid, reviewCount, reviewKey, reviewMessage, reviewNote, reviewParts, tourAsk, tourOf, visible } from "../core/sheet.ts";
 import { ask, h } from "./dom.ts";
 
 type Review = Extract<Block, { type: "review" }>;
@@ -54,14 +54,14 @@ export function reviewEl(block: Review, n: number, past: boolean, v: ReviewView)
     const post = h("button", { class: "lift", "aria-pressed": String(state === "post"), disabled: !can || !area.value.trim(), onclick: () => decide(i, postSaid(area.value)) }, "Post this") as HTMLButtonElement;
     area.oninput = () => (v.drafts.set(key, area.value), v.open.set(n, c.id), post.disabled = !can || !area.value.trim());
 
-    const noteKey = noteKeyOf(c), note = h("input", { type: "text", "aria-label": "Tell the agent what to change", placeholder: "Tell the agent what to change", "data-focus": `${id}.note` }) as HTMLInputElement;
-    note.value = v.drafts.get(noteKey) ?? "";
-    note.oninput = () => (v.drafts.set(noteKey, note.value), v.open.set(n, c.id));
+    const noted = noteKey(c), note = h("input", { type: "text", "aria-label": "Tell the agent what to change", placeholder: "Tell the agent what to change", "data-focus": `${id}.note` }) as HTMLInputElement;
+    note.value = v.drafts.get(noted) ?? "";
+    note.oninput = () => (v.drafts.set(noted, note.value), v.open.set(n, c.id));
     const tell = h("form", { class: "field", onsubmit: (e: Event) => {
       e.preventDefault();
       const said = note.value.trim();
       if (!said) return note.focus();
-      v.drafts.delete(noteKey), void v.answer(noteKey, said, reviewNote(block, i, said));
+      v.drafts.delete(noted), void v.answer(noted, said, reviewNote(block, i, said));
     } }, note, h("button", { class: "lift" }, "Send"));
 
     const table = c.table ? h("table", { class: "rvt" },
@@ -74,7 +74,7 @@ export function reviewEl(block: Review, n: number, past: boolean, v: ReviewView)
       h("div", { class: "s rvs" },
         h("div", { class: "rvw" }, h("span", null, !placed ? "Goes in the review body" : line ? `Goes on line ${line}` : "Goes on this line"), can ? h("span", null, "Click the text to edit it") : null),
         area, h("div", { class: "rva" }, post, h("button", { class: "lift", "aria-pressed": String(state === "dropped"), disabled: !can, onclick: () => decide(i, "drop") }, "Drop it"))),
-      v.saidEl(noteKey), can ? tell : null));
+      v.saidEl(noted), can ? tell : null));
   }
 
   /** A commented line's number opens the file there, so a closed comment can be followed to its code too. */
