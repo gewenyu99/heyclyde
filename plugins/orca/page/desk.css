@@ -189,7 +189,7 @@ aside { position: sticky; top: 16px; display: flex; flex-direction: column; gap:
 .ag { display: grid; grid-template-columns: 1.25em minmax(0, 1fr) auto 21px; gap: 1px 8px; padding: 6px 0; border-top: 1px solid var(--rule) } .ag .mark { margin-top: .05em } .ag b { font-weight: 600; overflow-wrap: anywhere } .ag > p { grid-column: 2 / -1; grid-row: 2; color: var(--ink2); overflow-wrap: anywhere } .ag small { font-size: 1em; color: var(--ink3) } .ag .talk { grid-column: 4; grid-row: 1; align-self: center } .ag > :is(.said, .field) { grid-column: 2 / -1; margin-top: 4px }
 .ag .stamp { align-self: center } .count { color: var(--ink2); font-variant-numeric: tabular-nums } .ag.next b { font-weight: 400; color: var(--ink2) }
 .finds { margin-top: 12px } .main > .finds { margin-top: 0 }
-.finds li { display: flex; gap: 10px; align-items: center; border-top: 1px solid var(--rule); padding: 4px 0 } .paper .finds h2 { padding-bottom: 3px } .finds li > div { flex: 1; min-width: 0; overflow-wrap: anywhere } .by { color: var(--ink2) } .by code { margin-right: .5em; color: var(--ink) }
+.finds li { display: flex; gap: 10px; align-items: baseline; border-top: 1px solid var(--rule); padding: 4px 0 } .paper .finds h2 { padding-bottom: 3px } .finds li > div { flex: 1; min-width: 0; overflow-wrap: anywhere } .by { color: var(--ink2) } .by code { margin-right: .5em; color: var(--ink) }
 .nr { flex: none; display: inline-block; width: 1.65em; height: 1.65em; box-sizing: border-box; border: 1.8px solid currentColor; border-radius: 52% 48% 50% 46%; text-align: center; font: 700 14px/1.45em var(--sans); color: var(--ink); background: var(--p1) } .ask h2 .nr { margin-right: 9px; vertical-align: 2px }
 
 /* A question, or an action to approve. */
@@ -207,15 +207,16 @@ aside { position: sticky; top: 16px; display: flex; flex-direction: column; gap:
 .pick { display: flex; gap: 18px; justify-content: flex-end; margin: 0 0 10px }
 .pick button { color: var(--ink2); padding: 2px 0; border-bottom: 2px solid transparent }
 .pick [aria-pressed=true] { color: var(--blue); border-color: var(--blue); font-weight: 600 }
-.sheet { background: var(--p1); border: 1px solid var(--rules); padding: 6px 0 7px; container-type: inline-size }
+/* A panel's own font size carries the width its columns need, so one container query fits them all: 100em is `--need` times the type size. */
+.sheet { background: var(--p1); border: 1px solid var(--rules); padding: 6px 0 7px; container-type: inline-size; font-size: calc(var(--fs) * var(--need, 0) / 100) }
 .sheet.fix { box-shadow: 5px 5px 0 var(--copy) }
-.grid { display: grid; grid-template-columns: var(--wide); font: 1em/1.6 var(--mono) }
+.grid { display: grid; grid-template-columns: var(--wide); font: var(--fs)/1.6 var(--mono) }
 .hd, .l, .ln { display: grid; grid-template-columns: subgrid; box-sizing: border-box }
 .hd, .l { grid-column: 1 / -1 } .ln { grid-column: 1 / -2 }
 .hd { padding-bottom: 5px; font: var(--fs)/1.4 var(--sans) }
-.hd > * { padding: 0 14px; min-width: 0 }
-.hd b { font-weight: 600; display: block; overflow-wrap: anywhere } .hd small { display: block; font: max(14px, .82em)/1.4 var(--sans); color: var(--ink2); overflow-wrap: anywhere }
-.hd .hint { color: var(--ink3) } .hd .hint:not(:first-child) { margin-left: .9em }
+.hd > * { padding: 0 14px } .hd > :first-child { min-width: 0; overflow-wrap: anywhere }
+.hd b { font-weight: 600; display: block } .hd small { display: block; font: max(14px, .82em)/1.4 var(--sans); color: var(--ink2) } .hd .any, .l .any { overflow-wrap: anywhere; min-width: 0 }
+.hd .hint { color: var(--ink3) } .hd .hint:not(:first-child) { margin-left: .6em }
 .ln { font: inherit; align-items: start; padding: 3px 0 }
 button.ln:hover:not([disabled]) { background: var(--p2) }
 .l { border-top: 1px solid var(--rule) }
@@ -223,13 +224,14 @@ button.ln:hover:not([disabled]) { background: var(--p2) }
 .l.sp { margin-top: 8px }
 .l.old { background: color-mix(in srgb, var(--bad) 8%, transparent) } .nums .l.new { background: color-mix(in srgb, var(--ok) 11%, transparent) }
 .l.first, .l.first button.ln:hover { background: color-mix(in srgb, var(--bad) 9%, transparent) }
-.l code { font: inherit; padding: 0 14px; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2 }
-.nums .l code { position: relative; padding-left: 4.4em } .nums .l em { position: absolute; left: 0; width: 2.5em; text-align: right; font-style: normal; color: var(--ink3) } .op { position: absolute; left: 3.2em; text-decoration: none; color: var(--ink3) } .l:not(.nums *) .op { position: static; margin-right: .6em }
+/* A line that wraps goes on under its own first word. */
+.l code { font: inherit; padding: 0 14px 0 calc(14px + var(--tab, 0ch)); text-indent: calc(-1 * var(--tab, 0ch)); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2 }
+.nums .l code { position: relative; padding-left: calc(4.4em + var(--tab, 0ch)) } .l em, .op { text-indent: 0 } .nums .l em { position: absolute; left: 0; width: 2.5em; text-align: right; font-style: normal; color: var(--ink3) } .op { position: absolute; left: 3.2em; text-decoration: none; color: var(--ink3) } .l:not(.nums *) .op { position: static; margin-right: .6em }
 /* A value wraps before it's ever cut. */
-.l i { font-style: normal; padding: 0 14px; overflow-wrap: anywhere; min-width: 0 } .l .nr { padding: 0 }
+.l i { font-style: normal; padding: 0 14px } .l .nr { padding: 0 }
 .key { position: relative; display: inline-block; font-weight: 700; margin: 3px 10px } .wrong { font-size: 1.35em; line-height: 1.3; color: var(--bad) }
 .circ { position: absolute; left: -12px; top: -4px; width: calc(100% + 24px); height: calc(100% + 8px); overflow: visible; pointer-events: none } .circ path { vector-effect: non-scaling-stroke } .pen.red { stroke: var(--bad) }
-.say { display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; padding: 0 12px; overflow-wrap: anywhere; font: var(--fs)/1.3 var(--sans) } .say span { flex: 1; color: var(--blue); font-weight: 600; padding: 3px 0 }
+.say { display: flex; align-items: flex-start; justify-content: flex-end; gap: 6px; min-width: 0; padding: 3px 14px; overflow-wrap: break-word; font: var(--fs)/1.3 var(--sans) } .say span { flex: 1; min-width: 0; color: var(--blue); font-weight: 600; padding: 3px 0 }
 .l.first .say:has(span) { grid-column: 2 / -1; padding: 0 14px 7px } .l.first .say span { color: var(--bad) }
 .l .own { grid-column: 1 / -1; padding: 2px 14px 7px }
 /* A line's number stands at its right end, on the same row. */
@@ -297,15 +299,23 @@ button.ln:hover:not([disabled]) { background: var(--p2) }
   .st.now, .st.now:first-child { grid-template-columns: minmax(0, 1fr); padding: 3px 5px 9px 0 } .st.now > .pin { display: none } .panel { padding: 7px 9px 9px } .head { padding-bottom: 5px } .panel > .field { margin-top: 6px; padding-top: 6px }
   .pair, .pair.asks { grid-template-columns: minmax(0, 1fr); gap: 8px } .ag { padding: 3px 0 } .crew ol { margin-top: 1px } .panel .sheet { padding: 3px 0 0 } .finds { margin-top: 7px } .finds li { padding: 4px 0 }
 }
+/* Below this the column beside the code is narrower than an agent's name. */
+@media (max-width: 1000px) { .pair, .pair.asks { grid-template-columns: minmax(0, 1fr); gap: 8px } }
+/* A log's stamp goes under its line, so the line keeps its width. */
+@media (max-width: 480px) { .en { grid-template-columns: 3.4em minmax(0, 1fr) 14px } .en .stamp { grid-column: 2; grid-row: 2; justify-self: start } .en.nm::after { grid-column: 3 } }
 @media (max-width: 640px) {
   .wall { grid-template-columns: 1fr } .bare .tip { height: 44px } aside { order: -1; position: static; max-height: none }
   .trash { position: fixed; right: 12px; bottom: 12px; z-index: 8; background: var(--p0); padding: 6px 10px; border: 1px solid var(--rules); max-width: 260px }
 }
 @media (max-width: 560px) { .n.open { grid-column: auto } }
-@container (max-width: 610px) {
-  .grid { grid-template-columns: var(--narrow); line-height: 1.45 }
-  .ln, .say, .l.first .say:has(span) { grid-column: 1 / -1 } .hd > :first-child, .l code { grid-column: 1 / -1 }
-  .say:empty { display: none } .hd small { display: inline; margin-left: .6em } .hd small:empty { display: none } .hd > :first-child b { display: inline }
-  .hd > .tr, .l i { padding-left: 28px; padding-right: 6px } .ln { padding: 1px 0 2px } .hd { padding-bottom: 2px } .key { margin-top: 0; margin-bottom: 0 } .l.first .say:has(span) { padding-top: 4px; padding-bottom: 3px }
+/* A panel too narrow for its columns: under each line, one row for each case with its name, then the note. All of it starts where the code does. */
+@container (max-width: 100em) {
+  .grid { --in: 14px; --lab: min(calc(var(--fs) * 8.5), 46%); grid-template-columns: minmax(0, 1fr); line-height: 1.45 } .nums .grid { --in: 4.4em }
+  .ln, .say, .l.first .say:has(span), .hd > *, .l code, .l i { grid-column: 1 / -1 }
+  .hd { gap: 3px 0; padding-bottom: 6px } .hd > .tr { display: flex; gap: 0 14px; padding-left: var(--in); align-items: baseline } .tr b, .l .v::before { flex: 0 0 var(--lab) } .tr small { min-width: 0 }
+  .l .v { display: flex; flex-wrap: nowrap; align-items: baseline; gap: 0 14px; padding-left: var(--in) } .l .v:empty { display: none } .l .v > span { min-width: 0 }
+  .l .v::before { content: attr(data-case); font: var(--fs)/1.4 var(--sans); color: var(--ink2); overflow-wrap: break-word; min-width: 0 }
+  .key { margin: 3px 0 } .circ { left: -9px; width: calc(100% + 18px) }
+  .say, .l.first .say:has(span) { padding: 1px 14px 6px var(--in) } .say:empty { display: none }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important } }

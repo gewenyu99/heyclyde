@@ -24,6 +24,8 @@ const mark = (state: Step["state"]) => svg("svg", { class: `mark ${state}`, view
 const bubble = () => svg("svg", { class: "bubble", viewBox: "0 0 20 19", "aria-hidden": "true" }, svg("path", { d: "M3 2Q10 1 17 2Q19 7 17.5 13Q13 14 9 13.5L4.5 17.5L5 13.3L2.5 13Q1 7 3 2Z" }));
 /** A pen circle around one value. It stretches with the value, so nothing has to be measured. */
 const circle = (red: boolean) => svg("svg", { class: `pen circ${red ? " red" : ""}`, viewBox: "0 0 100 42", preserveAspectRatio: "none", "aria-hidden": "true" }, svg("path", { d: "M50 5C24 1 4 9 5 21C6 34 28 39 54 37C80 35 97 28 95 17C93 6 66 1 38 6" }));
+/** Text with a name too long for a column may wrap anywhere. Other text keeps its words whole. */
+const unbroken = (text: string) => (text.split(/\s+/).some((w) => w.length > 16) ? " any" : "");
 /** The number that ties a finding to its line of code. */
 const nr = (n: number) => h("i", { class: "nr" }, String(n));
 /** Beside the chat there's less room, so a step that hasn't started is one line until it's opened. */
@@ -135,13 +137,16 @@ export function showSheet(root: HTMLElement, first: string) {
   /** `tags` are the numbers of the findings on each line. */
   function codeEl(block: Code, n: number, tags = new Map<number, number[]>()): HTMLElement {
     const at = Math.min(shown.get(n) ?? 0, block.states.length - 1), { lines } = block.states[at];
-    // Each column is as wide as its longest value, so nothing is cut off. The code is as wide as its longest line, up to half the panel. In a narrow panel the values go under their line.
-    const numbered = lines.some((l) => l.n), values = block.traces.map(() => " minmax(0, max-content)").join(""), longest = Math.max(...lines.map((l) => l.code.length)) + (numbered ? 9 : 5);
-    const cols = block.traces.length ? `minmax(min(${longest}ch, 38%), min(${longest}ch, 50%))${values} minmax(${lines.some((l) => l.say && l.wrong < 0) ? "9em" : "0"}, 1fr)` : "minmax(0, max-content) minmax(0, 1fr)";
-    const box = h("div", { class: `sheet${at ? " fix" : ""}${numbered ? " nums" : ""}`, style: `--wide: ${cols}; --narrow: ${block.traces.length > 1 ? "minmax(0, .6fr) " : ""}repeat(${Math.max(1, block.traces.length - 1)}, minmax(0, 1fr));` }), grid = h("div", { class: "grid" });
+    // The code is as wide as its longest line, up to half the panel, and a value's column is never narrower than its longest word.
+    // A note always has room for a sentence. `need` is the width all of that takes, in ems. A panel with less puts the values and the notes under their line.
+    const numbered = lines.some((l) => l.n), longest = Math.max(...lines.map((l) => l.code.length)) + (numbered ? 9 : 5), notes = lines.some((l) => l.say && l.wrong < 0);
+    const values = block.traces.map((t, i) => Math.min(24, Math.max(t.name.length, ...lines.map((l) => (l.values[i] ?? "").length))) * .6 + 2);
+    const need = values.length || notes ? Math.ceil(Math.min(longest, 46) * .6 + values.reduce((a, b) => a + b, 0) + (notes ? 16 : 2)) : 0;
+    const cols = values.length ? `minmax(min(${longest}ch, 38%), min(${longest}ch, 50%))${" minmax(min-content, max-content)".repeat(values.length)} minmax(${notes ? "13em" : "0"}, 1fr)` : notes ? "fit-content(60%) minmax(14em, 1fr)" : "minmax(0, max-content) minmax(0, 1fr)";
+    const box = h("div", { class: `sheet${at ? " fix" : ""}${numbered ? " nums" : ""}`, style: `--wide: ${cols}; --need: ${need}` }), grid = h("div", { class: "grid" });
     if (block.name || block.file || block.traces.length) {
-      grid.append(h("div", { class: "hd" }, h("div", null, h("b", null, block.name), h("small", null, block.file ? h("span", null, block.file) : null, live() ? h("span", { class: "hint" }, "Click a line to comment") : null)),
-        ...block.traces.map((t, i) => h("div", { class: "tr" }, h("b", null, t.name), h("small", null, t.note)))));
+      grid.append(h("div", { class: "hd" }, h("div", null, h("b", null, block.name), h("small", null, block.file ? h("span", null, block.file) : null, " ", live() ? h("span", { class: "hint" }, "Click a line to comment") : null)),
+        ...block.traces.map((t) => h("div", { class: `tr${unbroken(t.name)}` }, h("b", null, t.name), h("small", null, t.note)))));
     }
     lines.forEach((line, i) => {
       const key = answerKey("note", block.file || block.name, line.code), note = answered(key);
@@ -152,8 +157,8 @@ export function showSheet(root: HTMLElement, first: string) {
       // The person's comment stands under its line, where there's room for it at any width.
       grid.append(h("div", { class: `l${line.isNew ? " new" : ""}${line.gap ? " sp" : ""}${line.wrong >= 0 ? " first" : ""}${line.isOld ? " old" : ""}` },
         h("button", { class: "ln", disabled: !live() || !line.code, onclick: () => write(key, id) },
-          h("code", null, numbered ? h("em", null, line.n) : null, line.isNew || line.isOld ? h("del", { class: "op" }, line.isNew ? "+" : "−") : null, visible(line.code) || " "),
-          ...line.values.map((v, t) => h("i", null, v ? h("span", { class: line.wrong === t ? "key wrong" : line.circle === t ? "key" : undefined }, visible(v), line.wrong === t || line.circle === t ? circle(line.wrong === t) : null) : null, line.stops[t] ? stamp(line.stops[t], "ok") : null))),
+          h("code", { style: `--tab: ${Math.min(12, /^\s*/.exec(line.code)![0].replaceAll("\t", "  ").length)}ch` }, numbered ? h("em", null, line.n) : null, line.isNew || line.isOld ? h("del", { class: "op" }, line.isNew ? "+" : "−") : null, visible(line.code) || " "),
+          ...line.values.map((v, t) => h("i", { class: `v${unbroken(v)}`, "data-case": block.traces[t]?.name }, v ? h("span", { class: line.wrong === t ? "key wrong" : line.circle === t ? "key" : undefined }, visible(v), line.wrong === t || line.circle === t ? circle(line.wrong === t) : null) : null, line.stops[t] ? stamp(line.stops[t], "ok") : null))),
         h("div", { class: "say" }, line.say ? h("span", null, visible(line.say)) : null, ...(tags.get(i) ?? []).map(nr)), mine ? h("div", { class: "own" }, mine) : null));
     });
     // The note at the end is where the cases that weren't stopped arrive.
@@ -187,7 +192,7 @@ export function showSheet(root: HTMLElement, first: string) {
   }
   /** `from` is the number of the first one, or 0 when no code is on the sheet to point at. */
   const findingsEl = (block: Findings, others: boolean, from: number) => h("section", { class: "finds" }, h("h2", null, others ? "Other findings" : "Findings"), h("ul", null, ...block.items.map((f, i) =>
-    h("li", null, from && f.at ? nr(from + block.items.slice(0, i).filter((x) => x.at).length) : null, h("div", null, h("p", null, visible(f.says)), h("span", { class: "by" }, f.at ? h("code", null, visible(f.at)) : null, f.by.join(", "))), f.stamp ? stamp(f.stamp, f.ok ? "ok" : "dim") : null))));
+    h("li", null, from && f.at ? nr(from + block.items.slice(0, i).filter((x) => x.at).length) : null, h("div", null, h("p", null, visible(f.says)), h("span", { class: "by" }, f.at ? h("code", null, visible(f.at)) : null, " ", f.by.join(", "))), f.stamp ? stamp(f.stamp, f.ok ? "ok" : "dim") : null))));
 
   // ---- Strips
 

@@ -130,4 +130,6 @@ orca plugin check plugins/orca
 
 To see a sheet from 2200 to 520px wide, light and dark, run `plugins/orca/tests/shots/shoot.sh`. It draws a made-up sheet with every block and prints any text that's cut off, under 14px or on top of other text. Pass a `.clyde` file to draw that one: `plan`, `running` and `review` in the same folder show a plan at three moments.
 
+`tests/widths.test.ts` draws made-up sheets at 33 widths, 320 to 2400px. It fails on a word broken in two, text that runs off, is cut or lies on other text, and a case's name that doesn't line up with its values. It's skipped without bun and that Chromium.
+
 `core/wall.ts` works out every state on the wall, `core/start.ts` starts chats, `guard/` decides what must wait, and `page/` draws. The page never writes to a `.clyde` file.
