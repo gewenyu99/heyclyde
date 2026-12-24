@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const browsers = join(homedir(), "Library/Caches/ms-playwright");
-const chrome = (existsSync(browsers) ? readdirSync(browsers) : []).filter((d) => d.startsWith("chromium_headless_shell-")).sort()
+export const chrome = (existsSync(browsers) ? readdirSync(browsers) : []).filter((d) => d.startsWith("chromium_headless_shell-")).sort()
   .flatMap((d) => readdirSync(join(browsers, d)).map((x) => join(browsers, d, x, "chrome-headless-shell"))).filter(existsSync).at(-1);
 const has = (cmd: string) => { try { execFileSync(cmd, ["--version"], { stdio: "ignore" }); return true; } catch { return false; } };
 export const canDraw = Boolean(chrome) && has("bun");
@@ -28,7 +28,7 @@ export type Seen = {
 };
 
 const built = new Map<string, string>();
-function build(page: string) {
+export function build(page: string) {
   if (!built.has(page)) {
     const out = mkdtempSync(join(tmpdir(), "clyde-widths-"));
     execFileSync("bun", ["build", join(page, "desk.ts"), "--outfile", join(out, "desk.js"), "--target", "browser", "--format", "iife"], { stdio: "ignore" });

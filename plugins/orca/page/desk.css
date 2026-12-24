@@ -40,6 +40,8 @@ h1 { font: 700 clamp(24px, 3vw, 36px)/1.12 var(--disp); letter-spacing: -.025em;
 .s::after { content: ""; position: absolute; right: -1px; bottom: -1px; width: 13px; height: 13px; background: linear-gradient(315deg, var(--under, var(--p0)) 47%, var(--sedge) 47% 53%, var(--strip) 53%) }
 .s b { display: block; font-weight: 600; line-height: 1.28 }
 .s span { color: var(--ink2) }
+/* What went wrong stays in view when the wall is scrolled. */
+.told { position: sticky; top: 0; z-index: 95; background: var(--p0) }
 .says { border-left: 3px solid var(--bad); padding: 2px 0 2px 12px; margin: 0 0 20px; max-width: 70ch }
 
 /* Wall */

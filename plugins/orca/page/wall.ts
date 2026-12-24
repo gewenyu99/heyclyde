@@ -16,7 +16,7 @@ const HINTS: Partial<Record<Stamp, string>> = {
 const START_MS = 120_000;
 
 export function showWall(root: HTMLElement): () => void {
-  const age = h("span", { class: "age" }), says = h("div", { role: "status" }), body = h("div", { class: "wall" });
+  const age = h("span", { class: "age" }), says = h("div", { class: "told", role: "status" }), body = h("div", { class: "wall" });
   const news = h("div", { class: "news" }), talk = h("button", { class: "lift", hidden: true, onclick: () => (board.value?.bot ? act("bot.chat", {})() : makeBot()) });
   root.replaceChildren(h("div", { class: "top" }, face(), news, h("div", { class: "side" }, talk, age)), says, body);
 
@@ -35,14 +35,13 @@ export function showWall(root: HTMLElement): () => void {
     const { quest } = note;
     if (note.bin === "you" || to === "you") return draw();
     tell(), open = null, thrown = null;
-    if (to === "pile" && !project && board.value?.homeless.includes(quest.id)) {
-      asking = { id: quest.id, then: (repo) => move(note, "pile", before, repo) };
-      return draw();
-    }
-    asking = null;
+    // A note always goes where it's put. One with no repo here is asked for it in the pile, since pickup passes it over until then.
+    const homeless = to === "pile" && !project && board.value!.homeless.includes(quest.id);
+    asking = homeless ? { id: quest.id, then: (repo) => move(note, "pile", after(quest.id), repo) } : null;
     // High holds urgent notes too. Dropping one where it already is changes nothing.
     if (to === note.bin && to !== "pile") return draw();
-    board.move((quests) => moved(quests, quest.id, to, before, project), () => ask("quest.move", { id: quest.id, to, before, project })).catch(fail);
+    board.move((quests) => moved(quests, quest.id, to, before, project), () => ask("quest.move", { id: quest.id, to, before, project })).catch((e) => (asking?.id === quest.id && (asking = null, draw()), fail(e)));
+    if (homeless) body.querySelector(`[data-id="${quest.id}"]`)?.scrollIntoView({ block: "nearest" });
   }
   function throwAway({ quest }: Note) {
     tell(), open = null, asking = null, thrown = quest.id;
@@ -81,7 +80,9 @@ export function showWall(root: HTMLElement): () => void {
   };
 
   function whichRepo(note: Note) {
-    const repos = board.value?.repos ?? [];
+    // The repos its title names come first, since the list is long and its box is short.
+    const names = (r: string) => note.quest.title.toLowerCase().includes(r.split("/").at(-1)!), all = board.value?.repos ?? [];
+    const repos = [...all.filter(names), ...all.filter((r) => !names(r))];
     return h("div", { class: "repo" },
       h("em", null, note.quest.project ? `There's no checkout of ${note.quest.project} here. Which repo?` : repos.length ? "Which repo?" : "Orca knows no repos yet. Add a project first."),
       h("div", null, ...repos.map((r) => button(r, () => asking?.then(r)))));
@@ -102,7 +103,7 @@ export function showWall(root: HTMLElement): () => void {
       isOpen ? h("div", { class: "do" },
         away ? button("Pick a repo", () => move(note, "pile", after(quest.id))) : null,
         note.bin !== "you" && agentFor(quest) ? button("Start now", () => begin(note)) : null,
-        note.bin !== "you" && note.bin !== "pile" ? button("Move to the pile", () => move(note, "pile")) : null,
+        note.bin !== "you" && note.bin !== "pile" && agentFor(quest) ? button("Move to the pile", () => move(note, "pile")) : null,
         note.launch?.workspace ? button("Look for its chat", act("quest.open", { launch: note.launch.id })) : null,
         button("Throw away", () => throwAway(note))) : null,
       asking?.id === quest.id ? whichRepo(note) : null,

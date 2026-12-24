@@ -24,8 +24,13 @@ export function fakeClyde(quests: Quest[], now = () => Date.now()) {
     }
     if (tool === "move_quest") {
       const q = by(args.id);
-      if (args.to === "pile") Object.assign(q, { pile_rank: 99, started_at: null, started_from: null, stopped_at: null }, args.project && { project: args.project });
-      else Object.assign(q, { pile_rank: null });
+      if (args.to !== "pile") return structuredClone({ quest: Object.assign(q, { pile_rank: null }, ["high", "normal", "low"].includes(args.to) && { priority: args.to }) });
+      if (!/^(any|(claude|codex)(-.*)?)$/.test(q.assignee)) throw new Error(`Quest #${q.id} is for ${q.assignee}, which the pile doesn't start.`);
+      const pile = quests.filter((x) => x.state === "open" && x.pile_rank !== null && x !== q).sort((a, b) => a.pile_rank! - b.pile_rank!);
+      const at = args.before ? pile.findIndex((x) => x.id === args.before) : pile.length;
+      if (at < 0) throw new Error(`Quest #${args.before} isn't in the pile.`);
+      pile.splice(at, 0, Object.assign(q, { started_at: null, started_from: null, stopped_at: null }, args.project && { project: args.project }));
+      pile.forEach((x, i) => void (x.pile_rank = i + 1));
       return structuredClone({ quest: q });
     }
     if (tool !== "start_quest") throw new Error(`Unknown tool ${tool}`);

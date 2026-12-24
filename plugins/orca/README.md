@@ -132,4 +132,6 @@ To see a sheet from 2200 to 520px wide, light and dark, run `plugins/orca/tests/
 
 `tests/widths.test.ts` draws made-up sheets at 33 widths, 320 to 2400px. It fails on a word broken in two, text that runs off, is cut or lies on other text, and a case's name that doesn't line up with its values. It's skipped without bun and that Chromium.
 
+`tests/wall-moves.test.ts` presses, drags and types on the drawn wall, with the real worker behind it and a made-up Clyde. It needs the same two.
+
 `core/wall.ts` works out every state on the wall, `core/start.ts` starts chats, `guard/` decides what must wait, and `page/` draws. The page never writes to a `.clyde` file.
