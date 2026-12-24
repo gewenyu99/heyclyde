@@ -8,7 +8,7 @@ import type { Launch, Quest } from "../core/wall.ts";
 import { desk } from "../worker.ts";
 import { botFolder, fakeClyde, fakeOrca, onlyJson, quest, tempDir, tempHome } from "./fakes.ts";
 
-function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {}) {
+function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {}, web?: { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> }) {
   const stored = new Map<string, any>(), posts: { launch: string; answers: Answers }[] = [], bar: any[] = [];
   const host = {
     storage: {
@@ -24,7 +24,7 @@ function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {})
   const launch: Launch = { id: "abc", quest: 7, title: "Quest 7", startedAt: started_at, from: "pile", phase: "started", name: "n", workspace: mkdtempSync(join(home.dir, "ws-")), chat: "chat-1" };
   home.change((s) => void (s.launches.abc = launch));
   orca.agents.push({ orcaSessionId: "chat-1", kind: "chat", state: "done", worktreeId: "r::/ws/n" });
-  return { ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home }), stored, posts, bar, orca, home, clyde };
+  return { ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, ...(web ? { web } : {}) } as Parameters<typeof desk>[1]), stored, posts, bar, orca, home, clyde };
 }
 const click = { launch: "abc", key: "k", said: "Leave it", message: "\"Who owns it?\" My answer: Leave it." };
 
@@ -197,4 +197,39 @@ test("the wall opens in the bot's own folder, and still opens once the bot is go
   rmSync(folder, { recursive: true });
   await d["wall.show"]();
   assert.equal(opened()[4], join(d.home.dir, "Clyde/wall.clyde"));
+});
+
+// A comment has to open its code where the comment is. A sheet is written by an agent, so the name must stay in the workspace.
+test("a comment's file opens at its line, and only a file in the workspace", async () => {
+  const d = mount() as ReturnType<typeof mount> & Record<string, any>, ws = d.home.read().launches.abc.workspace!;
+  assert.equal(typeof d["sheet.open"], "function", "the worker has no sheet.open");
+  const open = (file: string, line?: number) => d["sheet.open"]({ launch: "abc", file, line });
+  mkdirSync(join(ws, "src")), writeFileSync(join(ws, "src/connect.ts"), "x\n"), writeFileSync(join(d.home.dir, "secret.txt"), "secret");
+  symlinkSync(join(d.home.dir, "secret.txt"), join(ws, "src/link.ts"));
+  await open("src/connect.ts", 325);
+  const call = d.orca.calls.find((a: string[]) => a[0] === "file" && a[1] === "open")!;
+  assert.equal(call[2].endsWith("/src/connect.ts"), true);
+  assert.deepEqual(call.slice(3), ["--line", "325", "--worktree", `path:${ws}`, "--focus"]);
+  await open("src/connect.ts");
+  assert.equal(d.orca.calls.filter((a: string[]) => a[1] === "open").at(-1)!.includes("--line"), false);
+  for (const file of ["../secret.txt", join(d.home.dir, "secret.txt"), "src/link.ts"]) await assert.rejects(open(file, 1), /outside the workspace/, file);
+  await assert.rejects(open("src/none.ts", 1), /isn't in the workspace/);
+  for (const line of [0, -3, 1.5, "7; rm" as unknown as number]) await assert.rejects(open("src/connect.ts", line), /line/);
+  assert.equal(d.orca.count("file open"), 2);
+});
+
+// On Dec 23 a tour's server had stopped and the link opened on nothing. Check a tour opens only on this computer, and that a
+// stopped one says so.
+test("a tour opens only from this computer, and says when its server has stopped", async () => {
+  const shown: string[] = [];
+  let up = true;
+  const d = mount([], {}, { up: async () => up, show: async (url: string) => void shown.push(url) }) as ReturnType<typeof mount> & Record<string, any>;
+  assert.equal(typeof d["sheet.open"], "function", "the worker has no sheet.open");
+  const open = (url: string) => d["sheet.open"]({ launch: "abc", url });
+  await open("http://127.0.0.1:4801/"), await open("http://localhost:4801/");
+  assert.deepEqual(shown, ["http://127.0.0.1:4801/", "http://localhost:4801/"]);
+  for (const url of ["https://example.com/", "http://127.0.0.1.example.com/", "file:///etc/passwd", "http://user@127.0.0.1:4801/", "javascript:alert(1)", "not a url"]) await assert.rejects(open(url), /this computer/, url);
+  up = false;
+  await assert.rejects(open("http://127.0.0.1:4801/"), /has stopped/);
+  assert.equal(shown.length, 2);
 });
