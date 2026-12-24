@@ -26,6 +26,12 @@ export type Stage = {
 export type Agent = { name: string; state: Step["state"]; says: string; stamp: string; ok: boolean; line: string };
 export type Finding = { says: string; at: string; by: string[]; stamp: string; ok: boolean };
 export type Option = { label: string; text: string };
+/** What happened next to what the code reports, one row for each thing compared. `wrong` is the column that's wrong, or -1. */
+export type Table = { cols: string[]; rows: { name: string; values: string[]; wrong: number }[] };
+/** One comment of a review. `post` is the exact text that would go on the pull request. `lines` are its own few lines, for code outside the diff. */
+export type Comment = { id: string; at: string; title: string; stamp: string; ok: boolean; says: string; table: Table | null; post: string; lines: Line[] };
+/** A tour the agent is making or has made. A sheet has none until the person asks for one. */
+export type Tour = { state: "making" | "ready" | "failed"; url: string; note: string };
 export type Block =
   | { type: "text"; text: string }
   | { type: "code"; name: string; file: string; traces: { name: string; note: string }[]; states: { name: string; lines: Line[] }[]; end: { title: string; text: string } | null; passed: boolean }
@@ -33,6 +39,7 @@ export type Block =
   | { type: "progress"; steps: Step[][] }
   | { type: "agents"; items: Agent[] }
   | { type: "findings"; items: Finding[] }
+  | { type: "review"; verdict: string; tour: Tour | null; files: { name: string; lines: Line[] }[]; comments: Comment[] }
   | { type: "decision"; question: string; options: Option[]; at: string; by: string[] }
   | { type: "action"; text: string; tool: string; why: string };
 export type Sheet = { kind: "sheet"; quest: number | null; launch: string; title: string; plan: Stage[]; blocks: Block[] } & Brief;
@@ -73,17 +80,34 @@ const names = (v: unknown) => list(v).map(str).filter(Boolean);
 
 const plain = (v: unknown): Block => ({ type: "text", text: typeof v === "string" ? v : str(bag(v).text) || JSON.stringify(v, null, 2) });
 
+function readLines(rows: unknown, traces: { name: string }[] = []): Line[] {
+  return list(rows).map((r) => {
+    const l = typeof r === "string" ? { code: r } as Bag : bag(r);
+    const each = (x: unknown) => traces.map((_, i) => str(list(x)[i]));
+    const trace = (x: unknown) => traces.findIndex((t) => t.name === x);
+    return { n: str(l.n), code: str(l.code), values: each(l.values), stops: each(l.stops), circle: trace(l.circle), wrong: trace(l.wrong), say: str(l.say), isNew: l.new === true, isOld: l.old === true, gap: l.gap === true };
+  });
+}
+
+/** Up to three columns fit beside the row's name at 600px. */
+const COLS = 3;
+function readComment(c: Bag): Comment {
+  const t = bag(c.table), cols = names(t.cols).slice(0, COLS);
+  const rows = list(t.rows).map(bag).filter((r) => str(r.name)).map((r) => ({ name: str(r.name), values: cols.map((_, i) => str(list(r.values)[i])), wrong: Number.isInteger(r.wrong) && cols[r.wrong as number] !== undefined ? r.wrong as number : cols.indexOf(str(r.wrong)) }));
+  const title = str(c.title);
+  return { id: str(c.id) || title, at: str(c.at), title, stamp: str(c.stamp), ok: c.ok === true, says: str(c.says), table: cols.length && rows.length ? { cols, rows } : null, post: str(c.post), lines: readLines(c.lines) };
+}
+function readTour(v: unknown): Tour | null {
+  const t = bag(v), url = str(t.url);
+  if (t.state === "ready") return url ? { state: "ready", url, note: str(t.note) } : null;
+  return t.state === "making" || t.state === "failed" ? { state: t.state, url: "", note: str(t.note) } : null;
+}
+
 export function readBlock(v: unknown): Block {
   const b = bag(v);
   if (b.type === "code") {
     const traces = list(b.traces).slice(0, 3).map((t) => ({ name: str(bag(t).name) || str(t), note: str(bag(t).note) }));
-    const lines = (rows: unknown): Line[] =>
-      list(rows).map((r) => {
-        const l = typeof r === "string" ? { code: r } as Bag : bag(r);
-        const each = (x: unknown) => traces.map((_, i) => str(list(x)[i]));
-        const trace = (x: unknown) => traces.findIndex((t) => t.name === x);
-        return { n: str(l.n), code: str(l.code), values: each(l.values), stops: each(l.stops), circle: trace(l.circle), wrong: trace(l.wrong), say: str(l.say), isNew: l.new === true, isOld: l.old === true, gap: l.gap === true };
-      });
+    const lines = (rows: unknown) => readLines(rows, traces);
     const states = (list(b.states).length ? list(b.states) : [{ name: "", lines: b.lines }]).map((s) => ({ name: str(bag(s).name), lines: lines(bag(s).lines) })).filter((s) => s.lines.length);
     if (!states.length) return plain(v);
     const end = bag(b.end);
@@ -109,6 +133,11 @@ export function readBlock(v: unknown): Block {
     const items = list(b.items).map(bag).filter((f) => str(f.says)).map((f) => ({ says: str(f.says), at: str(f.at), by: names(f.by), stamp: str(f.stamp), ok: f.ok === true }));
     return items.length ? { type: "findings", items } : plain(v);
   }
+  if (b.type === "review") {
+    const comments = list(b.comments).map(bag).filter((c) => str(c.title)).map(readComment);
+    const files = list(b.files).map(bag).map((f) => ({ name: str(f.name), lines: readLines(f.lines) })).filter((f) => f.name && f.lines.length);
+    return comments.length ? { type: "review", verdict: str(b.verdict), tour: readTour(b.tour), files, comments } : plain(v);
+  }
   if (b.type === "decision") {
     const options = list(b.options).map((o) => ({ label: str(bag(o).label) || str(o), text: str(bag(o).text) })).filter((o) => o.label);
     return options.length ? { type: "decision", question: str(b.question), options, at: str(b.at), by: names(b.by) } : plain(v);
@@ -123,11 +152,77 @@ export function readBlock(v: unknown): Block {
 
 /** Which line of a code block "claims.ts:41" or "41" means, or -1. Lines without numbers are counted from 1. */
 export function placeOf(block: Block, at: string, state = 0): number {
+  return block.type === "code" ? lineOf(block.file, block.states[Math.min(state, block.states.length - 1)].lines, at) : -1;
+}
+function lineOf(name: string, lines: Line[], at: string): number {
   const m = /^(?:(.+):)?(\d+)$/.exec(at.trim());
-  if (!m || block.type !== "code") return -1;
-  const [, file, n] = m, lines = block.states[Math.min(state, block.states.length - 1)].lines;
-  if (file && block.file !== file && !block.file.endsWith(`/${file}`)) return -1;
+  if (!m) return -1;
+  const [, file, n] = m;
+  if (file && name !== file && !name.endsWith(`/${file}`)) return -1;
   return lines.some((l) => l.n) ? lines.findIndex((l) => l.n === n) : Number(n) <= lines.length ? Number(n) - 1 : -1;
+}
+
+// ---- A review
+
+type Review = Extract<Block, { type: "review" }>;
+/** A run of lines the diff shows together, and under each line the numbers of the comments on it, counted from 0. */
+export type Hunk = { lines: Line[]; under: number[][] };
+/**
+ * What a review draws. Only a part of the diff with a comment on it is here: a line with `gap` starts a new part. A comment
+ * whose place isn't in any file is in `body`, by its number from 0, and is drawn with its own lines.
+ */
+export function reviewParts(block: Review): { body: number[]; files: { name: string; hunks: Hunk[] }[] } {
+  const placed = new Set<number>();
+  const files = block.files.map((f) => {
+    const hunks: Hunk[] = [];
+    f.lines.forEach((line, i) => {
+      if (!i || line.gap) hunks.push({ lines: [], under: [] });
+      const under = block.comments.flatMap((c, k) => (!placed.has(k) && lineOf(f.name, f.lines, c.at) === i ? [k] : []));
+      under.forEach((k) => placed.add(k));
+      hunks.at(-1)!.lines.push(line), hunks.at(-1)!.under.push(under);
+    });
+    return { name: f.name, hunks: hunks.filter((k) => k.under.some((u) => u.length)) };
+  }).filter((f) => f.hunks.length);
+  return { body: block.comments.flatMap((_, k) => (placed.has(k) ? [] : [k])), files };
+}
+
+/** Names a comment by its id and the words to post, so an answer never counts for words the agent wrote after it. */
+export const reviewKey = (c: Comment): string => answerKey("review", c.id, c.post);
+/** What the desk keeps for a comment the person wants posted: the word, then their text. A dropped one is kept as "drop". */
+export const postSaid = (text: string): string => `post\n${text}`;
+/** A comment's state, from the desk's answer for it. An answer Orca refused never reached the chat, so nothing is decided. */
+export function decisionOf(answer: Answer | undefined): { state: "undecided" | "post" | "dropped"; text: string } {
+  if (!answer || answer.phase === "refused" || answer.phase === "held") return { state: "undecided", text: "" };
+  if (answer.said === "drop") return { state: "dropped", text: "" };
+  return answer.said.startsWith("post\n") ? { state: "post", text: answer.said.slice(5) } : { state: "undecided", text: "" };
+}
+export function reviewCount(block: Review, answers: Answers): { post: number; dropped: number; undecided: number } {
+  const count = { post: 0, dropped: 0, undecided: 0 };
+  for (const c of block.comments) count[decisionOf(answers[reviewKey(c)]).state]++;
+  return count;
+}
+/** The id of the next comment with no answer, looking on from the one with id `after` and round to the start. "" when all have one. */
+export function nextUndecided(block: Review, answers: Answers, after: string): string {
+  const from = block.comments.findIndex((c) => c.id === after) + 1, round = [...block.comments.slice(from), ...block.comments.slice(0, from)];
+  return round.find((c) => decisionOf(answers[reviewKey(c)]).state === "undecided")?.id ?? "";
+}
+const named = (block: Review, i: number) => `review comment ${i + 1}, "${block.comments[i].title}"${block.comments[i].at ? ` (${block.comments[i].at})` : ""}`;
+/** What the chat is told about one comment. `said` is what the desk keeps: "drop", or `postSaid` of the text. */
+export const reviewMessage = (block: Review, i: number, said: string): string =>
+  (said === "drop" ? `${named(block, i)}: drop it. Don't post it.` : `${named(block, i)}: post it with exactly this text:\n\n${said.slice(5)}`);
+export const reviewNote = (block: Review, i: number, said: string): string => `my note on ${named(block, i)}. Change the comment on the sheet, and don't post it yet:\n\n${said}`;
+
+/** What the chat is told when the person asks for a tour. SHEET.md says how to make one and keep its server up. */
+export const TOUR_ASK = "make a tour of this pull request, all on this computer. SHEET.md says how, under \"A tour\". Set the review block's \"tour\" to { \"state\": \"making\" } before you start.";
+/**
+ * Where a review's tour stands. The agent writes making, ready and failed in the file. Before that, "asked" means the person's
+ * click reached the chat. `key` names this ask, and a failed or finished tour has another one, so it can be asked for again.
+ */
+export function tourOf(block: Review, answers: Answers): { state: "none" | "asked" | Tour["state"]; url: string; note: string; key: string } {
+  const { tour } = block, key = answerKey("review", "tour", tour?.state ?? "", tour?.url ?? "", tour?.note ?? "");
+  const asked = answers[key] && answers[key].phase !== "refused" && answers[key].phase !== "held";
+  if (tour?.state === "making") return { state: "making", url: "", note: tour.note, key };
+  return { state: asked ? "asked" : tour?.state ?? "none", url: tour?.url ?? "", note: tour?.note ?? "", key };
 }
 
 /** The one message that carries every comment on the plan, and the start when `go` is set. `said` is by step id. */
@@ -158,7 +253,7 @@ export const hides = (text: string): boolean => text.search(HIDDEN) >= 0;
 export const visible = (text: string): string => text.replace(HIDDEN, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
 
 /** Names a question by its words, so an answer never counts for a question that was reworded after it. */
-export const answerKey = (kind: "decision" | "action" | "note" | "strips" | "step", ...wording: string[]): string => JSON.stringify([kind, ...wording]);
+export const answerKey = (kind: "decision" | "action" | "note" | "strips" | "step" | "review", ...wording: string[]): string => JSON.stringify([kind, ...wording]);
 
 export type Answer = {
   said: string; at: string;

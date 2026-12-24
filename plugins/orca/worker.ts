@@ -1,6 +1,7 @@
 // Answers the page. Everything it does goes through Clyde's endpoint or the orca CLI, so the page itself never holds a token.
 import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { execFile } from "node:child_process";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { OrcaWorkerApi } from "orca/worker";
 import { approve, isApproved, withdraw } from "./core/approvals.ts";
@@ -27,7 +28,15 @@ export type WallData = {
   bot: boolean;
 };
 export type SheetData = { linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers };
-type Parts = { clyde: Clyde; orca: Orca; home: Home };
+/** The tours on this computer: whether one's server answers, and showing one in the browser. */
+export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
+type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web };
+
+const LOCAL = new Set(["127.0.0.1", "localhost"]);
+const browser: Web = {
+  up: (url) => fetch(url, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok, () => false),
+  show: (url) => new Promise((done, failed) => execFile("/usr/bin/open", [url], (e) => (e ? failed(new Error("The browser didn't open.")) : done()))),
+};
 
 const AUTOMATION = "Clyde pickup";
 /** How many thrown-away quests the wall can bring back. */
@@ -42,7 +51,7 @@ const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handl
   Object.fromEntries(Object.entries(handlers).map(([name, answer]) => [name, async (input: unknown) => json(await answer(input))])) as T;
 
 /** The worker's handlers, apart from Orca, so tests can give them a fake Orca and a fake Clyde. */
-export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home }: Parts) {
+export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser }: Parts) {
   const must = async (args: string[], timeoutMs?: number) => {
     const reply = await cli(args, timeoutMs);
     if (!reply.ok) throw new Error(reply.error);
@@ -200,6 +209,29 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       } finally {
         closeSync(fd);
       }
+    },
+    /**
+     * Shows a file of the workspace in Orca, at a line when one is given, or a tour in the browser. A sheet is written by an
+     * agent, so a file has to really be in the workspace, and a tour has to be served from this computer and still be up.
+     */
+    async "sheet.open"({ launch: id, file, line, url }: { launch: string; file?: string; line?: number; url?: string }) {
+      const { workspace } = launchBy(id);
+      if (url !== undefined) {
+        const to = URL.canParse(url) ? new URL(url) : null;
+        if (!to || to.protocol !== "http:" || !LOCAL.has(to.hostname) || to.username || to.password) throw new Error("A tour only opens from this computer.");
+        if (!await web.up(to.href)) throw new Error("The tour's server has stopped. Ask for the tour again.");
+        await web.show(to.href);
+        return {};
+      }
+      if (!workspace) throw new Error("This quest has no workspace.");
+      if (line !== undefined && !(Number.isSafeInteger(line) && line > 0)) throw new Error("This line isn't a number.");
+      const root = realpathSync(workspace), at = resolve(root, String(file ?? ""));
+      if (!at.startsWith(root + sep)) throw new Error("This file is outside the workspace.");
+      if (!existsSync(at)) throw new Error("This file isn't in the workspace.");
+      const real = realpathSync(at);
+      if (!real.startsWith(root + sep)) throw new Error("This file is outside the workspace.");
+      await must(["file", "open", real, ...(line ? ["--line", String(line)] : []), "--worktree", `path:${workspace}`, "--focus"]);
+      return {};
     },
     /** Keeps a comment on the sheet until the person sends it. An empty one is taken away. */
     async "sheet.hold"({ launch: id, key, said }: { launch: string; key: string; said: string }) {

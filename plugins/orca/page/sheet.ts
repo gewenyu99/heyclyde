@@ -3,6 +3,7 @@ import { type Answer, answerKey, type Answers, type Block, hides, placeOf, readF
 import type { SheetData } from "../worker.ts";
 import { ask, face, h, svg } from "./dom.ts";
 import { planEl } from "./plan.ts";
+import { reviewEl, type ReviewView } from "./review.ts";
 
 type Code = Extract<Block, { type: "code" }>;
 type Strips = Extract<Block, { type: "strips" }>;
@@ -256,6 +257,12 @@ export function showSheet(root: HTMLElement, first: string) {
       sent ? null : h("button", { class: "lift go", disabled: busy, onclick: () => sendPlan(true) }, "Start")];
   }
 
+  /** What a review needs from the sheet. Which comment is open and what's being written stay here through every redraw. */
+  const reviews: ReviewView = {
+    open: new Map(), drafts: new Map(), down: new Map(), answers: () => data.answers, live, launch: () => sheet?.launch ?? "", answer, draw: () => draw(), say: (text) => (says = text, draw()),
+    stamp, delivery: (a) => stamp(...STAMPS[a.phase]), circle, nr, pencil: () => mark("now"), saidEl,
+  };
+
   // ---- Laying it out
 
   type Laid = Record<"pairs" | "call" | "main" | "side", HTMLElement[]>;
@@ -288,6 +295,8 @@ export function showSheet(root: HTMLElement, first: string) {
       else if (b.type === "findings") main.push(findingsEl(b, false, 0));
       else if (b.type === "strips") main.push(stripsEl(b));
       else if (b.type === "progress") side.push(progressEl(b, base + n));
+      // A review in the running step is answered like one under the plan.
+      else if (b.type === "review") main.push(reviewEl(b, base + n, past && sheet!.plan[base / 1000 - 1]?.state !== "now", reviews));
       else if (past) main.push(askedEl(b));
       else call.push(b.type === "decision" ? decisionEl(b, base + n) : actionEl(b));
     });

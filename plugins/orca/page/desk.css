@@ -309,3 +309,34 @@ button.ln:hover:not([disabled]) { background: var(--p2) }
   .hd > .tr, .l i { padding-left: 28px; padding-right: 6px } .ln { padding: 1px 0 2px } .hd { padding-bottom: 2px } .key { margin-top: 0; margin-bottom: 0 } .l.first .say:has(span) { padding-top: 4px; padding-bottom: 3px }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important } }
+
+/* A review: the commented parts of the diff, and every comment a row of one grid, so numbers, titles, stamps and states line up. */
+.rv { container-type: inline-size }
+.rvh { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 16px; padding-bottom: 8px; border-bottom: 1px solid var(--rules) } .rvh .mine { font-weight: 600 }
+.rvtour { margin-left: auto } .rvm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--ink2) } .rv .link[disabled] { opacity: .5; cursor: default }
+.rvg { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto 12px; column-gap: 14px }
+.rvg > *, .rvf > *, .rr { grid-column: 1 / -1 } .rvf, .rc, .rr { display: grid; grid-template-columns: subgrid }
+.paper .rvg > h3 { margin: 14px 0 6px; font: 700 1em/1.3 var(--disp) }
+.rvf { border: 1px solid var(--rules); background: var(--p1) } .rvf + .rvf { margin-top: 10px }
+.rvn { display: block; box-sizing: border-box; padding: 4px 12px; border-bottom: 1px solid var(--rules); background: var(--p0); color: var(--ink2); font: max(14px, .9em)/1.4 var(--mono); overflow-wrap: anywhere } .rvn:hover:not([disabled]) { color: var(--blue); text-decoration: underline; text-underline-offset: 3px } .rvn[disabled] { cursor: default }
+.rl { display: grid; grid-template-columns: 3.1em 1.5em minmax(0, 1fr); padding-right: 12px; font: 1em/1.6 var(--mono) } .rl em { font-style: normal; text-align: right; color: var(--ink3); user-select: none } .rl del { text-decoration: none; text-align: center; color: var(--ink3) }
+.rl code { white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2 }
+.rl.new { background: color-mix(in srgb, var(--ok) 11%, transparent) } .rl.old { background: color-mix(in srgb, var(--bad) 8%, transparent) } .rl.hit { background: var(--sty); box-shadow: inset 3px 0 0 var(--ink) }
+.rgap { height: 0; border-top: 1px dashed var(--rules); margin: 5px 0 }
+.rc { border-block: 1px solid var(--rules); padding: 0 12px } .rc:first-child { border-top: 0 } .rc:last-child { border-bottom: 0 } .rc + .rc { border-top: 0 }
+.rr { align-items: center; padding: 8px 0; row-gap: 5px } .rr > b { font-weight: 600; overflow-wrap: anywhere; text-wrap: pretty } .rr:hover > b { text-decoration: underline; text-underline-offset: 3px } .rr > .stamp { justify-self: start }
+.rs { display: flex; align-items: center; gap: 8px; color: var(--ink2); white-space: nowrap } .rs.post { color: var(--ok); font-weight: 600 } .rs.dropped { color: var(--ink3) } .rc.dropped .rr > b { color: var(--ink3); text-decoration: line-through }
+.chev { width: 6px; height: 6px; border: solid var(--ink3); border-width: 0 1.8px 1.8px 0; transform: rotate(-45deg); justify-self: center } [aria-expanded=true] > .chev { transform: rotate(45deg); margin-bottom: 3px }
+.rvb { grid-column: 2 / -1; display: grid; gap: 10px; justify-items: start; padding: 0 0 14px; min-width: 0 } .rvb > p { max-width: 70ch; overflow-wrap: anywhere } .rvb > :is(.rvs, .field, .said) { justify-self: stretch; max-width: 46em }
+.rvt { border-collapse: collapse; width: 100%; max-width: 40em } .rvt :is(th, td) { text-align: left; font-weight: 400; padding: 6px 14px 6px 0; border-bottom: 1px solid var(--rule); vertical-align: middle; overflow-wrap: anywhere } .rvt thead th { color: var(--ink2) } .rvt .key { margin: 0 12px } .rvt .wrong { font-size: 1.15em }
+.paper .rvs { --under: var(--p1); padding: .55em .9em .8em }
+.rvw { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 14px; margin-bottom: 3px }
+.rvs textarea { display: block; box-sizing: border-box; width: calc(100% + 14px); margin: 0 -7px; padding: 4px 6px; border: 1px solid transparent; border-radius: 3px; background: transparent; color: var(--ink); font: inherit; line-height: 1.45; resize: vertical; field-sizing: content; min-height: 3.4em }
+.rvs textarea:hover:not([readonly]) { border-color: var(--sedge) } .rvs textarea:focus:not([readonly]) { background: var(--p1); border-color: var(--blue); outline: 0 }
+.rva { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 9px } .rva .lift[aria-pressed=true] { background: var(--ink); color: var(--p1) }
+.rvz { display: flex; flex-wrap: wrap; gap: 2px 16px; margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--rules) } .paper .rvz b { font-weight: 600 } .rvz span { color: var(--ink2) }
+@container (max-width: 620px) {
+  .rvg { grid-template-columns: auto minmax(0, 1fr) auto 12px; column-gap: 10px }
+  .rr > b { grid-column: 2 / 4 } .rr > .chev { grid-column: 4; grid-row: 1 } .rr > .stamp, .rr > span:not(.rs) { grid-column: 2; grid-row: 2 } .rr > .rs { grid-column: 3; grid-row: 2; justify-self: end }
+  .rvb { grid-column: 1 / -1 } .rl { grid-template-columns: 2.6em 1.2em minmax(0, 1fr); padding-right: 8px; line-height: 1.5 }
+}
