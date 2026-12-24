@@ -143,7 +143,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const cols = block.traces.length ? `minmax(min(${longest}ch, 38%), min(${longest}ch, 50%))${values} minmax(${lines.some((l) => l.say && l.wrong < 0) ? "9em" : "0"}, 1fr)` : "minmax(0, max-content) minmax(0, 1fr)";
     const box = h("div", { class: `sheet${at ? " fix" : ""}${numbered ? " nums" : ""}`, style: `--wide: ${cols}; --narrow: ${block.traces.length > 1 ? "minmax(0, .6fr) " : ""}repeat(${Math.max(1, block.traces.length - 1)}, minmax(0, 1fr));` }), grid = h("div", { class: "grid" });
     if (block.name || block.file || block.traces.length) {
-      grid.append(h("div", { class: "hd" }, h("div", null, h("b", null, block.name), h("small", null, block.file, live() ? h("span", { class: "hint" }, "Click a line to comment") : null)),
+      grid.append(h("div", { class: "hd" }, h("div", null, h("b", null, block.name), h("small", null, block.file ? h("span", null, block.file) : null, live() ? h("span", { class: "hint" }, "Click a line to comment") : null)),
         ...block.traces.map((t, i) => h("div", { style: i ? `color:var(${i === 1 ? "--blue" : "--vio"})` : undefined }, h("b", null, t.name), h("small", null, t.note)))));
     }
     /** A trace is wrong from its first wrong value down. */
