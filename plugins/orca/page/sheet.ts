@@ -1,8 +1,8 @@
 // A sheet: the work on one quest, drawn from the file its agent writes, and answered by clicking.
-import { type Answer, answerKey, type Answers, type Block, hides, type Line, placeOf, readFile, type Sheet, type Stage, type Step, stepsMessage, tally, visible } from "../core/sheet.ts";
+import { type Answer, answerKey, type Answers, type Block, hides, placeOf, readFile, type Sheet, type Stage, type Step, stepsMessage, tally, visible } from "../core/sheet.ts";
 import type { SheetData } from "../worker.ts";
 import { ask, face, h, svg } from "./dom.ts";
-import { planEl, tally as strokes, trackEl } from "./plan.ts";
+import { planEl } from "./plan.ts";
 
 type Code = Extract<Block, { type: "code" }>;
 type Strips = Extract<Block, { type: "strips" }>;
@@ -22,22 +22,19 @@ const STATES: Record<Step["state"], [string, string]> = {
 };
 const mark = (state: Step["state"]) => svg("svg", { class: `mark ${state}`, viewBox: "0 0 22 22", "aria-hidden": "true" }, svg("path", { d: STATES[state][1] }));
 const bubble = () => svg("svg", { class: "bubble", viewBox: "0 0 20 19", "aria-hidden": "true" }, svg("path", { d: "M3 2Q10 1 17 2Q19 7 17.5 13Q13 14 9 13.5L4.5 17.5L5 13.3L2.5 13Q1 7 3 2Z" }));
-/** A pen stroke is never quite straight. */
-const WOBBLE = [1.5, -1.6, 1.1, -1.2, 1.7, -1, 1.3, -1.4];
+/** A pen circle around one value. It stretches with the value, so nothing has to be measured. */
+const circle = (red: boolean) => svg("svg", { class: `pen circ${red ? " red" : ""}`, viewBox: "0 0 100 42", preserveAspectRatio: "none", "aria-hidden": "true" }, svg("path", { d: "M50 5C24 1 4 9 5 21C6 34 28 39 54 37C80 35 97 28 95 17C93 6 66 1 38 6" }));
+/** The number that ties a finding to its line of code. */
+const nr = (n: number) => h("i", { class: "nr" }, String(n));
+/** Beside the chat there's less room, so a step that hasn't started is one line until it's opened. */
+const NARROW = matchMedia("(max-width: 860px)");
 
 export function showSheet(root: HTMLElement, first: string) {
   let sheet: Sheet | null = null, broken = "", raw = "";
   let data: SheetData = { linked: false, stamp: null, answers: {} };
   /** Which state each code block shows, which line is being written on, the person's own marks on strips, and the point shown. */
-  const shown = new Map<number, number>(), marks = new Map<string, boolean>(), points = new Map<number, string>(), unfolded = new Set<number>();
-  let writing: { key: string; draft: string } | null = null, fresh = true, says = "", opened = "", later = true;
-  const wide = new ResizeObserver(() => redraw(false));
-  /** The pens measure the page, so they're drawn after everything else is in place. */
-  const redraw = (move: boolean) => {
-    root.querySelectorAll<HTMLElement>(".sheet").forEach((el) => ink(el, move));
-    root.querySelectorAll<HTMLElement>(".pair").forEach(leads);
-  };
-
+  const shown = new Map<number, number>(), marks = new Map<string, boolean>(), points = new Map<number, string>(), unfolded = new Set<number>(), flipped = new Set<string>();
+  let writing: { key: string; draft: string } | null = null, says = "", later = true;
   const live = () => data.linked && Boolean(sheet?.launch);
   const answered = (key: string) => data.answers[key];
 
@@ -70,7 +67,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const input = h("input", { type: "text", "aria-label": label, placeholder: label, "data-focus": id }) as HTMLInputElement;
     if (writing?.key === key) input.value = writing.draft;
     input.oninput = () => void (writing = { key, draft: input.value });
-    input.onkeydown = (e) => void (e.key === "Escape" && (writing = null, opened = "", draw()));
+    input.onkeydown = (e) => void (e.key === "Escape" && (writing = null, draw()));
     return h("form", { class: "field", onsubmit: (e: Event) => {
       e.preventDefault();
       const said = input.value.trim();
@@ -135,37 +132,35 @@ export function showSheet(root: HTMLElement, first: string) {
 
   // ---- Code
 
-  function codeEl(block: Code, n: number): HTMLElement {
+  /** `tags` are the numbers of the findings on each line. */
+  function codeEl(block: Code, n: number, tags = new Map<number, number[]>()): HTMLElement {
     const at = Math.min(shown.get(n) ?? 0, block.states.length - 1), { lines } = block.states[at];
-    // Each column is as wide as its longest value, so nothing is cut off. What's left of the width is the margin for notes.
-    // The code is as wide as its longest line, up to half the panel. In a narrow panel the values go under their line.
+    // Each column is as wide as its longest value, so nothing is cut off. The code is as wide as its longest line, up to half the panel. In a narrow panel the values go under their line.
     const numbered = lines.some((l) => l.n), values = block.traces.map(() => " minmax(0, max-content)").join(""), longest = Math.max(...lines.map((l) => l.code.length)) + (numbered ? 9 : 5);
     const cols = block.traces.length ? `minmax(min(${longest}ch, 38%), min(${longest}ch, 50%))${values} minmax(${lines.some((l) => l.say && l.wrong < 0) ? "9em" : "0"}, 1fr)` : "minmax(0, max-content) minmax(0, 1fr)";
     const box = h("div", { class: `sheet${at ? " fix" : ""}${numbered ? " nums" : ""}`, style: `--wide: ${cols}; --narrow: ${block.traces.length > 1 ? "minmax(0, .6fr) " : ""}repeat(${Math.max(1, block.traces.length - 1)}, minmax(0, 1fr));` }), grid = h("div", { class: "grid" });
     if (block.name || block.file || block.traces.length) {
       grid.append(h("div", { class: "hd" }, h("div", null, h("b", null, block.name), h("small", null, block.file ? h("span", null, block.file) : null, live() ? h("span", { class: "hint" }, "Click a line to comment") : null)),
-        ...block.traces.map((t, i) => h("div", { style: i ? `color:var(${i === 1 ? "--blue" : "--vio"})` : undefined }, h("b", null, t.name), h("small", null, t.note)))));
+        ...block.traces.map((t, i) => h("div", { class: "tr" }, h("b", null, t.name), h("small", null, t.note)))));
     }
-    /** A trace is wrong from its first wrong value down. */
-    const bad = (t: number, i: number) => lines.slice(0, i + 1).some((l) => l.wrong === t);
     lines.forEach((line, i) => {
-      const key = answerKey("note", block.file || block.name, line.code), note = answered(key), stops = line.stops.some(Boolean);
+      const key = answerKey("note", block.file || block.name, line.code), note = answered(key);
       const where = block.file || block.name, id = `line.${n}.${i}`;
       const mine = writing?.key === key
         ? field(key, id, "Your comment on this line", "Send", (said) => void answer(key, said, `a note on this line${where ? ` of ${where}` : ""}:\n\n    ${line.code.trim()}\n\n${said}`))
         : note ? saidEl(key) : null;
       // The person's comment stands under its line, where there's room for it at any width.
-      grid.append(h("div", { class: `l${line.isNew ? " new" : ""}${line.gap ? " sp" : ""}${stops ? " halt" : ""}${line.isOld ? " old" : ""}`, "data-i": i },
+      grid.append(h("div", { class: `l${line.isNew ? " new" : ""}${line.gap ? " sp" : ""}${line.wrong >= 0 ? " first" : ""}${line.isOld ? " old" : ""}` },
         h("button", { class: "ln", disabled: !live() || !line.code, onclick: () => write(key, id) },
           h("code", null, numbered ? h("em", null, line.n) : null, line.isNew || line.isOld ? h("del", { class: "op" }, line.isNew ? "+" : "−") : null, visible(line.code) || " "),
-          ...line.values.map((v, t) => h("i", { class: bad(t, i) ? "bad" : undefined }, v ? h("span", { class: line.wrong === t ? "key wrong" : line.circle === t ? "key" : undefined }, visible(v)) : null, line.wrong === t && line.say ? h("small", null, visible(line.say)) : null))),
-        h("div", { class: `say${stops ? " after" : ""}` }, line.say && line.wrong < 0 ? h("span", null, visible(line.say)) : null), mine ? h("div", { class: "own" }, mine) : null));
+          ...line.values.map((v, t) => h("i", null, v ? h("span", { class: line.wrong === t ? "key wrong" : line.circle === t ? "key" : undefined }, visible(v), line.wrong === t || line.circle === t ? circle(line.wrong === t) : null) : null, line.stops[t] ? stamp(line.stops[t], "ok") : null))),
+        h("div", { class: "say" }, line.say ? h("span", null, visible(line.say)) : null, ...(tags.get(i) ?? []).map(nr)), mine ? h("div", { class: "own" }, mine) : null));
     });
-    if (block.end) grid.append(h("div", { class: "s goal" }, h("b", null, block.end.title), block.end.text ? h("span", null, block.end.text) : null));
+    // The note at the end is where the cases that weren't stopped arrive.
+    if (block.end && (!block.traces.length || block.traces.some((_, t) => !lines.some((l) => l.stops[t])))) grid.append(h("div", { class: "s goal" }, h("b", null, block.end.title), block.end.text ? h("span", null, block.end.text) : null));
     box.append(grid);
-    (box as HTMLElement & { lines?: Line[] }).lines = lines;
     const pick = block.states.length > 1 ? h("div", { class: "pick" }, ...block.states.map((s, i) =>
-      h("button", { "aria-pressed": String(i === at), onclick: () => (shown.set(n, i), fresh = true, draw()) }, s.name || `State ${i + 1}`))) : null;
+      h("button", { "aria-pressed": String(i === at), onclick: () => (shown.set(n, i), draw()) }, s.name || `State ${i + 1}`))) : null;
     const el = h("div", null, pick, box);
     if (!block.passed) return el;
     // A check that passed is one line until the person opens it. Only what's wrong gets a full panel.
@@ -175,98 +170,24 @@ export function showSheet(root: HTMLElement, first: string) {
     return fold;
   }
 
-  /** Draws the pen over a code block: one stroke for each trace, a circle around the value that matters, and stamps where a
-   * trace stops. It measures the lines, so it runs again whenever they move. */
-  function ink(box: HTMLElement, move: boolean) {
-    box.querySelectorAll(".inks, :scope > .stamp").forEach((e) => e.remove());
-    const lines = (box as HTMLElement & { lines?: Line[] }).lines ?? [], rows = [...box.querySelectorAll<HTMLElement>(".l")];
-    const count = rows[0]?.querySelectorAll("i").length ?? 0;
-    if (!count || !box.clientWidth) return;
-    const o = box.getBoundingClientRect(), mid = (e: Element) => (e.getBoundingClientRect().top + e.getBoundingClientRect().bottom) / 2 - o.top;
-    // The pen passes a row at the first line of its value. Long code or a comment can make the row taller.
-    const half = parseFloat(getComputedStyle(rows[0]).lineHeight) / 2, first = (cell: Element) => cell.getBoundingClientRect().top - o.top + half;
-    const cells = rows.map((r) => [...r.querySelectorAll("i")]), xs = cells[0].map((c) => c.getBoundingClientRect().left - o.left + parseFloat(getComputedStyle(c).paddingLeft) - 12);
-    const past = cells[0][count - 1].getBoundingClientRect().right - o.left, head = box.querySelector<HTMLElement>(".hd")!, top = head.offsetTop + head.offsetHeight + 3;
-    // With the values under their line, one long stroke would cross the code. Each value gets its own piece instead.
-    const under = cells[0][0].getBoundingClientRect().top > rows[0].querySelector("code")!.getBoundingClientRect().top + 4;
-    const goal = box.querySelector<HTMLElement>(".goal"), stopAt = xs.map((_, t) => lines.findIndex((l) => l.stops[t])), alive = xs.filter((_, t) => stopAt[t] < 0);
-    const goalX = alive.reduce((a, b) => a + b, 0) / alive.length;
-    if (goal) {
-      goal.hidden = !alive.length;
-      if (alive.length) goal.style.marginLeft = `${Math.max(12, Math.min(goalX - goal.offsetWidth / 2, box.clientWidth - goal.offsetWidth - 12))}px`;
-    }
-    const layer = svg("svg", { class: "inks", "aria-hidden": "true" }), stamps: HTMLElement[] = [];
-    xs.forEach((x, t) => {
-      const stop = stopAt[t];
-      let d = under ? "" : `M${x} ${top}`, px = x, py = top, red = "";
-      rows.forEach((row, i) => {
-        if (stop >= 0 && i >= stop) return;
-        const wrong = cells[i][t].querySelector(".wrong"), y = wrong ? mid(wrong) : first(cells[i][t]), nx = x + WOBBLE[(i + t * 3) % 8], cell = cells[i][t].getBoundingClientRect();
-        if (under && !cell.height) return;
-        if (under) px = x, py = cell.top - o.top, d += red ? "" : `M${x} ${py}`, red &&= `${red}M${x} ${py}`;
-        if (red) for (let k = 1, n = Math.max(2, Math.round((y - py) / 11)); k <= n; k++) red += `L${k === n ? nx : x + (k % 2 ? 3.4 : -3.4)} ${py + (y - py) * k / n}`;
-        else d += `C${px} ${(py + y) / 2} ${nx} ${(py + y) / 2} ${nx} ${y}`;
-        if (wrong) red = `M${nx} ${y}`;
-        if (under) (red ? red += `L${x} ${cell.bottom - o.top}` : d += `L${x} ${cell.bottom - o.top}`);
-        px = nx, py = y;
-        if (cells[i][t].textContent) layer.append(svg("circle", { cx: nx, cy: y, r: 3.6, class: red ? "" : `t${t}`, style: `fill:var(${red ? "--bad" : ["--ink2", "--blue", "--vio"][t]})` }));
-      });
-      if (red) layer.append(svg("path", { class: "pen red", d: red }));
-      else if (stop >= 0) {
-        const y = first(cells[stop][t]);
-        // Where there's no margin, the stamp goes under the value it stops at.
-        const room = box.clientWidth - past > 110, end = room ? past + 6 : Math.min(px + 30, box.clientWidth - 8);
-        d += under ? `M${x} ${y}L${end} ${y}` : `C${px} ${y} ${px + 14} ${y} ${end} ${y}`;
-        stamps.push(stamp(lines[stop].stops[t], "ok", { style: room ? `left:${past + 12}px;top:${y - 12}px` : `right:8px;top:${y + 8}px` }));
-      } else if (goal) {
-        const at = goalX + (alive.length > 1 ? (alive.indexOf(x) / (alive.length - 1) - .5) * 32 : 0), gy = goal.offsetTop + 2;
-        d += `C${px} ${py + 26} ${at} ${gy - 28} ${at} ${gy}`;
-      }
-      layer.append(svg("path", { class: `pen t${t}${move ? " draw" : ""}`, pathLength: move ? 1 : undefined, d }));
-    });
-    box.querySelectorAll(".key").forEach((k) => {
-      const r = k.getBoundingClientRect(), l = r.left - o.left - 9, y = mid(k), w = r.width + 18, tall = Math.max(1, r.height / 24);
-      const p = (fx: number, dy: number) => `${l + w * fx} ${y + dy * tall}`;
-      layer.append(svg("path", { class: `pen${k.classList.contains("wrong") ? " red" : ""}`, d: `M${p(.12, -11)}C${p(.36, -18)} ${p(.92, -16)} ${p(.98, -2)}C${p(1, 10)} ${p(.64, 14)} ${p(.36, 13)}C${p(0, 12)} ${p(-.09, 2)} ${p(.02, -6)}C${p(.13, -13)} ${p(.43, -15)} ${p(.64, -13)}` }));
-    });
-    box.append(layer, ...stamps);
-  }
-
   // ---- Agents and findings
 
   const count = (text: string, state: Step["state"], ok: boolean) => {
     const c = tally(text);
-    return c ? h("span", { class: "count" }, c.of <= 12 ? strokes(c.of, c.done) : null, `${c.done.toLocaleString("en")} of ${c.of.toLocaleString("en")}`) : text ? stamp(text, ok ? "ok" : "dim") : h("span", { class: "count" }, state === "next" ? "Waiting" : STATES[state][0]);
+    return c ? h("span", { class: "count" }, `${c.done.toLocaleString("en")} of ${c.of.toLocaleString("en")}`) : text ? stamp(text, ok ? "ok" : "dim") : h("span", { class: "count" }, state === "next" ? "Waiting" : STATES[state][0]);
   };
-  function agentsEl(block: Agents, code: Block | null, n: number) {
-    // In the order of their lines, so the pen lines don't cross.
-    const inOrder = block.items.map((a) => ({ a, line: code ? placeOf(code, a.line, shown.get(n - 1) ?? 0) : -1 })).sort((x, y) => x.line - y.line);
-    return h("section", { class: "crew" }, h("h2", null, `${block.items.length} agent${block.items.length > 1 ? "s" : ""}`), h("ol", null, ...inOrder.map(({ a, line }, i) => {
+  function agentsEl(block: Agents, code: Code | null, n: number) {
+    const numbered = code?.states.some((s) => s.lines.some((l) => l.n));
+    return h("section", { class: "crew" }, h("h2", null, `${block.items.length} agent${block.items.length > 1 ? "s" : ""}`), h("ol", null, ...block.items.map((a, i) => {
       const key = answerKey("note", "agent", a.name), id = `agent.${n}.${i}`;
-      return h("li", { class: `s ag ${a.state}`, "data-lead": line < 0 ? undefined : line }, h("b", null, visible(a.name)), count(a.stamp, a.state, a.ok), a.says ? h("p", null, visible(a.says)) : null,
+      return h("li", { class: `ag ${a.state}` }, mark(a.state), h("b", null, visible(a.name)), count(a.stamp, a.state, a.ok), a.says || a.line ? h("p", null, visible(a.says), numbered && a.line ? h("small", null, ` Line ${a.line}`) : null) : null,
         live() ? h("button", { class: "talk", title: "Comment on this agent", "aria-label": `Comment on ${a.name}`, onclick: () => write(key, id) }, bubble()) : null,
         writing?.key === key ? field(key, id, `Comment on ${a.name}`, "Send", (said) => void answer(key, said, `my comment on the agent "${a.name}":\n\n${said}`)) : saidEl(key));
     })));
   }
-  const findingsEl = (block: Findings, others: boolean) => h("section", { class: "finds" }, h("h2", null, others ? "Other findings" : "Findings"), h("ul", null, ...block.items.map((f) =>
-    h("li", null, h("span", null, f.stamp ? stamp(f.stamp, f.ok ? "ok" : "dim") : null), h("p", null, visible(f.says)), h("span", { class: "by" }, f.at ? h("code", null, visible(f.at)) : null, f.by.join(", "))))));
-
-  /** Pen lines from each note to the line of code it's about. */
-  function leads(pair: HTMLElement) {
-    pair.querySelector(":scope > .leads")?.remove();
-    const o = pair.getBoundingClientRect(), layer = svg("svg", { class: "leads", "aria-hidden": "true" }), used = new Map<string, number>();
-    pair.querySelectorAll<HTMLElement>("[data-lead]").forEach((note) => {
-      const to = note.dataset.lead!, row = pair.querySelector(`.l[data-i="${to}"]`), sheet = pair.querySelector(".sheet");
-      if (!row || !sheet) return;
-      const a = note.getBoundingClientRect(), b = sheet.getBoundingClientRect(), left = a.right <= b.left;
-      if (!left && a.left < b.right) return;
-      const k = used.get(to) ?? 0, r = row.getBoundingClientRect(), y = (r.top + r.bottom) / 2 - o.top + k * 9, own = Math.max(a.top + 16, Math.min((r.top + r.bottom) / 2, a.bottom - 14)) - o.top;
-      used.set(to, k + 1);
-      const [x1, y1, x2, y2] = left ? [a.right - o.left + 2, own, b.left - o.left - 2, y] : [b.right - o.left + 2, y, a.left - o.left - 2, own], m = (x1 + x2) / 2;
-      layer.append(svg("path", { class: `pen${note.matches(".next") ? " dots" : ""}`, d: `M${x1} ${y1}C${m + 5} ${y1 - 2} ${m - 5} ${y2 + 3} ${x2} ${y2}` }));
-    });
-    pair.append(layer);
-  }
+  /** `from` is the number of the first one, or 0 when no code is on the sheet to point at. */
+  const findingsEl = (block: Findings, others: boolean, from: number) => h("section", { class: "finds" }, h("h2", null, others ? "Other findings" : "Findings"), h("ul", null, ...block.items.map((f, i) =>
+    h("li", null, from && f.at ? nr(from + block.items.slice(0, i).filter((x) => x.at).length) : null, h("div", null, h("p", null, visible(f.says)), h("span", { class: "by" }, f.at ? h("code", null, visible(f.at)) : null, f.by.join(", "))), f.stamp ? stamp(f.stamp, f.ok ? "ok" : "dim") : null))));
 
   // ---- Strips
 
@@ -306,10 +227,10 @@ export function showSheet(root: HTMLElement, first: string) {
 
   // ---- Questions
 
-  function decisionEl(block: Decision, n: number, line = -1) {
+  function decisionEl(block: Decision, n: number, num = 0) {
     const key = answerKey("decision", block.question, ...block.options.flatMap((o) => [o.label, o.text])), now = answered(key), asked = block.question ? `"${block.question}" ` : "";
     const own = now && !block.options.some((o) => o.label === now.said);
-    return h("div", { class: "s ask", "data-lead": line < 0 ? undefined : line }, block.question ? h("h2", null, visible(block.question)) : null,
+    return h("div", { class: "s ask" }, block.question ? h("h2", null, num ? nr(num) : null, visible(block.question)) : null,
       block.at || block.by.length ? h("p", { class: "by" }, block.at ? h("code", null, visible(block.at)) : null, block.by.length ? `Found by ${block.by.join(" and ")}` : null) : null,
       ...choices(key, block.options.map((o) => ({ said: o.label, label: o.label, text: o.text, go: () => void answer(key, o.label, `${asked}My answer: ${o.label}${o.text ? ` (${o.text})` : ""}.`) }))),
       own ? saidEl(key) : null, live() ? field(key, `own.${n}`, "Another answer", "Send", (said) => void answer(key, said, `${asked}My answer: ${said}`)) : null);
@@ -340,14 +261,22 @@ export function showSheet(root: HTMLElement, first: string) {
     if (!sheet) return root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, broken))), h("pre", { class: "snip" }, raw)));
     const { plan, blocks } = sheet, going = started();
     const main: HTMLElement[] = [], side: HTMLElement[] = [], folded: HTMLElement[] = [], call: HTMLElement[] = [], pairs: HTMLElement[] = [], used = new Set<Block>();
-    // A question about one line stands beside the code that shows it.
-    blocks.forEach((b, n) => {
-      if (b.type !== "decision" || !b.at) return;
-      const c = blocks.findIndex((x) => !used.has(x) && x.type === "code" && x.states.some((_, k) => placeOf(x, b.at, k) >= 0));
-      if (c < 0) return;
-      used.add(b).add(blocks[c]);
-      pairs.push(h("div", { class: "pair asks" }, decisionEl(b, n, placeOf(blocks[c], b.at, shown.get(c) ?? 0)), codeEl(blocks[c] as Code, c)));
-    });
+    // Questions and findings about lines of one code block stand beside it. The same number is on the finding and on its line.
+    const about = blocks.flatMap((b, n) => (b.type === "decision" && b.at ? [{ b, n, at: [b.at] }] : b.type === "findings" ? [{ b, n, at: b.items.map((f) => f.at).filter(Boolean) }] : []));
+    const c = blocks.findIndex((x) => x.type === "code" && !x.passed && about.some((a) => a.at.some((p) => x.states.some((_, k) => placeOf(x, p, k) >= 0))));
+    if (c >= 0) {
+      const code = blocks[c] as Code, tags = new Map<number, number[]>(), left: HTMLElement[] = [], asks = about.some((a) => a.b.type === "decision");
+      let num = 1;
+      for (const { b, n, at } of about.sort((x, y) => Number(x.b.type === "findings") - Number(y.b.type === "findings"))) {
+        left.push(b.type === "decision" ? decisionEl(b, n, num) : findingsEl(b as Findings, asks, num));
+        at.forEach((p, k) => {
+          const i = placeOf(code, p, shown.get(c) ?? 0);
+          if (i >= 0) tags.set(i, [...(tags.get(i) ?? []), num + k]);
+        });
+        num += at.length, used.add(b);
+      }
+      used.add(code), pairs.push(h("div", { class: "pair asks" }, h("div", null, ...left), codeEl(code, c, tags)));
+    }
     blocks.forEach((b, n) => {
       if (used.has(b)) return;
       const next = blocks[n + 1];
@@ -355,28 +284,27 @@ export function showSheet(root: HTMLElement, first: string) {
       else if (b.type === "text") main.push(h("p", null, visible(b.text)));
       else if (b.type === "code") (b.passed ? folded : main).push(codeEl(b, n));
       else if (b.type === "agents") main.push(agentsEl(b, null, n));
-      else if (b.type === "findings") main.push(findingsEl(b, pairs.length > 0));
+      else if (b.type === "findings") main.push(findingsEl(b, false, 0));
       else if (b.type === "strips") main.push(stripsEl(b));
       else if (b.type === "progress") side.push(progressEl(b, n));
       else call.push(b.type === "decision" ? decisionEl(b, n) : actionEl(b));
     });
-    const waiting = [...pairs, ...call].filter((c) => !c.querySelector(".ask > .opt .stamp:not(.bad), .ask > .said:not(.refused)")).length;
+    const waiting = [...pairs, ...call].flatMap((e) => (e.matches(".ask") ? [e] : [...e.querySelectorAll(".ask")])).filter((e) => !e.querySelector(".opt .stamp:not(.bad), .said:not(.refused)")).length;
     if (!data.linked && (call.length || pairs.length || plan.length)) call.push(h("p", { class: "aside" }, "This sheet isn't linked to a chat the desk started, so it can't be answered."));
     const needs = sheet.needs || (waiting ? `${waiting > 1 ? `${waiting} questions need` : "1 question needs"} your answer.` : "");
     const now = plan.find((s) => s.state === "now");
     main.push(...folded);
+    const work = [...pairs, call.length ? h("div", { class: "call" }, ...call) : null,
+      main.length || side.length ? h("div", { class: `work${side.length && main.length ? " two" : ""}` }, side.length ? h("div", { class: "rail" }, ...side) : null, main.length ? h("div", { class: "main" }, ...main) : null) : null,
+      now && live() && !waiting ? field(stepKey(now), "now", "Comment on this step", "Add", (said) => void comment(now, said), whenEl()) : null].filter((e) => e !== null);
+    const flip = (s: Stage) => (flipped.has(s.id) ? flipped.delete(s.id) : flipped.add(s.id), draw());
     root.replaceChildren(h("div", { class: "paper" },
       h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, sheet.title || "Untitled sheet"),
         h("p", null, sheet.quest ? `Quest ${sheet.quest}. ` : null, [sheet.impact, sheet.status].filter(Boolean).map(visible).join(" "), " ", needs ? h("b", { class: waiting ? "mine" : undefined }, visible(needs)) : null)), h("div", { class: "side" }, state, ...planButtons())),
       says ? h("p", { class: "says", role: "status" }, says) : "", broken ? h("p", { class: "says" }, `The file can't be read right now, so this is the last version that could. ${broken}`) : "",
-      going ? trackEl(plan, { asks: waiting > 0, open: opened, said: (s) => answered(stepKey(s))?.said ?? "", more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)), toggle: (id) => (opened = opened === id ? "" : id, draw()) }) : plan.length ? planEl(plan, stepTools) : null,
-      ...pairs, call.length ? h("div", { class: "call" }, ...call) : null,
-      main.length || side.length ? h("div", { class: `work${side.length && main.length ? " two" : ""}` }, side.length ? h("div", { class: "rail" }, ...side) : null, main.length ? h("div", { class: "main" }, ...main) : null) : null,
-      now && live() && !waiting ? field(stepKey(now), "now", "Comment on this step", "Add", (said) => void comment(now, said), whenEl()) : null));
-    wide.disconnect();
-    redraw(fresh);
-    root.querySelectorAll<HTMLElement>(".sheet, .pair").forEach((el) => wide.observe(el));
-    fresh = false;
+      plan.length ? planEl(plan, { started: going, asks: waiting > 0, work, open: (s) => flipped.has(s.id) !== (s.state === "next" && !NARROW.matches), toggle: flip, more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)) }) : null,
+      // The running step holds the work. With no step running, it stands under the list.
+      ...(now ? [] : work)));
     if (focus) root.querySelector<HTMLElement>(`[data-focus="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   }
 
@@ -396,7 +324,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const file = readFile(text);
     raw = text;
     if (file.kind === "sheet") {
-      if (file.launch !== sheet?.launch) data = { linked: false, stamp: null, answers: {} }, fresh = true;
+      if (file.launch !== sheet?.launch) data = { linked: false, stamp: null, answers: {} };
       sheet = file, broken = "";
     } else if (file.kind === "broken") broken = file.why;
     draw();
@@ -406,11 +334,9 @@ export function showSheet(root: HTMLElement, first: string) {
     const { launch, answers } = p as { launch: string; answers: Answers };
     if (launch === sheet?.launch) data.answers = answers, draw();
   });
-  const away = (e: Event) => void (opened && !(e.target as Element).closest?.(".track") && (opened = "", draw()));
-  document.addEventListener("click", away);
+  NARROW.addEventListener("change", draw);
   const timer = setInterval(look, 15_000);
   document.addEventListener("visibilitychange", look);
-  void document.fonts?.ready.then(() => redraw(false));
   update(first);
-  return { update, stop: () => (clearInterval(timer), wide.disconnect(), heard.dispose(), document.removeEventListener("click", away), document.removeEventListener("visibilitychange", look)) };
+  return { update, stop: () => (clearInterval(timer), heard.dispose(), NARROW.removeEventListener("change", draw), document.removeEventListener("visibilitychange", look)) };
 }

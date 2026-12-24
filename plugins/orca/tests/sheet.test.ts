@@ -107,9 +107,9 @@ test("a plan's steps are read, and an older sheet has none", () => {
   assert.deepEqual([planOf(undefined), planOf("x")], [[], []]);
 });
 
-// A step's drawing gets one pen stroke for each agent. A wild count would draw thousands.
-test("a step draws at most eight agents, and never more done than it has", () => {
-  assert.deepEqual(planOf([{ name: "a", agents: 5000, agents_done: 9 }, { name: "b", agents: -2 }, { name: "c", agents: 2, agents_done: 3 }])!.map((s) => [s.agents, s.ready]), [[8, 8], [1, 0], [2, 2]]);
+// The page says "12 agents", so a real count has to come through whole.
+test("a step keeps its count of agents up to 99, and never has more done than it has", () => {
+  assert.deepEqual(planOf([{ name: "a", agents: 5000, agents_done: 9 }, { name: "d", agents: 12, agents_done: 9 }, { name: "b", agents: -2 }, { name: "c", agents: 2, agents_done: 3 }])!.map((s) => [s.agents, s.ready]), [[99, 9], [12, 9], [1, 0], [2, 2]]);
 });
 
 test("what each agent found, and what a review found, are read as lists", () => {

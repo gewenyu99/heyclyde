@@ -45,7 +45,7 @@ The steps you'll take, in order. Write it before you change anything, then wait.
 
 - `name` is what the step does, in two to four words. `how` says how you'll do it, and `ends` what has to be true before the next step.
 - `skill` groups steps under the skill they come from. `why` on the first of them says why you use it.
-- `state` is `next`, `now`, `done` or `skipped`. While every step is `next`, the page shows the whole plan. After that it shows one line across the top, and each step opens on a click.
+- `state` is `next`, `now`, `done` or `skipped`. The page is one list of steps. The `now` step is open and holds the blocks. A `done` step is one line with its `note`, and opens on a click. Have one step `now` whenever you work or wait for the person, since without one the blocks stand under the list.
 - `agents` is how many run the step at once, 1 when left out. `0` is a step the person does. `agents_done` counts the finished ones.
 - `note` is the result or the progress, in a few words.
 - When a comment changes a step, change the step and say what changed in `changed`. The comment stays on the step while its `id` stays the same.
@@ -55,7 +55,7 @@ The steps you'll take, in order. Write it before you change anything, then wait.
 
 ### `code`
 
-Lines of code with what each case got there. Up to three `traces` run down the lines as pen strokes. `values` has one entry for each trace, and `""` means it has no value on that line.
+A table: the lines of code, and a column for each of up to three `traces` with the value it had there. `values` has one entry for each trace, and `""` means it has no value on that line.
 
 ```json
 {
@@ -76,12 +76,12 @@ Lines of code with what each case got there. Up to three `traces` run down the l
 
 A value is shown whole, and a long one wraps. Keep values to a few words so a line stays a line.
 
-- `wrong` names the trace whose value is wrong on that line. Its value gets a red circle, and its pen is red from there down. Mark the first wrong value only.
+- `wrong` names the trace whose value is wrong on that line. Its value gets a red circle, the line turns red, and `say` stands under it. Mark the first wrong value only.
 - `n` is the line's number in the file. Give it to every line or none.
-- `circle` names the trace whose value gets a pen circle, and `say` is the pen note beside it. `say` also works alone.
+- `circle` names the trace whose value gets a blue circle, and `say` is the note beside it. `say` also works alone.
 - `stops` ends a trace on that line with a stamp: `["", "REFUSED"]`. One entry for each trace.
 - `new` marks a line the change adds, and `old` one it removes. `gap` puts space above a line.
-- `end` is a note where the traces that didn't stop arrive.
+- `end` is a note under the last line: where the traces that didn't stop arrive.
 - `"passed": true` folds the block to one line that says it passed. Use it for a check that found nothing wrong, so only the bug gets a full panel.
 - `states` replaces `lines` to show before and after: `[{ "name": "Now", "lines": [...] }, { "name": "With the fix", "lines": [...] }]`. The person switches between them.
 
@@ -101,11 +101,11 @@ What each agent is doing or found, one entry for each. Put it right after the co
 }
 ```
 
-`line` draws a pen line to the line of code it's about: the line's `n`, or its place counted from 1. `ok` makes the stamp green. A `stamp` that counts is drawn as strokes.
+`line` is the `n` of the line of code it's about, shown as "Line 40". `ok` makes the stamp green. A `stamp` that counts, like `"6/10"`, is shown as "6 of 10".
 
 ### `findings`
 
-What a review found, once the same finding from two reviewers is merged. A finding the person has to decide is a `decision` instead.
+What a review found, once the same finding from two reviewers is merged. A finding the person has to decide is a `decision` instead. When `at` is a line of the code block on the sheet, the finding and the line get the same number.
 
 ```json
 { "type": "findings", "items": [{ "says": "The new column has no index. The board has 90 rows.", "at": "schema.sql:12", "by": ["Data"], "stamp": "NO ACTION" }] }

@@ -42,7 +42,7 @@ addEventListener('load', () => setTimeout(async () => {
   }
   // Two pieces of text on top of each other can't be read, and none of the checks above sees it.
   const boxes = [], clash = []; walk.currentNode = document.getElementById('desk');
-  for (let n; (n = walk.nextNode());) { const el = n.parentElement, t = n.textContent.trim(); if (!t || !el.getClientRects().length || el.closest('.drop, .stamp, .mk')) continue;
+  for (let n; (n = walk.nextNode());) { const el = n.parentElement, t = n.textContent.trim(); if (!t || !el.getClientRects().length || el.closest('.stamp')) continue;
     const r = document.createRange(); r.selectNodeContents(n); for (const b of r.getClientRects()) boxes.push([b, t]); }
   boxes.forEach(([a, s], i) => boxes.slice(i + 1).forEach(([b, t]) => { if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 3 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 7) clash.push(s.slice(0, 20) + ' / ' + t.slice(0, 20)); }));
   const m = document.createElement('pre'); m.id = 'metrics';

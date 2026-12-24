@@ -63,7 +63,7 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 
 ## Sheets
 
-An agent writes its sheet to `.clyde/quest-<number>.clyde` in its workspace. [SHEET.md](SHEET.md) has the format. A sheet starts with the plan: each step, how the agent will do it, when it's done and how many agents run it. Comment on any step, skip the optional ones, then press **Start**. While it runs, the plan is one line across the top. Click a step to open it or comment on it. Below it is the running step: the values at each line, what each agent found, or a question for you beside the code it's about. Your answers go to the chat as messages. **SENT** means Orca said the chat took it. If Orca's answer is lost, the desk asks again about the same message and never sends it twice.
+An agent writes its sheet to `.clyde/quest-<number>.clyde` in its workspace. [SHEET.md](SHEET.md) has the format. A sheet starts with the plan: each step, how the agent will do it, when it's done and how many agents run it. Comment on any step, skip the optional ones, then press **Start**. While it runs, the plan stays one list. The running step is open and shows the values at each line, what each agent found, or a question for you beside the code it's about. Finished steps are one line with their result. Click a step to open or close it. Your answers go to the chat as messages. **SENT** means Orca said the chat took it. If Orca's answer is lost, the desk asks again about the same message and never sends it twice.
 
 ## The bot
 

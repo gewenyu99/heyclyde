@@ -53,8 +53,8 @@ export function readFile(text: string): File {
   return { kind: "sheet", quest: Number.isSafeInteger(quest) && quest > 0 ? quest : null, launch: str(doc.launch), title: str(doc.title), impact: str(doc.impact), status: str(doc.status), needs: str(doc.needs), plan: list(doc.plan).map(bag).filter((s) => str(s.name)).map(readStage), blocks: list(doc.blocks).map(readBlock) };
 }
 
-/** More strokes than this can't be told apart. */
-const AGENTS = 8;
+/** A count past this is a mistake in the file. */
+const AGENTS = 99;
 function readStage(s: Bag): Stage {
   const count = (v: unknown, most: number, other: number) => (Number.isSafeInteger(v) && (v as number) >= 0 ? Math.min(v as number, most) : other);
   const name = str(s.name), agents = count(s.agents, AGENTS, 1);
