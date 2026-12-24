@@ -1,5 +1,5 @@
 // A review: the parts of the diff that have a comment, each comment under its line, and one answer for each comment.
-import { type Answer, answerKey, type Answers, type Block, type Comment, decisionOf, type Hunk, type Line, nextUndecided, postSaid, reviewCount, reviewKey, reviewMessage, reviewNote, reviewParts, TOUR_ASK, tourOf, visible } from "../core/sheet.ts";
+import { type Answer, type Answers, type Block, type Comment, decisionOf, type Hunk, type Line, nextUndecided, noteKey as noteKeyOf, postSaid, reviewCount, reviewKey, reviewMessage, reviewNote, reviewParts, tourAsk, tourOf, visible } from "../core/sheet.ts";
 import { ask, h } from "./dom.ts";
 
 type Review = Extract<Block, { type: "review" }>;
@@ -33,7 +33,12 @@ export function reviewEl(block: Review, n: number, past: boolean, v: ReviewView)
       const now = v.answers()[key];
       if (!now || now.said !== said || now.phase === "refused") return;
       if (said !== "drop") v.drafts.delete(key);
-      v.open.set(n, nextUndecided(block, v.answers(), c.id)), v.draw();
+      // The person may have opened another comment while this one was sent. Then that one stays.
+      if ((v.open.get(n) ?? c.id) !== c.id) return v.draw();
+      const next = nextUndecided(block, v.answers(), c.id);
+      v.open.set(n, next), v.draw();
+      const to = next && document.querySelector<HTMLElement>(`[data-focus="${CSS.escape(`rv.${n}.${next}.text`)}"]`);
+      if (to) to.closest(".rc")?.scrollIntoView({ block: "nearest" }), to.focus({ preventScroll: true });
     });
   }
 
@@ -49,7 +54,7 @@ export function reviewEl(block: Review, n: number, past: boolean, v: ReviewView)
     const post = h("button", { class: "lift", "aria-pressed": String(state === "post"), disabled: !can || !area.value.trim(), onclick: () => decide(i, postSaid(area.value)) }, "Post this") as HTMLButtonElement;
     area.oninput = () => (v.drafts.set(key, area.value), v.open.set(n, c.id), post.disabled = !can || !area.value.trim());
 
-    const noteKey = answerKey("note", "review", c.id), note = h("input", { type: "text", "aria-label": "Tell the agent what to change", placeholder: "Tell the agent what to change", "data-focus": `${id}.note` }) as HTMLInputElement;
+    const noteKey = noteKeyOf(c), note = h("input", { type: "text", "aria-label": "Tell the agent what to change", placeholder: "Tell the agent what to change", "data-focus": `${id}.note` }) as HTMLInputElement;
     note.value = v.drafts.get(noteKey) ?? "";
     note.oninput = () => (v.drafts.set(noteKey, note.value), v.open.set(n, c.id));
     const tell = h("form", { class: "field", onsubmit: (e: Event) => {
@@ -72,14 +77,15 @@ export function reviewEl(block: Review, n: number, past: boolean, v: ReviewView)
       v.saidEl(noteKey), can ? tell : null));
   }
 
-  const lineEl = (l: Line, hit: boolean) => h("div", { class: `rl${l.isNew ? " new" : ""}${l.isOld ? " old" : ""}${hit ? " hit" : ""}` },
-    h("em", null, l.n), h("del", null, l.isNew ? "+" : l.isOld ? "−" : ""), h("code", null, visible(l.code) || " "));
+  /** A commented line's number opens the file there, so a closed comment can be followed to its code too. */
+  const lineEl = (l: Line, hit: boolean, file: string) => h("div", { class: `rl${l.isNew ? " new" : ""}${l.isOld ? " old" : ""}${hit ? " hit" : ""}` },
+    hit && file && Number(l.n) ? opener(file, Number(l.n), "rln", l.n) : h("em", null, l.n), h("del", null, l.isNew ? "+" : l.isOld ? "−" : ""), h("code", null, visible(l.code) || " "));
   /** One file's parts, with each comment under its line. */
   function boxEl(file: string, hunks: Hunk[], placed: boolean): HTMLElement {
     const at = (k: Hunk, i: number) => Number(k.lines[i].n) || 0;
     const first = hunks.flatMap((k) => k.under.flatMap((u, i) => (u.length ? [at(k, i)] : [])))[0] ?? 0;
     return h("div", { class: "rvf" }, file ? opener(file, first, "rvn", visible(file)) : null,
-      ...hunks.flatMap((k, j) => [j ? h("div", { class: "rgap" }) : null, ...k.lines.flatMap((l, i) => [lineEl(l, k.under[i].length > 0), ...k.under[i].map((c) => commentEl(c, file, at(k, i), placed))])]));
+      ...hunks.flatMap((k, j) => [j ? h("div", { class: "rgap" }) : null, ...k.lines.flatMap((l, i) => [lineEl(l, k.under[i].length > 0, file), ...k.under[i].map((c) => commentEl(c, file, at(k, i), placed))])]));
   }
   /** A comment on code outside the diff brings its own lines. It stands under the line its place names, or under the last one. */
   function bodyEl(i: number): HTMLElement {
@@ -96,9 +102,9 @@ export function reviewEl(block: Review, n: number, past: boolean, v: ReviewView)
   }
 
   // The tour: nothing is made until the person asks for one.
-  const t = tourOf(block, answers), down = v.down.get(n), again = (text: string) => h("button", { class: "link", disabled: !can, "data-focus": `rv.${n}.tour`, onclick: () => (v.down.delete(n), void v.answer(t.key, "tour", TOUR_ASK)) }, text);
+  const t = tourOf(block, answers), down = v.down.get(n), again = (text: string) => h("button", { class: "link", disabled: !can, "data-focus": `rv.${n}.tour`, onclick: () => (v.down.delete(n), void v.answer(t.key, "tour", tourAsk(t.ask))) }, text);
   const tour = t.state === "none" ? again("Take the tour")
-    : t.state === "asked" || t.state === "making" ? h("span", { class: "rvm" }, v.pencil(), "The tour is being made")
+    : t.state === "asked" || t.state === "making" ? h("span", { class: "rvm", role: "status" }, v.pencil(), "The tour is being made")
     : t.state === "failed" ? h("span", { class: "rvm" }, h("span", null, visible(t.note) || "The tour couldn't be made."), again("Try again"))
     : down ? h("span", { class: "rvm" }, h("span", null, down), again("Make it again"))
     : h("button", { class: "link", disabled: !v.launch(), "data-focus": `rv.${n}.tour`, onclick: () => void ask("sheet.open", { launch: v.launch(), url: t.url }).catch((e: Error) => (v.down.set(n, e.message), v.draw())) }, "Open the tour");
@@ -110,5 +116,5 @@ export function reviewEl(block: Review, n: number, past: boolean, v: ReviewView)
       parts.body.length ? h("h3", null, "In the review body") : null, ...parts.body.map(bodyEl),
       parts.files.length ? h("h3", null, "On the code") : null, ...parts.files.map((f) => boxEl(f.name, f.hunks, true))),
     h("footer", { class: "rvz" }, h("b", null, [count(c.post, "to post"), count(c.dropped, "dropped"), count(c.undecided, "undecided")].join(" · ")),
-      h("span", null, c.undecided ? "The review is posted after every comment has an answer." : "Every comment has an answer. Posting waits for your approval.")));
+      c.undecided ? null : h("span", null, "Posting waits for your approval.")));
 }

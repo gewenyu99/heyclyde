@@ -1,5 +1,5 @@
 // Answers the page. Everything it does goes through Clyde's endpoint or the orca CLI, so the page itself never holds a token.
-import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,7 +34,7 @@ type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web };
 
 const LOCAL = new Set(["127.0.0.1", "localhost"]);
 const browser: Web = {
-  up: (url) => fetch(url, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok, () => false),
+  up: (url) => fetch(url, { signal: AbortSignal.timeout(2000), redirect: "manual" }).then((r) => r.ok, () => false),
   show: (url) => new Promise((done, failed) => execFile("/usr/bin/open", [url], (e) => (e ? failed(new Error("The browser didn't open.")) : done()))),
 };
 
@@ -230,6 +230,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       if (!existsSync(at)) throw new Error("This file isn't in the workspace.");
       const real = realpathSync(at);
       if (!real.startsWith(root + sep)) throw new Error("This file is outside the workspace.");
+      if (!statSync(real).isFile()) throw new Error("This isn't a file.");
       await must(["file", "open", real, ...(line ? ["--line", String(line)] : []), "--worktree", `path:${workspace}`, "--focus"]);
       return {};
     },

@@ -212,10 +212,10 @@ Is this still true when one chat is on another computer?
 A review has a "Take the tour" button. A tour is one page with the explanation beside the whole diff. Make nothing for it before this message arrives.
 
 ```
-From the sheet for quest #75: make a tour of this pull request, all on this computer. SHEET.md says how, under "A tour". Set the review block's "tour" to { "state": "making" } before you start.
+From the sheet for quest #75: make a tour of this pull request, all on this computer. SHEET.md says how, under "A tour". Set the review block's "tour" to { "state": "making", "ask": 1 } before you start, and keep "ask": 1 in it when it's ready or failed.
 ```
 
-1. Set `"tour": { "state": "making" }` on the review block.
+1. Set `"tour": { "state": "making", "ask": 1 }` on the review block. `ask` is the number in the message. The page waits for a tour with that number, so keep it in every state.
 2. Write the diff to a folder that outlives the chat, then start the tour. A temp folder gets cleaned, so use one in the workspace. `$S` is the like-vincent plugin's `scripts/pr_tour.mjs`.
 
    ```bash
@@ -243,9 +243,9 @@ From the sheet for quest #75: make a tour of this pull request, all on this comp
    curl -fsS -o /dev/null "$URL/"
    ```
 
-6. Set `"tour": { "state": "ready", "url": "http://127.0.0.1:PORT/" }` with the port from the log. Then open it once: `open "$URL/"`.
+6. Set `"tour": { "state": "ready", "url": "http://127.0.0.1:PORT/", "ask": 1 }` with the port from the log. Then open it once: `open "$URL/"`.
 
-- When a step fails, set `"tour": { "state": "failed", "note": "<one sentence>" }`. Write a new note each time, or the person can't ask again.
+- When a step fails, set `"tour": { "state": "failed", "note": "<one sentence>", "ask": 1 }`. The person can ask again, and that message has the next number.
 - When the person asks again and the folder has a tour that passes `check`, start at step 4.
 - The server's process id is in `$DIR/server.pid`. Stop an old server with `kill` before you start another for the same folder.
 - Everything stays on this computer. Don't publish the tour, and don't upload the diff.

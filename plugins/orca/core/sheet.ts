@@ -31,7 +31,7 @@ export type Table = { cols: string[]; rows: { name: string; values: string[]; wr
 /** One comment of a review. `post` is the exact text that would go on the pull request. `lines` are its own few lines, for code outside the diff. */
 export type Comment = { id: string; at: string; title: string; stamp: string; ok: boolean; says: string; table: Table | null; post: string; lines: Line[] };
 /** A tour the agent is making or has made. A sheet has none until the person asks for one. */
-export type Tour = { state: "making" | "ready" | "failed"; url: string; note: string };
+export type Tour = { state: "making" | "ready" | "failed"; url: string; note: string; /** The number of the ask it answers. */ ask: number };
 export type Block =
   | { type: "text"; text: string }
   | { type: "code"; name: string; file: string; traces: { name: string; note: string }[]; states: { name: string; lines: Line[] }[]; end: { title: string; text: string } | null; passed: boolean }
@@ -98,9 +98,9 @@ function readComment(c: Bag): Comment {
   return { id: str(c.id) || title, at: str(c.at), title, stamp: str(c.stamp), ok: c.ok === true, says: str(c.says), table: cols.length && rows.length ? { cols, rows } : null, post: str(c.post), lines: readLines(c.lines) };
 }
 function readTour(v: unknown): Tour | null {
-  const t = bag(v), url = str(t.url);
-  if (t.state === "ready") return url ? { state: "ready", url, note: str(t.note) } : null;
-  return t.state === "making" || t.state === "failed" ? { state: t.state, url: "", note: str(t.note) } : null;
+  const t = bag(v), url = str(t.url), ask = Number.isSafeInteger(t.ask) && (t.ask as number) > 0 ? t.ask as number : 1;
+  if (t.state === "ready") return url ? { state: "ready", url, note: str(t.note), ask } : null;
+  return t.state === "making" || t.state === "failed" ? { state: t.state, url: "", note: str(t.note), ask } : null;
 }
 
 export function readBlock(v: unknown): Block {
@@ -134,7 +134,12 @@ export function readBlock(v: unknown): Block {
     return items.length ? { type: "findings", items } : plain(v);
   }
   if (b.type === "review") {
-    const comments = list(b.comments).map(bag).filter((c) => str(c.title)).map(readComment);
+    const comments = list(b.comments).map(bag).filter((c) => str(c.title)).map(readComment), ids = new Set<string>();
+    // Each answer is kept by its comment's id, so two comments never share one.
+    for (const c of comments) {
+      for (let k = 2, id = c.id; ids.has(c.id); k++) c.id = `${id} ${k}`;
+      ids.add(c.id);
+    }
     const files = list(b.files).map(bag).map((f) => ({ name: str(f.name), lines: readLines(f.lines) })).filter((f) => f.name && f.lines.length);
     return comments.length ? { type: "review", verdict: str(b.verdict), tour: readTour(b.tour), files, comments } : plain(v);
   }
@@ -159,7 +164,10 @@ function lineOf(name: string, lines: Line[], at: string): number {
   if (!m) return -1;
   const [, file, n] = m;
   if (file && name !== file && !name.endsWith(`/${file}`)) return -1;
-  return lines.some((l) => l.n) ? lines.findIndex((l) => l.n === n) : Number(n) <= lines.length ? Number(n) - 1 : -1;
+  if (!lines.some((l) => l.n)) return Number(n) <= lines.length ? Number(n) - 1 : -1;
+  // A diff shows the removed line 41 above the added one. A place means the line the change leaves.
+  const kept = lines.findIndex((l) => l.n === n && !l.isOld);
+  return kept >= 0 ? kept : lines.findIndex((l) => l.n === n);
 }
 
 // ---- A review
@@ -172,18 +180,26 @@ export type Hunk = { lines: Line[]; under: number[][] };
  * whose place isn't in any file is in `body`, by its number from 0, and is drawn with its own lines.
  */
 export function reviewParts(block: Review): { body: number[]; files: { name: string; hunks: Hunk[] }[] } {
-  const placed = new Set<number>();
-  const files = block.files.map((f) => {
+  const fileOf = (at: string) => at.slice(0, Math.max(0, at.lastIndexOf(":"))).trim();
+  // A comment has one place: the file its place names in full, or else the first one whose path ends with it.
+  const places = block.comments.map((c) => {
+    const found = block.files.map((f, k) => ({ k, i: lineOf(f.name, f.lines, c.at) })).filter((p) => p.i >= 0);
+    return found.find((p) => block.files[p.k].name === fileOf(c.at)) ?? found[0] ?? null;
+  });
+  const files = block.files.map((f, at) => {
     const hunks: Hunk[] = [];
     f.lines.forEach((line, i) => {
       if (!i || line.gap) hunks.push({ lines: [], under: [] });
-      const under = block.comments.flatMap((c, k) => (!placed.has(k) && lineOf(f.name, f.lines, c.at) === i ? [k] : []));
-      under.forEach((k) => placed.add(k));
-      hunks.at(-1)!.lines.push(line), hunks.at(-1)!.under.push(under);
+      hunks.at(-1)!.lines.push(line), hunks.at(-1)!.under.push(places.flatMap((p, k) => (p?.k === at && p.i === i ? [k] : [])));
     });
     return { name: f.name, hunks: hunks.filter((k) => k.under.some((u) => u.length)) };
   }).filter((f) => f.hunks.length);
-  return { body: block.comments.flatMap((_, k) => (placed.has(k) ? [] : [k])), files };
+  return { body: places.flatMap((p, k) => (p ? [] : [k])), files };
+}
+/** The comments' numbers from 0 in the order the page shows them: the review body, then each file from its top. */
+export function reviewOrder(block: Review): number[] {
+  const { body, files } = reviewParts(block);
+  return [...body, ...files.flatMap((f) => f.hunks.flatMap((k) => k.under.flat()))];
 }
 
 /** Names a comment by its id and the words to post, so an answer never counts for words the agent wrote after it. */
@@ -201,28 +217,32 @@ export function reviewCount(block: Review, answers: Answers): { post: number; dr
   for (const c of block.comments) count[decisionOf(answers[reviewKey(c)]).state]++;
   return count;
 }
-/** The id of the next comment with no answer, looking on from the one with id `after` and round to the start. "" when all have one. */
+/** The id of the next comment with no answer, looking down the page from the one with id `after` and round to the top. "" when all have one. */
 export function nextUndecided(block: Review, answers: Answers, after: string): string {
-  const from = block.comments.findIndex((c) => c.id === after) + 1, round = [...block.comments.slice(from), ...block.comments.slice(0, from)];
-  return round.find((c) => decisionOf(answers[reviewKey(c)]).state === "undecided")?.id ?? "";
+  const all = reviewOrder(block).map((i) => block.comments[i]), from = all.findIndex((c) => c.id === after) + 1;
+  return [...all.slice(from), ...all.slice(0, from)].find((c) => decisionOf(answers[reviewKey(c)]).state === "undecided")?.id ?? "";
 }
 const named = (block: Review, i: number) => `review comment ${i + 1}, "${block.comments[i].title}"${block.comments[i].at ? ` (${block.comments[i].at})` : ""}`;
 /** What the chat is told about one comment. `said` is what the desk keeps: "drop", or `postSaid` of the text. */
 export const reviewMessage = (block: Review, i: number, said: string): string =>
   (said === "drop" ? `${named(block, i)}: drop it. Don't post it.` : `${named(block, i)}: post it with exactly this text:\n\n${said.slice(5)}`);
 export const reviewNote = (block: Review, i: number, said: string): string => `my note on ${named(block, i)}. Change the comment on the sheet, and don't post it yet:\n\n${said}`;
+/** Names a note by the comment's words, so the same note on a rewritten comment is a new one. */
+export const noteKey = (c: Comment): string => answerKey("note", "review", c.id, c.post);
 
-/** What the chat is told when the person asks for a tour. SHEET.md says how to make one and keep its server up. */
-export const TOUR_ASK = "make a tour of this pull request, all on this computer. SHEET.md says how, under \"A tour\". Set the review block's \"tour\" to { \"state\": \"making\" } before you start.";
+/** What the chat is told when the person asks for a tour. `ask` counts the asks, so the page knows which one a tour answers. */
+export const tourAsk = (ask: number): string => `make a tour of this pull request, all on this computer. SHEET.md says how, under "A tour". Set the review block's "tour" to { "state": "making", "ask": ${ask} } before you start, and keep "ask": ${ask} in it when it's ready or failed.`;
 /**
- * Where a review's tour stands. The agent writes making, ready and failed in the file. Before that, "asked" means the person's
- * click reached the chat. `key` names this ask, and a failed or finished tour has another one, so it can be asked for again.
+ * Where a review's tour stands. The agent writes making, ready and failed in the file, with the number of the ask it answers.
+ * "asked" means an ask reached the chat and the file doesn't answer it yet. `key` and `ask` are for the next ask: one that
+ * was refused or lost keeps its number, so it can be sent again.
  */
-export function tourOf(block: Review, answers: Answers): { state: "none" | "asked" | Tour["state"]; url: string; note: string; key: string } {
-  const { tour } = block, key = answerKey("review", "tour", tour?.state ?? "", tour?.url ?? "", tour?.note ?? "");
-  const asked = answers[key] && answers[key].phase !== "refused" && answers[key].phase !== "held";
-  if (tour?.state === "making") return { state: "making", url: "", note: tour.note, key };
-  return { state: asked ? "asked" : tour?.state ?? "none", url: tour?.url ?? "", note: tour?.note ?? "", key };
+export function tourOf(block: Review, answers: Answers): { state: "none" | "asked" | Tour["state"]; url: string; note: string; key: string; ask: number } {
+  const key = (n: number) => answerKey("review", "tour", String(n)), arrived = (a: Answer | undefined) => a?.phase === "sent" || a?.phase === "sending";
+  let asks = 0;
+  while (arrived(answers[key(asks + 1)])) asks++;
+  const { tour } = block, waits = asks > (tour?.ask ?? 0);
+  return { state: waits ? "asked" : tour?.state ?? "none", url: waits ? "" : tour?.url ?? "", note: waits ? "" : tour?.note ?? "", key: key(asks + 1), ask: asks + 1 };
 }
 
 /** The one message that carries every comment on the plan, and the start when `go` is set. `said` is by step id. */
