@@ -3,6 +3,7 @@ import { type Answer, answerKey, type Answers, type Block, hides, placeOf, readF
 import type { SheetData } from "../worker.ts";
 import { ask, face, h, svg } from "./dom.ts";
 import { planEl } from "./plan.ts";
+import { startKey, startOf } from "../core/sheet.ts";
 
 type Code = Extract<Block, { type: "code" }>;
 type Strips = Extract<Block, { type: "strips" }>;
@@ -35,6 +36,8 @@ export function showSheet(root: HTMLElement, first: string) {
   /** Which state each code block shows, which line is being written on, the person's own marks on strips, and the point shown. */
   const shown = new Map<number, number>(), marks = new Map<string, boolean>(), points = new Map<number, string>(), unfolded = new Set<number>(), flipped = new Set<string>(), logs = new Map<string, { text: string; cut: boolean }>();
   let writing: { key: string; draft: string } | null = null, says = "", later = true;
+  /** What the header last offered for the plan, and how many questions waited then. A sent Start turns back into a button with time alone. */
+  let offered: ReturnType<typeof startOf> = null, asking = 0;
   const live = () => data.linked && Boolean(sheet?.launch);
   const answered = (key: string) => data.answers[key];
 
@@ -90,7 +93,6 @@ export function showSheet(root: HTMLElement, first: string) {
   const stepKey = (s: Stage) => answerKey("step", s.id);
   const started = () => sheet!.plan.some((s) => s.state === "now" || s.state === "done");
   const waitingNotes = () => sheet!.plan.filter((s) => answered(stepKey(s))?.phase === "held");
-  const startKey = () => answerKey("step", "start", ...sheet!.plan.map((s) => s.name));
 
   /** Before the start a comment waits on the sheet. After it, a comment goes at once and says when to read it. */
   async function comment(s: Stage, said: string) {
@@ -112,8 +114,10 @@ export function showSheet(root: HTMLElement, first: string) {
   /** Sends every waiting comment, and the start with them when `go` is set. */
   function sendPlan(go: boolean) {
     const notes = waitingNotes(), said = Object.fromEntries(notes.map((s) => [s.id, answered(stepKey(s)).said])), message = stepsMessage(sheet!.plan, said, go);
-    const key = go ? startKey() : answerKey("step", "send", message);
-    void reply(key, go ? "start" : "send", () => ask<Answer>("sheet.answer", { launch: sheet!.launch, key, said: go ? "start" : "send", message, held: notes.map(stepKey) }));
+    const key = go ? startKey(sheet!.plan) : answerKey("step", "send", message);
+    // A Start the chat took and then sat on goes out again under the same key.
+    const again = go && answered(key)?.phase === "sent";
+    void reply(key, go ? "start" : "send", () => ask<Answer>("sheet.answer", { launch: sheet!.launch, key, said: go ? "start" : "send", message, held: notes.map(stepKey), again }));
   }
   const whenEl = () => h("span", { class: "when", role: "radiogroup", "aria-label": "When it's read" }, ...([[false, "Now"], [true, "After this step"]] as const).map(([v, text]) =>
     h("label", null, h("input", { type: "radio", name: "when", checked: later === v, onchange: () => void (later = v) }), text)));
@@ -245,15 +249,15 @@ export function showSheet(root: HTMLElement, first: string) {
       ]));
   }
 
-  /** Start, and the comments that wait. Once the run goes, comments go by themselves and neither is needed. */
+  /** Start, and the comments that wait. */
   function planButtons(): (Node | null)[] {
-    if (!live() || !sheet!.plan.length || started()) return [];
-    const n = waitingNotes().length, go = answered(startKey()), busy = Object.values(data.answers).some((a) => a.phase === "sending");
-    const sent = go && (go.phase === "sent" || go.phase === "sending");
+    if (!live() || !sheet!.plan.length) return [];
+    const offer = offered = startOf(sheet!.plan, data.answers, data.stamp, asking), go = offer ? answered(startKey(sheet!.plan)) : undefined;
+    const n = waitingNotes().length, busy = Object.values(data.answers).some((a) => a.phase === "sending");
     return [n ? h("button", { class: "lift", disabled: busy, onclick: () => sendPlan(false) }, `Send ${n} comment${n > 1 ? "s" : ""}`) : null,
-      go ? stamp(go.phase === "sent" ? "START SENT" : STAMPS[go.phase][0], STAMPS[go.phase][1]) : null,
+      go && !(go.phase === "sent" && offer === "start") ? stamp(go.phase === "sent" ? "START SENT" : STAMPS[go.phase][0], STAMPS[go.phase][1]) : null,
       // A start that may not have arrived can be pressed again.
-      sent ? null : h("button", { class: "lift go", disabled: busy, onclick: () => sendPlan(true) }, "Start")];
+      offer === "start" ? h("button", { class: "lift go", disabled: busy, onclick: () => sendPlan(true) }, "Start") : null];
   }
 
   // ---- Laying it out
@@ -332,10 +336,12 @@ export function showSheet(root: HTMLElement, first: string) {
 
   function draw() {
     const focus = document.activeElement?.getAttribute("data-focus"), scrolled = [...root.querySelectorAll<HTMLElement>("[data-log]")].map((e) => [e.dataset.log!, e.scrollTop] as const);
-    const state = data.stamp && !(sheet?.plan.length && !started()) ? stamp(data.stamp, data.stamp === "DONE" ? "ok" : data.stamp === "WAITING FOR YOU" ? "" : "dim") : null;
     if (!sheet) return root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, broken))), h("pre", { class: "snip" }, raw)));
     const { plan, blocks } = sheet, going = started(), current = layout(blocks, 0, false), { pairs, call, main, side } = current;
     const waiting = [...pairs, ...call].flatMap((e) => (e.matches(".ask") ? [e] : [...e.querySelectorAll(".ask")])).filter((e) => !e.querySelector(".opt .stamp:not(.bad), .said:not(.refused)")).length;
+    asking = waiting;
+    // Before the work begins, Start says what the chat waits for. After that the chat's own stamp stands beside it.
+    const state = data.stamp && !(plan.length && !going && startOf(plan, data.answers, data.stamp, waiting)) ? stamp(data.stamp, data.stamp === "DONE" ? "ok" : data.stamp === "WAITING FOR YOU" ? "" : "dim") : null;
     if (!data.linked && (call.length || pairs.length || plan.length)) call.push(h("p", { class: "aside" }, "This sheet isn't linked to a chat the desk started, so it can't be answered."));
     const needs = sheet.needs || (waiting ? `${waiting > 1 ? `${waiting} questions need` : "1 question needs"} your answer.` : "");
     const now = plan.find((s) => s.state === "now");
@@ -358,7 +364,8 @@ export function showSheet(root: HTMLElement, first: string) {
     const { launch } = sheet;
     try {
       const next = await ask<SheetData>("sheet.read", { launch });
-      if (launch !== sheet?.launch || JSON.stringify(next) === JSON.stringify(data)) return;
+      if (launch !== sheet?.launch) return;
+      if (JSON.stringify(next) === JSON.stringify(data)) return void (live() && startOf(sheet.plan, data.answers, data.stamp, asking) !== offered && draw());
       // A click made while this was being read is newer than what it says.
       for (const [key, a] of Object.entries(data.answers)) if (a.phase === "sending") next.answers[key] = a;
       data = next;

@@ -137,6 +137,30 @@ export function stepsMessage(plan: Stage[], said: Record<string, string>, go: bo
   return `${go ? "start, with these comments." : "my comments on the plan. Change the plan on the sheet, and don't start yet."}\n\n${notes.join("\n")}`;
 }
 
+/** The key of a Start click. It changes with the step names and with each step that gets done, so a plan that stops halfway can be started again. */
+export function startKey(plan: Stage[]): string {
+  const done = plan.filter((s) => s.state === "done").length;
+  return answerKey("step", "start", ...plan.map((s) => s.name), ...(done ? [`${done} done`] : []));
+}
+
+/** How long a sent Start is given to get the chat going before it can be pressed again. */
+export const START_WAIT_MS = 60_000;
+
+/**
+ * What the header offers for a plan: Start, the stamp that Start was sent, or nothing.
+ * A plan that hasn't begun always has Start. Once a step is done or a Start went out, it comes back whenever the chat isn't working
+ * with steps left and nothing asked, so "Waiting for you" always has something to click. A Start the chat took and then sat on
+ * can be pressed again after a minute.
+ */
+export function startOf(plan: Stage[], answers: Answers, stamp: string | null, asked: number, now = Date.now()): "start" | "sent" | null {
+  if (!plan.some((s) => s.state === "next") || plan.some((s) => s.state === "now")) return null;
+  const sent = (a?: Answer) => a?.phase === "sent" || a?.phase === "sending", mine = answers[startKey(plan)];
+  const stopped = stamp !== "WORKING" && stamp !== "DONE" && !asked;
+  if (mine?.phase === "sending" || (mine?.phase === "sent" && !(stopped && now - Date.parse(mine.at) >= START_WAIT_MS))) return "sent";
+  const begun = plan.some((s) => s.state === "done") || Object.entries(answers).some(([key, a]) => key.startsWith('["step","start",') && sent(a));
+  return begun && !stopped ? null : "start";
+}
+
 /** A stamp that counts, like "110/222", is shown in words with a bar. */
 export function tally(stamp: string): { done: number; of: number } | null {
   const m = /^\s*([\d,]+)\s*(?:\/|of)\s*([\d,]+)\s*$/.exec(stamp);
