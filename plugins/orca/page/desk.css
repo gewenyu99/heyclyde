@@ -166,7 +166,7 @@ aside { position: sticky; top: 16px; display: flex; flex-direction: column; gap:
 .result { font-weight: 600 } .skipped .result { font-weight: 400; color: var(--ink3) }
 .pin { position: relative; width: 1.75em; height: 1.75em; margin-top: -2px } .pin svg { display: block; width: 100%; height: 100% } .pin path { fill: none; stroke: var(--ink3); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
 .pin.done svg, .pin.skipped svg { width: 1.2em; height: 1.2em; margin: .22em .28em } .pin.done path { stroke: var(--blue); stroke-width: 3.2 } .pin.skipped path { stroke-width: 2.4 } .pin.person:not(.done, .skipped) path { fill: var(--sty); stroke: var(--sedge) } .pin.now path { fill: var(--blue); stroke: var(--blue) }
-.pin i { position: absolute; inset: 0; text-align: center; font: 600 1em/1.75em var(--sans); color: var(--ink2) } .pin.now i { color: var(--p1) }
+.pin i { position: absolute; inset: 0; text-align: center; font: 600 1em/1.75em var(--sans); color: var(--ink2) } .pin.now:not(.person) i { color: var(--p1) }
 .nt { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 10px } .nt small { font-size: 1em; color: var(--ink2) } .nt .field { flex: 1 1 100% }
 .st.now { grid-template-columns: 1.75em minmax(0, 1fr); padding: 7px 7px 12px 0 } .st.now > .pin { margin-top: 7px }
 .panel { background: var(--p1); --under: var(--p1); border: 1.5px solid var(--ink); border-radius: 3px; box-shadow: 5px 5px 0 var(--copy); padding: 9px 14px 11px } .asks > .panel { box-shadow: 5px 5px 0 var(--sedge) }
