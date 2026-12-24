@@ -25,7 +25,7 @@ The person reads the first four lines and may stop there. They stand together at
 - Use words the person knows without reading the code, in every name and note. "The insert that works", not "control". "Migration file", not "Risk 4/5".
 - `quest` and `launch` come from your prompt. Without the right `launch`, nobody can answer the sheet.
 - Show code with real values from a run. Leave out anything the person doesn't need for the next click.
-- Keep it to one screen of a laptop: one code block, one decision. The person often has the chat open beside it.
+- Keep it to one screen of a laptop: one code block and one decision, or one review. The person often has the chat open beside it.
 - Keep a decision's words the same while it waits. New words make it a new question, and the old answer no longer counts.
 
 ## The plan
@@ -131,11 +131,125 @@ What each agent is doing or found, one entry for each. Put it right after the co
 
 ### `findings`
 
-What a review found, once the same finding from two reviewers is merged. A finding the person has to decide is a `decision` instead. When `at` is a line of the code block on the sheet, the finding and the line get the same number.
+A list of what a review found. It stays for older sheets. A review of a pull request is a `review` block instead. When `at` is a line of the code block on the sheet, the finding and the line get the same number.
 
 ```json
 { "type": "findings", "items": [{ "says": "The new column has no index. The board has 90 rows.", "at": "schema.sql:12", "by": ["Data"], "stamp": "NO ACTION" }] }
 ```
+
+### `review`
+
+What a review found on a pull request, shown on the diff. Each comment stands under the line it's about. Findings on a pull request go in this block, and no longer in a `code` block with values at each line.
+
+```json
+{
+  "type": "review",
+  "verdict": "Approve, with 2 comments",
+  "files": [
+    { "name": "src/claims.ts", "lines": [
+      { "n": 12, "code": "import { board } from \"./board\";" },
+      { "n": 13, "code": "import { who } from \"./chat\";", "new": true },
+      { "n": 40, "code": "const mine =", "gap": true },
+      { "n": 41, "code": "  q.state === \"claimed\" && q.claimed_by === who.name", "new": true },
+      { "n": 41, "code": "  q.state === \"claimed\"", "old": true },
+      { "n": 42, "code": "if (q.state === \"claimed\" && !mine) throw" }
+    ] }
+  ],
+  "comments": [
+    {
+      "id": "same-name", "at": "src/claims.ts:41", "title": "Two chats with the same name both pass the check.", "stamp": "REPRODUCED",
+      "says": "Chat B has the same name as chat A. The check takes it for the owner.",
+      "table": { "cols": ["What happened", "What the check says"], "rows": [{ "name": "Chat A owns the quest", "values": ["yes", "yes"] }, { "name": "Chat B owns the quest", "values": ["no", "yes"], "wrong": 1 }] },
+      "post": "Two chats can have the same name, so this passes for both. Can it compare the chat's id?"
+    },
+    {
+      "id": "no-test", "at": "tests/claims.test.ts:8", "title": "No test claims a quest from two chats.", "stamp": "NOT CAUGHT",
+      "says": "The tests claim from one chat only.",
+      "lines": [{ "n": 8, "code": "test(\"a chat claims a quest\", () => {" }],
+      "post": "Could a test claim the same quest from two chats?"
+    }
+  ]
+}
+```
+
+- `verdict` is the review's result in a few words, with the number of comments.
+- `files` is the diff. `name` is the path from the workspace's root. `lines` are written like a code block's lines, with `n`, `new` and `old`, and `gap` starts a new part of the file. Give only the commented lines and a few around them. A part with no comment isn't drawn.
+- `comments` has one entry for each comment.
+  - `id` names the comment, and stays the same for the comment's life.
+  - `at` is its place, as "file:line". The line is an `n` in `files`. A comment whose place isn't in `files` goes in a group for the review's body, and may bring its own `lines`.
+  - `title` is the finding in one sentence.
+  - `stamp` is how you know, in one or two words. `ok` makes it green.
+  - `says` is one or two plain sentences.
+  - `table` compares what happened with what the code reports, in `cols` and `rows`. `wrong` on a row is the column that's wrong, by its name or its number from 0.
+  - `post` is the exact text that would be posted on the pull request.
+
+The person answers each comment alone: post it, with your text or theirs, drop it, or write you a note. Each answer arrives as its own message.
+
+```
+From the sheet for quest #75: review comment 1, "Two chats with the same name both pass the check." (src/claims.ts:41): post it with exactly this text:
+
+Two chats can share a name. Compare the chat's id here.
+```
+
+```
+From the sheet for quest #75: review comment 2, "No test claims a quest from two chats." (tests/claims.test.ts:8): drop it. Don't post it.
+```
+
+```
+From the sheet for quest #75: my note on review comment 1, "Two chats with the same name both pass the check." (src/claims.ts:41). Change the comment on the sheet, and don't post it yet:
+
+Is this still true when one chat is on another computer?
+```
+
+- Post the person's text word for word. It may differ from your `post`.
+- Don't write the person's decision into the file. The desk keeps it.
+- Changing `post` asks the person again, and the old answer no longer counts. Change it only after a note.
+- When every comment has an answer, put one `action` block that posts the whole review. It holds only the comments the person said to post, with their text.
+- A review is the one block on its step.
+
+### A tour
+
+A review has a "Take the tour" button. A tour is one page with the explanation beside the whole diff. Make nothing for it before this message arrives.
+
+```
+From the sheet for quest #75: make a tour of this pull request, all on this computer. SHEET.md says how, under "A tour". Set the review block's "tour" to { "state": "making", "ask": 1 } before you start, and keep "ask": 1 in it when it's ready or failed.
+```
+
+1. Set `"tour": { "state": "making", "ask": 1 }` on the review block. `ask` is the number in the message. The page waits for a tour with that number, so keep it in every state.
+2. Write the diff to a folder that outlives the chat, then start the tour. A temp folder gets cleaned, so use one in the workspace. `$S` is the like-vincent plugin's `scripts/pr_tour.mjs`.
+
+   ```bash
+   DIR="$PWD/.clyde/tour" && mkdir -p "$DIR"
+   git diff -M "$BASE_SHA" "$HEAD_SHA" > "$DIR/diff.patch"
+   node "$S" start "$DIR"
+   ```
+
+3. Fill in `$DIR/tour.json`: the title, the summary, the chapters and the notes. Each note needs `checked`. Then check it until it passes.
+
+   ```bash
+   node "$S" check "$DIR"
+   ```
+
+4. Start the server apart from your shell, so it outlives the turn. Port 0 takes a free port. A fixed port fails when an older tour has it.
+
+   ```bash
+   node -e 'const fs=require("fs"),[s,d]=process.argv.slice(1),o=fs.openSync(d+"/server.log","w");const c=require("child_process").spawn(process.execPath,[s,"open",d,"--port","0","--no-open"],{detached:true,stdio:["ignore",o,o]});c.unref();fs.writeFileSync(d+"/server.pid",""+c.pid)' "$S" "$DIR"
+   ```
+
+5. Read its address from the log, and check that it answers. The log has the address within a few seconds, or the error.
+
+   ```bash
+   URL=$(grep -o 'http://127.0.0.1:[0-9]*' "$DIR/server.log" | head -1)
+   curl -fsS -o /dev/null "$URL/"
+   ```
+
+6. Set `"tour": { "state": "ready", "url": "http://127.0.0.1:PORT/", "ask": 1 }` with the port from the log. Then open it once: `open "$URL/"`.
+
+- When a step fails, set `"tour": { "state": "failed", "note": "<one sentence>", "ask": 1 }`. The person can ask again, and that message has the next number.
+- When the person asks again and the folder has a tour that passes `check`, start at step 4.
+- The server's process id is in `$DIR/server.pid`. Stop an old server with `kill` before you start another for the same folder.
+- Everything stays on this computer. Don't publish the tour, and don't upload the diff.
+- The person's comments on the tour land in `$DIR/feedback.json`.
 
 ### `strips`
 

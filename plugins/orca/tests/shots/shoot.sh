@@ -1,5 +1,5 @@
 #!/bin/bash
-# Draws a .clyde file with the plugin's page in headless Chromium, light and dark, at 2200, 1440 and 520px, at 1220px (a sheet
+# Draws a .clyde file with the plugin's page in headless Chromium, light and dark, at 2200, 1512, 1440 and 520px, at 1220px (a sheet
 # alone on a 14-inch laptop) and at 600px (beside the chat). Those two have about 760px of height.
 # It prints one line for each picture: text that's cut off, that runs off the page, that's under 14px, or that lies on other text.
 #   tests/shots/shoot.sh [file.clyde] [folder for the pictures] [page folder, to draw an older page]
@@ -23,6 +23,7 @@ window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: 
   plugin: { request: async (n, i) => {
     (window.asked ??= []).push([n, i]);
     if (n === 'sheet.read') return { linked: true, stamp: q.get('stamp') || 'WORKING', answers: structuredClone(kept) };
+    if (n === 'sheet.open') return {};
     if (n === 'sheet.log') { if (!(i.file in LOGS)) throw new Error('This log is missing.'); return { text: LOGS[i.file], cut: false }; }
     const a = { said: i.said ?? 'approve', at: '', phase: n === 'sheet.hold' ? 'held' : 'sent' };
     for (const k of i.held ?? []) kept[k].phase = 'sent';
@@ -59,7 +60,7 @@ html = html.replace('<script type="module" src="desk.ts"></script>', stub + '<sc
 open(sys.argv[3], 'w').write(html)
 PY
 chrome="$(ls -d "$HOME"/Library/Caches/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell | tail -1)"
-for theme in light dark; do for w in 2200 1440 1220 600 520; do
+for theme in light dark; do for w in 2200 1512 1440 1220 600 520; do
   url="file://$out/$name.html?theme=$theme${EXTRA:-}"
   h=$("$chrome" --headless --disable-gpu --hide-scrollbars --window-size=$w,400 --virtual-time-budget=4000 --dump-dom "$url" 2>/dev/null | grep -o '<pre id="metrics">[^<]*' | sed 's/<pre id="metrics">//; s/&quot;/"/g')
   height=$(echo "$h" | python3 -c 'import sys,json; print(max(760, json.load(sys.stdin)["height"]))')
