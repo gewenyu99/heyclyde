@@ -91,6 +91,16 @@ test("a double click sends one message, and a changed mind sends another", async
   assert.equal(d.orca.count("agent send"), 2);
 });
 
+// The chat took a Start and stopped without doing a step. The page offers Start again and says so.
+test("a Start the chat sat on goes out again when the page asks for it", async () => {
+  const d = mount(), start = { launch: "abc", key: "start", said: "start", message: "start." };
+  await d["sheet.answer"](start);
+  await d["sheet.answer"](start);
+  assert.equal(d.orca.count("agent send"), 1);
+  assert.equal((await d["sheet.answer"]({ ...start, again: true })).phase, "sent");
+  assert.equal(d.orca.count("agent send"), 2);
+});
+
 // Comments wait on the sheet so the person can send them together. Waiting ones must reach nobody, and sending must not lose one.
 test("held comments reach the chat in one message, and wait again if it was refused", async () => {
   let answer: Reply | undefined;

@@ -240,9 +240,10 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       await store(launchBy(id).id, ({ [key]: _, ...rest }) => (said ? { ...rest, [key]: answer } : rest));
       return answer;
     },
-    async "sheet.answer"({ launch: id, key, said, message, held }: { launch: string; key: string; said: string; message: string; held?: string[] }) {
+    /** `again` sends words the chat already took once more: a Start it sat on. */
+    async "sheet.answer"({ launch: id, key, said, message, held, again }: { launch: string; key: string; said: string; message: string; held?: string[]; again?: boolean }) {
       const launch = launchBy(id);
-      return await send(launch, key, said, `From the sheet for quest #${launch.quest}: ${message}`, false, held);
+      return await send(launch, key, said, `From the sheet for quest #${launch.quest}: ${message}`, again === true, held);
     },
     /** Approves one action for its exact words, then tells the chat. The guard uses the approval up. */
     async "sheet.approve"({ launch: id, key, text }: { launch: string; key: string; text: string }) {

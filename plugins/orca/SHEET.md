@@ -46,6 +46,7 @@ The steps you'll take, in order. Write it before you change anything, then wait.
 - `name` is what the step does, in two to four words. `how` says how you'll do it, and `ends` what has to be true before the next step.
 - `skill` groups steps under the skill they come from. `why` on the first of them says why you use it.
 - `state` is `next`, `now`, `done` or `skipped`. The page is one list of steps. The `now` step is open and holds the blocks. A `done` step is one line with its `note`, and opens on a click. Have one step `now` whenever you work or wait for the person, since without one the blocks stand under the list.
+- Leave every step `next` until the person presses Start. What you read to write the plan isn't a step, so don't mark one `done` for it. If you stop later with steps left and nothing asked, the page offers Start again.
 - `agents` is how many run the step at once, 1 when left out. `0` is a step the person does. `agents_done` counts the finished ones.
 - `note` is the progress in a few words while the step runs. Once it's done, it's the result in one sentence, with a number: "Two chats took quest 7 in 10 of 10 runs." It's all the person sees of a closed step.
 - When a comment changes a step, change the step and say what changed in `changed`. The comment stays on the step while its `id` stays the same.
