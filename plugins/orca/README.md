@@ -50,6 +50,8 @@ Codex only runs hooks you trust, and skips the rest without a word. A Codex ques
 
 The hook runs in all your Codex chats and does nothing in the ones Clyde didn't start.
 
+A quest can work in several repos. Its title says which when it points at them, like `wizard#12, docs#7`, and nothing is asked. Otherwise press every repo it needs on its note in the pile, or when you start it. **Change repos** does the same later. The chat starts in the first one, and each other repo gets a workspace of its own. One approval on its sheet covers the work in all of them, and a change in any of them asks again.
+
 Two quests from the pile run at once. One that waits for you frees its place, up to five waiting. Nothing starts with less than 10 GB free. After three refused starts in a row, pickup pauses and says why.
 
 | Stamp | What it means |

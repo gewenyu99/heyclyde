@@ -33,10 +33,12 @@ for (const [how, move] of by) {
       await move(2);
       assert.deepEqual([await wall.bin("pile"), await wall.bin("high")], [[2], [1]]);
       assert.equal(clyde.by(2).pile_rank, 1);
-      assert.match(await wall.words(2), /Which repo\?/);
+      assert.match(await wall.words(2), /Which repos\?/);
       await wall.press(2, "acme/kettle");
       assert.deepEqual([await wall.bin("pile"), clyde.by(2).project], [[2], "acme/kettle"]);
-      assert.doesNotMatch(await wall.words(2), /Which repo|NEEDS A REPO/);
+      assert.doesNotMatch(await wall.words(2), /Which repos|NEEDS A REPO/);
+      await wall.press(2, "Done");
+      assert.deepEqual(await wall.buttons(2), []);
       assert.deepEqual([await wall.says(), await wall.broke()], ["", []]);
     });
   }
@@ -44,7 +46,7 @@ for (const [how, move] of by) {
 
 test("picking a repo later keeps the note's place in the pile", { skip }, async () => {
   const clyde = await wall.show([kettle(1, { pile_rank: 1, project: null }), kettle(2, { pile_rank: 2 }), kettle(3, { pile_rank: 3 })]);
-  await wall.press(1), await wall.press(1, "Pick a repo"), await wall.press(1, "acme/toaster");
+  await wall.press(1), await wall.press(1, "Pick its repos"), await wall.press(1, "acme/toaster");
   assert.deepEqual([await wall.bin("pile"), clyde.by(1).project], [[1, 2, 3], "acme/toaster"]);
 });
 
@@ -72,9 +74,40 @@ test("a quest for an agent the pile can't start has no button for it, and droppi
 });
 
 test("the repos a quest's title names come first", { skip }, async () => {
-  await wall.show([kettle(1, { project: null, title: "Finish the report: toaster#12, zebra#4" })], { repos: ["acme/bread", "acme/kettle", "acme/toaster", "acme/zebra"] });
+  await wall.show([kettle(1, { project: null, title: "Finish the report for toaster and zebra" })], { repos: ["acme/bread", "acme/kettle", "acme/toaster", "acme/zebra"] });
   await wall.key(1, "p");
   assert.deepEqual(await wall.buttons(1), ["acme/toaster", "acme/zebra", "acme/bread", "acme/kettle"]);
+});
+
+// Two repos in the title were asked about as if there could only be one.
+test("a quest whose title points at its repos goes in the pile with all of them, and nothing is asked", { skip }, async () => {
+  await wall.show([kettle(1, { project: null, title: "Finish the report: toaster#12, kettle#4, acme/toaster#13" }), kettle(2, { title: "Boil it, see toaster#9" })]);
+  await wall.key(1, "p"), await wall.key(2, "p");
+  assert.match(await wall.words(1), /^#1\s*toaster, kettle\s/);
+  assert.match(await wall.words(2), /^#2\s*kettle, toaster\s/);
+  assert.deepEqual([await wall.buttons(1), await wall.buttons(2), await wall.bin("pile")], [[], [], [1, 2]]);
+  assert.doesNotMatch(await wall.words(1), /Which repos|NEEDS A REPO/);
+});
+
+test("a quest takes as many repos as the person presses, and any of them can be taken away again", { skip }, async () => {
+  const clyde = await wall.show([kettle(1, { project: null })], { repos: ["acme/bread", "acme/kettle", "acme/toaster"] }), on = () => wall.js(`[...document.querySelectorAll('.repo .list [aria-pressed=true]')].map((b) => b.textContent)`);
+  await wall.key(1, "p"), await wall.press(1, "acme/toaster"), await wall.press(1, "acme/bread");
+  assert.deepEqual([await on(), clyde.by(1).project], [["acme/bread", "acme/toaster"], "acme/toaster"]);
+  await wall.press(1, "Done");
+  assert.match(await wall.words(1), /^#1\s*toaster, bread\s/);
+  await wall.press(1), await wall.press(1, "Change repos"), await wall.press(1, "acme/toaster");
+  assert.deepEqual([await on(), clyde.by(1).project], [["acme/bread"], "acme/bread"]);
+  // The last one stays until there's another.
+  assert.equal(await wall.js(`document.querySelector('.repo .list [aria-pressed=true]').disabled`), true);
+  assert.deepEqual([await wall.says(), await wall.broke()], ["", []]);
+});
+
+test("Start now asks for the repos first, and starts with all of them", { skip }, async () => {
+  const clyde = await wall.show([kettle(1, { project: null })]);
+  await wall.press(1), await wall.press(1, "Start now"), await wall.press(1, "acme/toaster"), await wall.press(1, "acme/kettle");
+  assert.ok(!clyde.calls.some(([tool]) => tool === "start_quest"), "nothing starts while they're being picked");
+  await wall.press(1, "Start it");
+  assert.equal(clyde.calls.find(([tool]) => tool === "start_quest")![1].project, "acme/toaster");
 });
 
 test("beside a chat, a note sent to the pile is still in view", { skip }, async () => {

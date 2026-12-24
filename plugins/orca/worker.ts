@@ -12,17 +12,19 @@ import { type Home, installScripts, openHome } from "./core/home.ts";
 import { json } from "./core/json.ts";
 import { botOf, showChat, showWall } from "./core/place.ts";
 import { sheetPath } from "./core/prompt.ts";
-import { checkouts, homeless } from "./core/repos.ts";
+import { checkouts, homeless, reposOf } from "./core/repos.ts";
 import { needOf, REPLY, replyMessage, stampNow, type Waits } from "./core/need.ts";
 import { type Answer, type Answers, type File, hides, readFile } from "./core/sheet.ts";
 import { readBoard, readChats, start } from "./core/start.ts";
-import { latest, type Launch, launchOf, newsOf, type Quest, type Stamp, stampOf, wallOf } from "./core/wall.ts";
+import { bare, latest, type Launch, launchOf, newsOf, type Quest, type Stamp, stampOf, wallOf } from "./core/wall.ts";
 
 export type WallData = {
   quests: Quest[]; launches: Launch[]; chats: Record<string, string> | null;
   pickup: { on: boolean; paused?: string; last?: { at: string; reason: string } };
-  /** Repos with a checkout on this computer, for "Which repo?". */
+  /** Repos with a checkout on this computer, for "Which repos?". The ones Orca works in come first. */
   repos: string[];
+  /** The repos each open quest will work in, the one its chat starts in first. */
+  homes: Record<string, string[]>;
   /** Quests whose repo has no checkout here. */
   homeless: number[];
   /** What each quest that waits needs from the person, by launch. */
@@ -160,7 +162,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
         bar("Clyde: can't be reached", "warning", e.message);
         throw e;
       });
-      const { pickup, launches: all } = home.read(), launches = Object.values(all).filter((l) => !l.cleared);
+      const { pickup, launches: all, repos: picked } = home.read(), launches = Object.values(all).filter((l) => !l.cleared);
       const trash = board.filter((q) => q.state === "abandoned").sort(latest).slice(0, TRASH);
       const quests = board.filter((q) => q.state === "open" || q.state === "claimed" || trash.includes(q) || launches.some((l) => l.quest === q.id));
       const { chats, waits } = await waiting(quests, launches, list);
@@ -169,16 +171,20 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       return {
         quests, chats, launches, waits, bot: Boolean(botOf(home)),
         pickup: { on: Boolean(pickup.automation), paused: pickup.paused, last: pickup.last },
-        repos: [...new Set(repos.map((r) => r.slug))].sort(),
-        homeless: homeless(repos, quests),
+        repos: [...new Set(repos.toSorted((a, b) => Number(!a.orca) - Number(!b.orca) || a.slug.localeCompare(b.slug)).map((r) => r.slug))],
+        homes: Object.fromEntries(quests.filter((q) => q.state === "open").map((q) => [q.id, reposOf(repos, q, picked).map((c) => c.slug)])),
+        homeless: homeless(repos, quests, picked),
       };
     },
-    async "quest.move"({ id, to, before, project }: { id: number; to: string; before?: number; project?: string }) {
+    /** `repos` are the ones the person picked for it. The board keeps the first, and this computer all of them. */
+    async "quest.move"({ id, to, before, repos }: { id: number; to: string; before?: number; repos?: string[] }) {
+      const project = repos?.[0];
+      if (project) home.change((s) => void ((s.repos ??= {})[id] = repos));
       await clyde("move_quest", { id, to, ...(before ? { before } : {}), ...(project ? { project } : {}) });
       return {};
     },
-    async "quest.start"({ id, project }: { id: number; project?: string }) {
-      const { state, reason } = await start({ clyde, orca: cli, home }, { from: "desk", id, project });
+    async "quest.start"({ id, repos }: { id: number; repos?: string[] }) {
+      const { state, reason } = await start({ clyde, orca: cli, home }, { from: "desk", id, repos });
       return { state, reason };
     },
     /** Shows a quest's sheet, or its workspace while there's no sheet yet. */
@@ -204,8 +210,8 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     },
     /** Orca refuses when the workspace still holds work that isn't committed, and the person sees why. */
     async "quest.clear"({ launch: id }: { launch: string }) {
-      const { workspace } = launchBy(id);
-      if (workspace && existsSync(workspace)) await must(["worktree", "rm", "--worktree", `path:${workspace}`], 100_000);
+      const { workspace, more = [] } = launchBy(id);
+      for (const path of [...more.map((m) => m.path), workspace]) if (path && existsSync(path)) await must(["worktree", "rm", "--worktree", `path:${path}`], 100_000);
       home.change((s) => void (s.launches[id].cleared = true));
       await orca.storage.delete(answersKey(id));
       return {};
@@ -279,7 +285,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
      * agent, so a file has to really be in the workspace, and a tour has to be served from this computer and still be up.
      */
     async "sheet.open"({ launch: id, file, line, url }: { launch: string; file?: string; line?: number; url?: string }) {
-      const { workspace } = launchBy(id);
+      const launch = launchBy(id);
       if (url !== undefined) {
         const to = URL.canParse(url) ? new URL(url) : null;
         if (!to || to.protocol !== "http:" || !LOCAL.has(to.hostname) || to.username || to.password) throw new Error("A tour only opens from this computer.");
@@ -287,9 +293,12 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
         await web.show(to.href);
         return {};
       }
+      // A file in another of the quest's repos starts with that repo's name.
+      const name = String(file ?? ""), at0 = (m: { repo: string; path: string }) => (name.startsWith(`${m.path}/`) ? m.path : name.startsWith(`${bare(m.repo)}/`) && !existsSync(join(launch.workspace ?? "", name)) ? bare(m.repo) : "");
+      const other = launch.more?.find(at0), workspace = other?.path ?? launch.workspace, path = other ? name.slice(at0(other).length + 1) : name;
       if (!workspace) throw new Error("This quest has no workspace.");
       if (line !== undefined && !(Number.isSafeInteger(line) && line > 0)) throw new Error("This line isn't a number.");
-      const root = realpathSync(workspace), at = resolve(root, String(file ?? ""));
+      const root = realpathSync(workspace), at = resolve(root, path);
       if (!at.startsWith(root + sep)) throw new Error("This file is outside the workspace.");
       if (!existsSync(at)) throw new Error("This file isn't in the workspace.");
       const real = realpathSync(at);
@@ -314,9 +323,9 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const launch = launchBy(id);
       if (!launch.workspace) throw new Error("This quest has no workspace.");
       if (hides(text)) throw new Error("This action has characters that don't show, so it can't be approved.");
-      const workspace = realpathSync(launch.workspace);
+      const workspace = realpathSync(launch.workspace), more = (launch.more ?? []).map((m) => realpathSync(m.path));
       // Once the guard has used an approval up, or dropped it because the work changed, a click approves it again.
-      const again = !isApproved(home.approvals, workspace, text), commit = approve(home.approvals, workspace, text);
+      const again = !isApproved(home.approvals, workspace, text), commit = approve(home.approvals, workspace, text, undefined, more);
       const answer = await send(launch, key, "approve",
         `From the sheet for quest #${launch.quest}: approved, once, for the work as it is now at ${commit.slice(0, 9)}. Run exactly this from ${workspace}, before you change any file:\n\n${text}`, again);
       if (answer.phase === "refused") withdraw(home.approvals, workspace, text);

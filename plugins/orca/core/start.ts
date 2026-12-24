@@ -6,7 +6,7 @@ import type { Clyde } from "./clyde.ts";
 import { codexNeeds, guardCodex } from "./codex.ts";
 import type { Home } from "./home.ts";
 import { questPrompt } from "./prompt.ts";
-import { type Checkout, checkoutFor, checkouts, homeless } from "./repos.ts";
+import { type Checkout, checkouts, homeless, reposOf } from "./repos.ts";
 import { agentFor, type Chats, type Launch, type Quest, waitingIds } from "./wall.ts";
 import { guardWorkspace } from "./workspace.ts";
 
@@ -68,29 +68,40 @@ async function settle({ orca, home }: Deps) {
   });
 }
 
-export async function start(deps: Deps, ask: { from: "pile" } | { from: "desk"; id: number; project?: string }): Promise<Outcome> {
+/** `repos` are the ones the person picked just now, the one the chat starts in first. */
+type Ask = { from: "pile" } | { from: "desk"; id: number; repos?: string[] };
+export async function start(deps: Deps, ask: Ask): Promise<Outcome> {
   return await deps.home.locked(() => startLocked(deps, ask));
 }
 
-async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; id: number; project?: string }): Promise<Outcome> {
+async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
   const { clyde, orca, home } = deps, now = deps.now ?? (() => new Date());
   await settle(deps);
   const free = (deps.freeGb ?? (() => freeGb(home.dir)))();
   if (free < MIN_FREE_GB) return { state: "nothing", reason: `Only ${free.toFixed(1)} GB is free. Nothing starts below ${MIN_FREE_GB} GB.` };
 
   const repos = await (deps.repos ?? (() => checkouts(orca)))();
+  if (ask.from === "desk" && ask.repos?.length) home.change((s) => void ((s.repos ??= {})[ask.id] = ask.repos!));
+  const picked = home.read().repos;
   let taken: { quest: Quest | null; again?: boolean; reason?: string };
   if (ask.from === "pile") {
     const [{ chats }, board] = await Promise.all([readChats(orca), readBoard(clyde)]);
     const waiting = waitingIds(board, Object.values(home.read().launches), chats, now().getTime());
     const cant = board.filter((q) => q.state === "open" && !agentFor(q)).map((q) => q.id);
-    taken = await clyde("start_quest", { from: "pile", waiting, skip: [...new Set([...homeless(repos, board), ...cant])] });
+    // Clyde passes over a quest with no repo. When its title or the person says where it works, it's told that first.
+    const pile = board.filter((q) => q.state === "open" && q.pile_rank !== null).sort((a, b) => a.pile_rank! - b.pile_rank! || a.id - b.id);
+    for (const [i, q] of pile.entries()) {
+      const main = !q.project && !cant.includes(q.id) && reposOf(repos, q, picked)[0];
+      if (main) await clyde("move_quest", { id: q.id, to: "pile", project: main.slug, ...(pile[i + 1] ? { before: pile[i + 1].id } : {}) });
+    }
+    taken = await clyde("start_quest", { from: "pile", waiting, skip: [...new Set([...homeless(repos, board, picked), ...cant])] });
   } else {
     // Asked before the quest is taken, so it keeps its place in the pile.
     const it = (await readBoard(clyde)).find((q) => q.id === ask.id);
     const not = (why: string): Outcome => ({ state: "nothing", reason: `#${it!.id} ${it!.title} didn't start. ${why}.` });
     if (it && !agentFor(it)) return not(`It's for ${it.assignee}, and the desk can only start Claude and Codex, because its guard doesn't work in other agents yet`);
-    taken = await clyde("start_quest", { from: "desk", id: ask.id, ...(ask.project ? { project: ask.project } : {}) });
+    const main = it && (picked?.[it.id] || !it.project) ? reposOf(repos, it, picked)[0] : undefined;
+    taken = await clyde("start_quest", { from: "desk", id: ask.id, ...(main ? { project: main.slug } : {}) });
   }
   const quest = taken.quest;
   if (!quest) return { state: "nothing", reason: WHY[taken.reason ?? ""] ?? "Clyde had nothing to start." };
@@ -113,7 +124,7 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
 
   /** Nothing runs for this quest, and that's certain. Clyde puts it back where it was. */
   const refused = async (why: string): Promise<Outcome> => {
-    if (launch.workspace) await orca(["worktree", "rm", "--worktree", `path:${launch.workspace}`], 60_000);
+    for (const path of [launch.workspace, ...(launch.more ?? []).map((m) => m.path)]) if (path) await orca(["worktree", "rm", "--worktree", `path:${path}`], 60_000);
     let back = "";
     try {
       await clyde("start_quest", { id: quest.id, started_at: quest.started_at, refused: true });
@@ -129,18 +140,29 @@ async function startLocked(deps: Deps, ask: { from: "pile" } | { from: "desk"; i
 
   const agent = agentFor(quest);
   if (!agent) return refused(`It was given to ${quest.assignee} while it was starting.`);
-  const checkout = checkoutFor(repos, quest.project);
+  const [checkout, ...rest] = reposOf(repos, quest, picked);
   if (!checkout) return refused(`There's no checkout of ${quest.project} on this computer.`);
-  if (!checkout.orca) {
-    const added = await orca(["repo", "add", "--path", checkout.path]);
-    if (!added.ok) return refused(`Orca wouldn't add ${checkout.path}: ${added.error}`);
-    checkout.orca = added.result.repo?.id;
-  }
-  const made = await orca(["worktree", "create", "--repo", checkout.orca ? `id:${checkout.orca}` : `path:${checkout.path}`, "--name", launch.name, "--no-parent"], 150_000);
-  // No chat was asked for yet, so even a lost answer here means nothing runs. At worst it leaves an empty workspace.
-  const workspace = made.ok ? made.result?.worktree?.path : undefined;
-  if (!workspace) return refused(`Orca didn't make a workspace: ${made.ok ? "its answer has no path." : made.error}`);
+  /** A workspace in one repo, or why there's none. No chat was asked for yet, so even a lost answer means nothing runs. At worst it leaves an empty workspace. */
+  const make = async (c: Checkout): Promise<{ path: string } | { why: string }> => {
+    if (!c.orca) {
+      const added = await orca(["repo", "add", "--path", c.path]);
+      if (!added.ok) return { why: `Orca wouldn't add ${c.path}: ${added.error}` };
+      c.orca = added.result.repo?.id;
+    }
+    const made = await orca(["worktree", "create", "--repo", c.orca ? `id:${c.orca}` : `path:${c.path}`, "--name", launch.name, "--no-parent"], 150_000);
+    const path = made.ok ? made.result?.worktree?.path : undefined;
+    return path ? { path } : { why: `Orca didn't make a workspace${rest.length ? ` in ${c.slug}` : ""}: ${made.ok ? "its answer has no path." : made.error}` };
+  };
+  const first = await make(checkout);
+  if ("why" in first) return refused(first.why);
+  const workspace = first.path;
   save({ workspace });
+  if (rest.length) {
+    const others = await Promise.all(rest.map(async (c) => ({ repo: c.slug, ...(await make(c)) })));
+    save({ more: others.flatMap((o) => ("path" in o ? [{ repo: o.repo, path: o.path }] : [])) });
+    const failed = others.find((o) => "why" in o);
+    if (failed && "why" in failed) return refused(failed.why);
+  }
   try {
     (deps.guard ?? ((path, agent) => (guardWorkspace(home, path), agent === "codex" && guardCodex(home, path))))(workspace, agent);
   } catch (e) {

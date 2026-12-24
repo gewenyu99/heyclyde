@@ -134,7 +134,8 @@ aside { position: sticky; top: 16px; display: flex; flex-direction: column; gap:
 .red::after { content: ""; position: absolute; left: 0; right: 4%; bottom: -6px; height: 5px; border-bottom: 2.4px solid var(--bad); border-radius: 50%; transform: rotate(-.8deg) }
 .repo { margin-top: 8px; font-size: 12px }
 .repo em { font-style: normal; color: var(--ink2); display: block; margin-bottom: 5px }
-.repo div { max-height: 116px; overflow: auto }
+.repo .list { max-height: 132px; overflow: auto } .repo .list [aria-pressed=true] { background: var(--blue); border-color: var(--blue); color: var(--p1) } .repo .list [disabled] { cursor: default }
+.repo .do button { border: 0; background: none; padding: 0; margin: 4px 0 0; font-size: 13px }
 .repo button { border: 1px solid var(--sedge); background: var(--p1); border-radius: 4px; padding: 1px 7px; margin: 0 4px 4px 0 }
 
 /* Sheet. Sized for a laptop first: a pane of about 1220x760, or 600x760 beside the chat, holds one step without scrolling.

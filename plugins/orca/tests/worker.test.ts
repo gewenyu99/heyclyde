@@ -244,3 +244,18 @@ test("a tour opens only from this computer, and says when its server has stopped
   await assert.rejects(open("http://127.0.0.1:4801/"), /has stopped/);
   assert.equal(shown.length, 2);
 });
+
+test("a sheet opens files in the quest's other repos, and clearing it away takes all its workspaces", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, other = mkdtempSync(join(d.home.dir, "ws-")), opened = () => d.orca.calls.filter((a) => a[0] === "file").at(-1)!;
+  writeFileSync(join(ws, "a.ts"), ""), writeFileSync(join(other, "b.ts"), ""), writeFileSync(join(d.home.dir, "secret.txt"), "");
+  d.home.change((s) => void (s.launches.abc.more = [{ repo: "acme/tea-pot", path: other }]));
+  await d["sheet.open"]({ launch: "abc", file: "a.ts" });
+  assert.ok(opened().includes(`path:${ws}`));
+  for (const file of ["tea-pot/b.ts", join(other, "b.ts")]) {
+    await d["sheet.open"]({ launch: "abc", file, line: 3 });
+    assert.ok(opened()[2].endsWith("/b.ts") && opened().includes(`path:${other}`), file);
+  }
+  await assert.rejects(d["sheet.open"]({ launch: "abc", file: "tea-pot/../secret.txt" }), /outside the workspace/);
+  await d["quest.clear"]({ launch: "abc" });
+  assert.deepEqual(d.orca.calls.filter((a) => a[1] === "rm").map((a) => a.at(-1)), [`path:${other}`, `path:${ws}`]);
+});

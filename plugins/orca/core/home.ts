@@ -3,6 +3,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import type { Picked } from "./repos.ts";
 import type { Launch } from "./wall.ts";
 
 export type Pickup = {
@@ -16,7 +17,7 @@ export type Pickup = {
 };
 /** The bot in Orca: its name and folder, urgent quests it already offered, when it last gave the daily brief, and a hash of the SOUL.md it was given. */
 export type Bot = { name?: string; folder?: string; offered: number[]; briefed?: string; soul?: string };
-export type State = { pickup: Pickup; launches: Record<string, Launch>; bot?: Bot };
+export type State = { pickup: Pickup; launches: Record<string, Launch>; bot?: Bot; repos?: Picked };
 
 export type Home = ReturnType<typeof openHome>;
 export const homeDir = () => join(process.env.CLYDE_HOME || join(homedir(), ".clyde"), "orca");

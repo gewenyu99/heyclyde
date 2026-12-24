@@ -1,17 +1,24 @@
 // What a started chat is told.
 import { join } from "node:path";
 import { ORCA } from "./cli.ts";
-import type { Launch } from "./wall.ts";
+import { bare, type Launch } from "./wall.ts";
 
 export const sheetPath = (quest: number) => `.clyde/quest-${quest}.clyde`;
 
-export function questPrompt(launch: Pick<Launch, "id" | "quest" | "title">, app: string, guarded = true): string {
+/** Where the quest's other repos are. A path on the sheet starts with the repo's name, so a click opens the right file. */
+const others = (more: Launch["more"] = []) => (more.length ? `
+
+This quest covers ${more.length + 1} repos. You're in the workspace of the first. The others have one of their own, on a new branch, and their work belongs there:
+${more.map((m) => `- ${m.repo}: ${m.path}`).join("\n")}
+On the sheet, start the path of a file in one of them with the repo's name, like ${bare(more[0].repo)}/README.md. Stay in this folder and run commands for them from here, like git -C "${more[0].path}" status. An action that leaves this computer gets an action block for each repo.` : "");
+
+export function questPrompt(launch: Pick<Launch, "id" | "quest" | "title" | "more">, app: string, guarded = true): string {
   const sheet = sheetPath(launch.quest);
-  return `Work on Clyde quest #${launch.quest}: ${launch.title}
+  return `Work on Clyde quest #${launch.quest}: ${launch.title}${others(launch.more)}
 
 1. Claim it first with Clyde's claim_quest, id ${launch.quest}. The reply has the brief, the artifacts and done_when. If the claim is refused, say why in one line and stop. Do nothing else.
 2. Plan before you change anything. Write the steps you'll take as the sheet's "plan", named after the stages of the skill you follow, then end your turn. The person comments on steps and presses Start. Both arrive here as messages. Work that is one step needs no plan.
-3. Do the work in this workspace until done_when holds. Where a step splits into separate parts, like causes to test, reviews or sources to read, run one agent for each at the same time, if your app can. Update the plan on the sheet each time a step or an agent finishes. Keep each step's log as you go: write the whole output of a command to a file in .clyde/logs and name it in the log. When a step is done, move its blocks into it, so the person can open it later.
+3. Do the work in ${launch.more?.length ? "these workspaces" : "this workspace"} until done_when holds. Where a step splits into separate parts, like causes to test, reviews or sources to read, run one agent for each at the same time, if your app can. Update the plan on the sheet each time a step or an agent finishes. Keep each step's log as you go: write the whole output of a command to a file in .clyde/logs and name it in the log. When a step is done, move its blocks into it, so the person can open it later.
 4. Show the work on a sheet, not in the chat. Write ${sheet} as JSON with "kind": "sheet", "quest": ${launch.quest}, "launch": "${launch.id}", a "title" that says what's wrong in one short sentence, "plan" and "blocks". Read ${join(app, "SHEET.md")} for the blocks before you write it. The person reads code as lines with values, not as paragraphs. Once it exists, open it once with: ${ORCA} file open ${sheet}
 5. A question goes on the sheet as a decision block, never in the chat, because the person works from the sheet. Then end your turn. The answer arrives here as a message. Don't end a turn with nothing on the sheet to press while the quest is open. Go on, or ask.
 6. Nothing leaves this computer without the person's click. That covers pushes, pull requests, comments, messages, releases, deploys and any write to an online service. Reading and fetching are fine. When you need one, commit the work first, put the exact command on the sheet as an action block, and end your turn. ${guarded ? "A guard stops such commands until then. If it stops you, don't look for another way." : "No guard checks this chat, so the rule is yours to keep: never push, post, publish or deploy without the person's yes."}

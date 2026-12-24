@@ -58,7 +58,7 @@ export function fakeClyde(quests: Quest[], now = () => Date.now()) {
   return { clyde, calls, by };
 }
 
-export function fakeOrca(answers: { launch?: () => Reply; create?: () => Reply; send?: (args: string[]) => Reply } = {}) {
+export function fakeOrca(answers: { launch?: () => Reply; create?: (args: string[]) => Reply; send?: (args: string[]) => Reply } = {}) {
   const calls: string[][] = [], agents: { orcaSessionId: string; kind: string; state: string; worktreeId: string; lastAssistantMessage?: string }[] = [], automations: { id: string; name: string }[] = [];
   const plugins = [{ pluginKey: "local.other", version: "1.0.0", status: "running" }, { pluginKey: "someone.clyde", version: "9.9.9", status: "running" }];
   const flag = (args: string[], name: string) => args[args.indexOf(name) + 1];
@@ -68,7 +68,7 @@ export function fakeOrca(answers: { launch?: () => Reply; create?: () => Reply; 
     const ok = (result: any): Reply => ({ ok: true, result });
     switch (args.slice(0, 2).join(" ")) {
       case "agent list": return ok({ agents: structuredClone(agents), truncated: false });
-      case "worktree create": return answers.create?.() ?? ok({ worktree: { id: `r::/ws/${flag(args, "--name")}`, path: `/ws/${flag(args, "--name")}` } });
+      case "worktree create": return answers.create?.(args) ?? ok({ worktree: { id: `r::/ws/${flag(args, "--name")}`, path: `/ws/${flag(args, "--name")}` } });
       case "worktree list": return ok({ worktrees: [{ path: "/home/ws", hostId: "local" }] });
       case "agent launch": {
         const answer = answers.launch?.();
@@ -124,4 +124,4 @@ export function botFolder(root: string, avatar = "mascot:J1"): string {
   writeFileSync(join(folder, "bot.json"), JSON.stringify({ id: "b", name: "Clyde", avatar }));
   return folder;
 }
-export const REPOS = async () => [{ slug: "a/b", path: "/code/b", orca: "repo-1" }];
+export const REPOS = async () => [{ slug: "a/b", path: "/code/b", orca: "repo-1" }, { slug: "a/c", path: "/code/c", orca: "repo-2" }];

@@ -1,5 +1,5 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
-import { agentFor, type Bin, Board, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
+import { agentFor, bare, type Bin, Board, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
 import { needText } from "../core/need.ts";
 import { type Answer, visible } from "../core/sheet.ts";
 import type { WallData } from "../worker.ts";
@@ -25,8 +25,10 @@ export function showWall(root: HTMLElement): () => void {
   let open: number | null = null, dragging = false;
   /** Whether the trash shows what's in it, and the last quest thrown there, until something else moves. */
   let rummaging = false, thrown: number | null = null;
-  /** The quest being asked "Which repo?", and what to do with the answer. */
-  let asking: { id: number; then: (repo: string) => void } | null = null;
+  /** The quest whose repos are being picked, and the ones picked so far. `first` stand on top while it's open. `start` starts it with them. In the pile each press counts at once. */
+  let asking: { id: number; picked: string[]; first: string[]; start: boolean } | null = null;
+  const pickRepos = (id: number, start: boolean, picked: string[] = []) => ({ id, picked, first: picked, start });
+  const homes = (id: number) => board.value?.homes[id] ?? [];
   const starting = new Set<number>();
   /** What's being written to each chat that stopped, and the ones it's on its way to. By launch. */
   const drafts = new Map<string, string>(), replying = new Set<string>();
@@ -35,16 +37,16 @@ export function showWall(root: HTMLElement): () => void {
   const tell = (text = "") => says.replaceChildren(...(text ? [h("p", { class: "says" }, text)] : []));
   const fail = (e: unknown) => tell((e as Error).message);
 
-  function move(note: Note, to: Bin, before?: number, project?: string) {
+  function move(note: Note, to: Bin, before?: number) {
     const { quest } = note;
     if (note.bin === "you" || to === "you") return draw();
     tell(), open = null, thrown = null;
     // A note always goes where it's put. One with no repo here is asked for it in the pile, since pickup passes it over until then.
-    const homeless = to === "pile" && !project && board.value!.homeless.includes(quest.id);
-    asking = homeless ? { id: quest.id, then: (repo) => move(note, "pile", after(quest.id), repo) } : null;
+    const homeless = to === "pile" && board.value!.homeless.includes(quest.id);
+    asking = homeless ? pickRepos(quest.id, false) : null;
     // High holds urgent notes too. Dropping one where it already is changes nothing.
     if (to === note.bin && to !== "pile") return draw();
-    board.move((quests) => moved(quests, quest.id, to, before, project), () => ask("quest.move", { id: quest.id, to, before, project })).catch((e) => (asking?.id === quest.id && (asking = null, draw()), fail(e)));
+    board.move((quests) => moved(quests, quest.id, to, before), () => ask("quest.move", { id: quest.id, to, before })).catch((e) => (asking?.id === quest.id && (asking = null, draw()), fail(e)));
     if (homeless) body.querySelector(`[data-id="${quest.id}"]`)?.scrollIntoView({ block: "nearest" });
   }
   function throwAway({ quest }: Note) {
@@ -55,17 +57,17 @@ export function showWall(root: HTMLElement): () => void {
     tell(), thrown = null;
     board.move((quests) => moved(quests, id, "wall"), () => ask("quest.move", { id, to: "wall" })).catch(fail);
   }
-  function begin(note: Note, project?: string) {
+  function begin(note: Note, repos?: string[]) {
     const { id } = note.quest;
     if (starting.has(id)) return;
-    if (!project && board.value?.homeless.includes(id)) {
-      asking = { id, then: (repo) => begin(note, repo) };
+    if (!repos && board.value?.homeless.includes(id)) {
+      asking = pickRepos(id, true);
       return draw();
     }
     asking = null, open = null, tell();
     starting.add(id);
     draw();
-    ask<{ state: string; reason: string }>("quest.start", { id, project }, START_MS)
+    ask<{ state: string; reason: string }>("quest.start", { id, repos }, START_MS)
       .then(({ state, reason }) => state === "started" || tell(reason), fail)
       .finally(() => (starting.delete(id), board.refresh()));
   }
@@ -95,13 +97,23 @@ export function showWall(root: HTMLElement): () => void {
     return pile[pile.indexOf(id) + 1];
   };
 
-  function whichRepo(note: Note) {
-    // The repos its title names come first, since the list is long and its box is short.
-    const names = (r: string) => note.quest.title.toLowerCase().includes(r.split("/").at(-1)!), all = board.value?.repos ?? [];
-    const repos = [...all.filter(names), ...all.filter((r) => !names(r))];
+  /** Adds a repo to the ones a quest works in, or takes it away. */
+  function pick(note: Note, repo: string) {
+    if (!asking) return;
+    const { id } = note.quest, picked = asking.picked.includes(repo) ? asking.picked.filter((r) => r !== repo) : [...asking.picked, repo];
+    asking = { ...asking, picked };
+    if (asking.start || !picked.length) return draw();
+    const before = after(id);
+    tell(), board.move((quests) => moved(quests, id, "pile", before, picked[0]), () => ask("quest.move", { id, to: "pile", before, repos: picked })).catch(fail);
+  }
+  function whichRepos(note: Note) {
+    // The ones it has come first, then the ones its title names, since the list is long and its box is short. A press moves nothing.
+    const { picked, first, start } = asking!, names = (r: string) => note.quest.title.toLowerCase().includes(bare(r)), all = board.value?.repos ?? [], rest = all.filter((r) => !first.includes(r));
+    const repos = [...first, ...rest.filter(names), ...rest.filter((r) => !names(r))], only = !start && picked.length === 1;
     return h("div", { class: "repo" },
-      h("em", null, note.quest.project ? `There's no checkout of ${note.quest.project} here. Which repo?` : repos.length ? "Which repo?" : "Orca knows no repos yet. Add a project first."),
-      h("div", null, ...repos.map((r) => button(r, () => asking?.then(r)))));
+      h("em", null, picked.length ? "It works in these. Press more to add them." : !all.length ? "Orca knows no repos yet. Add a project first." : `${note.quest.project ? `There's no checkout of ${note.quest.project} here. ` : ""}Which repos? Pick every one it needs.`),
+      h("div", { class: "list" }, ...repos.map((r) => h("button", { "aria-pressed": String(picked.includes(r)), disabled: only && r === picked[0], title: only && r === picked[0] ? "Add another before you take this one away" : undefined, onclick: (e: Event) => (e.stopPropagation(), pick(note, r)) }, r))),
+      picked.length ? h("div", { class: "do" }, start ? button("Start it", () => begin(note, picked)) : button("Done", () => (asking = null, draw()))) : null);
   }
 
   function noteEl(note: Note, next = false): HTMLElement {
@@ -109,7 +121,7 @@ export function showWall(root: HTMLElement): () => void {
     // Pickup passes these over, so the pile says which ones they are.
     const away = note.bin === "pile" && !stamp && board.value!.homeless.includes(quest.id);
     const el = h("div", { class: `s n${isOpen ? " open" : ""}${stamp || away ? " stamped" : ""}`, tabindex: 0, role: "button", "aria-expanded": String(isOpen), "data-id": quest.id },
-      h("div", { class: "from" }, `#${quest.id}`, h("span", null, [quest.project?.split("/").at(-1), agentFor(quest) === "claude" ? "" : `for ${quest.assignee}`].filter(Boolean).join(", ")), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
+      h("div", { class: "from" }, `#${quest.id}`, h("span", null, [(homes(quest.id).length ? homes(quest.id) : quest.project ? [quest.project] : []).map(bare).join(", "), agentFor(quest) === "claude" ? "" : `for ${quest.assignee}`].filter(Boolean).join(", ")), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
       h("b", null, quest.title),
       isOpen ? h("div", { class: "more" }, h("strong", null, "Done when "), quest.done_when) : null,
       isOpen && quest.brief ? h("div", { class: "more" }, quest.brief) : null,
@@ -117,12 +129,12 @@ export function showWall(root: HTMLElement): () => void {
       isOpen && away ? h("div", { class: "more" }, `Pickup passes it over: ${quest.project ? `there's no checkout of ${quest.project} here` : "it names no repo"}.`) : null,
       isOpen ? h("div", { class: "when" }, `Posted ${day(quest.created_at)}. Changed ${day(quest.updated_at)}.`) : null,
       isOpen ? h("div", { class: "do" },
-        away ? button("Pick a repo", () => move(note, "pile", after(quest.id))) : null,
+        note.bin === "pile" && agentFor(quest) ? button(away ? "Pick its repos" : "Change repos", () => (asking = pickRepos(quest.id, false, homes(quest.id)), open = null, draw())) : null,
         note.bin !== "you" && agentFor(quest) ? button("Start now", () => begin(note)) : null,
         note.bin !== "you" && note.bin !== "pile" && agentFor(quest) ? button("Move to the pile", () => move(note, "pile")) : null,
         note.launch?.workspace ? button("Look for its chat", act("quest.open", { launch: note.launch.id })) : null,
         button("Throw away", () => throwAway(note))) : null,
-      asking?.id === quest.id ? whichRepo(note) : null,
+      asking?.id === quest.id ? whichRepos(note) : null,
       starting.has(quest.id) ? h("i", { class: "stamp dim", style: "font-style:normal" }, "STARTING") : stamp ? h("i", { class: `stamp ${BAD.includes(stamp) ? "bad" : "dim"}`, style: "font-style:normal" }, stamp) : away ? h("i", { class: "stamp dim", style: "font-style:normal" }, "NEEDS A REPO") : null);
     el.onkeydown = (e) => {
       if (e.target !== el || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -264,7 +276,7 @@ export function showWall(root: HTMLElement): () => void {
       return el;
     });
     const read = new Map([...body.querySelectorAll<HTMLElement>("[data-said]")].map((e) => [e.dataset.said!, e.scrollTop]));
-    const active = document.activeElement, keep = active instanceof HTMLElement ? active.dataset.id : undefined, at0 = active instanceof HTMLInputElement && active.dataset.reply ? { launch: active.dataset.reply, from: active.selectionStart, to: active.selectionEnd } : null;
+    const listed = body.querySelector(".repo .list")?.scrollTop ?? 0, active = document.activeElement, keep = active instanceof HTMLElement ? active.dataset.id : undefined, at0 = active instanceof HTMLInputElement && active.dataset.reply ? { launch: active.dataset.reply, from: active.selectionStart, to: active.selectionEnd } : null;
     body.replaceChildren(
       h("div", { class: "bins" }, ...full.map(binEl), bare.length ? h("div", { class: "bare-bins" }, ...bare.map(binEl)) : null),
       h("aside", null, h("section", { class: "pile", "data-bin": "pile" }, ...pickupEl(value.pickup),
@@ -274,6 +286,7 @@ export function showWall(root: HTMLElement): () => void {
         h("div", { class: `spike${stack.length ? "" : " bare"}` }, spikeTip(),
           h("div", { class: "zone" }, ...(stack.length ? stack : [h("p", { class: "none" }, "Stick notes here.")])), spikeFoot())), trashEl(trash)));
     if (keep) body.querySelector<HTMLElement>(`[data-id="${keep}"]`)?.focus({ preventScroll: true });
+    body.querySelector(".repo .list")?.scrollTo(0, listed);
     // A chat's question stands at the end of what it said.
     body.querySelectorAll<HTMLElement>("[data-said]").forEach((e) => void (e.scrollTop = read.get(e.dataset.said!) ?? e.scrollHeight));
     // The board is read every 30 seconds, and someone may be in the middle of a word.

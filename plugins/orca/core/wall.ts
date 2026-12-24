@@ -14,7 +14,15 @@ export type Launch = {
   /** launching: nobody has heard back yet. started: Orca took it. unconfirmed: Orca's answer was lost and no chat was found. */
   phase: "launching" | "started" | "unconfirmed";
   name: string; workspace?: string; chat?: string; cleared?: boolean;
+  /** The workspaces in the quest's other repos. Its chat runs in `workspace` and works in all of them. */
+  more?: { repo: string; path: string }[];
 };
+
+/** A repo's name without its owner. */
+export const bare = (slug: string) => slug.split("/").at(-1)!;
+/** Repos a title points at, like wizard#12, acme/wizard#12 or a link to one. */
+export const namedIn = (title: string): string[] =>
+  [...title.matchAll(/github\.com\/([\w.-]+\/[\w.-]+)|(?<![\w./-])((?:[\w.-]+\/)?[\w.-]+)#\d/gi)].map((m) => m[1] ?? m[2]);
 
 /** Orca's chats by session id. Null when Orca couldn't be asked. */
 export type Chats = Record<string, string> | null;

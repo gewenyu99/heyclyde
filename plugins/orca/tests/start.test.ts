@@ -235,3 +235,43 @@ test("an answer from the orca CLI is a refusal only when Orca says so", () => {
   assert.equal((readReply("", "killed") as { sure: boolean }).sure, false);
   assert.deepEqual(cleanEnv({ PATH: "/bin", ORCA_AGENT_SESSION_ID: "x", ORCA_USER_DATA_PATH: "/p" }), { PATH: "/bin", ORCA_USER_DATA_PATH: "/p" });
 });
+
+/** An Orca whose workspaces tell their repos apart. `broken` is the repo it can't make one in. */
+function several(quests: Parameters<typeof desk>[0], broken = "") {
+  const d = desk(quests, { create: (args) => {
+    const repo = args[args.indexOf("--repo") + 1].slice(3);
+    return repo === broken ? { ok: false, sure: true, error: "No room." } : { ok: true, result: { worktree: { path: `/ws/${repo}` } } };
+  } });
+  return d;
+}
+const promptOf = (d: ReturnType<typeof desk>) => d.orca.calls.find((a) => a[1] === "launch")!.at(-1)!;
+
+test("a quest in two repos gets a workspace in each, one chat, and one guard", async () => {
+  const d = several([quest(1, { title: "Finish b#1 and c#2" })]), { state, launch } = await start(d.deps, { from: "desk", id: 1 });
+  assert.equal(state, "started");
+  assert.deepEqual([launch!.workspace, launch!.more], ["/ws/repo-1", [{ repo: "a/c", path: "/ws/repo-2" }]]);
+  assert.deepEqual([d.guarded, d.orca.count("agent launch"), d.launches()], [["/ws/repo-1"], 1, [launch]]);
+  assert.match(promptOf(d), /covers 2 repos[^]*- a\/c: \/ws\/repo-2[^]*like c\/README\.md/);
+  const alone = desk();
+  await start(alone.deps, { from: "desk", id: 1 });
+  assert.doesNotMatch(promptOf(alone), /This quest covers/);
+});
+
+test("when one of the workspaces can't be made, nothing starts and none is left behind", async () => {
+  const d = several([quest(1, { title: "Finish b#1 and c#2" })], "repo-2"), { state, reason } = await start(d.deps, { from: "desk", id: 1 });
+  assert.equal(state, "refused");
+  assert.match(reason, /in a\/c: No room/);
+  assert.deepEqual(d.orca.calls.filter((a) => a[1] === "rm").map((a) => a.at(-1)), ["path:/ws/repo-1"]);
+  assert.deepEqual([d.launches(), d.orca.count("agent launch")], [[], 0]);
+});
+
+test("pickup starts a quest that names no repo when its title or the person says where, and the pile keeps its order", async () => {
+  const d = several([quest(1, { pile_rank: 1, project: null }), quest(2, { pile_rank: 2, project: null, title: "Finish c#2 and b#1" }), quest(3, { pile_rank: 3 }), quest(4, { pile_rank: 4, project: null })]);
+  d.home.change((s) => void (s.repos = { 4: ["a/b", "a/c"] }));
+  const { launch } = await start(d.deps, { from: "pile" });
+  assert.deepEqual([launch!.quest, launch!.workspace, launch!.more!.map((m) => m.repo)], [2, "/ws/repo-2", ["a/b"]]);
+  const left = [1, 3, 4].map((id) => d.clyde.by(id).pile_rank!);
+  assert.deepEqual(left, left.toSorted((a, b) => a - b));
+  assert.deepEqual([1, 2, 4].map((id) => d.clyde.by(id).project), [null, "a/c", "a/b"]);
+  assert.equal((await start(d.deps, { from: "pile" })).launch!.quest, 3);
+});

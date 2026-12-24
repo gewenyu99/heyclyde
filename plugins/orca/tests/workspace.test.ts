@@ -105,3 +105,16 @@ test("a guard that breaks refuses everything", () => {
   assert.throws(() => guardWorkspace(w.home, w.ws, process.execPath), /guard doesn't work/);
   assert.equal(spawnSync("/bin/sh", ["-c", w.command.replace(process.execPath, "/no/such/binary")], { input: "{}" }).status, 2);
 });
+
+// A quest in two repos sends work from both, so a change in either one asks for a new approval.
+test("an approval holds for the work in every repo of the quest", () => {
+  const w = workspace(), other = join(w.dir, "other"), run = `npm --prefix "${other}" publish`, allow = () => approve(w.home.approvals, w.ws, run, undefined, [other]);
+  mkdirSync(other), w.git(other, "init", "-q"), writeFileSync(join(other, "b.txt"), "b\n"), w.git(other, "add", "."), w.git(other, "commit", "-qm", "b");
+  assert.equal(w.bash(run).code, 2);
+  allow();
+  assert.equal(w.bash(run).code, 0);
+  allow(), writeFileSync(join(other, "b.txt"), "changed\n");
+  const after = w.bash(run);
+  assert.equal(after.code, 2);
+  assert.match(after.err, /the work has changed/);
+});
