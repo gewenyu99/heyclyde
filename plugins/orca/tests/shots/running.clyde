@@ -1,0 +1,158 @@
+{
+ "kind": "sheet",
+ "quest": 75,
+ "launch": "3f9a1c22b0de",
+ "title": "Two chats can take the same quest",
+ "impact": "It happened twice this week.",
+ "status": "One cause is confirmed.",
+ "needs": "Nothing needs you right now.",
+ "plan": [
+  {
+   "id": "loop",
+   "skill": "debug",
+   "why": "Something is broken",
+   "name": "Reproduce the bug",
+   "how": "Start two chats on a local board. Claim quest 7 from both.",
+   "ends": "One command fails every time",
+   "state": "done",
+   "note": "Fails 10 of 10"
+  },
+  {
+   "id": "causes",
+   "skill": "debug",
+   "name": "List possible causes",
+   "how": "Read the claim code and the last 10 double claims in the log.",
+   "ends": "3 causes, each with a prediction",
+   "state": "done",
+   "note": "3 causes"
+  },
+  {
+   "id": "probe",
+   "skill": "debug",
+   "name": "Test each cause",
+   "how": "One agent per cause, at the same time. Each changes one thing and runs the same command.",
+   "ends": "One cause explains every result",
+   "agents": 4,
+   "changed": "Added a 4th agent",
+   "state": "now",
+   "agents_done": 2,
+   "note": "2 of 4 agents done"
+  },
+  {
+   "id": "fix",
+   "skill": "debug",
+   "name": "Fix it and add a test",
+   "how": "Store the chat's id with the claim. Compare the id, not the name.",
+   "ends": "The test fails without the fix and passes with it"
+  },
+  {
+   "id": "review",
+   "skill": "code-it-good",
+   "why": "The fix changes how claims are stored",
+   "name": "Review the fix",
+   "how": "Three agents that haven't seen the work: correctness, data, tests.",
+   "ends": "Each finding is fixed or answered",
+   "agents": 3
+  },
+  {
+   "id": "queues",
+   "skill": "code-it-good",
+   "name": "Check other job queues",
+   "how": "Read how two public queues store a claim. 10 minutes.",
+   "ends": "Two sources read",
+   "state": "skipped",
+   "optional": true
+  },
+  {
+   "id": "ship",
+   "name": "Open the pull request",
+   "how": "One push, one pull request.",
+   "ends": "You click",
+   "agents": 0
+  }
+ ],
+ "blocks": [
+  {
+   "type": "code",
+   "name": "Values at each line",
+   "file": "claims.ts",
+   "traces": [
+    {
+     "name": "Chat A"
+    },
+    {
+     "name": "Chat B, 1 s later"
+    }
+   ],
+   "lines": [
+    {
+     "n": 38,
+     "code": "q = read quest 7",
+     "values": [
+      "open",
+      "claimed"
+     ]
+    },
+    {
+     "n": 40,
+     "code": "mine = q.state === \"claimed\"\n  && q.claimed_by === who.name",
+     "values": [
+      "false",
+      "true"
+     ],
+     "wrong": "Chat B, 1 s later",
+     "say": "First wrong value. Both chats are named claude-work."
+    },
+    {
+     "n": 42,
+     "code": "if (q.state === \"claimed\" && !mine) throw",
+     "values": [
+      "skipped",
+      "skipped, should throw"
+     ]
+    },
+    {
+     "n": 45,
+     "code": "update quest set state = \"claimed\"",
+     "values": [
+      "1 row",
+      "1 row, claimed again"
+     ]
+    }
+   ]
+  },
+  {
+   "type": "agents",
+   "items": [
+    {
+     "name": "Two claims race",
+     "state": "done",
+     "says": "Still fails with claims 5 s apart.",
+     "stamp": "RULED OUT",
+     "line": 45
+    },
+    {
+     "name": "Stale read",
+     "state": "now",
+     "says": "Reads the row straight from the database.",
+     "stamp": "6/10",
+     "line": 38
+    },
+    {
+     "name": "Name check",
+     "state": "done",
+     "says": "With a different name, chat B is refused.",
+     "stamp": "CONFIRMED",
+     "ok": true,
+     "line": 40
+    },
+    {
+     "name": "Same name, two computers",
+     "state": "next",
+     "says": "Starts after the stale read test.",
+     "line": 40
+    }
+   ]
+  }
+ ]
+}

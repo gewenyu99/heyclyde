@@ -1,27 +1,40 @@
 // A sheet: the work on one quest, drawn from the file its agent writes, and answered by clicking.
-import { type Answer, answerKey, type Answers, type Block, hides, type Line, readFile, type Sheet, visible } from "../core/sheet.ts";
+import { type Answer, answerKey, type Answers, type Block, hides, placeOf, readFile, type Sheet, type Stage, type Step, stepsMessage, tally, visible } from "../core/sheet.ts";
 import type { SheetData } from "../worker.ts";
 import { ask, face, h, svg } from "./dom.ts";
+import { planEl } from "./plan.ts";
 
 type Code = Extract<Block, { type: "code" }>;
 type Strips = Extract<Block, { type: "strips" }>;
 type Progress = Extract<Block, { type: "progress" }>;
 type Action = Extract<Block, { type: "action" }>;
 type Decision = Extract<Block, { type: "decision" }>;
+type Agents = Extract<Block, { type: "agents" }>;
+type Findings = Extract<Block, { type: "findings" }>;
 
-const STAMPS: Record<Answer["phase"], [string, string]> = { sending: ["SENDING", "dim"], sent: ["SENT", ""], refused: ["NOT SENT", "bad"], unsure: ["COULDN'T CONFIRM", "bad"] };
+const STAMPS: Record<Answer["phase"], [string, string]> = { held: ["NOT SENT YET", "dim"], sending: ["SENDING", "dim"], sent: ["SENT", ""], refused: ["NOT SENT", "bad"], unsure: ["COULDN'T CONFIRM", "bad"] };
 const stamp = (text: string, kind = "", more = {}) => h("i", { class: `stamp ${kind}`, ...more, style: `font-style:normal;${(more as { style?: string }).style ?? ""}` }, text);
-/** A pen stroke is never quite straight. */
-const WOBBLE = [1.5, -1.6, 1.1, -1.2, 1.7, -1, 1.3, -1.4];
+/** How a step is drawn and said: a pen tick, the pencil that's still writing, or a ring nobody has filled in. */
+const STATES: Record<Step["state"], [string, string]> = {
+  done: ["Done", "M3 11C5 12.5 7 15 8 17.5C10.5 11 14 6.5 19 3"],
+  now: ["Running", "M4 18L5.2 13.6L14.6 3.6C15.6 2.6 18.4 5.2 17.4 6.3L8.2 16.6ZM5.2 13.6L8.2 16.6M13 5.4L15.8 8"],
+  next: ["Not started", "M11 3.5C15.5 3.2 18.6 6.6 18.5 11C18.4 15.4 15.2 18.6 10.8 18.5C6.4 18.4 3.4 15 3.5 10.8C3.6 6.8 6.6 3.8 11 3.5"],
+};
+const mark = (state: Step["state"]) => svg("svg", { class: `mark ${state}`, viewBox: "0 0 22 22", "aria-hidden": "true" }, svg("path", { d: STATES[state][1] }));
+const bubble = () => svg("svg", { class: "bubble", viewBox: "0 0 20 19", "aria-hidden": "true" }, svg("path", { d: "M3 2Q10 1 17 2Q19 7 17.5 13Q13 14 9 13.5L4.5 17.5L5 13.3L2.5 13Q1 7 3 2Z" }));
+/** A pen circle around one value. It stretches with the value, so nothing has to be measured. */
+const circle = (red: boolean) => svg("svg", { class: `pen circ${red ? " red" : ""}`, viewBox: "0 0 100 42", preserveAspectRatio: "none", "aria-hidden": "true" }, svg("path", { d: "M50 5C24 1 4 9 5 21C6 34 28 39 54 37C80 35 97 28 95 17C93 6 66 1 38 6" }));
+/** The number that ties a finding to its line of code. */
+const nr = (n: number) => h("i", { class: "nr" }, String(n));
+/** Beside the chat there's less room, so a step that hasn't started is one line until it's opened. */
+const NARROW = matchMedia("(max-width: 860px)");
 
 export function showSheet(root: HTMLElement, first: string) {
   let sheet: Sheet | null = null, broken = "", raw = "";
   let data: SheetData = { linked: false, stamp: null, answers: {} };
   /** Which state each code block shows, which line is being written on, the person's own marks on strips, and the point shown. */
-  const shown = new Map<number, number>(), marks = new Map<string, boolean>(), points = new Map<number, string>();
-  let writing: { key: string; draft: string } | null = null, fresh = true, says = "";
-  const wide = new ResizeObserver(() => root.querySelectorAll<HTMLElement>(".sheet").forEach((el) => ink(el, false)));
-
+  const shown = new Map<number, number>(), marks = new Map<string, boolean>(), points = new Map<number, string>(), unfolded = new Set<number>(), flipped = new Set<string>();
+  let writing: { key: string; draft: string } | null = null, says = "", later = true;
   const live = () => data.linked && Boolean(sheet?.launch);
   const answered = (key: string) => data.answers[key];
 
@@ -40,109 +53,141 @@ export function showSheet(root: HTMLElement, first: string) {
   }
   const answer = (key: string, said: string, message: string) => reply(key, said, () => ask<Answer>("sheet.answer", { launch: sheet!.launch, key, said, message }));
 
-  /** Sticky notes to click. The one that was chosen carries the stamp. */
+  /** Answers to click. The one that was chosen carries the stamp. */
   const choices = (key: string, options: { said: string; label: string; text: string; go?: () => void }[]) => {
     const now = answered(key);
     return options.map((o) => {
       const on = now?.said === o.said, [text, kind] = now ? STAMPS[now.phase] : ["", ""];
-      return h("button", { class: `s${now && !on ? " off" : ""}`, disabled: !live() || !o.go, "aria-pressed": String(on), onclick: o.go }, h("b", null, o.label), o.text ? h("span", null, o.text) : null, on ? stamp(text, kind) : null);
+      return h("button", { class: `opt${now && !on ? " off" : ""}`, disabled: !live() || !o.go, "aria-pressed": String(on), onclick: o.go }, h("b", null, o.label), o.text ? h("span", null, o.text) : null, on ? stamp(text, kind) : null);
     });
   };
 
+  /** A line to write on. What's written stays through every redraw, and Enter or the button sends it. */
+  function field(key: string, id: string, label: string, button: string, go: (said: string) => void, more: Node | null = null) {
+    const input = h("input", { type: "text", "aria-label": label, placeholder: label, "data-focus": id }) as HTMLInputElement;
+    if (writing?.key === key) input.value = writing.draft;
+    input.oninput = () => void (writing = { key, draft: input.value });
+    input.onkeydown = (e) => void (e.key === "Escape" && (writing = null, draw()));
+    return h("form", { class: "field", onsubmit: (e: Event) => {
+      e.preventDefault();
+      const said = input.value.trim();
+      if (said) writing = null, go(said);
+      else input.focus();
+    } }, input, more, h("button", { class: "lift" }, button));
+  }
+  const write = (key: string, id: string) => {
+    writing = { key, draft: "" }, draw();
+    root.querySelector<HTMLInputElement>(`[data-focus="${CSS.escape(id)}"]`)?.focus();
+  };
+  /** The person's words on a line, a step or an agent, with whether they arrived. */
+  const saidEl = (key: string, ...more: (Node | null)[]) => {
+    const note = answered(key);
+    return note ? h("div", { class: `said ${note.phase}` }, h("p", null, note.said), stamp(...STAMPS[note.phase]), ...more) : null;
+  };
+
+  // ---- Plan
+
+  const stepKey = (s: Stage) => answerKey("step", s.id);
+  const started = () => sheet!.plan.some((s) => s.state === "now" || s.state === "done");
+  const waitingNotes = () => sheet!.plan.filter((s) => answered(stepKey(s))?.phase === "held");
+  const startKey = () => answerKey("step", "start", ...sheet!.plan.map((s) => s.name));
+
+  /** Before the start a comment waits on the sheet. After it, a comment goes at once and says when to read it. */
+  async function comment(s: Stage, said: string) {
+    const key = stepKey(s), { plan, launch } = sheet!, now = plan.findIndex((x) => x.state === "now");
+    if (started()) {
+      const when = later && now >= 0 ? `Read this after step ${now + 1}, ${plan[now].name}, is done.` : "Read this now.";
+      return answer(key, said, `my comment on step ${plan.indexOf(s) + 1}, ${s.name}:\n\n${said}\n\n${when}`);
+    }
+    try {
+      const held = await ask<Answer>("sheet.hold", { launch, key, said });
+      const { [key]: _, ...rest } = data.answers;
+      data.answers = said ? { ...rest, [key]: held } : rest, says = "";
+    } catch (e) {
+      // Nothing was kept, so the words go back where they were typed.
+      writing = { key, draft: said }, says = (e as Error).message;
+    }
+    draw();
+  }
+  /** Sends every waiting comment, and the start with them when `go` is set. */
+  function sendPlan(go: boolean) {
+    const notes = waitingNotes(), said = Object.fromEntries(notes.map((s) => [s.id, answered(stepKey(s)).said])), message = stepsMessage(sheet!.plan, said, go);
+    const key = go ? startKey() : answerKey("step", "send", message);
+    void reply(key, go ? "start" : "send", () => ask<Answer>("sheet.answer", { launch: sheet!.launch, key, said: go ? "start" : "send", message, held: notes.map(stepKey) }));
+  }
+  const whenEl = () => h("span", { class: "when", role: "radiogroup", "aria-label": "When it's read" }, ...([[false, "Now"], [true, "After this step"]] as const).map(([v, text]) =>
+    h("label", null, h("input", { type: "radio", name: "when", checked: later === v, onchange: () => void (later = v) }), text)));
+  const running = () => sheet!.plan.some((s) => s.state === "now");
+
+  /** What the person said on a step, and what they can do about it. */
+  function stepTools(s: Stage): (Node | null)[] {
+    const key = stepKey(s), note = answered(key), id = `step.${s.id}`, skip = s.state === "skipped" ? ["Put it back", "Put this step back."] : s.optional && s.state === "next" ? ["Skip", "Skip this step."] : null;
+    const open = writing?.key === key, link = (text: string, go: () => void) => h("button", { class: "link", onclick: go }, text);
+    const held = note?.phase === "held" && live() ? [link("Edit", () => (write(key, id), writing = { key, draft: note.said }, draw())), link("Remove", () => void comment(s, ""))] : [];
+    return [open ? null : saidEl(key, ...held), s.changed && !started() ? h("small", null, s.changed) : null,
+      !live() ? null : open ? field(key, id, `Comment on step ${sheet!.plan.indexOf(s) + 1}`, "Add", (said) => void comment(s, said), started() && running() ? whenEl() : null) : null,
+      !live() || open || held.length ? null : h("span", { class: "tools" }, skip ? link(skip[0], () => void comment(s, skip[1])) : null,
+        h("button", { class: "talk", title: "Comment on this step", "aria-label": `Comment on ${s.name}`, "data-focus": `talk.${s.id}`, onclick: () => write(key, id) }, bubble()))];
+  }
+
   // ---- Code
 
-  function codeEl(block: Code, n: number): HTMLElement {
+  /** `tags` are the numbers of the findings on each line. */
+  function codeEl(block: Code, n: number, tags = new Map<number, number[]>()): HTMLElement {
     const at = Math.min(shown.get(n) ?? 0, block.states.length - 1), { lines } = block.states[at];
-    const tracks = (px: number) => block.traces.map(() => `${px}px`).join(" ");
-    const box = h("div", { class: `sheet${at ? " fix" : ""}`, style: `--traces: ${tracks(104)}; --narrow: ${tracks(78)};` });
+    // Each column is as wide as its longest value, so nothing is cut off. The code is as wide as its longest line, up to half the panel. In a narrow panel the values go under their line.
+    const numbered = lines.some((l) => l.n), values = block.traces.map(() => " minmax(0, max-content)").join(""), longest = Math.max(...lines.map((l) => l.code.length)) + (numbered ? 9 : 5);
+    const cols = block.traces.length ? `minmax(min(${longest}ch, 38%), min(${longest}ch, 50%))${values} minmax(${lines.some((l) => l.say && l.wrong < 0) ? "9em" : "0"}, 1fr)` : "minmax(0, max-content) minmax(0, 1fr)";
+    const box = h("div", { class: `sheet${at ? " fix" : ""}${numbered ? " nums" : ""}`, style: `--wide: ${cols}; --narrow: ${block.traces.length > 1 ? "minmax(0, .6fr) " : ""}repeat(${Math.max(1, block.traces.length - 1)}, minmax(0, 1fr));` }), grid = h("div", { class: "grid" });
     if (block.name || block.file || block.traces.length) {
-      box.append(h("div", { class: "hd" }, h("div", null, h("b", null, block.name), h("small", null, block.file)),
-        ...block.traces.map((t, i) => h("div", { style: i ? `color:var(${i === 1 ? "--blue" : "--vio"})` : undefined }, h("b", null, t.name), h("small", null, t.note)))));
+      grid.append(h("div", { class: "hd" }, h("div", null, h("b", null, block.name), h("small", null, block.file ? h("span", null, block.file) : null, live() ? h("span", { class: "hint" }, "Click a line to comment") : null)),
+        ...block.traces.map((t, i) => h("div", { class: "tr" }, h("b", null, t.name), h("small", null, t.note)))));
     }
     lines.forEach((line, i) => {
-      const key = answerKey("note", block.file || block.name, line.code), note = answered(key), stops = line.stops.some(Boolean);
-      box.append(h("button", { class: `l${line.isNew ? " new" : ""}${line.gap ? " sp" : ""}`, "data-i": i, disabled: !live() || !line.code, onclick: () => (writing = { key, draft: "" }, draw()) },
-        h("code", null, visible(line.code) || " "),
-        ...line.values.map((v, t) => h("i", { "data-t": t }, v ? h("span", { class: line.circle === t ? "key" : undefined }, visible(v)) : null)),
-        h("div", { class: `say${stops ? " after" : ""}` }, line.say ? h("span", null, line.say) : null)));
-      if (writing?.key === key) {
-        const input = h("input", { "aria-label": "Your note on this line", placeholder: "Write on this line, then press Enter" }) as HTMLInputElement;
-        input.value = writing.draft;
-        input.oninput = () => void (writing = { key, draft: input.value });
-        input.onkeydown = (e) => {
-          if (e.key === "Escape") writing = null, draw();
-          if (e.key !== "Enter" || e.isComposing || !input.value.trim()) return;
-          const said = input.value.trim(), where = block.file || block.name;
-          writing = null;
-          void answer(key, said, `a note on this line${where ? ` of ${where}` : ""}:\n\n    ${line.code.trim()}\n\n${said}`);
-        };
-        box.append(h("div", { class: "s mine" }, input));
-      } else if (note) {
-        const [text, kind] = STAMPS[note.phase];
-        box.append(h("div", { class: "s mine", style: "padding:8px 12px 14px" }, note.said, stamp(text, kind)));
-      }
+      const key = answerKey("note", block.file || block.name, line.code), note = answered(key);
+      const where = block.file || block.name, id = `line.${n}.${i}`;
+      const mine = writing?.key === key
+        ? field(key, id, "Your comment on this line", "Send", (said) => void answer(key, said, `a note on this line${where ? ` of ${where}` : ""}:\n\n    ${line.code.trim()}\n\n${said}`))
+        : note ? saidEl(key) : null;
+      // The person's comment stands under its line, where there's room for it at any width.
+      grid.append(h("div", { class: `l${line.isNew ? " new" : ""}${line.gap ? " sp" : ""}${line.wrong >= 0 ? " first" : ""}${line.isOld ? " old" : ""}` },
+        h("button", { class: "ln", disabled: !live() || !line.code, onclick: () => write(key, id) },
+          h("code", null, numbered ? h("em", null, line.n) : null, line.isNew || line.isOld ? h("del", { class: "op" }, line.isNew ? "+" : "−") : null, visible(line.code) || " "),
+          ...line.values.map((v, t) => h("i", null, v ? h("span", { class: line.wrong === t ? "key wrong" : line.circle === t ? "key" : undefined }, visible(v), line.wrong === t || line.circle === t ? circle(line.wrong === t) : null) : null, line.stops[t] ? stamp(line.stops[t], "ok") : null))),
+        h("div", { class: "say" }, line.say ? h("span", null, visible(line.say)) : null, ...(tags.get(i) ?? []).map(nr)), mine ? h("div", { class: "own" }, mine) : null));
     });
-    if (block.end) box.append(h("div", { class: "s goal" }, h("b", null, block.end.title), block.end.text ? h("span", null, block.end.text) : null));
-    (box as HTMLElement & { lines?: Line[] }).lines = lines;
+    // The note at the end is where the cases that weren't stopped arrive.
+    if (block.end && (!block.traces.length || block.traces.some((_, t) => !lines.some((l) => l.stops[t])))) grid.append(h("div", { class: "s goal" }, h("b", null, block.end.title), block.end.text ? h("span", null, block.end.text) : null));
+    box.append(grid);
     const pick = block.states.length > 1 ? h("div", { class: "pick" }, ...block.states.map((s, i) =>
-      h("button", { "aria-pressed": String(i === at), onclick: () => (shown.set(n, i), fresh = true, draw()) }, s.name || `State ${i + 1}`))) : null;
-    return h("div", null, pick, box);
+      h("button", { "aria-pressed": String(i === at), onclick: () => (shown.set(n, i), draw()) }, s.name || `State ${i + 1}`))) : null;
+    const el = h("div", null, pick, box);
+    if (!block.passed) return el;
+    // A check that passed is one line until the person opens it. Only what's wrong gets a full panel.
+    const fold = h("details", { class: "passed", open: unfolded.has(n) },
+      h("summary", null, mark("done"), h("b", null, "Passed"), h("span", null, block.name || block.file), block.name && block.file ? h("small", null, block.file) : null), el);
+    fold.addEventListener("toggle", () => void ((fold as HTMLDetailsElement).open ? unfolded.add(n) : unfolded.delete(n)));
+    return fold;
   }
 
-  /** Draws the pen over a code block: one stroke for each trace, a circle around the value that matters, and stamps where a
-   * trace stops. It measures the lines, so it runs again whenever they move. */
-  function ink(box: HTMLElement, move: boolean) {
-    box.querySelectorAll(".inks, :scope > .stamp").forEach((e) => e.remove());
-    const lines = (box as HTMLElement & { lines?: Line[] }).lines ?? [], rows = [...box.querySelectorAll<HTMLElement>(".l")];
-    let floor = -1;
-    for (const row of rows) {
-      const say = row.querySelector<HTMLElement>(".say")!, text = say.firstElementChild;
-      say.classList.remove("flow");
-      if (!text) continue;
-      if (text.getBoundingClientRect().top < floor) say.classList.add("flow");
-      floor = text.getBoundingClientRect().bottom;
-    }
-    const count = rows[0]?.querySelectorAll("i").length ?? 0;
-    if (!count) return;
-    const o = box.getBoundingClientRect(), mid = (e: Element) => (e.getBoundingClientRect().top + e.getBoundingClientRect().bottom) / 2 - o.top;
-    // The pen passes a row at its first line, where the values are. Long code or a note can make the row taller.
-    const half = parseFloat(getComputedStyle(rows[0]).lineHeight) / 2, first = (row: Element) => row.getBoundingClientRect().top - o.top + half;
-    const cells = rows.map((r) => [...r.querySelectorAll("i")]), xs = cells[0].map((c) => c.getBoundingClientRect().left - o.left + 22);
-    const past = xs[count - 1] - 22 + cells[0][count - 1].offsetWidth, head = box.querySelector<HTMLElement>(".hd")!, top = head.offsetTop + head.offsetHeight + 3;
-    const goal = box.querySelector<HTMLElement>(".goal"), stopAt = xs.map((_, t) => lines.findIndex((l) => l.stops[t])), alive = xs.filter((_, t) => stopAt[t] < 0);
-    const goalX = alive.reduce((a, b) => a + b, 0) / alive.length;
-    if (goal) {
-      goal.hidden = !alive.length;
-      if (alive.length) goal.style.marginLeft = `${Math.max(12, Math.min(goalX - goal.offsetWidth / 2, box.clientWidth - goal.offsetWidth - 12))}px`;
-    }
-    const layer = svg("svg", { class: "inks", "aria-hidden": "true" }), stamps: HTMLElement[] = [];
-    xs.forEach((x, t) => {
-      const stop = stopAt[t];
-      let d = `M${x} ${top}`, px = x, py = top;
-      rows.forEach((row, i) => {
-        if (stop >= 0 && i >= stop) return;
-        const y = first(row), nx = x + WOBBLE[(i + t * 3) % 8];
-        d += `C${px} ${(py + y) / 2} ${nx} ${(py + y) / 2} ${nx} ${y}`;
-        px = nx, py = y;
-        if (cells[i][t].textContent) layer.append(svg("circle", { cx: nx, cy: y, r: 3.6, class: `t${t}`, style: `fill:var(${["--ink2", "--blue", "--vio"][t]})` }));
-      });
-      if (stop >= 0) {
-        const y = first(rows[stop]);
-        d += `C${px} ${y} ${px + 14} ${y} ${past + 6} ${y}`;
-        stamps.push(stamp(lines[stop].stops[t], "ok", { style: `left:${past + 12}px;top:${y - 12}px` }));
-      } else if (goal) {
-        const at = goalX + (alive.length > 1 ? (alive.indexOf(x) / (alive.length - 1) - .5) * 32 : 0), gy = goal.offsetTop + 2;
-        d += `C${px} ${py + 26} ${at} ${gy - 28} ${at} ${gy}`;
-      }
-      layer.append(svg("path", { class: `pen t${t}${move ? " draw" : ""}`, pathLength: move ? 1 : undefined, d }));
-    });
-    box.querySelectorAll(".key").forEach((k) => {
-      const r = k.getBoundingClientRect(), l = r.left - o.left - 9, y = mid(k), w = r.width + 18;
-      const p = (fx: number, dy: number) => `${l + w * fx} ${y + dy}`;
-      layer.append(svg("path", { class: "pen", d: `M${p(.12, -11)}C${p(.36, -18)} ${p(.92, -16)} ${p(.98, -2)}C${p(1, 10)} ${p(.64, 14)} ${p(.36, 13)}C${p(0, 12)} ${p(-.09, 2)} ${p(.02, -6)}C${p(.13, -13)} ${p(.43, -15)} ${p(.64, -13)}` }));
-    });
-    box.append(layer, ...stamps);
+  // ---- Agents and findings
+
+  const count = (text: string, state: Step["state"], ok: boolean) => {
+    const c = tally(text);
+    return c ? h("span", { class: "count" }, `${c.done.toLocaleString("en")} of ${c.of.toLocaleString("en")}`) : text ? stamp(text, ok ? "ok" : "dim") : h("span", { class: "count" }, state === "next" ? "Waiting" : STATES[state][0]);
+  };
+  function agentsEl(block: Agents, code: Code | null, n: number) {
+    const numbered = code?.states.some((s) => s.lines.some((l) => l.n));
+    return h("section", { class: "crew" }, h("h2", null, `${block.items.length} agent${block.items.length > 1 ? "s" : ""}`), h("ol", null, ...block.items.map((a, i) => {
+      const key = answerKey("note", "agent", a.name), id = `agent.${n}.${i}`;
+      return h("li", { class: `ag ${a.state}` }, mark(a.state), h("b", null, visible(a.name)), count(a.stamp, a.state, a.ok), a.says || a.line ? h("p", null, visible(a.says), numbered && a.line ? h("small", null, ` Line ${a.line}`) : null) : null,
+        live() ? h("button", { class: "talk", title: "Comment on this agent", "aria-label": `Comment on ${a.name}`, onclick: () => write(key, id) }, bubble()) : null,
+        writing?.key === key ? field(key, id, `Comment on ${a.name}`, "Send", (said) => void answer(key, said, `my comment on the agent "${a.name}":\n\n${said}`)) : saidEl(key));
+    })));
   }
+  /** `from` is the number of the first one, or 0 when no code is on the sheet to point at. */
+  const findingsEl = (block: Findings, others: boolean, from: number) => h("section", { class: "finds" }, h("h2", null, others ? "Other findings" : "Findings"), h("ul", null, ...block.items.map((f, i) =>
+    h("li", null, from && f.at ? nr(from + block.items.slice(0, i).filter((x) => x.at).length) : null, h("div", null, h("p", null, visible(f.says)), h("span", { class: "by" }, f.at ? h("code", null, visible(f.at)) : null, f.by.join(", "))), f.stamp ? stamp(f.stamp, f.ok ? "ok" : "dim") : null))));
 
   // ---- Strips
 
@@ -155,95 +200,112 @@ export function showSheet(root: HTMLElement, first: string) {
         h("div", { class: "blk", style: `height:${Math.max(16, Math.round(i.size / total * 520))}px` },
           svg("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": "true" }, svg("path", { class: "pen", "vector-effect": "non-scaling-stroke", d: "M6 14C30 34 66 62 95 88M93 10C70 36 34 60 5 90" }))),
         h("div", { class: "lab" }, h("b", null, i.name), h("span", null, `${i.size.toLocaleString("en")}${block.unit ? ` ${block.unit}` : ""}`))))),
-      changed || answered(key) ? h("div", { class: "call" }, h("div", { class: "ask" }, ...choices(key, [{ said, label: "Send my marks", text: "As crossed out here", go: () => void answer(key, said, `my marks on the strips: ${said}.`) }]))) : null);
+      changed || answered(key) ? h("div", { class: "call" }, h("div", { class: "s ask" }, ...choices(key, [{ said, label: "Send my marks", text: "As crossed out here", go: () => void answer(key, said, `my marks on the strips: ${said}.`) }]))) : null);
   }
 
   // ---- Progress
 
   function progressEl(block: Progress, n: number) {
-    // Each step is as wide as its words need, so names never run into each other.
-    const need = (s: Progress["steps"][number][number]) => Math.max(120, s.name.length * 8 + (s.stamp ? s.stamp.length * 7.6 + 34 : 0) + 56, s.note.length * 6.8 + 56,
-      (s.points.reduce((a, p) => a + p.name.length * 7.4 + 20, 0) + 30) / (s.state === "now" ? .72 : 1) + 50);
-    const widths = block.steps.map((s) => Math.max(...s.map(need))), W = widths.reduce((a, b) => a + b, 16), H = 48 + Math.max(...block.steps.map((s) => s.length)) * 88;
-    const pens = ["--blue", "--vio", "--ok", "--ink2"], map = svg("svg", { class: "map", style: `max-width:${Math.round(W * 1.15)}px`, viewBox: `0 0 ${W} ${H}`, role: "group", "aria-label": "What's done, running and still to come" });
-    const y = (count: number, i: number) => H / 2 + (i - (count - 1) / 2) * 88;
-    let from: [number, number][] = [[8, H / 2]], snip = "", x1 = 8;
-    block.steps.forEach((steps, c) => {
-      const x0 = x1, w = widths[c], ends: [number, number][] = [];
-      x1 += w;
-      steps.forEach((s, i) => {
-        const at = y(steps.length, i), pen = `var(${steps.length > 1 ? pens[i] : "--ink"})`, stop = s.state === "now" ? x0 + w * .72 : x1;
-        const starts = steps.length > 1 && from.length === steps.length ? [from[i]] : from;
-        starts.forEach(([fx, fy], k) => {
-          const bend = c ? 44 : 0, main = k === 0;
-          const d = `M${fx} ${fy}C${fx + bend * .6} ${fy} ${x0 + bend * .4} ${at} ${x0 + bend} ${at}` + (main ? `C${x0 + bend + w * .2} ${at - 4} ${stop - w * .2} ${at + 4} ${stop} ${at}` : "");
-          map.append(svg("path", s.state === "next" ? { class: "pc", d } : { class: "ln", stroke: pen, d }));
-        });
-        const tx = x0 + (c ? 40 : 0);
-        map.append(svg("text", { class: `name${s.state === "next" ? " q" : ""}`, x: tx, y: at - 16 }, s.name));
-        if (s.note) map.append(svg("text", { class: "q", x: tx, y: at + (s.points.length ? 42 : 24) }, s.note));
-        if (s.stamp) {
-          const sw = s.stamp.length * 7.6 + 16;
-          map.append(svg("g", { transform: `translate(${x1 - sw - 4} ${at - 36}) rotate(-4)` }, svg("rect", { width: sw, height: 22, rx: 3, fill: "var(--p0)", stroke: "var(--ok)", "stroke-width": 2 }), svg("text", { class: "st", x: sw / 2, y: 15.5, "text-anchor": "middle" }, s.stamp)));
-        }
-        if (s.state === "now") {
-          map.append(svg("g", { transform: `translate(${stop} ${at})` }, svg("path", { d: "M0 0L5 -13L12 -9Z", fill: pen }), svg("path", { d: "M5 -13L28 -57C30 -61 39 -56 37 -52L12 -9Z", fill: "var(--p1)", stroke: pen, "stroke-width": 2, "stroke-linejoin": "round" }), svg("path", { d: "M23 -48L32 -43", stroke: pen, "stroke-width": 2 })));
-        }
-        const room = stop - tx - 10, letters = s.points.reduce((a, p) => a + p.name.length + 2.7, 0);
-        let left = tx + 6;
-        s.points.forEach((p, k) => {
-          const id = `${c}.${i}.${k}`, on = points.get(n) === id, wide = room * (p.name.length + 2.7) / letters, px = left + wide / 2;
-          left += wide;
-          if (on) snip = p.code;
-          const pick = () => (on ? points.delete(n) : points.set(n, id), draw());
-          map.append(svg("g", { class: `pt${on ? " on" : ""}`, tabindex: 0, role: "button", "aria-pressed": String(on), "data-focus": `${n}.${id}`, onclick: pick, onkeydown: (e: KeyboardEvent) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), pick()) },
-            svg("circle", { cx: px, cy: at, r: 5, stroke: pen, style: on ? `fill:${pen}` : undefined }), svg("text", { class: "m", x: px, y: at + 24, "text-anchor": "middle" }, p.name)));
-        });
-        ends.push([stop, at]);
-      });
-      from = ends;
-    });
-    return h("div", null, map, snip ? h("pre", { class: "snip" }, visible(snip)) : null);
+    const step = (s: Step, id: string) => {
+      const count = tally(s.stamp), open = points.get(n)?.startsWith(`${id}.`) ? s.points[Number(points.get(n)!.slice(id.length + 1))] : null;
+      return h("div", { class: `step ${s.state}` }, mark(s.state),
+        h("div", { class: "what" }, h("b", null, s.name), s.stamp && !count ? stamp(s.stamp, s.state === "done" ? "ok" : "") : null),
+        s.state === "done" && !count ? null : h("div", { class: "how" }, h("em", null, STATES[s.state][0]), count ? h("span", null, `${count.done.toLocaleString("en")} of ${count.of.toLocaleString("en")}`) : null,
+          count ? h("div", { class: "bar", "aria-hidden": "true" }, h("i", { style: `width:${Math.round(count.done / count.of * 100)}%` })) : null),
+        s.note ? h("p", null, s.note) : null,
+        s.points.length ? h("div", { class: "pts" }, ...s.points.map((p, k) => {
+          const key = `${id}.${k}`, on = points.get(n) === key;
+          return h("button", { "aria-pressed": String(on), "data-focus": `${n}.${key}`, onclick: () => (on ? points.delete(n) : points.set(n, key), draw()) }, p.name);
+        })) : null,
+        open?.code ? h("pre", { class: "snip" }, visible(open.code)) : null);
+    };
+    // A group's line is solid ink once it's done, blue while it runs and dotted until it starts.
+    const state = (g: Step[]) => (g.every((s) => s.state === "done") ? "done" : g.some((s) => s.state !== "next") ? "now" : "next");
+    return h("div", { class: "prog" }, h("ol", { class: "steps", "aria-label": "What's done, running and still to come" }, ...block.steps.map((g, c) =>
+      h("li", { class: `grp ${state(g)}` }, g.length > 1 ? h("small", null, "At the same time") : null, ...g.map((s, i) => step(s, `${c}.${i}`))))));
   }
 
   // ---- Questions
 
-  function decisionEl(block: Decision) {
-    const key = answerKey("decision", block.question, ...block.options.flatMap((o) => [o.label, o.text]));
-    return h("div", { class: "ask" }, block.question ? h("h2", null, block.question) : null,
-      ...choices(key, block.options.map((o) => ({ said: o.label, label: o.label, text: o.text, go: () => void answer(key, o.label, `${block.question ? `"${block.question}" ` : ""}My answer: ${o.label}${o.text ? ` (${o.text})` : ""}.`) }))));
+  function decisionEl(block: Decision, n: number, num = 0) {
+    const key = answerKey("decision", block.question, ...block.options.flatMap((o) => [o.label, o.text])), now = answered(key), asked = block.question ? `"${block.question}" ` : "";
+    const own = now && !block.options.some((o) => o.label === now.said);
+    return h("div", { class: "s ask" }, block.question ? h("h2", null, num ? nr(num) : null, visible(block.question)) : null,
+      block.at || block.by.length ? h("p", { class: "by" }, block.at ? h("code", null, visible(block.at)) : null, block.by.length ? `Found by ${block.by.join(" and ")}` : null) : null,
+      ...choices(key, block.options.map((o) => ({ said: o.label, label: o.label, text: o.text, go: () => void answer(key, o.label, `${asked}My answer: ${o.label}${o.text ? ` (${o.text})` : ""}.`) }))),
+      own ? saidEl(key) : null, live() ? field(key, `own.${n}`, "Another answer", "Send", (said) => void answer(key, said, `${asked}My answer: ${said}`)) : null);
   }
   function actionEl(block: Action) {
     const key = answerKey("action", block.text), odd = hides(block.text);
-    return h("div", { class: "ask" }, h("h2", null, "This would leave your computer"), h("pre", { class: "cmd" }, visible(block.text)),
-      odd ? h("p", null, "It has characters that don't show, so it can't be approved.") : block.why ? h("p", null, block.why) : null,
+    return h("div", { class: "s ask" }, h("h2", null, block.tool ? "Approve this?" : "Approve this command?"), h("p", null, odd ? "It has characters that don't show, so it can't be approved." : block.why || "It leaves your computer."), h("pre", { class: "cmd" }, visible(block.text)),
       ...choices(key, [
-        { said: "approve", label: "Approve once", text: "These exact words", go: odd ? undefined : () => void reply(key, "approve", () => ask<Answer>("sheet.approve", { launch: sheet!.launch, key, text: block.text })) },
+        { said: "approve", label: "Approve once", text: "", go: odd ? undefined : () => void reply(key, "approve", () => ask<Answer>("sheet.approve", { launch: sheet!.launch, key, text: block.text })) },
         { said: "no", label: "Don't run it", text: "", go: () => void answer(key, "no", `don't run this:\n\n${block.text}`) },
       ]));
   }
 
+  /** Start, and the comments that wait. Once the run goes, comments go by themselves and neither is needed. */
+  function planButtons(): (Node | null)[] {
+    if (!live() || !sheet!.plan.length || started()) return [];
+    const n = waitingNotes().length, go = answered(startKey()), busy = Object.values(data.answers).some((a) => a.phase === "sending");
+    const sent = go && (go.phase === "sent" || go.phase === "sending");
+    return [n ? h("button", { class: "lift", disabled: busy, onclick: () => sendPlan(false) }, `Send ${n} comment${n > 1 ? "s" : ""}`) : null,
+      go ? stamp(go.phase === "sent" ? "START SENT" : STAMPS[go.phase][0], STAMPS[go.phase][1]) : null,
+      // A start that may not have arrived can be pressed again.
+      sent ? null : h("button", { class: "lift go", disabled: busy, onclick: () => sendPlan(true) }, "Start")];
+  }
+
   function draw() {
     const focus = document.activeElement?.getAttribute("data-focus");
-    const top = h("div", { class: "top" }, face(), sheet?.quest ? h("span", { class: "num" }, `#${sheet.quest}`) : null, data.stamp ? stamp(data.stamp, data.stamp === "DONE" ? "ok" : data.stamp === "WAITING FOR YOU" ? "" : "dim") : null);
-    if (!sheet) return root.replaceChildren(top, h("h1", null, "This sheet can't be read."), h("p", { class: "says" }, broken), h("pre", { class: "snip", style: "max-width:none" }, raw));
-    const main: HTMLElement[] = [], call: HTMLElement[] = [];
-    sheet.blocks.forEach((b, n) => {
-      if (b.type === "text") main.push(h("p", null, visible(b.text)));
-      else if (b.type === "code") main.push(codeEl(b, n));
+    const state = data.stamp && !(sheet?.plan.length && !started()) ? stamp(data.stamp, data.stamp === "DONE" ? "ok" : data.stamp === "WAITING FOR YOU" ? "" : "dim") : null;
+    if (!sheet) return root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, broken))), h("pre", { class: "snip" }, raw)));
+    const { plan, blocks } = sheet, going = started();
+    const main: HTMLElement[] = [], side: HTMLElement[] = [], folded: HTMLElement[] = [], call: HTMLElement[] = [], pairs: HTMLElement[] = [], used = new Set<Block>();
+    // Questions and findings about lines of one code block stand beside it. The same number is on the finding and on its line.
+    const about = blocks.flatMap((b, n) => (b.type === "decision" && b.at ? [{ b, n, at: [b.at] }] : b.type === "findings" ? [{ b, n, at: b.items.map((f) => f.at).filter(Boolean) }] : []));
+    const c = blocks.findIndex((x) => x.type === "code" && !x.passed && about.some((a) => a.at.some((p) => x.states.some((_, k) => placeOf(x, p, k) >= 0))));
+    if (c >= 0) {
+      const code = blocks[c] as Code, tags = new Map<number, number[]>(), left: HTMLElement[] = [], asks = about.some((a) => a.b.type === "decision");
+      let num = 1;
+      for (const { b, n, at } of about.sort((x, y) => Number(x.b.type === "findings") - Number(y.b.type === "findings"))) {
+        left.push(b.type === "decision" ? decisionEl(b, n, num) : findingsEl(b as Findings, asks, num));
+        at.forEach((p, k) => {
+          const i = placeOf(code, p, shown.get(c) ?? 0);
+          if (i >= 0) tags.set(i, [...(tags.get(i) ?? []), num + k]);
+        });
+        num += at.length, used.add(b);
+      }
+      used.add(code), pairs.push(h("div", { class: "pair asks" }, h("div", null, ...left), codeEl(code, c, tags)));
+    }
+    blocks.forEach((b, n) => {
+      if (used.has(b)) return;
+      const next = blocks[n + 1];
+      if (b.type === "code" && next?.type === "agents" && !b.passed) used.add(next), main.push(h("div", { class: "pair" }, codeEl(b, n), agentsEl(next, b, n + 1)));
+      else if (b.type === "text") main.push(h("p", null, visible(b.text)));
+      else if (b.type === "code") (b.passed ? folded : main).push(codeEl(b, n));
+      else if (b.type === "agents") main.push(agentsEl(b, null, n));
+      else if (b.type === "findings") main.push(findingsEl(b, false, 0));
       else if (b.type === "strips") main.push(stripsEl(b));
-      else if (b.type === "progress") main.push(progressEl(b, n));
-      else call.push(b.type === "decision" ? decisionEl(b) : actionEl(b));
+      else if (b.type === "progress") side.push(progressEl(b, n));
+      else call.push(b.type === "decision" ? decisionEl(b, n) : actionEl(b));
     });
-    if (!data.linked && call.length) call.push(h("p", { class: "aside" }, "This sheet isn't linked to a chat the desk started, so it can't be answered."));
-    else if (data.linked && sheet.blocks.some((b) => b.type === "code")) call.push(h("p", { class: "aside" }, "Click a line to write on it."));
-    root.replaceChildren(top, h("h1", null, sheet.title || "Untitled sheet"), says ? h("p", { class: "says", role: "status" }, says) : "", broken ? h("p", { class: "says" }, `The file can't be read right now, so this is the last version that could. ${broken}`) : "",
-      h("div", { class: `work${call.length && main.length ? " two" : ""}` }, h("div", { class: "main" }, ...main), call.length ? h("div", { class: "call" }, ...call) : null));
-    wide.disconnect();
-    root.querySelectorAll<HTMLElement>(".sheet").forEach((el) => (ink(el, fresh), wide.observe(el)));
-    fresh = false;
-    root.querySelector<HTMLInputElement>(".mine input")?.focus({ preventScroll: true });
-    if (focus) root.querySelector<SVGElement>(`[data-focus="${focus}"]`)?.focus({ preventScroll: true });
+    const waiting = [...pairs, ...call].flatMap((e) => (e.matches(".ask") ? [e] : [...e.querySelectorAll(".ask")])).filter((e) => !e.querySelector(".opt .stamp:not(.bad), .said:not(.refused)")).length;
+    if (!data.linked && (call.length || pairs.length || plan.length)) call.push(h("p", { class: "aside" }, "This sheet isn't linked to a chat the desk started, so it can't be answered."));
+    const needs = sheet.needs || (waiting ? `${waiting > 1 ? `${waiting} questions need` : "1 question needs"} your answer.` : "");
+    const now = plan.find((s) => s.state === "now");
+    main.push(...folded);
+    const work = [...pairs, call.length ? h("div", { class: "call" }, ...call) : null,
+      main.length || side.length ? h("div", { class: `work${side.length && main.length ? " two" : ""}` }, side.length ? h("div", { class: "rail" }, ...side) : null, main.length ? h("div", { class: "main" }, ...main) : null) : null,
+      now && live() && !waiting ? field(stepKey(now), "now", "Comment on this step", "Add", (said) => void comment(now, said), whenEl()) : null].filter((e) => e !== null);
+    const flip = (s: Stage) => (flipped.has(s.id) ? flipped.delete(s.id) : flipped.add(s.id), draw());
+    root.replaceChildren(h("div", { class: "paper" },
+      h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, sheet.title || "Untitled sheet"),
+        h("p", null, sheet.quest ? `Quest ${sheet.quest}. ` : null, [sheet.impact, sheet.status].filter(Boolean).map(visible).join(" "), " ", needs ? h("b", { class: waiting ? "mine" : undefined }, visible(needs)) : null)), h("div", { class: "side" }, state, ...planButtons())),
+      says ? h("p", { class: "says", role: "status" }, says) : "", broken ? h("p", { class: "says" }, `The file can't be read right now, so this is the last version that could. ${broken}`) : "",
+      plan.length ? planEl(plan, { started: going, asks: waiting > 0, work, open: (s) => flipped.has(s.id) !== (s.state === "next" && !NARROW.matches), toggle: flip, more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)) }) : null,
+      // The running step holds the work. With no step running, it stands under the list.
+      ...(now ? [] : work)));
+    if (focus) root.querySelector<HTMLElement>(`[data-focus="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   }
 
   async function look() {
@@ -262,7 +324,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const file = readFile(text);
     raw = text;
     if (file.kind === "sheet") {
-      if (file.launch !== sheet?.launch) data = { linked: false, stamp: null, answers: {} }, fresh = true;
+      if (file.launch !== sheet?.launch) data = { linked: false, stamp: null, answers: {} };
       sheet = file, broken = "";
     } else if (file.kind === "broken") broken = file.why;
     draw();
@@ -272,9 +334,9 @@ export function showSheet(root: HTMLElement, first: string) {
     const { launch, answers } = p as { launch: string; answers: Answers };
     if (launch === sheet?.launch) data.answers = answers, draw();
   });
+  NARROW.addEventListener("change", draw);
   const timer = setInterval(look, 15_000);
   document.addEventListener("visibilitychange", look);
-  void document.fonts?.ready.then(() => root.querySelectorAll<HTMLElement>(".sheet").forEach((el) => ink(el, false)));
   update(first);
-  return { update, stop: () => (clearInterval(timer), wide.disconnect(), heard.dispose(), document.removeEventListener("visibilitychange", look)) };
+  return { update, stop: () => (clearInterval(timer), heard.dispose(), NARROW.removeEventListener("change", draw), document.removeEventListener("visibilitychange", look)) };
 }

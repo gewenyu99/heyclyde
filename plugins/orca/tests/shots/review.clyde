@@ -1,0 +1,156 @@
+{
+ "kind": "sheet",
+ "quest": 75,
+ "launch": "3f9a1c22b0de",
+ "title": "Two chats can take the same quest",
+ "impact": "It happened twice this week.",
+ "status": "The fix works. The review found 3 things.",
+ "needs": "1 needs your answer.",
+ "plan": [
+  {
+   "id": "loop",
+   "skill": "debug",
+   "why": "Something is broken",
+   "name": "Reproduce the bug",
+   "how": "Start two chats on a local board. Claim quest 7 from both.",
+   "ends": "One command fails every time",
+   "state": "done",
+   "note": "Fails 10 of 10"
+  },
+  {
+   "id": "causes",
+   "skill": "debug",
+   "name": "List possible causes",
+   "how": "Read the claim code and the last 10 double claims in the log.",
+   "ends": "3 causes, each with a prediction",
+   "state": "done",
+   "note": "3 causes"
+  },
+  {
+   "id": "probe",
+   "skill": "debug",
+   "name": "Test each cause",
+   "how": "One agent per cause, at the same time. Each changes one thing and runs the same command.",
+   "ends": "One cause explains every result",
+   "agents": 4,
+   "changed": "Added a 4th agent",
+   "state": "done",
+   "note": "Name check"
+  },
+  {
+   "id": "fix",
+   "skill": "debug",
+   "name": "Fix it and add a test",
+   "how": "Store the chat's id with the claim. Compare the id, not the name.",
+   "ends": "The test fails without the fix and passes with it",
+   "state": "done",
+   "note": "Test added"
+  },
+  {
+   "id": "review",
+   "skill": "code-it-good",
+   "why": "The fix changes how claims are stored",
+   "name": "Review the fix",
+   "how": "Three agents that haven't seen the work: correctness, data, tests.",
+   "ends": "Each finding is fixed or answered",
+   "agents": 3,
+   "state": "now",
+   "agents_done": 3,
+   "note": "1 question for you"
+  },
+  {
+   "id": "queues",
+   "skill": "code-it-good",
+   "name": "Check other job queues",
+   "how": "Read how two public queues store a claim. 10 minutes.",
+   "ends": "Two sources read",
+   "state": "skipped",
+   "optional": true
+  },
+  {
+   "id": "ship",
+   "name": "Open the pull request",
+   "how": "One push, one pull request.",
+   "ends": "You click",
+   "agents": 0
+  }
+ ],
+ "blocks": [
+  {
+   "type": "decision",
+   "question": "Claims made before this change have no chat id, so nobody can finish them. What should happen to them?",
+   "at": "claims.ts:41",
+   "by": [
+    "Correctness",
+    "Data"
+   ],
+   "options": [
+    {
+     "label": "Fill in old claims once"
+    },
+    {
+     "label": "Treat a missing id as a match for 8 hours"
+    }
+   ]
+  },
+  {
+   "type": "code",
+   "file": "claims.ts",
+   "lines": [
+    {
+     "n": 40,
+     "code": "const mine = q.claimed_by === who.name",
+     "old": true
+    },
+    {
+     "n": 41,
+     "code": "const mine = q.claimed_chat === who.chat",
+     "new": true
+    },
+    {
+     "n": 42,
+     "code": "if (q.state === \"claimed\" && !mine)"
+    },
+    {
+     "n": 43,
+     "code": "  throw new Refused(`${who.name} already has it`)",
+     "old": true
+    },
+    {
+     "n": 44,
+     "code": "  throw new Refused(\"Another chat already has it\")",
+     "new": true
+    }
+   ]
+  },
+  {
+   "type": "findings",
+   "items": [
+    {
+     "says": "The error message still named the chat.",
+     "at": "claims.ts:44",
+     "by": [
+      "Correctness"
+     ],
+     "stamp": "FIXED",
+     "ok": true
+    },
+    {
+     "says": "The new column has no index. The board has 90 rows.",
+     "at": "schema.sql:12",
+     "by": [
+      "Data"
+     ],
+     "stamp": "NO ACTION"
+    },
+    {
+     "says": "No findings.",
+     "by": [
+      "Tests"
+     ],
+     "stamp": "CLEAR"
+    }
+   ]
+  }
+ ]
+}

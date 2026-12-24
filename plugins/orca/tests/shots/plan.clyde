@@ -1,0 +1,67 @@
+{
+ "kind": "sheet",
+ "quest": 75,
+ "launch": "3f9a1c22b0de",
+ "title": "Two chats can take the same quest",
+ "impact": "It happened twice this week.",
+ "status": "Not started.",
+ "needs": "Comment on any step, or press Start.",
+ "plan": [
+  {
+   "id": "loop",
+   "skill": "debug",
+   "why": "Something is broken",
+   "name": "Reproduce the bug",
+   "how": "Start two chats on a local board. Claim quest 7 from both.",
+   "ends": "One command fails every time"
+  },
+  {
+   "id": "causes",
+   "skill": "debug",
+   "name": "List possible causes",
+   "how": "Read the claim code and the last 10 double claims in the log.",
+   "ends": "3 causes, each with a prediction"
+  },
+  {
+   "id": "probe",
+   "skill": "debug",
+   "name": "Test each cause",
+   "how": "One agent per cause, at the same time. Each changes one thing and runs the same command.",
+   "ends": "One cause explains every result",
+   "agents": 4,
+   "changed": "Added a 4th agent"
+  },
+  {
+   "id": "fix",
+   "skill": "debug",
+   "name": "Fix it and add a test",
+   "how": "Store the chat's id with the claim. Compare the id, not the name.",
+   "ends": "The test fails without the fix and passes with it"
+  },
+  {
+   "id": "review",
+   "skill": "code-it-good",
+   "why": "The fix changes how claims are stored",
+   "name": "Review the fix",
+   "how": "Three agents that haven't seen the work: correctness, data, tests.",
+   "ends": "Each finding is fixed or answered",
+   "agents": 3
+  },
+  {
+   "id": "queues",
+   "skill": "code-it-good",
+   "name": "Check other job queues",
+   "how": "Read how two public queues store a claim. 10 minutes.",
+   "ends": "Two sources read",
+   "state": "skipped",
+   "optional": true
+  },
+  {
+   "id": "ship",
+   "name": "Open the pull request",
+   "how": "One push, one pull request.",
+   "ends": "You click",
+   "agents": 0
+  }
+ ]
+}
