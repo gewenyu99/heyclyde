@@ -77,6 +77,26 @@ test("a double click sends one message, and a changed mind sends another", async
   assert.equal(d.orca.count("agent send"), 2);
 });
 
+// Comments wait on the sheet so the person can send them together. Waiting ones must reach nobody, and sending must not lose one.
+test("held comments reach the chat in one message, and wait again if it was refused", async () => {
+  let answer: Reply | undefined;
+  const d = mount([], { send: () => answer as Reply }) as ReturnType<typeof mount> & Record<string, any>;
+  await d["sheet.hold"]({ launch: "abc", key: "s1", said: "Two computers" });
+  await d["sheet.hold"]({ launch: "abc", key: "s2", said: "No nits" });
+  await d["sheet.hold"]({ launch: "abc", key: "s3", said: "Gone" }), await d["sheet.hold"]({ launch: "abc", key: "s3", said: "" });
+  assert.equal(d.orca.count("agent send"), 0);
+  const phases = () => Object.fromEntries(Object.entries(d.stored.get("answers:abc") as Answers).map(([k, a]) => [k, a.phase]));
+  assert.deepEqual(phases(), { s1: "held", s2: "held" });
+  const all = { launch: "abc", key: "go", said: "start", message: "start.", held: ["s1", "s2"] };
+  answer = { ok: false, sure: true, error: "This chat is closed." };
+  await d["sheet.answer"](all);
+  assert.deepEqual(phases(), { s1: "held", s2: "held", go: "refused" });
+  answer = undefined;
+  await d["sheet.answer"](all);
+  assert.deepEqual(phases(), { s1: "sent", s2: "sent", go: "sent" });
+  assert.equal(d.orca.count("agent send"), 2);
+});
+
 test("two answers at once are both kept", async () => {
   const d = mount();
   await Promise.all([d["sheet.answer"](click), d["sheet.answer"]({ ...click, key: "other" })]);
