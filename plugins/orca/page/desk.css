@@ -123,7 +123,11 @@ aside { position: sticky; top: 16px; display: flex; flex-direction: column; gap:
 .row b { font-weight: 600; line-height: 1.25; overflow-wrap: anywhere }
 .row small { grid-column: 2; font: 600 10px/1.5 var(--mono); letter-spacing: .08em; color: var(--vio) }
 .row small.you { color: var(--blue) } .row small.dim { color: var(--ink2) }
-.row .do { display: flex; gap: 14px; margin: 5px 0 2px 35px; font-size: 13px }
+.row .do { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 5px 0 2px 35px; font-size: 13px }
+/* A quest that waits has its answer right on the row. */
+.row .go { font-weight: 600; background: var(--blue); color: var(--p1); border: 1.5px solid var(--blue); border-radius: 9px 4px 10px 5px; padding: 3px 10px } .row .go:hover:not([disabled]) { background: var(--ink); border-color: var(--ink) } .row [disabled] { opacity: .5; cursor: default }
+.row blockquote { margin: 5px 0 7px 35px; padding: 0 0 0 9px; border-left: 2px solid var(--blue); max-height: 14em; overflow: auto; font-size: 13px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere }
+.row .field { margin: 6px 0 3px 35px; font-size: 13px } .row .field .lift { font-size: 13px; padding: 3px 9px }
 .rows { margin-bottom: 16px }
 .wall .no { font: 500 .82em var(--mono); letter-spacing: 0; color: var(--ink2) }
 .red { position: relative }
@@ -198,6 +202,7 @@ aside { position: sticky; top: 16px; display: flex; flex-direction: column; gap:
 .call { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24em), 1fr)); gap: 14px 20px; margin: 14px 0; align-items: start }
 .paper .ask { padding: .65em 1em .9em; display: grid; gap: 7px } .ask h2 { font-size: 1.2em; text-wrap: pretty; overflow-wrap: anywhere } .ask > p { color: var(--ink2); overflow-wrap: anywhere }
 .opt { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; background: var(--p1); border: 1.5px solid var(--vio); border-radius: 9px 4px 10px 5px; padding: 7px 11px } .opt .stamp { margin-left: auto } .opt:hover:not([disabled]) { background: var(--wash) } .opt[disabled] { cursor: default } .opt.off { opacity: .5 } .opt[aria-pressed=true] { border-width: 2.5px }
+.paper .stuck { margin: 12px 0 14px } .stuck blockquote { margin: 0; padding: 0 0 0 11px; border-left: 3px solid var(--vio); max-height: 11em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere } .stuck .opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20em), 1fr)); gap: 8px 12px }
 .cmd { background: var(--p1); border: 1px solid var(--rules); padding: 7px 10px; font: 1em/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; max-height: 220px; overflow: auto }
 .aside { color: var(--ink2); grid-column: 1 / -1 }
 

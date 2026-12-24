@@ -24,6 +24,8 @@ export function fakeClyde(quests: Quest[], now = () => Date.now()) {
     }
     if (tool === "move_quest") {
       const q = by(args.id);
+      // The person takes a claimed quest back.
+      if (args.to === "wall" && q.state === "claimed") return structuredClone({ quest: Object.assign(q, { state: "open", claimed_by: null, lease_until: null, stopped_at: new Date(now()).toISOString() }) });
       if (args.to !== "pile") return structuredClone({ quest: Object.assign(q, { pile_rank: null }, ["high", "normal", "low"].includes(args.to) && { priority: args.to }) });
       if (!/^(any|(claude|codex)(-.*)?)$/.test(q.assignee)) throw new Error(`Quest #${q.id} is for ${q.assignee}, which the pile doesn't start.`);
       const pile = quests.filter((x) => x.state === "open" && x.pile_rank !== null && x !== q).sort((a, b) => a.pile_rank! - b.pile_rank!);
@@ -57,7 +59,7 @@ export function fakeClyde(quests: Quest[], now = () => Date.now()) {
 }
 
 export function fakeOrca(answers: { launch?: () => Reply; create?: () => Reply; send?: (args: string[]) => Reply } = {}) {
-  const calls: string[][] = [], agents: { orcaSessionId: string; kind: string; state: string; worktreeId: string }[] = [], automations: { id: string; name: string }[] = [];
+  const calls: string[][] = [], agents: { orcaSessionId: string; kind: string; state: string; worktreeId: string; lastAssistantMessage?: string }[] = [], automations: { id: string; name: string }[] = [];
   const plugins = [{ pluginKey: "local.other", version: "1.0.0", status: "running" }, { pluginKey: "someone.clyde", version: "9.9.9", status: "running" }];
   const flag = (args: string[], name: string) => args[args.indexOf(name) + 1];
   const orca: Orca = async (args) => {
@@ -75,6 +77,7 @@ export function fakeOrca(answers: { launch?: () => Reply; create?: () => Reply; 
         agents.push({ orcaSessionId: id, kind: "chat", state: "working", worktreeId: `r::${flag(args, "--worktree").slice(5)}` });
         return ok({ outcome: { kind: "structured", sessionId: id } });
       }
+      case "agent read": return ok({ entries: agents.filter((a) => a.orcaSessionId === args[2]).map((a) => ({ kind: "message", role: "assistant", text: a.lastAssistantMessage ?? "" })) });
       case "agent send": return answers.send?.(args) ?? ok({ status: "accepted", receipt: { requestId: "r1" } });
       case "automations list": return ok({ automations: structuredClone(automations) });
       case "automations create": {

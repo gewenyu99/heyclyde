@@ -1,5 +1,7 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
 import { agentFor, type Bin, Board, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
+import { needText } from "../core/need.ts";
+import { type Answer, visible } from "../core/sheet.ts";
 import type { WallData } from "../worker.ts";
 import { basket, spikeFoot, spikeTip } from "./doodles.ts";
 import { ask, clock, day, face, h, svg } from "./dom.ts";
@@ -26,6 +28,8 @@ export function showWall(root: HTMLElement): () => void {
   /** The quest being asked "Which repo?", and what to do with the answer. */
   let asking: { id: number; then: (repo: string) => void } | null = null;
   const starting = new Set<number>();
+  /** What's being written to each chat that stopped, and the ones it's on its way to. By launch. */
+  const drafts = new Map<string, string>(), replying = new Set<string>();
   const board = new Board<WallData>(() => ask<WallData>("wall.read"), draw);
 
   const tell = (text = "") => says.replaceChildren(...(text ? [h("p", { class: "says" }, text)] : []));
@@ -66,6 +70,18 @@ export function showWall(root: HTMLElement): () => void {
       .finally(() => (starting.delete(id), board.refresh()));
   }
   const act = (name: string, input: object) => () => (tell(), ask(name, input, START_MS).then(() => board.refresh(), fail));
+  /** Tells a chat that stopped what to do. Empty words mean "Carry on". */
+  function reply(launch: string, said: string) {
+    if (replying.has(launch)) return;
+    tell(), replying.add(launch), draw();
+    ask<Answer>("quest.reply", { launch, said }, START_MS).then((a) => (a.phase === "sent" ? void drafts.delete(launch) : tell(a.error)), fail).finally(() => (replying.delete(launch), board.refresh()));
+  }
+  /** Gives a quest whose chat is gone a new one. */
+  function restart(id: number, launch: string) {
+    if (starting.has(id)) return;
+    tell(), starting.add(id), draw();
+    ask<{ state: string; reason: string }>("quest.restart", { launch }, START_MS).then(({ state, reason }) => state === "started" || tell(reason), fail).finally(() => (starting.delete(id), board.refresh()));
+  }
   /** Turns the bot called Clyde into Clyde. Only the person can make the bot itself, in Orca's Bots. */
   function makeBot() {
     talk.setAttribute("disabled", "");
@@ -172,19 +188,35 @@ export function showWall(root: HTMLElement): () => void {
   /** The number agents and messages call a quest by. */
   const tag = (id: number) => h("span", { class: "no" }, `#${id} `);
   const squiggle = (color: string) => svg("svg", { viewBox: "0 0 26 20", "aria-hidden": "true" }, svg("path", { class: "pen", style: `stroke:var(${color})`, d: "M2 14C7 9 9 17 14 12S20 7 24 9" }));
+  /** A line to write to a chat that stopped. What's written stays through every redraw. */
+  function replyEl(launch: string, id: number, off: boolean) {
+    const input = h("input", { type: "text", placeholder: "Tell it what to do", "aria-label": `Tell #${id} what to do`, "data-reply": launch, disabled: off }) as HTMLInputElement;
+    input.value = drafts.get(launch) ?? "";
+    input.oninput = () => void drafts.set(launch, input.value);
+    return h("form", { class: "field", onsubmit: (e: Event) => (e.preventDefault(), input.value.trim() ? reply(launch, input.value.trim()) : input.focus()) }, input, h("button", { class: "lift", disabled: off }, off ? "Sending" : "Send"));
+  }
   function busyRow(note: Note) {
     const { quest, stamp, launch } = note, you = stamp === "WAITING FOR YOU", isOpen = open === quest.id;
-    return h("div", { class: "row" },
-      h("button", { "aria-expanded": String(isOpen), onclick: () => (you && launch ? act("quest.open", { launch: launch.id })() : toggle(quest.id)) },
+    // What it waits for can be pressed right here. With nothing asked on its sheet, that's a reply to its chat.
+    const need = you && launch ? board.value!.waits[launch.id] : undefined, stuck = need?.kind === "reply", off = Boolean(launch && replying.has(launch.id)) || starting.has(quest.id);
+    const sheet = launch ? act("quest.open", { launch: launch.id }) : () => {};
+    const go = (text: string, does: () => void) => h("button", { class: "go", disabled: off, onclick: does }, text);
+    return h("div", { class: "row", "data-row": String(quest.id) },
+      h("button", { "aria-expanded": String(isOpen), onclick: () => (need?.sheet ? sheet() : stuck ? body.querySelector<HTMLElement>(`[data-reply="${CSS.escape(launch!.id)}"]`)?.focus() : toggle(quest.id)) },
         squiggle(you ? "--blue" : stamp === "STARTED" ? "--ink3" : "--vio"),
         h("b", null, tag(quest.id), quest.title),
         h("small", { class: you ? "you" : stamp === "STARTED" ? "dim" : undefined }, stamp!, launch || !quest.claimed_by ? "" : ` · ${quest.claimed_by}`)),
+      stuck && need.said ? h("blockquote", { tabindex: 0, "data-said": launch!.id }, visible(need.said)) : null,
       isOpen || you ? h("div", { class: "do" },
+        need && !stuck ? go(needText(need), sheet) : null,
+        stuck ? go("Carry on", () => reply(launch!.id, "")) : null,
+        need?.lost ? go("Start it again", () => restart(quest.id, launch!.id)) : null,
         launch && !you ? button("Open", act("quest.open", { launch: launch.id })) : null,
         quest.state === "claimed" ? button("Put back", () => {
           tell(), open = null;
           board.move((quests) => moved(quests, quest.id, "wall"), () => ask("quest.move", { id: quest.id, to: "wall" })).catch(fail);
-        }) : null) : null);
+        }) : null) : null,
+      stuck ? replyEl(launch!.id, quest.id, off) : null);
   }
 
   function pickupEl({ on, paused, last }: WallData["pickup"]) {
@@ -231,7 +263,8 @@ export function showWall(root: HTMLElement): () => void {
       el.style.zIndex = String(bins.pile.length - i);
       return el;
     });
-    const keep = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.id : undefined;
+    const read = new Map([...body.querySelectorAll<HTMLElement>("[data-said]")].map((e) => [e.dataset.said!, e.scrollTop]));
+    const active = document.activeElement, keep = active instanceof HTMLElement ? active.dataset.id : undefined, at0 = active instanceof HTMLInputElement && active.dataset.reply ? { launch: active.dataset.reply, from: active.selectionStart, to: active.selectionEnd } : null;
     body.replaceChildren(
       h("div", { class: "bins" }, ...full.map(binEl), bare.length ? h("div", { class: "bare-bins" }, ...bare.map(binEl)) : null),
       h("aside", null, h("section", { class: "pile", "data-bin": "pile" }, ...pickupEl(value.pickup),
@@ -241,6 +274,11 @@ export function showWall(root: HTMLElement): () => void {
         h("div", { class: `spike${stack.length ? "" : " bare"}` }, spikeTip(),
           h("div", { class: "zone" }, ...(stack.length ? stack : [h("p", { class: "none" }, "Stick notes here.")])), spikeFoot())), trashEl(trash)));
     if (keep) body.querySelector<HTMLElement>(`[data-id="${keep}"]`)?.focus({ preventScroll: true });
+    // A chat's question stands at the end of what it said.
+    body.querySelectorAll<HTMLElement>("[data-said]").forEach((e) => void (e.scrollTop = read.get(e.dataset.said!) ?? e.scrollHeight));
+    // The board is read every 30 seconds, and someone may be in the middle of a word.
+    const input = at0 && body.querySelector<HTMLInputElement>(`[data-reply="${CSS.escape(at0.launch)}"]`);
+    if (input) input.focus({ preventScroll: true }), input.setSelectionRange(at0.from, at0.to);
   }
 
   const look = () => document.hidden || void board.refresh();

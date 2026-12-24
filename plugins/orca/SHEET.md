@@ -20,7 +20,7 @@ The person reads the first four lines and may stop there. They stand together at
 - `title` says what's wrong, or what you found.
 - `impact` says how bad it is and for whom. A number helps: "It has happened twice this week."
 - `status` says what's done and what's left.
-- `needs` says what the person has to do. Say "Nothing needs you right now." when that's true.
+- `needs` says what the person has to do. Say "Nothing needs you right now." when that's true. Name a button only when it's there: when your turn ends with no question, no action and no Start, the page drops this line, shows your last words and offers **Carry on** and a reply.
 - Write facts and labels. "4 agents", "Values at each line", "3 causes". Leave out slogans, questions as headings, and anything that explains the sheet.
 - Use words the person knows without reading the code, in every name and note. "The insert that works", not "control". "Migration file", not "Risk 4/5".
 - `quest` and `launch` come from your prompt. Without the right `launch`, nobody can answer the sheet.
@@ -46,7 +46,7 @@ The steps you'll take, in order. Write it before you change anything, then wait.
 - `name` is what the step does, in two to four words. `how` says how you'll do it, and `ends` what has to be true before the next step.
 - `skill` groups steps under the skill they come from. `why` on the first of them says why you use it.
 - `state` is `next`, `now`, `done` or `skipped`. The page is one list of steps. The `now` step is open and holds the blocks. A `done` step is one line with its `note`, and opens on a click. Have one step `now` whenever you work or wait for the person, since without one the blocks stand under the list.
-- Leave every step `next` until the person presses Start. What you read to write the plan isn't a step, so don't mark one `done` for it. If you stop later with steps left and nothing asked, the page offers Start again.
+- Leave every step `next` until the person presses Start. What you read to write the plan isn't a step, so don't mark one `done` for it. If you stop later with steps left and nothing asked, the page offers Start again. If you stop inside a step, it offers **Carry on**.
 - `agents` is how many run the step at once, 1 when left out. `0` is a step the person does. `agents_done` counts the finished ones.
 - `note` is the progress in a few words while the step runs. Once it's done, it's the result in one sentence, with a number: "Two chats took quest 7 in 10 of 10 runs." It's all the person sees of a closed step.
 - When a comment changes a step, change the step and say what changed in `changed`. The comment stays on the step while its `id` stays the same.

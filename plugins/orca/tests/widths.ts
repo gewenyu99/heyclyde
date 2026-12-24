@@ -43,7 +43,7 @@ export function build(page: string) {
 const LOOK = `
 const FX = parent.FX[+new URLSearchParams(location.search).get('i')];
 window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: { kind: 'text', text: FX } }), 0) },
-  plugin: { request: async (n) => (n === 'sheet.read' ? { linked: true, stamp: 'WAITING FOR YOU', answers: {} } : n === 'sheet.log' ? { text: '', cut: false } : {}), on: () => ({ dispose() {} }) } };
+  plugin: { request: async (n) => (n === 'sheet.read' ? { linked: true, stamp: 'WAITING FOR YOU', answers: {}, lost: true, said: 'The lid closes now and every check passes. It is in plugins/kettle/a-rather-long-name-for-a-file.ts.' } : n === 'sheet.log' ? { text: '', cut: false } : {}), on: () => ({ dispose() {} }) } };
 addEventListener('load', () => setTimeout(async () => {
   await document.fonts.ready;
   document.querySelectorAll('details').forEach((d) => d.open = true);

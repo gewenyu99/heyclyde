@@ -1,5 +1,5 @@
 // Answers the page. Everything it does goes through Clyde's endpoint or the orca CLI, so the page itself never holds a token.
-import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,8 @@ import { json } from "./core/json.ts";
 import { botOf, showChat, showWall } from "./core/place.ts";
 import { sheetPath } from "./core/prompt.ts";
 import { checkouts, homeless } from "./core/repos.ts";
-import { type Answer, type Answers, hides } from "./core/sheet.ts";
+import { needOf, REPLY, replyMessage, stampNow, type Waits } from "./core/need.ts";
+import { type Answer, type Answers, type File, hides, readFile } from "./core/sheet.ts";
 import { readBoard, readChats, start } from "./core/start.ts";
 import { latest, type Launch, launchOf, newsOf, type Quest, type Stamp, stampOf, wallOf } from "./core/wall.ts";
 
@@ -24,10 +25,13 @@ export type WallData = {
   repos: string[];
   /** Quests whose repo has no checkout here. */
   homeless: number[];
+  /** What each quest that waits needs from the person, by launch. */
+  waits: Record<string, Waits>;
   /** Whether Clyde is a bot in this Orca. */
   bot: boolean;
 };
-export type SheetData = { linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers };
+/** `said` is what a chat that waits said last. `lost` is true when it may be gone, so a new chat is offered too. */
+export type SheetData = { linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers; said: string; lost: boolean };
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
 export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
 type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web };
@@ -43,6 +47,8 @@ const AUTOMATION = "Clyde pickup";
 const TRASH = 30;
 /** How much of a long log the page gets: its end. Orca caps the size of an answer. */
 const LOG = 60_000;
+/** How much of a chat's last words is shown: their end, where a question stands. */
+const SAID = 1200;
 /** How often the status bar reads the board by itself. An open wall reads it every 30 seconds, and the bar follows along. */
 const NEWS_MS = 5 * 60_000;
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
@@ -64,6 +70,9 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
   };
   const answersKey = (launch: string) => `answers:${launch}`;
   const answersOf = async (launch: string) => (await orca.storage.get(answersKey(launch)) ?? {}) as Answers;
+  /** The answers as they stand. A click whose worker stopped halfway may or may not have arrived. */
+  const answersNow = async (launch: string): Promise<Answers> =>
+    Object.fromEntries(Object.entries(await answersOf(launch)).map(([key, a]) => [key, a.phase === "sending" && !sending.has(`${launch} ${key}`) ? { ...a, phase: "unsure" } : a]));
 
   // One write at a time: each reads the stored answers first, so two clicks can't drop each other.
   let writes: Promise<unknown> = Promise.resolve();
@@ -79,7 +88,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
   const sending = new Set<string>();
 
   /** One click, one message. The answer counts as sent once Orca says the chat took it. */
-  async function send(launch: Launch, key: string, said: string, message: string, again = false, held: string[] = []): Promise<Answer> {
+  async function send(launch: Launch, key: string, said: string, message: string, again = false, held: string[] = [], steer = false): Promise<Answer> {
     const once = `${launch.id} ${key}`;
     const before = (await answersOf(launch.id))[key];
     if (sending.has(once) || (!again && before?.phase === "sent" && before.said === said)) return before ?? { said, at: "", phase: "sending" };
@@ -88,7 +97,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     try {
       const at = new Date().toISOString();
       await store(launch.id, (now) => ({ ...now, [key]: { said, at, phase: "sending" } }));
-      const args = ["agent", "send", launch.chat, message];
+      const args = ["agent", "send", launch.chat, message, ...(steer ? ["--now"] : [])];
       let reply = await cli(args);
       // Orca names the request whose answer was lost. Asking about that name again never sends twice.
       const request = !reply.ok && !reply.sure && reply.data?.orchestrationRequestId;
@@ -104,22 +113,61 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     }
   }
 
+  /** The sheet in a quest's workspace, or null while there's none. A file that can't be read is a broken one. */
+  function sheetOf({ workspace, quest }: Launch): File | null {
+    const at = workspace ? join(workspace, sheetPath(quest)) : "";
+    if (!at || !existsSync(at)) return null;
+    try {
+      if (!statSync(at).isFile()) throw new Error("It isn't a file.");
+      const file = readFile(readFileSync(at, "utf8"));
+      return file.kind === "wall" ? { kind: "broken", why: "It's empty, or it says it's the wall." } : file;
+    } catch (e) {
+      return { kind: "broken", why: (e as Error).message };
+    }
+  }
+  /** What a chat said last, whole. Orca's list only has the start of it, so the rest is read once each time that changes. */
+  const heard = new Map<string, { start: string; whole: string }>();
+  async function lastWords(chat: string, start = ""): Promise<string> {
+    const known = heard.get(chat);
+    if (known && start && known.start === start) return known.whole;
+    const reply = await cli(["agent", "read", chat, "--limit", "20"]);
+    const entries = (reply.ok && Array.isArray(reply.result?.entries) ? reply.result.entries : []) as { kind: string; role?: string; text?: string }[];
+    const all = (entries.findLast((e) => e.kind === "message" && e.role === "assistant" && e.text)?.text ?? start).trim();
+    const whole = all.length > SAID ? `… ${all.slice(-SAID).replace(/^\S*\s+/, "")}` : all;
+    if (reply.ok) heard.set(chat, { start, whole });
+    return whole;
+  }
+  /** Orca's chats, with the ones that were just answered as working, and what every quest that waits needs. */
+  async function waiting(quests: Quest[], launches: Launch[], { chats: listed, said }: Awaited<ReturnType<typeof readChats>>) {
+    const chats = listed && { ...listed }, waits: Record<string, Waits> = {}, now = Date.now();
+    await Promise.all(quests.map(async (quest) => {
+      const launch = launchOf(quest, launches);
+      if (!launch?.chat || !chats || stampOf(quest, launch, listed, now) !== "WAITING FOR YOU") return;
+      const file = sheetOf(launch), answers = await answersNow(launch.id), need = needOf(file, launch.id, answers, now);
+      if (stampNow("WAITING FOR YOU", need, answers, now) === "WORKING") return void (chats[launch.chat] = "working");
+      const lost = !(launch.chat in listed!) || answers[REPLY]?.phase === "refused";
+      waits[launch.id] = { ...need, lost, sheet: file?.kind === "sheet", said: need.kind === "reply" ? await lastWords(launch.chat, said[launch.chat]) : "" };
+    }));
+    return { chats, waits };
+  }
+
   const bar = (text: string, tone: "neutral" | "accent" | "warning", tooltip: string) =>
     void orca.host.call("statusBar.update", { id: "clyde", text, tone, tooltip: tooltip.slice(0, 256) }).catch(() => {});
 
   return plain({
     async "wall.read"(): Promise<WallData> {
-      const [board, { chats }, repos] = await Promise.all([readBoard(clyde), readChats(cli), checkouts(cli)]).catch((e: Error) => {
+      const [board, list, repos] = await Promise.all([readBoard(clyde), readChats(cli), checkouts(cli)]).catch((e: Error) => {
         bar("Clyde: can't be reached", "warning", e.message);
         throw e;
       });
       const { pickup, launches: all } = home.read(), launches = Object.values(all).filter((l) => !l.cleared);
       const trash = board.filter((q) => q.state === "abandoned").sort(latest).slice(0, TRASH);
       const quests = board.filter((q) => q.state === "open" || q.state === "claimed" || trash.includes(q) || launches.some((l) => l.quest === q.id));
+      const { chats, waits } = await waiting(quests, launches, list);
       const { short, tone, lead, rest } = newsOf(wallOf(quests, launches, chats, Date.now()));
       bar(short, tone, `${lead} ${rest}`.trim());
       return {
-        quests, chats, launches, bot: Boolean(botOf(home)),
+        quests, chats, launches, waits, bot: Boolean(botOf(home)),
         pickup: { on: Boolean(pickup.automation), paused: pickup.paused, last: pickup.last },
         repos: [...new Set(repos.map((r) => r.slug))].sort(),
         homeless: homeless(repos, quests),
@@ -140,6 +188,19 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const at = `path:${workspace}`, sheet = join(workspace, sheetPath(quest));
       await must(existsSync(sheet) ? ["file", "open", sheet, "--worktree", at, "--focus"] : ["worktree", "activate", "--worktree", at]);
       return {};
+    },
+    /** Answers a chat that stopped without asking anything. No words means "Carry on". A chat stuck on a prompt of its own is steered. */
+    async "quest.reply"({ launch: id, said = "" }: { launch: string; said?: string }) {
+      const launch = launchBy(id), { chats } = await readChats(cli);
+      const { trouble } = needOf(sheetOf(launch), id, await answersNow(id));
+      return await send(launch, REPLY, said || "Carry on", `From the desk for quest #${launch.quest}: ${replyMessage(said, trouble)}`, true, [], ["blocked", "waiting"].includes(chats?.[launch.chat ?? ""] ?? ""));
+    },
+    /** Gives a quest whose chat is gone a new one. Its workspace stays, with the work in it. */
+    async "quest.restart"({ launch: id }: { launch: string }) {
+      const { quest } = launchBy(id);
+      await clyde("move_quest", { id: quest, to: "wall" });
+      const { state, reason } = await start({ clyde, orca: cli, home }, { from: "desk", id: quest });
+      return { state, reason };
     },
     /** Orca refuses when the workspace still holds work that isn't committed, and the person sees why. */
     async "quest.clear"({ launch: id }: { launch: string }) {
@@ -183,13 +244,16 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     },
     async "sheet.read"({ launch: id }: { launch: string }): Promise<SheetData> {
       const launch = home.read().launches[id];
-      if (!launch || launch.cleared) return { linked: false, stamp: null, answers: {} };
-      const [quests, { chats }, answers] = await Promise.all([readBoard(clyde).catch(() => null), readChats(cli), answersOf(id)]);
-      // A click whose worker stopped halfway may or may not have arrived.
-      for (const [key, a] of Object.entries(answers)) if (a.phase === "sending" && !sending.has(`${id} ${key}`)) answers[key] = { ...a, phase: "unsure" };
+      if (!launch || launch.cleared) return { linked: false, stamp: null, answers: {}, said: "", lost: false };
+      const [quests, { chats, said }, answers] = await Promise.all([readBoard(clyde).catch(() => null), readChats(cli), answersNow(id)]);
       const quest = quests?.find((q) => q.id === launch.quest);
       const current = quest && launchOf(quest, [launch]);
-      return { linked: Boolean(launch.chat), answers, stamp: !quest || !current ? null : quest.state === "done" ? "DONE" : stampOf(quest, launch, chats, Date.now()) };
+      const stamp = !quest || !current ? null : quest.state === "done" ? "DONE" : stampOf(quest, launch, chats, Date.now()), stopped = stamp === "WAITING FOR YOU" && launch.chat;
+      return {
+        linked: Boolean(launch.chat), answers, stamp,
+        said: stopped && needOf(sheetOf(launch), id, answers).kind === "reply" ? await lastWords(stopped, said[stopped]) : "",
+        lost: Boolean(stopped) && (!(stopped as string in chats!) || answers[REPLY]?.phase === "refused"),
+      };
     },
     /** One log's text. Only files that really are in the workspace's .clyde/logs can be read. */
     async "sheet.log"({ launch: id, file }: { launch: string; file: string }) {

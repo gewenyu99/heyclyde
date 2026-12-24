@@ -41,6 +41,15 @@ test("the guard stops a push, lets reading through, and tells the agent what to 
   assert.equal(w.git(w.ws, "status", "--porcelain"), "", "its files stay out of git");
 });
 
+// A question in the chat holds it until the person finds it, and the wall can't show it.
+test("the guard sends a question asked in the chat to the sheet", () => {
+  const w = workspace(), ask = w.call("AskUserQuestion", { questions: [{ question: "Which color?" }] });
+  assert.equal(ask.code, 2);
+  assert.match(ask.err, /decision block/);
+  assert.equal(w.call("EnterPlanMode", {}).code, 2);
+  assert.equal(w.call("ExitPlanMode", {}).code, 0, "a chat that began in plan mode can still leave it");
+});
+
 test("an approval lets one exact action through once", () => {
   const w = workspace(), command = "git push -u origin HEAD";
   approve(w.home.approvals, w.ws, command);

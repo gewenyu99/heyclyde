@@ -297,7 +297,7 @@ export const hides = (text: string): boolean => text.search(HIDDEN) >= 0;
 export const visible = (text: string): string => text.replace(HIDDEN, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
 
 /** Names a question by its words, so an answer never counts for a question that was reworded after it. */
-export const answerKey = (kind: "decision" | "action" | "note" | "strips" | "step" | "review", ...wording: string[]): string => JSON.stringify([kind, ...wording]);
+export const answerKey = (kind: "decision" | "action" | "note" | "strips" | "step" | "review" | "chat", ...wording: string[]): string => JSON.stringify([kind, ...wording]);
 
 export type Answer = {
   said: string; at: string;

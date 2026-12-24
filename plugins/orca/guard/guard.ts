@@ -5,7 +5,7 @@
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { useApproval } from "../core/approvals.ts";
 import { toolText } from "../core/sheet.ts";
-import { judge } from "./rules.ts";
+import { asksInChat, judge } from "./rules.ts";
 
 const refuse = (why: string): never => {
   process.stderr.write(why + "\n");
@@ -39,6 +39,8 @@ try {
   const call = JSON.parse(readFileSync(0, "utf8")) as { tool_name: string; tool_input?: Record<string, unknown>; tool_use_id?: string; transcript_path?: string; cwd?: string };
   if (!call.tool_name) throw new Error("the call has no tool name");
   const cwd = realpathSync(call.cwd ?? workspace), input = call.tool_input ?? {};
+  // A question in the chat is one the person can't see from the wall, and it would hold the chat until they find it.
+  if (!bot && asksInChat(call.tool_name)) refuse("The person works from the wall and the sheet, so a question or a plan in the chat reaches nobody. Put a question on your sheet as a decision block, and a plan as its \"plan\". Then end your turn.");
   const why = judge(call.tool_name, input, {
     cwd, workspace, desk, bot, codex,
     read: (path) => {

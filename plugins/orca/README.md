@@ -56,7 +56,7 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 | --- | --- |
 | STARTED | Orca took the launch. The chat hasn't claimed the quest yet. |
 | WORKING | The chat claimed it. |
-| WAITING FOR YOU | The chat claimed it and its turn has ended, or its chat is closed. |
+| WAITING FOR YOU | The chat claimed it and its turn has ended, or its chat is closed. There's always something to press: its questions, **Start**, or **Carry on** and a reply when it asked nothing. |
 | STOPPED EARLY | The chat let go before it was done, or you put it back. |
 | DIDN'T START | Ten minutes went by without a claim. |
 | COULDN'T CONFIRM | Orca's answer was lost and no chat was found. Look in Orca before you start another. |
@@ -64,6 +64,8 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 ## Sheets
 
 An agent writes its sheet to `.clyde/quest-<number>.clyde` in its workspace. [SHEET.md](SHEET.md) has the format. A sheet starts with the plan: each step, how the agent will do it, when it's done and how many agents run it. Comment on any step, skip the optional ones, then press **Start**. While it runs, the plan stays one list. The running step is open and shows the values at each line, what each agent found, or a question for you beside the code it's about. A review of a pull request shows only the parts of the diff that have a comment. Each comment opens on its own, and you answer it alone: **Post this**, **Drop it**, your own text in place of the agent's, or a note to the agent. A click on a comment's place opens its file at that line. **Take the tour** makes a tour of the pull request only when you ask for one, and it's served from this computer. Finished steps show their result. Click one to see the work it held and its log: each command that ran, with its whole output. The outputs are files in the workspace's `.clyde/logs`. Your answers go to the chat as messages. **SENT** means Orca said the chat took it. If Orca's answer is lost, the desk asks again about the same message and never sends it twice.
+
+You never have to open the chat. When a chat stops without asking anything, its row on the wall and its sheet show the last thing it said, with **Carry on** and a line to write on. That also covers a chat with no sheet or one that can't be read. If the chat is gone, **Start it again** gives the quest a new one. The guard refuses questions asked in the chat itself, so they end up on the sheet.
 
 ## The bot
 

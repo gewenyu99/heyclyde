@@ -1,4 +1,4 @@
-// Opens the wall as the person sees it: the real page in headless Chromium, the real worker behind it, and a mouse that really moves.
+// Opens the wall, or a sheet, as the person sees it: the real page in headless Chromium, the real worker behind it, and a mouse that really moves.
 // Clyde and Orca are the fakes. Needs what widths.ts needs, so ask its `canDraw` first.
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -14,7 +14,7 @@ const BRIDGE = `
 const waiting = new Map(); let nth = 0; window.broke = [];
 window.onerror = (m) => void broke.push(String(m)); window.onunhandledrejection = (e) => void broke.push(String(e.reason));
 window.answer = (n, value, error) => { const w = waiting.get(n); waiting.delete(n); error ? w[1](new Error(error)) : w[0](value); };
-window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: { kind: 'text', text: '{"kind":"wall"}' } })) },
+window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: { kind: 'text', text: window.FILE ?? '{"kind":"wall"}' } })) },
   plugin: { on: () => ({ dispose() {} }), request: (name, input) => new Promise((ok, no) => (waiting.set(++nth, [ok, no]), toWorker(JSON.stringify([nth, name, input])))) } };`;
 
 /** A computer with these repos and no others. The person's own folders never show up in a test. */
@@ -75,23 +75,38 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
     return at;
   };
   const note = (id: number) => `document.querySelector('[data-id="${id}"]')`;
+  const go = async (file: string, ready: string) => {
+    const drawn = `file://${join(out, file)}`;
+    await send("Page.navigate", { url: "about:blank" }), await send("Page.navigate", { url: drawn });
+    while (!await js(`location.href === ${JSON.stringify(drawn)} && Boolean(document.querySelector(${JSON.stringify(ready)}))`).catch(() => false)) await new Promise((r) => setTimeout(r, 8));
+    await settle();
+  };
   const press = async (find: string, what: string) => {
     const at = await spot(find, what);
     await mouse("mousePressed", at), await mouse("mouseReleased", at, 0), await settle();
   };
   return {
     /** A new board, drawn at this size. */
-    async show(quests: Quest[], { repos = ["acme/kettle", "acme/toaster"], width = 1512, height = 982 } = {}) {
+    async show(quests: Quest[], { repos = ["acme/kettle", "acme/toaster"], width = 1512, height = 982, orca = fakeOrca(), home = tempHome(), stored = {} as Record<string, any> } = {}) {
       computer(repos);
-      const clyde = fakeClyde(quests), host = { storage: { get: async () => null, set: async () => {}, delete: async () => {} }, host: { call: async () => {} }, panels: { post: () => {} } };
-      worker = desk(host as any, { clyde: clyde.clyde, orca: fakeOrca().orca, home: tempHome() }) as typeof worker;
+      const clyde = fakeClyde(quests), host = { storage: { get: async (k: string) => structuredClone(stored[k] ?? null), set: async (k: string, v: unknown) => void (stored[k] = structuredClone(v)), delete: async (k: string) => void delete stored[k] }, host: { call: async () => {} }, panels: { post: () => {} } };
+      worker = desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home }) as typeof worker;
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
-      const drawn = `file://${join(out, "wall.html")}`;
-      await send("Page.navigate", { url: drawn });
-      while (!await js(`location.href === ${JSON.stringify(drawn)} && Boolean(document.querySelector('.wall [data-bin]'))`).catch(() => false)) await new Promise((r) => setTimeout(r, 8));
-      await settle();
+      await go("wall.html", ".wall [data-bin]");
       return clyde;
     },
+    /** Opens a sheet's text, with the worker of the last board behind it. */
+    async sheet(text: string, { width = 1512, height = 982 } = {}) {
+      const file = `<script>window.FILE = ${JSON.stringify(text).replaceAll("</", "<\\/")}</script>`;
+      writeFileSync(join(out, "one-sheet.html"), readFileSync(join(out, "wall.html"), "utf8").replace("<script>", () => `${file}<script>`));
+      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+      await go("one-sheet.html", ".paper");
+    },
+    /** Presses whatever this finds with the real mouse, types where the cursor stands, and has the page look again. */
+    click: (find: string) => press(find, find),
+    type: async (text: string) => (await send("Input.insertText", { text }), await settle()),
+    look: async () => (await js("void document.dispatchEvent(new Event('visibilitychange'))"), await settle()),
+    js,
     /** Opens a note, or presses one of its buttons. */
     press: (id: number, button?: string) => press(button ? `[...(${note(id)}?.querySelectorAll('button') ?? [])].find((b) => b.textContent === ${JSON.stringify(button)})` : note(id), button ? `"${button}" on #${id}` : `#${id}`),
     async drag(id: number, to: string) {

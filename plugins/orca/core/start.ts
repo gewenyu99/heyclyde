@@ -39,12 +39,13 @@ export async function readBoard(clyde: Clyde): Promise<Quest[]> {
   return quests;
 }
 
-/** Orca's chats and whether each is working. Null when Orca didn't answer, or left some out. */
-export async function readChats(orca: Orca): Promise<{ chats: Chats; at: (workspace: string) => string | undefined }> {
+/** Orca's chats, whether each is working, and the start of what it said last. Null when Orca didn't answer, or left some out. */
+export async function readChats(orca: Orca): Promise<{ chats: Chats; at: (workspace: string) => string | undefined; said: Record<string, string> }> {
   const reply = await orca(["agent", "list"]);
-  if (!reply.ok || !Array.isArray(reply.result?.agents) || reply.result.truncated) return { chats: null, at: () => undefined };
-  const list = reply.result.agents as { orcaSessionId: string; kind: string; state: string; worktreeId?: string }[];
+  if (!reply.ok || !Array.isArray(reply.result?.agents) || reply.result.truncated) return { chats: null, at: () => undefined, said: {} };
+  const list = reply.result.agents as { orcaSessionId: string; kind: string; state: string; worktreeId?: string; lastAssistantMessage?: string }[];
   return {
+    said: Object.fromEntries(list.map((a) => [a.orcaSessionId, a.lastAssistantMessage ?? ""])),
     chats: Object.fromEntries(list.map((a) => [a.orcaSessionId, a.state])),
     at: (workspace) => list.find((a) => a.kind === "chat" && a.worktreeId?.endsWith(`::${workspace}`))?.orcaSessionId,
   };

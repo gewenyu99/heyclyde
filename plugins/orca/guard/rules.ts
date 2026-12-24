@@ -398,6 +398,8 @@ const nameReads = (name: string) => !nameWrites(name) && parts(name).some((p) =>
 const CLYDE = /^mcp__(clyde|memory|plugin_[a-z0-9-]*_?clyde|claude_ai_clyde)__/i;
 /** Tools of Claude Code that publish, or start an agent on another computer. */
 const SENDING_TOOL = /^(RemoteTrigger|PublishPlugin|SavePlugin|ShareOnboardingGuide|PushNotification|SendUserFile)$|artifact|publish|remote|share|upload/i;
+/** Tools that stop the chat on a prompt of its own. Leaving plan mode isn't one: a chat that began in it couldn't get out. */
+export const asksInChat = (tool: string): boolean => /^(AskUserQuestion|EnterPlanMode|request_user_input)$/.test(tool);
 const FILE_TOOLS = words("Write Edit MultiEdit NotebookEdit");
 const PATCHED = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm;
 
