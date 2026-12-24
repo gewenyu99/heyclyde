@@ -214,6 +214,7 @@ test("a comment's file opens at its line, and only a file in the workspace", asy
   assert.equal(d.orca.calls.filter((a: string[]) => a[1] === "open").at(-1)!.includes("--line"), false);
   for (const file of ["../secret.txt", join(d.home.dir, "secret.txt"), "src/link.ts"]) await assert.rejects(open(file, 1), /outside the workspace/, file);
   await assert.rejects(open("src/none.ts", 1), /isn't in the workspace/);
+  await assert.rejects(open("src", 1), /isn't a file/);
   for (const line of [0, -3, 1.5, "7; rm" as unknown as number]) await assert.rejects(open("src/connect.ts", line), /line/);
   assert.equal(d.orca.count("file open"), 2);
 });
@@ -228,7 +229,7 @@ test("a tour opens only from this computer, and says when its server has stopped
   const open = (url: string) => d["sheet.open"]({ launch: "abc", url });
   await open("http://127.0.0.1:4801/"), await open("http://localhost:4801/");
   assert.deepEqual(shown, ["http://127.0.0.1:4801/", "http://localhost:4801/"]);
-  for (const url of ["https://example.com/", "http://127.0.0.1.example.com/", "file:///etc/passwd", "http://user@127.0.0.1:4801/", "javascript:alert(1)", "not a url"]) await assert.rejects(open(url), /this computer/, url);
+  for (const url of ["https://127.0.0.1:4801/", "https://example.com/", "http://127.0.0.1.example.com/", "file:///etc/passwd", "http://user@127.0.0.1:4801/", "javascript:alert(1)", "not a url"]) await assert.rejects(open(url), /this computer/, url);
   up = false;
   await assert.rejects(open("http://127.0.0.1:4801/"), /has stopped/);
   assert.equal(shown.length, 2);
