@@ -1,20 +1,37 @@
 // Reads a .clyde file for the page. Agents write these by hand, so every field may be missing or of the wrong type, and a block
 // that can't be drawn becomes plain text. SHEET.md describes the format.
 
-export type Line = { code: string; values: string[]; stops: string[]; circle: number; say: string; isNew: boolean; gap: boolean };
+export type Line = {
+  /** The line's number in its file, when the agent gave one. */
+  n: string; code: string; values: string[]; stops: string[]; circle: number;
+  /** The trace whose value is wrong here. Its pen turns red from this line on. -1 for none, like circle. */
+  wrong: number;
+  say: string; isNew: boolean; isOld: boolean; gap: boolean;
+};
 export type Point = { name: string; code: string };
 export type Step = { name: string; state: "done" | "now" | "next"; note: string; stamp: string; points: Point[] };
 /** A sheet's first lines: how bad it is, where the work stands, and what the person has to do. Older sheets have none. */
 export type Brief = { impact: string; status: string; needs: string };
+/** One step of the plan. The person can comment on it before it runs. */
+export type Stage = {
+  id: string; skill: string; why: string; name: string; how: string; /** What has to be true before the next step. */ ends: string;
+  /** How many agents run it, and how many are done. 0 is a step the person does. */
+  agents: number; ready: number;
+  state: "done" | "now" | "next" | "skipped"; note: string; /** What a comment changed in this step. */ changed: string; optional: boolean;
+};
+export type Agent = { name: string; state: Step["state"]; says: string; stamp: string; ok: boolean; line: string };
+export type Finding = { says: string; at: string; by: string[]; stamp: string; ok: boolean };
 export type Option = { label: string; text: string };
 export type Block =
   | { type: "text"; text: string }
   | { type: "code"; name: string; file: string; traces: { name: string; note: string }[]; states: { name: string; lines: Line[] }[]; end: { title: string; text: string } | null; passed: boolean }
   | { type: "strips"; unit: string; items: { name: string; size: number; cut: boolean }[] }
   | { type: "progress"; steps: Step[][] }
-  | { type: "decision"; question: string; options: Option[] }
+  | { type: "agents"; items: Agent[] }
+  | { type: "findings"; items: Finding[] }
+  | { type: "decision"; question: string; options: Option[]; at: string; by: string[] }
   | { type: "action"; text: string; tool: string; why: string };
-export type Sheet = { kind: "sheet"; quest: number | null; launch: string; title: string; blocks: Block[] } & Brief;
+export type Sheet = { kind: "sheet"; quest: number | null; launch: string; title: string; plan: Stage[]; blocks: Block[] } & Brief;
 export type File = { kind: "wall" } | Sheet | { kind: "broken"; why: string };
 
 type Bag = Record<string, unknown>;
@@ -33,8 +50,21 @@ export function readFile(text: string): File {
   if (doc.kind === "wall") return { kind: "wall" };
   if (doc.kind !== "sheet") return { kind: "broken", why: "Its \"kind\" is neither \"wall\" nor \"sheet\"." };
   const quest = Number(doc.quest);
-  return { kind: "sheet", quest: Number.isSafeInteger(quest) && quest > 0 ? quest : null, launch: str(doc.launch), title: str(doc.title), impact: str(doc.impact), status: str(doc.status), needs: str(doc.needs), blocks: list(doc.blocks).map(readBlock) };
+  return { kind: "sheet", quest: Number.isSafeInteger(quest) && quest > 0 ? quest : null, launch: str(doc.launch), title: str(doc.title), impact: str(doc.impact), status: str(doc.status), needs: str(doc.needs), plan: list(doc.plan).map(bag).filter((s) => str(s.name)).map(readStage), blocks: list(doc.blocks).map(readBlock) };
 }
+
+/** More strokes than this can't be told apart. */
+const AGENTS = 8;
+function readStage(s: Bag): Stage {
+  const count = (v: unknown, most: number, other: number) => (Number.isSafeInteger(v) && (v as number) >= 0 ? Math.min(v as number, most) : other);
+  const name = str(s.name), agents = count(s.agents, AGENTS, 1);
+  return {
+    id: str(s.id) || name, skill: str(s.skill), why: str(s.why), name, how: str(s.how), ends: str(s.ends), agents, ready: count(s.agents_done, agents, 0),
+    state: s.state === "done" || s.state === "now" || s.state === "skipped" ? s.state : "next", note: str(s.note), changed: str(s.changed), optional: s.optional === true,
+  };
+}
+const stateOf = (v: unknown): Step["state"] => (v === "done" || v === "now" ? v : "next");
+const names = (v: unknown) => list(v).map(str).filter(Boolean);
 
 const plain = (v: unknown): Block => ({ type: "text", text: typeof v === "string" ? v : str(bag(v).text) || JSON.stringify(v, null, 2) });
 
@@ -46,7 +76,8 @@ export function readBlock(v: unknown): Block {
       list(rows).map((r) => {
         const l = typeof r === "string" ? { code: r } as Bag : bag(r);
         const each = (x: unknown) => traces.map((_, i) => str(list(x)[i]));
-        return { code: str(l.code), values: each(l.values), stops: each(l.stops), circle: traces.findIndex((t) => t.name === l.circle), say: str(l.say), isNew: l.new === true, gap: l.gap === true };
+        const trace = (x: unknown) => traces.findIndex((t) => t.name === x);
+        return { n: str(l.n), code: str(l.code), values: each(l.values), stops: each(l.stops), circle: trace(l.circle), wrong: trace(l.wrong), say: str(l.say), isNew: l.new === true, isOld: l.old === true, gap: l.gap === true };
       });
     const states = (list(b.states).length ? list(b.states) : [{ name: "", lines: b.lines }]).map((s) => ({ name: str(bag(s).name), lines: lines(bag(s).lines) })).filter((s) => s.lines.length);
     if (!states.length) return plain(v);
@@ -59,15 +90,23 @@ export function readBlock(v: unknown): Block {
   }
   if (b.type === "progress") {
     const step = (s: Bag): Step => ({
-      name: str(s.name), state: s.state === "done" || s.state === "now" ? s.state : "next", note: str(s.note), stamp: str(s.stamp),
+      name: str(s.name), state: stateOf(s.state), note: str(s.note), stamp: str(s.stamp),
       points: list(s.points).map(bag).map((p) => ({ name: str(p.name), code: str(p.code) })).filter((p) => p.name).slice(0, 12),
     });
     const steps = list(b.steps).map((s) => (Array.isArray(s) ? s : [s]).map(bag).map(step).filter((x) => x.name).slice(0, 4)).filter((s) => s.length);
     return steps.length ? { type: "progress", steps } : plain(v);
   }
+  if (b.type === "agents") {
+    const items = list(b.items).map(bag).filter((a) => str(a.name)).map((a) => ({ name: str(a.name), state: stateOf(a.state), says: str(a.says), stamp: str(a.stamp), ok: a.ok === true, line: str(a.line) }));
+    return items.length ? { type: "agents", items } : plain(v);
+  }
+  if (b.type === "findings") {
+    const items = list(b.items).map(bag).filter((f) => str(f.says)).map((f) => ({ says: str(f.says), at: str(f.at), by: names(f.by), stamp: str(f.stamp), ok: f.ok === true }));
+    return items.length ? { type: "findings", items } : plain(v);
+  }
   if (b.type === "decision") {
     const options = list(b.options).map((o) => ({ label: str(bag(o).label) || str(o), text: str(bag(o).text) })).filter((o) => o.label);
-    return options.length ? { type: "decision", question: str(b.question), options } : plain(v);
+    return options.length ? { type: "decision", question: str(b.question), options, at: str(b.at), by: names(b.by) } : plain(v);
   }
   if (b.type === "action") {
     const tool = str(b.tool), command = str(b.command).trim();
@@ -75,6 +114,22 @@ export function readBlock(v: unknown): Block {
     return command ? { type: "action", tool: "", text: command, why: str(b.why) } : plain(v);
   }
   return b.type === "text" || typeof v === "string" ? { type: "text", text: str(b.text) || str(v) } : plain(v);
+}
+
+/** Which line of a code block "claims.ts:41" or "41" means, or -1. Lines without numbers are counted from 1. */
+export function placeOf(block: Block, at: string, state = 0): number {
+  const m = /^(?:(.+):)?(\d+)$/.exec(at.trim());
+  if (!m || block.type !== "code") return -1;
+  const [, file, n] = m, lines = block.states[Math.min(state, block.states.length - 1)].lines;
+  if (file && block.file !== file && !block.file.endsWith(`/${file}`)) return -1;
+  return lines.some((l) => l.n) ? lines.findIndex((l) => l.n === n) : Number(n) <= lines.length ? Number(n) - 1 : -1;
+}
+
+/** The one message that carries every comment on the plan, and the start when `go` is set. `said` is by step id. */
+export function stepsMessage(plan: Stage[], said: Record<string, string>, go: boolean): string {
+  const notes = plan.flatMap((s, i) => (said[s.id] ? [`Step ${i + 1}, ${s.name}: ${said[s.id]}`] : []));
+  if (!notes.length) return "start.";
+  return `${go ? "start, with these comments." : "my comments on the plan. Change the plan on the sheet, and don't start yet."}\n\n${notes.join("\n")}`;
 }
 
 /** A stamp that counts, like "110/222", is shown in words with a bar. */
@@ -98,12 +153,12 @@ export const hides = (text: string): boolean => text.search(HIDDEN) >= 0;
 export const visible = (text: string): string => text.replace(HIDDEN, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
 
 /** Names a question by its words, so an answer never counts for a question that was reworded after it. */
-export const answerKey = (kind: "decision" | "action" | "note" | "strips", ...wording: string[]): string => JSON.stringify([kind, ...wording]);
+export const answerKey = (kind: "decision" | "action" | "note" | "strips" | "step", ...wording: string[]): string => JSON.stringify([kind, ...wording]);
 
 export type Answer = {
   said: string; at: string;
-  /** sent only once Orca said the chat took it. unsure means Orca's answer was lost. */
-  phase: "sending" | "sent" | "refused" | "unsure";
+  /** held waits on the sheet until the person sends it. sent only once Orca said the chat took it. unsure means Orca's answer was lost. */
+  phase: "held" | "sending" | "sent" | "refused" | "unsure";
   error?: string;
 };
 export type Answers = Record<string, Answer>;

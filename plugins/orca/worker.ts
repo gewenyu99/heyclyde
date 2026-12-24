@@ -56,9 +56,9 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
 
   // One write at a time: each reads the stored answers first, so two clicks can't drop each other.
   let writes: Promise<unknown> = Promise.resolve();
-  const store = (launch: string, key: string, answer: Answer) => {
+  const store = (launch: string, change: (now: Answers) => Answers) => {
     const next = writes.then(async () => {
-      const answers = { ...await answersOf(launch), [key]: answer };
+      const answers = change(await answersOf(launch));
       await orca.storage.set(answersKey(launch), answers);
       orca.panels.post("answers", { launch, answers });
     });
@@ -68,7 +68,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
   const sending = new Set<string>();
 
   /** One click, one message. The answer counts as sent once Orca says the chat took it. */
-  async function send(launch: Launch, key: string, said: string, message: string, again = false): Promise<Answer> {
+  async function send(launch: Launch, key: string, said: string, message: string, again = false, held: string[] = []): Promise<Answer> {
     const once = `${launch.id} ${key}`;
     const before = (await answersOf(launch.id))[key];
     if (sending.has(once) || (!again && before?.phase === "sent" && before.said === said)) return before ?? { said, at: "", phase: "sending" };
@@ -76,7 +76,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     sending.add(once);
     try {
       const at = new Date().toISOString();
-      await store(launch.id, key, { said, at, phase: "sending" });
+      await store(launch.id, (now) => ({ ...now, [key]: { said, at, phase: "sending" } }));
       const args = ["agent", "send", launch.chat, message];
       let reply = await cli(args);
       // Orca names the request whose answer was lost. Asking about that name again never sends twice.
@@ -84,7 +84,9 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       if (request) reply = await cli([...args, "--retry-request", request]);
       const answer: Answer = reply.ok && reply.result?.status === "accepted" ? { said, at, phase: "sent" }
         : { said, at, phase: !reply.ok && reply.sure ? "refused" : "unsure", error: reply.ok ? "Orca didn't say the chat took it." : reply.error };
-      await store(launch.id, key, answer);
+      // The comments this message carried went where it went. After a refusal they still wait on the sheet.
+      const carried = (now: Answers) => (answer.phase === "refused" ? [] : held.filter((k) => now[k]?.phase === "held").map((k) => [k, { ...now[k], phase: answer.phase }]));
+      await store(launch.id, (now) => ({ ...now, ...Object.fromEntries(carried(now)), [key]: answer }));
       return answer;
     } finally {
       sending.delete(once);
@@ -178,9 +180,15 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const current = quest && launchOf(quest, [launch]);
       return { linked: Boolean(launch.chat), answers, stamp: !quest || !current ? null : quest.state === "done" ? "DONE" : stampOf(quest, launch, chats, Date.now()) };
     },
-    async "sheet.answer"({ launch: id, key, said, message }: { launch: string; key: string; said: string; message: string }) {
+    /** Keeps a comment on the sheet until the person sends it. An empty one is taken away. */
+    async "sheet.hold"({ launch: id, key, said }: { launch: string; key: string; said: string }) {
+      const answer: Answer = { said, at: new Date().toISOString(), phase: "held" };
+      await store(launchBy(id).id, ({ [key]: _, ...rest }) => (said ? { ...rest, [key]: answer } : rest));
+      return answer;
+    },
+    async "sheet.answer"({ launch: id, key, said, message, held }: { launch: string; key: string; said: string; message: string; held?: string[] }) {
       const launch = launchBy(id);
-      return await send(launch, key, said, `From the sheet for quest #${launch.quest}: ${message}`);
+      return await send(launch, key, said, `From the sheet for quest #${launch.quest}: ${message}`, false, held);
     },
     /** Approves one action for its exact words, then tells the chat. The guard uses the approval up. */
     async "sheet.approve"({ launch: id, key, text }: { launch: string; key: string; text: string }) {
