@@ -27,7 +27,7 @@ test("every example in SHEET.md is drawn as the block it shows", () => {
       else types.push(value.type), assert.equal(readBlock(value).type, value.type, one);
     }
   }
-  assert.deepEqual([...new Set(types)].sort(), ["action", "agents", "code", "decision", "findings", "plan", "progress", "strips"]);
+  assert.deepEqual([...new Set(types)].sort(), ["action", "agents", "code", "decision", "findings", "plan", "progress", "review", "strips"]);
 });
 
 test("a block the page doesn't know becomes plain text", () => {
@@ -167,4 +167,165 @@ test("a started chat is told to show a plan, wait for Start, and split work betw
   assert.match(prompt, /"plan"/);
   assert.match(prompt, /press(es)? Start/);
   assert.match(prompt, /one agent for each/);
+});
+
+// ---- The review block
+
+const review = (sheets as unknown as Record<string, any>);
+const has = (name: string) => assert.equal(typeof review[name], "function", `core/sheet.ts has no ${name}`);
+const made = {
+  type: "review", verdict: "Approve, with 3 comments",
+  files: [{ name: "src/connect.ts", lines: [
+    { n: 105, code: "beforeShow?: () => void;" }, { n: 106, code: "mayReport?: () => boolean;", new: true },
+    { n: 126, code: "let timedOut = false;", new: true, gap: true }, { n: 127, code: "const timer = setTimeout(() => {", new: true },
+    { n: 324, code: "source_count: sources.length,", new: true, gap: true }, { n: 325, code: "opened_count: opened.length,", new: true },
+  ] }, { name: "src/connect.test.ts", lines: [{ n: 131, code: "connect: () => {", new: true }] }],
+  comments: [
+    { id: "timeout", at: "connect.ts:325", title: "A timeout always reports 0 opened sources", stamp: "REPRODUCED", says: "The screen times out.", post: "I think a timeout always reports 0.",
+      table: { cols: ["What happened", "What the event says"], rows: [{ name: "Sources opened", values: ["1", "0"], wrong: 1 }, { name: "Timed out", values: ["yes", "yes"] }] } },
+    { id: "consent", at: "src/connect.ts:106", title: "No test fails if a runner drops the consent check", stamp: "NOT CAUGHT", post: "No test covers this." },
+    { id: "older", at: "src/report.ts:40", title: "The count is sent after the user declined", stamp: "OLDER CODE", post: "This was here before.", lines: [{ n: 40, code: "send(count)" }] },
+  ],
+};
+const sent = (said: string, phase = "sent") => ({ said, at: "", phase });
+
+// Findings used to be a list beside a table of values. Check a review keeps each comment's own title, place, table and the text
+// to post, that a comment nobody could name is left out, and that a review with no comment is plain text like any block that can't be drawn.
+test("a review block keeps each comment's place, table and the text to post", () => {
+  const block = readBlock({ ...made, comments: [...made.comments, { says: "no title" }, 7] }) as any;
+  assert.equal(block.type, "review");
+  assert.deepEqual([block.verdict, block.tour, block.files.length, block.comments.length], ["Approve, with 3 comments", null, 2, 3]);
+  const [first, second] = block.comments;
+  assert.deepEqual([first.id, first.at, first.title, first.stamp, first.says, first.post], ["timeout", "connect.ts:325", "A timeout always reports 0 opened sources", "REPRODUCED", "The screen times out.", "I think a timeout always reports 0."]);
+  assert.deepEqual(first.table, { cols: ["What happened", "What the event says"], rows: [{ name: "Sources opened", values: ["1", "0"], wrong: 1 }, { name: "Timed out", values: ["yes", "yes"], wrong: -1 }] });
+  assert.equal(second.table, null);
+  // The wrong column can be named by its heading too.
+  assert.equal((readBlock({ type: "review", comments: [{ title: "T", table: { cols: ["Was", "Says"], rows: [{ name: "r", values: ["1", "0"], wrong: "Says" }] } }] }) as any).comments[0].table.rows[0].wrong, 1);
+  assert.equal(readBlock({ type: "review", comments: [{ title: "Only a title" }] }).type, "review");
+  for (const odd of [{ type: "review" }, { type: "review", comments: [] }, { type: "review", comments: [{ says: "x" }] }]) assert.equal(readBlock(odd).type, "text", JSON.stringify(odd));
+});
+
+// The whole diff on a sheet buries the 3 lines that matter. Check a part with no comment isn't drawn, that each comment stands
+// under its own line, and that one about code outside the diff goes to the review body.
+test("only the parts of the diff with a comment are drawn, and the rest goes to the review body", () => {
+  has("reviewParts");
+  const parts = review.reviewParts(readBlock(made));
+  assert.deepEqual(parts.body, [2]);
+  assert.deepEqual(parts.files.map((f: any) => [f.name, f.hunks.map((k: any) => k.lines.map((l: any) => l.n))]), [["src/connect.ts", [["105", "106"], ["324", "325"]]]]);
+  assert.deepEqual(parts.files[0].hunks.map((k: any) => k.under), [[[], [1]], [[], [0]]]);
+  // Two comments on one line both stand under it, in the review's order.
+  const two = review.reviewParts(readBlock({ ...made, comments: [made.comments[0], { ...made.comments[1], at: "connect.ts:325" }] }));
+  assert.deepEqual(two.files[0].hunks.map((k: any) => k.under), [[[], [0, 1]]]);
+});
+
+// One answer for the whole review made the person take or leave all of it. Check each comment has its own state, that an edited
+// text is kept, that a message Orca refused doesn't count, and that a comment the agent rewrote is undecided again.
+test("each comment is undecided, to post or dropped by its own answer", () => {
+  for (const name of ["reviewKey", "decisionOf", "reviewCount", "postSaid"]) has(name);
+  const block = readBlock(made) as any, [a, b, c] = block.comments.map(review.reviewKey);
+  assert.equal(new Set([a, b, c]).size, 3);
+  assert.deepEqual(review.decisionOf(undefined), { state: "undecided", text: "" });
+  assert.deepEqual(review.decisionOf(sent(review.postSaid("My own words.\nTwo lines."))), { state: "post", text: "My own words.\nTwo lines." });
+  assert.deepEqual(review.decisionOf(sent("drop")), { state: "dropped", text: "" });
+  assert.equal(review.decisionOf(sent("drop", "refused")).state, "undecided");
+  assert.equal(review.decisionOf(sent("drop", "unsure")).state, "dropped");
+  assert.equal(review.decisionOf(sent("drop", "held")).state, "undecided");
+  const answers = { [a]: sent(review.postSaid("x")), [b]: sent("drop"), other: sent("drop") };
+  assert.deepEqual(review.reviewCount(block, answers), { post: 1, dropped: 1, undecided: 1 });
+  assert.deepEqual(review.reviewCount(block, { ...answers, [c]: sent("drop", "refused") }), { post: 1, dropped: 1, undecided: 1 });
+  const reworded = readBlock({ ...made, comments: [{ ...made.comments[0], post: "New words." }, ...made.comments.slice(1)] });
+  assert.deepEqual(review.reviewCount(reworded, answers), { post: 0, dropped: 1, undecided: 2 });
+});
+
+// Two comments with the same title and no id shared one answer, so dropping one dropped both.
+test("two comments with the same name keep their own answers", () => {
+  for (const name of ["reviewKey", "reviewCount"]) has(name);
+  const block = readBlock({ type: "review", comments: [{ title: "Same" }, { title: "Same" }, { id: "x", title: "A" }, { id: "x", title: "B" }] }) as any;
+  assert.equal(new Set(block.comments.map((c: any) => c.id)).size, 4);
+  assert.deepEqual(review.reviewCount(block, { [review.reviewKey(block.comments[0])]: sent("drop") }), { post: 0, dropped: 1, undecided: 3 });
+});
+
+// After Post or Drop the person had to find the next comment. Check the next undecided one down the page is named, past the end too.
+test("after an answer the next undecided comment opens", () => {
+  has("nextUndecided");
+  const block = readBlock(made) as any, [a, b, c] = block.comments.map(review.reviewKey);
+  // The page shows the review body first, then the files from the top: older, consent, timeout.
+  assert.equal(review.nextUndecided(block, {}, ""), "older");
+  assert.equal(review.nextUndecided(block, { [c]: sent("drop") }, "older"), "consent");
+  assert.equal(review.nextUndecided(block, { [b]: sent("drop"), [c]: sent("drop") }, "consent"), "timeout");
+  assert.equal(review.nextUndecided(block, { [a]: sent("drop"), [b]: sent("drop") }, "timeout"), "older");
+  assert.equal(review.nextUndecided(block, { [a]: sent("drop"), [b]: sent("drop"), [c]: sent("drop") }, "older"), "");
+});
+
+// The agent posts what the person approved. Check the message names the comment by number, title and place and carries the
+// edited text whole, so the agent can't post the old words.
+test("an answer to a comment tells the chat which comment, and the exact text", () => {
+  has("reviewMessage");
+  const block = readBlock(made);
+  assert.equal(review.reviewMessage(block, 0, review.postSaid("My own words.")), "review comment 1, \"A timeout always reports 0 opened sources\" (connect.ts:325): post it with exactly this text:\n\nMy own words.");
+  assert.equal(review.reviewMessage(block, 2, "drop"), "review comment 3, \"The count is sent after the user declined\" (src/report.ts:40): drop it. Don't post it.");
+});
+
+// A tour takes minutes to make, so none is made until the person asks. Check each state of the table: nothing asked, asked,
+// the three the agent writes, and that an ask Orca refused or lost can be made again.
+test("a tour is not asked for until a click, then follows what the agent writes", () => {
+  has("tourOf");
+  const state = (tour: unknown, answers = {}) => review.tourOf(readBlock({ ...made, tour }), answers);
+  const none = state(undefined);
+  assert.deepEqual([none.state, none.url, none.ask], ["none", "", 1]);
+  const once = { [none.key]: sent("tour") };
+  assert.equal(state(undefined, once).state, "asked");
+  for (const phase of ["refused", "unsure", "held"]) assert.deepEqual((({ state, key }) => [state, key])(state(undefined, { [none.key]: sent("tour", phase) })), ["none", none.key], phase);
+  assert.equal(state({ state: "making", ask: 1 }, once).state, "making");
+  assert.deepEqual((({ state, url }) => [state, url])(state({ state: "ready", url: "http://127.0.0.1:4801/", ask: 1 }, once)), ["ready", "http://127.0.0.1:4801/"]);
+  // A state the page doesn't know, or a ready tour with no address, is no tour.
+  assert.deepEqual([state({ state: "soon" }).state, state({ state: "ready" }).state, state("yes").state], ["none", "none", "none"]);
+});
+
+// A second failure with the same reason used to look like the first ask still running, so the page said "being made" for ever.
+// Check every ask has its own number, that the page waits only for a tour with that number, and that the chat is told the number.
+test("a tour can be asked for again, however the last one ended", () => {
+  for (const name of ["tourOf", "tourAsk"]) has(name);
+  const state = (tour: unknown, answers = {}) => review.tourOf(readBlock({ ...made, tour }), answers);
+  const first = state(undefined), failed = { state: "failed", note: "Port busy.", ask: 1 }, once = { [first.key]: sent("tour") };
+  const again = state(failed, once);
+  assert.deepEqual([again.state, again.note, again.ask], ["failed", "Port busy.", 2]);
+  assert.notEqual(again.key, first.key);
+  const twice = { ...once, [again.key]: sent("tour") };
+  assert.equal(state(failed, twice).state, "asked");
+  assert.equal(state({ ...failed, ask: 2 }, twice).state, "failed");
+  assert.equal(state({ state: "ready", url: "http://127.0.0.1:4801/", ask: 2 }, twice).state, "ready");
+  // An agent that leaves the number out of its first tour still gets it shown.
+  assert.equal(state({ state: "ready", url: "http://127.0.0.1:4801/" }, once).state, "ready");
+  assert.match(review.tourAsk(2), /"ask": 2/);
+});
+
+// The same note after the agent rewrote the comment used to count as already sent, so it never reached the chat.
+test("a note belongs to the comment's words, and its message says not to post yet", () => {
+  for (const name of ["noteKey", "reviewNote"]) has(name);
+  const block = readBlock(made) as any, reworded = readBlock({ ...made, comments: [{ ...made.comments[0], post: "New words." }] }) as any;
+  assert.notEqual(review.noteKey(block.comments[0]), review.noteKey(reworded.comments[0]));
+  assert.notEqual(review.noteKey(block.comments[0]), review.noteKey(block.comments[1]));
+  assert.notEqual(review.noteKey(block.comments[0]), review.reviewKey(block.comments[0]));
+  assert.equal(review.reviewNote(block, 1, "Shorter."), "my note on review comment 2, \"No test fails if a runner drops the consent check\" (src/connect.ts:106). Change the comment on the sheet, and don't post it yet:\n\nShorter.");
+});
+
+// A diff shows the removed line 41 above the added line 41. Check a comment stands under the line the change adds, and that
+// a full path picks its own file when two files share a name.
+test("a comment stands under the added line, in the file its place names", () => {
+  has("reviewParts");
+  const lines = [{ n: 40, code: "a", old: true }, { n: 41, code: "b", old: true }, { n: 40, code: "c", new: true }, { n: 41, code: "d", new: true }];
+  const one = review.reviewParts(readBlock({ type: "review", files: [{ name: "src/a.ts", lines }], comments: [{ title: "T", at: "src/a.ts:41" }] }));
+  assert.deepEqual(one.files[0].hunks[0].under, [[], [], [], [0]]);
+  // A line the change only removes can still be commented on.
+  const gone = review.reviewParts(readBlock({ type: "review", files: [{ name: "src/a.ts", lines: lines.slice(0, 2) }], comments: [{ title: "T", at: "a.ts:41" }] }));
+  assert.deepEqual(gone.files[0].hunks[0].under, [[], [0]]);
+  const two = review.reviewParts(readBlock({ type: "review", files: [{ name: "src/a.ts", lines: [{ n: 41, code: "x" }] }, { name: "a.ts", lines: [{ n: 41, code: "y" }] }], comments: [{ title: "T", at: "a.ts:41" }] }));
+  assert.deepEqual(two.files.map((f: any) => f.name), ["a.ts"]);
+});
+
+// A control: sheets written before the review block must open as they did. It would catch a change that drops the old findings block.
+test("a sheet from before the review block still opens with its findings", () => {
+  const old = readFile(readFileSync(new URL("./shots/review.clyde", import.meta.url), "utf8")) as Sheet;
+  assert.deepEqual(old.blocks.map((b) => b.type), ["decision", "code", "findings"]);
 });

@@ -1,0 +1,261 @@
+{
+ "kind": "sheet",
+ "quest": 106,
+ "launch": "5c1e77a09b42",
+ "title": "Review: connect sources gets a timeout",
+ "impact": "Pull request 412 adds a 30 s timeout to the connect sources screen.",
+ "status": "The review has 5 comments.",
+ "needs": "Each comment needs your answer.",
+ "plan": [
+  {
+   "id": "read",
+   "skill": "review",
+   "why": "A pull request needs a review",
+   "name": "Read the change",
+   "how": "Read the diff and the code around it.",
+   "ends": "Every changed file is read",
+   "state": "done",
+   "note": "2 files, 96 lines changed."
+  },
+  {
+   "id": "try",
+   "skill": "review",
+   "name": "Try each finding",
+   "how": "Run the screen with a 1 s timeout and watch the event it sends.",
+   "ends": "Each finding is reproduced or dropped",
+   "agents": 3,
+   "agents_done": 3,
+   "state": "done",
+   "note": "5 findings hold. 2 were dropped."
+  },
+  {
+   "id": "decide",
+   "skill": "review",
+   "name": "Decide on each comment",
+   "how": "Post or drop each comment. Edit the text first if you want.",
+   "ends": "Every comment has an answer",
+   "agents": 0,
+   "state": "now"
+  },
+  {
+   "id": "post",
+   "skill": "review",
+   "name": "Post the review",
+   "how": "Post the comments you kept, with the verdict.",
+   "ends": "The review is on the pull request",
+   "state": "next"
+  }
+ ],
+ "blocks": [
+  {
+   "type": "review",
+   "verdict": "Approve, with 5 comments",
+   "files": [
+    {
+     "name": "src/screens/connect-sources.ts",
+     "lines": [
+      {
+       "n": 103,
+       "code": "options: {"
+      },
+      {
+       "n": 104,
+       "code": "  timeoutMs: number;"
+      },
+      {
+       "n": 105,
+       "code": "  beforeShow?: () => void;"
+      },
+      {
+       "n": 106,
+       "code": "  mayReportKinds?: () => boolean;",
+       "new": true
+      },
+      {
+       "n": 107,
+       "code": "},"
+      },
+      {
+       "n": 125,
+       "code": "signal.addEventListener('abort', abandon);",
+       "old": true,
+       "gap": true
+      },
+      {
+       "n": 126,
+       "code": "let timedOut = false;",
+       "new": true
+      },
+      {
+       "n": 127,
+       "code": "const timer = setTimeout(() => {",
+       "new": true
+      },
+      {
+       "n": 128,
+       "code": "  timedOut = true;",
+       "new": true
+      },
+      {
+       "n": 129,
+       "code": "  abandon();",
+       "new": true
+      },
+      {
+       "n": 130,
+       "code": "}, options.timeoutMs);",
+       "new": true
+      },
+      {
+       "n": 131,
+       "code": "signal.addEventListener('abort', abandon, { once: true });",
+       "new": true
+      },
+      {
+       "n": 210,
+       "code": "const label = timedOut ? 'Timed out' : 'Skipped';",
+       "gap": true,
+       "new": true
+      },
+      {
+       "n": 211,
+       "code": "screen.setStatus(label);",
+       "new": true
+      },
+      {
+       "n": 323,
+       "code": "...(end.mayReportKinds && {",
+       "gap": true,
+       "new": true
+      },
+      {
+       "n": 324,
+       "code": "  source_count: sources.length,",
+       "new": true
+      },
+      {
+       "n": 325,
+       "code": "  opened_count: openedKinds.length,",
+       "new": true
+      },
+      {
+       "n": 326,
+       "code": "  connected_count: connectedKinds.length,",
+       "new": true
+      }
+     ]
+    },
+    {
+     "name": "src/screens/connect-sources.test.ts",
+     "lines": [
+      {
+       "n": 131,
+       "code": "connectSources: () => {",
+       "new": true
+      },
+      {
+       "n": 132,
+       "code": "  if (!answered) return new Promise(() => undefined);",
+       "new": true
+      },
+      {
+       "n": 133,
+       "code": "  listedSources = [{ id: 'source-1', source_type: 'Postgres', schemas: [{ name: 'public', tables: ['events', 'persons'] }] }];",
+       "new": true
+      },
+      {
+       "n": 134,
+       "code": "  return Promise.resolve(listedSources);",
+       "new": true
+      }
+     ]
+    }
+   ],
+   "comments": [
+    {
+     "id": "timeout",
+     "at": "connect-sources.ts:325",
+     "title": "A timeout always reports 0 opened sources",
+     "stamp": "REPRODUCED",
+     "ok": true,
+     "says": "The user opens the Postgres page, then the screen times out. The event says they opened nothing.",
+     "table": {
+      "cols": [
+       "What happened",
+       "What the event says"
+      ],
+      "rows": [
+       {
+        "name": "Sources opened",
+        "values": [
+         "1",
+         "0"
+        ],
+        "wrong": 1
+       },
+       {
+        "name": "Timed out",
+        "values": [
+         "yes",
+         "yes"
+        ]
+       }
+      ]
+     },
+     "post": "I think a timeout always reports 0 opened sources. When the timer fires, the answer is replaced with an empty one, so the links the user opened are lost. The event can then show a connected source that nobody opened."
+    },
+    {
+     "id": "cancel",
+     "at": "src/screens/connect-sources.ts:131",
+     "title": "A cancelled run counts as a user skip",
+     "stamp": "REPRODUCED",
+     "ok": true,
+     "says": "Ctrl+C during the screen sends the same event as pressing Skip.",
+     "post": "A cancelled run and a skip send the same outcome. Could abandon() take a reason, so the event can tell them apart?"
+    },
+    {
+     "id": "older",
+     "at": "src/report.ts:41",
+     "title": "The source count is sent after the user declined sharing",
+     "stamp": "OLDER CODE",
+     "says": "This line was there before the pull request. The new event makes it easier to hit.",
+     "lines": [
+      {
+       "n": 39,
+       "code": "export function report(end: End) {"
+      },
+      {
+       "n": 40,
+       "code": "  if (!end.shared) log('not shared');"
+      },
+      {
+       "n": 41,
+       "code": "  send('sources counted', { count: end.sources.length });"
+      },
+      {
+       "n": 42,
+       "code": "}"
+      }
+     ],
+     "post": "Not from this change, but report() sends the source count even when the user declined sharing. Worth a follow-up issue."
+    },
+    {
+     "id": "consent",
+     "at": "src/screens/connect-sources.ts:106",
+     "title": "No test fails if a runner drops the consent check",
+     "stamp": "NOT CAUGHT",
+     "says": "I removed the mayReportKinds call in the runner. Every test still passed.",
+     "post": "Nothing fails when a runner forgets to pass mayReportKinds. A test that runs the screen without it and expects no counts would catch that."
+    },
+    {
+     "id": "fixture",
+     "at": "connect-sources.test.ts:133",
+     "title": "The test source has no id the screen reads",
+     "stamp": "MINOR",
+     "says": "The screen reads sourceId. The test object has id, so the check on line 140 passes for any source.",
+     "post": "The listed source uses id, and the screen reads sourceId. I think the assertion below passes for any source."
+    }
+   ]
+  }
+ ]
+}

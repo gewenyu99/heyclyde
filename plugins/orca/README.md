@@ -63,7 +63,7 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 
 ## Sheets
 
-An agent writes its sheet to `.clyde/quest-<number>.clyde` in its workspace. [SHEET.md](SHEET.md) has the format. A sheet starts with the plan: each step, how the agent will do it, when it's done and how many agents run it. Comment on any step, skip the optional ones, then press **Start**. While it runs, the plan stays one list. The running step is open and shows the values at each line, what each agent found, or a question for you beside the code it's about. Finished steps show their result. Click one to see the work it held and its log: each command that ran, with its whole output. The outputs are files in the workspace's `.clyde/logs`. Your answers go to the chat as messages. **SENT** means Orca said the chat took it. If Orca's answer is lost, the desk asks again about the same message and never sends it twice.
+An agent writes its sheet to `.clyde/quest-<number>.clyde` in its workspace. [SHEET.md](SHEET.md) has the format. A sheet starts with the plan: each step, how the agent will do it, when it's done and how many agents run it. Comment on any step, skip the optional ones, then press **Start**. While it runs, the plan stays one list. The running step is open and shows the values at each line, what each agent found, or a question for you beside the code it's about. A review of a pull request shows only the parts of the diff that have a comment. Each comment opens on its own, and you answer it alone: **Post this**, **Drop it**, your own text in place of the agent's, or a note to the agent. A click on a comment's place opens its file at that line. **Take the tour** makes a tour of the pull request only when you ask for one, and it's served from this computer. Finished steps show their result. Click one to see the work it held and its log: each command that ran, with its whole output. The outputs are files in the workspace's `.clyde/logs`. Your answers go to the chat as messages. **SENT** means Orca said the chat took it. If Orca's answer is lost, the desk asks again about the same message and never sends it twice.
 
 ## The bot
 
@@ -129,5 +129,7 @@ orca plugin check plugins/orca
 ```
 
 To see a sheet from 2200 to 520px wide, light and dark, run `plugins/orca/tests/shots/shoot.sh`. It draws a made-up sheet with every block and prints any text that's cut off, under 14px or on top of other text. Pass a `.clyde` file to draw that one: `plan`, `running` and `review` in the same folder show a plan at three moments.
+
+`tests/widths.test.ts` draws made-up sheets at 33 widths, 320 to 2400px. It fails on a word broken in two, text that runs off, is cut or lies on other text, and a case's name that doesn't line up with its values. It's skipped without bun and that Chromium.
 
 `core/wall.ts` works out every state on the wall, `core/start.ts` starts chats, `guard/` decides what must wait, and `page/` draws. The page never writes to a `.clyde` file.
