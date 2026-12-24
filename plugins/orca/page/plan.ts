@@ -22,7 +22,11 @@ export type PlanView = {
   more: (s: Stage) => (Node | null)[];
   /** The work of the running step. */
   work: Node[];
-  /** What a finished step held: its work and its log. */
+  /** How many lines its log has. */
+  count: (s: Stage) => number;
+  /** What it made, in two words. */
+  made: (s: Stage) => string;
+  /** What a finished step holds: what it made, its work and its log. */
   inside: (s: Stage) => Node[];
   /** The running step's log, closed until it's asked for. */
   log: (s: Stage) => { open: boolean; toggle: () => void; el: (s: Stage) => Node };
@@ -45,14 +49,14 @@ export function planEl(plan: Stage[], o: PlanView) {
     if (s.state === "now") {
       const progress = s.note || (s.agents > 1 ? `${s.ready} of ${s.agents} agents done` : "");
       return h("li", { class: `st now${o.asks ? " asks" : ""}`, "aria-current": "step" }, pin(s, i), h("div", { class: "panel" },
-        h("div", { class: "head" }, h("b", null, s.name), ends(s), progress ? h("span", { class: "result" }, progress) : null, h("div", { class: "nt" }, s.log.length ? h("button", { class: "peek", "aria-expanded": String(o.log(s).open), "data-focus": `peek.${s.id}`, onclick: o.log(s).toggle }, `Log (${s.log.length})`) : null, ...o.more(s))),
+        h("div", { class: "head" }, h("b", null, s.name), ends(s), progress ? h("span", { class: "result" }, progress) : null, h("div", { class: "nt" }, o.count(s) ? h("button", { class: "peek", "aria-expanded": String(o.log(s).open), "data-focus": `peek.${s.id}`, onclick: o.log(s).toggle }, `Log (${o.count(s)})`) : null, ...o.more(s))),
         ...(o.log(s).open ? [o.log(s).el(s)] : []), ...o.work));
     }
     const open = !o.started || o.open(s), name = h("b", null, s.name);
     // Before the start every step is open, so there's nothing to click.
     const title = o.started ? h("button", { class: "nm", "aria-expanded": String(open), "aria-label": `Step ${i + 1}, ${s.name}. ${SAID[s.state]}.`, "data-focus": `fold.${s.id}`, onclick: () => o.toggle(s) }, name) : name;
     const inside = open && o.started ? o.inside(s) : [];
-    const peek = !open && s.log.length ? h("button", { class: "peek", "data-focus": `peek.${s.id}`, onclick: () => o.toggle(s) }, `Log (${s.log.length})`) : null;
+    const peek = !open && o.made(s) ? h("button", { class: "peek", "data-focus": `peek.${s.id}`, onclick: () => o.toggle(s) }, o.made(s)) : null;
     const result = s.state === "next" ? null : h("span", { class: "result" }, s.note || (s.state === "skipped" ? SAID.skipped : ""));
     return h("li", { class: `st ${s.state}${open ? " open" : ""}` }, pin(s, i), h("div", { class: "does" }, title, open && s.how ? h("p", null, s.how) : null),
       h("div", { class: "to" }, o.started ? result : null, open ? ends(s) : null), h("p", { class: `who${s.agents ? "" : " mine"}` }, crew(s)), h("div", { class: "nt" }, peek, ...o.more(s)), inside.length ? h("div", { class: "past" }, ...inside) : null);

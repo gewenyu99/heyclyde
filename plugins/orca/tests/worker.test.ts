@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Reply } from "../core/cli.ts";
+import { sheetPath } from "../core/prompt.ts";
+import { openRecord } from "../core/record.ts";
 import type { Answers } from "../core/sheet.ts";
 import type { Launch, Quest } from "../core/wall.ts";
 import { desk } from "../worker.ts";
@@ -24,7 +26,8 @@ function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {},
   const launch: Launch = { id: "abc", quest: 7, title: "Quest 7", startedAt: started_at, from: "pile", phase: "started", name: "n", workspace: mkdtempSync(join(home.dir, "ws-")), chat: "chat-1" };
   home.change((s) => void (s.launches.abc = launch));
   orca.agents.push({ orcaSessionId: "chat-1", kind: "chat", state: "done", worktreeId: "r::/ws/n" });
-  return { ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, ...(web ? { web } : {}) } as Parameters<typeof desk>[1]), stored, posts, bar, orca, home, clyde };
+  const chats = join(home.dir, "chats"), record = openRecord({ claude: chats, codex: join(home.dir, "none") });
+  return { ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, record, ...(web ? { web } : {}) } as Parameters<typeof desk>[1]), chats, stored, posts, bar, orca, home, clyde };
 }
 const click = { launch: "abc", key: "k", said: "Leave it", message: "\"Who owns it?\" My answer: Leave it." };
 
@@ -69,6 +72,52 @@ test("the page reads a log from the workspace, and nothing else", async () => {
   await assert.rejects(read("link.txt"), /outside the workspace/);
   for (const file of ["../../secret.txt", join(ws, "secret.txt"), "none.txt"]) await assert.rejects(read(file), /missing/);
   for (const file of ["", "..", "."]) await assert.rejects(read(file));
+});
+
+// The sheet says which step runs, but not since when, so the desk keeps that itself.
+test("each step's log is what the chat did while it ran, and a long one comes in parts", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, sheet = join(ws, sheetPath(7)), folder = join(d.chats, realpathSync(ws).replace(/[^A-Za-z0-9]/g, "-"));
+  const time = (minute: number) => new Date(Date.parse("2026-12-23T10:00:00.000Z") + minute * 60_000);
+  const step = async (minute: number, ...states: string[]) => {
+    writeFileSync(sheet, JSON.stringify({ kind: "sheet", quest: 7, launch: "abc", title: "t", plan: states.map((state, i) => ({ id: `s${i}`, skill: "code", name: `Step ${i}`, how: "h", ends: "e", state })), blocks: [] }));
+    utimesSync(sheet, time(minute), time(minute));
+    await d["sheet.follow"]();
+  };
+  mkdirSync(join(ws, ".clyde"), { recursive: true }), mkdirSync(folder, { recursive: true });
+  await step(1, "next", "next");
+  assert.equal(d.stored.has("trail:abc"), false, "nothing runs yet");
+  await step(10, "now", "next"), await step(12, "now", "next"), await step(20, "done", "now");
+  writeFileSync(sheet, "{ half"), utimesSync(sheet, time(30), time(30));
+  const ran = (minute: number, id: string, command: string) => JSON.stringify({ type: "assistant", timestamp: time(minute).toISOString(), message: { content: [{ type: "tool_use", id, name: "Bash", input: { command } }] } }) + "\n";
+  writeFileSync(join(folder, "s.jsonl"), ran(5, "a", "first") + ran(11, "b", "in s0") + Array.from({ length: 300 }, (_, i) => ran(21, `c${i}`, `${i} ${"x".repeat(300)}`)).join(""));
+  assert.deepEqual(onlyJson(await d["sheet.steps"]({ launch: "abc" })), { counts: { "": 1, s0: 1, s1: 300 } });
+  assert.deepEqual(onlyJson(await d["sheet.did"]({ launch: "abc", steps: ["s0"] })).did.map((e) => e.cmd), ["in s0"]);
+  const got: string[] = [];
+  for (let more = true, parts = 0; more; parts++) {
+    const part = onlyJson(await d["sheet.did"]({ launch: "abc", steps: ["s1"], from: got.length }));
+    assert.ok(parts < 10 && Buffer.byteLength(JSON.stringify(part)) < 60_000);
+    got.push(...part.did.map((e) => e.id)), more = part.more;
+  }
+  assert.deepEqual(got, Array.from({ length: 300 }, (_, i) => `c${i}`));
+  assert.equal(onlyJson(await d["sheet.output"]({ launch: "abc", id: "b" })).text, "It hasn't finished yet.");
+  await assert.rejects(d["sheet.output"]({ launch: "abc", id: "zzz" }), /record/);
+  assert.deepEqual(d.stored.get("trail:abc").map((t: any) => [t.at, t.step]), [[time(10).toISOString(), "s0"], [time(20).toISOString(), "s1"]]);
+  await d["quest.clear"]({ launch: "abc" });
+  assert.equal(d.stored.has("trail:abc"), false);
+});
+
+test("a step's result opens in Orca only when it's a file of the workspace or a web link", async () => {
+  const d = mount(), ws = realpathSync(d.home.read().launches.abc.workspace!), opened = () => d.orca.calls.at(-1);
+  writeFileSync(join(ws, "a.md"), "# Hi"), writeFileSync(join(d.home.dir, "secret.txt"), "secret");
+  assert.deepEqual(onlyJson(await d["sheet.made"]({ launch: "abc", named: [] })), { commits: [], agents: [] });
+  assert.deepEqual(onlyJson(await d["sheet.file"]({ launch: "abc", file: "a.md" })), { kind: "text", text: "# Hi", cut: false });
+  await d["sheet.open"]({ launch: "abc", file: "a.md" });
+  assert.deepEqual(opened()!.slice(0, 3), ["file", "open", join(ws, "a.md")]);
+  await d["sheet.open"]({ launch: "abc", link: "https://example.com/pull/1" });
+  assert.deepEqual(opened()!.slice(0, 4), ["tab", "create", "--url", "https://example.com/pull/1"]);
+  const calls = d.orca.calls.length;
+  for (const what of [{ file: "../secret.txt" }, { file: "none.md" }, {}, { link: "file:///etc/hosts" }, { link: "javascript:alert(1)" }, { link: "not a link" }, { link: "https://user@example.com/" }]) await assert.rejects(d["sheet.open"]({ launch: "abc", ...what }));
+  assert.equal(d.orca.calls.length, calls, "none of them reached Orca");
 });
 
 test("a click is stored first, and counts as sent once Orca took it", async () => {
@@ -233,4 +282,17 @@ test("a tour opens only from this computer, and says when its server has stopped
   up = false;
   await assert.rejects(open("http://127.0.0.1:4801/"), /has stopped/);
   assert.equal(shown.length, 2);
+});
+
+// One line bigger than a part came back as no lines and "more", and the page asked for it for ever.
+test("a log line bigger than one part still reaches the page", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, folder = join(d.chats, realpathSync(ws).replace(/[^A-Za-z0-9]/g, "-"));
+  writeFileSync(join(ws, ".clyde-sheet"), ""), mkdirSync(join(ws, ".clyde"), { recursive: true }), mkdirSync(folder, { recursive: true });
+  const sheet = join(ws, sheetPath(7)), at = new Date("2026-12-23T10:01:00.000Z");
+  writeFileSync(sheet, JSON.stringify({ kind: "sheet", quest: 7, launch: "abc", title: "t", plan: [{ id: "s0", skill: "code", name: "Step", how: "h", ends: "e", state: "now" }], blocks: [] }));
+  utimesSync(sheet, at, at);
+  await d["sheet.follow"]();
+  writeFileSync(join(folder, "one.jsonl"), JSON.stringify({ type: "assistant", timestamp: "2026-12-23T10:02:00.000Z", message: { content: [{ type: "tool_use", id: "big", name: "Bash", input: { command: "true", description: "x".repeat(60_000) } }] } }) + "\n");
+  const got = await d["sheet.did"]({ launch: "abc", steps: ["s0"] });
+  assert.deepEqual([got.did.length, got.more], [1, false]);
 });

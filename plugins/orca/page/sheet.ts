@@ -1,7 +1,9 @@
 // A sheet: the work on one quest, drawn from the file its agent writes, and answered by clicking.
-import { type Answer, answerKey, type Answers, type Block, hides, placeOf, readFile, type Sheet, type Stage, type Step, stepsMessage, tally, visible } from "../core/sheet.ts";
+import { type Answer, answerKey, type Answers, type Block, type Entry, hides, type Made, placeOf, readFile, type Sheet, type Stage, type Step, stepsMessage, tally, visible } from "../core/sheet.ts";
 import type { SheetData } from "../worker.ts";
-import { ask, face, h, svg } from "./dom.ts";
+import type { Commit, Piece } from "../core/made.ts";
+import type { Did } from "../core/record.ts";
+import { ask, clock, face, h, svg } from "./dom.ts";
 import { planEl } from "./plan.ts";
 import { reviewEl, type ReviewView } from "./review.ts";
 
@@ -12,6 +14,8 @@ type Action = Extract<Block, { type: "action" }>;
 type Decision = Extract<Block, { type: "decision" }>;
 type Agents = Extract<Block, { type: "agents" }>;
 type Findings = Extract<Block, { type: "findings" }>;
+/** Whose log it is: these steps', or one agent's. */
+type Of = { steps: string[] } | { agent: string };
 
 const STAMPS: Record<Answer["phase"], [string, string]> = { held: ["NOT SENT YET", "dim"], sending: ["SENDING", "dim"], sent: ["SENT", ""], refused: ["NOT SENT", "bad"], unsure: ["COULDN'T CONFIRM", "bad"] };
 const stamp = (text: string, kind = "", more = {}) => h("i", { class: `stamp ${kind}`, ...more, style: `font-style:normal;${(more as { style?: string }).style ?? ""}` }, text);
@@ -36,7 +40,12 @@ export function showSheet(root: HTMLElement, first: string) {
   let sheet: Sheet | null = null, broken = "", raw = "";
   let data: SheetData = { linked: false, stamp: null, answers: {} };
   /** Which state each code block shows, which line is being written on, the person's own marks on strips, and the point shown. */
-  const shown = new Map<number, number>(), marks = new Map<string, boolean>(), points = new Map<number, string>(), unfolded = new Set<number>(), flipped = new Set<string>(), logs = new Map<string, { text: string; cut: boolean }>();
+  const shown = new Map<number, number>(), marks = new Map<string, boolean>(), points = new Map<number, string>(), unfolded = new Set<number>(), flipped = new Set<string>(), logs = new Map<string, { cmd?: string; text: string; cut: boolean }>();
+  /** The logs from the chat's record: how long each is, and the ones that were opened. */
+  const lists = new Map<string, { did: Did[]; error?: string }>(), reading = new Set<string>();
+  let counts: Record<string, number> = {}, commits: Commit[] = [], agents: { id: string; name: string; step: string }[] = [];
+  /** The pictures on the page. Each keeps its element, so a redraw doesn't make it blink. */
+  const pictures = new Map<string, { img: HTMLImageElement; fresh: boolean; error: string }>();
   let writing: { key: string; draft: string } | null = null, says = "", later = true;
   const live = () => data.linked && Boolean(sheet?.launch);
   const answered = (key: string) => data.answers[key];
@@ -317,31 +326,154 @@ export function showSheet(root: HTMLElement, first: string) {
     return h("div", { class: "asked" }, b.type === "decision" ? h("p", null, visible(b.question)) : h("code", null, visible(b.text)), h("p", { class: said ? "mine" : "" }, !said ? "No answer on this sheet" : b.type === "decision" ? said : said === "approve" ? "You approved it" : "You said no"));
   }
 
+  // ---- What a step made
+
+  const PICTURE = /\.(png|jpe?g|gif|webp)$/i;
+  const commitOf = (hash: string) => commits.find((c) => hash && c.hash.startsWith(hash));
+  /** What the agent put on the sheet, then the reports and commits it left out. */
+  function madeOf(s: Stage): (Made & { agent?: string })[] {
+    const named = new Set(sheet!.plan.flatMap((p) => p.made.map((m) => commitOf(m.commit)?.hash)));
+    return [...s.made, ...agents.filter((a) => a.step === s.id).map((a) => ({ name: a.name, says: "", file: "", url: "", commit: "", agent: a.id })), ...commits.filter((c) => c.step === s.id && !named.has(c.hash)).map((c) => ({ name: "", says: "", file: "", url: "", commit: c.hash }))];
+  }
+  function madeLabel(s: Stage) {
+    const all = madeOf(s), n = all.length, word = all.every((m) => PICTURE.test(m.file)) ? "picture" : all.every((m) => m.commit) ? "commit" : all.every((m) => m.agent) ? "report" : "result";
+    return n ? `${n} ${word}${n > 1 ? "s" : ""}` : "";
+  }
+  const open = (what: { file: string } | { link: string }) => void ask("sheet.open", { launch: sheet!.launch, ...what }).catch((e: Error) => (says = e.message, draw()));
+  /** Pictures first, side by side. Then a line for each document, commit and link. */
+  function madeEl(s: Stage): HTMLElement {
+    const all = madeOf(s), pics = all.filter((m) => PICTURE.test(m.file)), rest = all.filter((m) => !pics.includes(m));
+    return h("section", { class: "made" },
+      pics.length ? h("div", { class: "pics" }, ...pics.map((m) => {
+        const got = pictureOf(m.file), name = visible(m.name || m.file.split("/").at(-1)!);
+        got.img.alt = name;
+        return h("button", { class: "pic", "data-focus": `pic.${s.id}.${m.file}`, title: "Open it in Orca", onclick: () => open({ file: m.file }) }, got.error ? h("p", null, got.error) : got.img, h("b", null, name), m.says ? h("span", null, visible(m.says)) : null);
+      })) : null,
+      rest.length ? h("ol", null, ...rest.map((m) => {
+        const c = commitOf(m.commit), id = `made.${s.id}.${m.agent || m.commit || m.file || m.url}`, shown = flipped.has(id), out = logs.get(id);
+        const [kind, name] = m.agent ? ["Report", m.name] : m.commit ? ["Commit", m.name || c?.says || m.commit] : m.file ? ["File", m.name || m.file.split("/").at(-1)!] : ["Link", m.name || m.url];
+        const line = [h("small", null, kind), h("span", null, h("b", null, visible(name)), m.says ? ` ${visible(m.says)}` : null), h("small", null, m.agent ? "" : m.commit ? c ? `${c.files} file${c.files === 1 ? "" : "s"}, +${c.added} −${c.removed}` : "" : m.file ? "" : "Opens in Orca")];
+        if (m.url && !m.file && !m.commit) return h("li", null, h("button", { class: "en", "data-focus": id, title: m.url, onclick: () => open({ link: m.url }) }, ...line));
+        return h("li", null, h("button", { class: "en nm", "aria-expanded": String(shown), "data-focus": id, onclick: () => (flip(id), shown ? null : void readLog(id, m.agent ? ["sheet.output", { id: m.agent }] : m.commit ? ["sheet.diff", { commit: m.commit }] : ["sheet.file", { file: m.file }])) }, ...line),
+          shown ? h("div", { class: "out" }, m.file ? h("button", { class: "peek", onclick: () => open({ file: m.file }) }, "Open it in Orca") : null,
+            h("pre", { class: `text${m.agent || /\.(md|txt)$/i.test(m.file) ? " doc" : ""}`, tabindex: "0", "data-log": id }, ...(!out ? ["Reading it."] : m.commit ? diffEl(out.text) : m.agent || /\.md$/i.test(m.file) ? docEl(out.text) : [out.text || "It's empty."]), out?.cut ? "\n\nThe rest is too long to show here." : null)) : null);
+      })) : null);
+  }
+  /** A document without its marks: headings and bold are bold, a link is its words, and a table keeps its columns. */
+  const docEl = (text: string) => text.split("\n").flatMap((l) => {
+    const head = /^#{1,6}\s+(.*)$/.exec(l), row = head?.[1] ?? l;
+    if (/^\s*\|/.test(l)) return [h("code", null, `${l}\n`)];
+    const words = row.replace(/^(\s*)[-*] /, "$1• ").replace(/\[([^\]]+)\]\([^)\s]+\)/g, "$1").split(/(\*\*[^*]+\*\*|`[^`]+`)/).map((w) => (/^\*\*.+\*\*$/.test(w) ? h("b", null, w.slice(2, -2)) : /^`.+`$/.test(w) ? h("code", null, w.slice(1, -1)) : w));
+    return [...(head ? [h("b", { class: "h" }, ...words)] : words), "\n"];
+  });
+  const diffEl = (text: string) => text.split("\n").map((l) => (l.startsWith("diff --git") ? h("b", null, `${l.replace(/^diff --git a\/.* b\//, "")}\n`) : /^(index |--- |\+\+\+ |new file|deleted file|similarity)/.test(l) ? null : l[0] === "+" ? h("ins", null, `${l}\n`) : l[0] === "-" ? h("del", null, `${l}\n`) : `${l}\n`)).filter((l) => l !== null);
+  function pictureOf(file: string) {
+    const got = pictures.get(file) ?? { img: h("img", {}) as HTMLImageElement, fresh: false, error: "" };
+    pictures.set(file, got);
+    if (!got.fresh) got.fresh = true, turn = turn.then(() => readPicture(file, got));
+    return got;
+  }
+  /** One part after another: Orca refuses a page that asks for too much at once. */
+  let turn: Promise<void> = Promise.resolve();
+  async function readPicture(file: string, got: { img: HTMLImageElement; error: string }) {
+    const { launch } = sheet!;
+    let data = "", type = "", error = "";
+    try {
+      for (let from = 0, more = true; more;) {
+        const part = await ask<Piece>("sheet.file", { launch, file, from });
+        if (launch !== sheet?.launch) return;
+        if (part.kind !== "picture") throw new Error("It's too large to show here. Click to open it.");
+        data += part.data, type = part.type, from = part.next, more = from > 0;
+        if (more) await new Promise((r) => setTimeout(r, 90));
+      }
+      got.img.src = `data:${type};base64,${data}`;
+    } catch (e) {
+      error = (e as Error).message;
+    }
+    if (error !== got.error) got.error = error, draw();
+  }
+
   // ---- Logs
 
-  /** What happened in a step, one line each. A line opens on the command and its whole output. */
+  type Row = Omit<Entry, "file"> & { id: string; agent: string; /** What to ask for when it's opened. */ ask: [string, object] | null };
+  /** An agent can keep a log on the sheet itself. Without one, the log comes from the chat's record. */
+  const countOf = (s: Stage) => s.log.length || (counts[s.id] ?? 0);
   function logEl(s: Stage) {
-    return h("section", { class: "log" }, h("h2", null, "Log"), h("ol", null, ...s.log.map((e, i) => {
-      const id = `log.${s.id}.${i}`, open = flipped.has(id), out = logs.get(e.file);
-      const line = [h("time", null, e.at), h("span", null, e.by ? h("b", null, `${visible(e.by)}: `) : null, visible(e.says)), e.stamp ? stamp(e.stamp, e.ok ? "ok" : "dim") : null];
-      return h("li", null, e.cmd || e.file ? h("button", { class: "en nm", "aria-expanded": String(open), "data-focus": id, onclick: () => (flip(id), !open && e.file ? void readLog(e.file) : null) }, ...line) : h("div", { class: "en" }, ...line),
-        open ? h("div", { class: "out" }, e.cmd ? h("pre", null, h("b", null, "$ "), visible(e.cmd)) : null,
-          e.file ? h("pre", { class: "text", tabindex: "0", "data-log": id }, out ? (out.cut ? `This is the end of a long log. All of it is in .clyde/logs/${e.file}\n\n` : "") + (out.text || "It's empty.") : "Reading the log.") : null) : null);
-    })));
+    return s.log.length ? rowsEl("Log", s.log.map((e, i) => ({ ...e, id: `${s.id}.${i}`, agent: "", ask: e.file ? ["sheet.log", { file: e.file }] : null }))) : didEl("Log", { steps: [s.id] });
+  }
+  function didEl(title: string, of: Of): HTMLElement {
+    const key = JSON.stringify(of), got = lists.get(key);
+    if (!got) void readList(of);
+    if (!got || got.error) return h("section", { class: "log" }, h("h2", null, title), h("p", null, got?.error ?? "Reading the log."));
+    return rowsEl(title, got.did.map((d) => ({ ...d, at: clock(d.at), ok: false, ask: ["sheet.output", { id: d.id }] })));
+  }
+  /** One line for each thing that happened. A line opens on the command and its output, and an agent's on its own log too. */
+  function rowsEl(title: string, rows: Row[]): HTMLElement {
+    return h("section", { class: "log" }, h("h2", null, title), rows.length ? h("ol", null, ...rows.map((e) => {
+      const id = `log.${e.id}`, open = flipped.has(id), out = logs.get(id);
+      const line = [h("time", null, e.at), h("span", null, e.by ? h("b", { class: e.by === "You" ? "mine" : undefined }, `${visible(e.by)}: `) : null, visible(e.says)), e.stamp ? stamp(e.stamp, e.ok ? "ok" : "dim") : null];
+      return h("li", null, e.cmd || e.ask ? h("button", { class: "en nm", "aria-expanded": String(open), "data-focus": id, onclick: () => (flip(id), !open && e.ask ? void readLog(id, e.ask) : null) }, ...line) : h("div", { class: "en" }, ...line),
+        open ? h("div", { class: "out" }, e.cmd ? h("pre", null, h("b", null, "$ "), visible(out?.cmd || e.cmd)) : null,
+          e.ask ? h("pre", { class: "text", tabindex: "0", "data-log": id }, out ? (out.cut ? "This is the end of a long output.\n\n" : "") + (out.text || "It's empty.") : "Reading it.") : null,
+          e.agent ? didEl("What it did", { agent: e.agent }) : null) : null);
+    })) : h("p", null, "Nothing is recorded."));
   }
   /** Read again each time it's opened, since a running command still writes to it. */
-  async function readLog(file: string) {
+  async function readLog(id: string, [name, of]: [string, object]) {
     const { launch } = sheet!;
-    const got = await ask<{ text: string; cut: boolean }>("sheet.log", { launch, file }).catch((e: Error) => ({ text: e.message, cut: false }));
+    const got = await ask<{ cmd?: string; text: string; cut: boolean }>(name, { launch, ...of }).catch((e: Error) => ({ text: e.message, cut: false }));
     if (launch !== sheet?.launch) return;
-    logs.set(file, { ...got, text: visible(got.text) });
+    logs.set(id, { ...got, text: visible(got.text ?? "This can only be opened in Orca.") });
+    draw();
+  }
+  async function readList(of: Of) {
+    const { launch } = sheet!, key = JSON.stringify(of);
+    if (reading.has(key)) return;
+    reading.add(key);
+    const did: Did[] = [];
+    let error: string | undefined;
+    try {
+      for (let more = true; more && launch === sheet?.launch;) {
+        const part = await ask<{ did: Did[]; more: boolean }>("sheet.did", { launch, ...of, from: did.length });
+        did.push(...part.did), more = part.more;
+      }
+    } catch (e) {
+      error = (e as Error).message;
+    }
+    reading.delete(key);
+    if (launch !== sheet?.launch) return;
+    lists.set(key, { did, error });
+    draw();
+  }
+  /** Counts each step's log, and reads the lists again that are on the page and grew. */
+  async function recount() {
+    const { launch } = sheet!;
+    const next = await ask<{ counts: Record<string, number> }>("sheet.steps", { launch }).catch(() => null);
+    // A redraw would drop the text the person is selecting.
+    if (!next || launch !== sheet?.launch || getSelection()?.isCollapsed === false || JSON.stringify(next.counts) === JSON.stringify(counts)) return;
+    const old = counts;
+    counts = next.counts;
+    for (const key of lists.keys()) {
+      const of: Of = JSON.parse(key);
+      if (!("steps" in of) || of.steps.some((s) => counts[s] !== old[s])) void readList(of);
+    }
+    draw();
+  }
+  /** A log stays closed until it's asked for. */
+  const logLink = (id: string, n: number, el: () => HTMLElement) => (n ? h("div", { class: "rest" }, h("button", { class: "peek", "aria-expanded": String(flipped.has(id)), "data-focus": id, onclick: () => flip(id) }, `Log (${n})`), flipped.has(id) ? el() : null) : null);
+  async function readMade() {
+    const { launch, plan } = sheet!;
+    if (!plan.length) return;
+    const next = await ask<{ commits: Commit[]; agents: typeof agents }>("sheet.made", { launch, named: plan.flatMap((s) => s.made.map((m) => m.commit)).filter(Boolean) }).catch(() => null);
+    if (!next || launch !== sheet?.launch || JSON.stringify([next.commits, next.agents]) === JSON.stringify([commits, agents])) return;
+    ({ commits, agents } = next);
     draw();
   }
   const flip = (id: string) => (flipped.has(id) ? flipped.delete(id) : flipped.add(id), draw());
   /** The rest of a step: what it was, and what happened in it. */
   function insideEl(s: Stage): Node[] {
     const base = (sheet!.plan.indexOf(s) + 1) * 1000;
-    return [...laid(layout(s.blocks, base, true)), ...(s.log.length ? [logEl(s)] : [])];
+    return [madeOf(s).length ? madeEl(s) : null, ...laid(layout(s.blocks, base, true)), logLink(`log.${s.id}`, countOf(s), () => logEl(s))].filter((e) => e !== null);
   }
 
   function draw() {
@@ -353,16 +485,16 @@ export function showSheet(root: HTMLElement, first: string) {
     if (!data.linked && (call.length || pairs.length || plan.length)) call.push(h("p", { class: "aside" }, "This sheet isn't linked to a chat the desk started, so it can't be answered."));
     const needs = sheet.needs || (waiting ? `${waiting > 1 ? `${waiting} questions need` : "1 question needs"} your answer.` : "");
     const now = plan.find((s) => s.state === "now");
-    const work = [...laid(current),
+    const work = [...laid(current), now && madeOf(now).length ? madeEl(now) : null,
       now && live() && !waiting ? field(stepKey(now), "now", "Comment on this step", "Add", (said) => void comment(now, said), whenEl()) : null].filter((e) => e !== null);
     if (now?.blocks.length) work.unshift(...laid(layout(now.blocks, (plan.indexOf(now) + 1) * 1000, true)));
     root.replaceChildren(h("div", { class: "paper" },
       h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, sheet.title || "Untitled sheet"),
         h("p", null, sheet.quest ? `Quest ${sheet.quest}. ` : null, [sheet.impact, sheet.status].filter(Boolean).map(visible).join(" "), " ", needs ? h("b", { class: waiting ? "mine" : undefined }, visible(needs)) : null)), h("div", { class: "side" }, state, ...planButtons())),
       says ? h("p", { class: "says", role: "status" }, says) : "", broken ? h("p", { class: "says" }, `The file can't be read right now, so this is the last version that could. ${broken}`) : "",
-      plan.length ? planEl(plan, { started: going, asks: waiting > 0, work, open: (s) => flipped.has(s.id) !== (s.state === "next" && !NARROW.matches), toggle: (s) => flip(s.id), log: (s) => ({ open: flipped.has(`log.${s.id}`), toggle: () => flip(`log.${s.id}`), el: logEl }), inside: insideEl, more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)) }) : null,
+      plan.length ? planEl(plan, { started: going, asks: waiting > 0, work, open: (s) => flipped.has(s.id) !== (s.state === "next" && !NARROW.matches), toggle: (s) => flip(s.id), log: (s) => ({ open: flipped.has(`log.${s.id}`), toggle: () => flip(`log.${s.id}`), el: logEl }), inside: insideEl, count: countOf, made: madeLabel, more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)) }) : null,
       // The running step holds the work. With no step running, it stands under the list.
-      ...(now ? [] : work)));
+      ...(now ? [] : work), plan.length ? null : logLink("log.", counts[""] ?? 0, () => didEl("Log", { steps: [""] }))));
     for (const [id, top] of scrolled) root.querySelector<HTMLElement>(`[data-log="${CSS.escape(id)}"]`)?.scrollTo(0, top);
     if (focus) root.querySelector<HTMLElement>(`[data-focus="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   }
@@ -370,6 +502,7 @@ export function showSheet(root: HTMLElement, first: string) {
   async function look() {
     if (document.hidden || !sheet?.launch) return;
     const { launch } = sheet;
+    void recount(), void readMade();
     try {
       const next = await ask<SheetData>("sheet.read", { launch });
       if (launch !== sheet?.launch || JSON.stringify(next) === JSON.stringify(data)) return;
@@ -383,7 +516,9 @@ export function showSheet(root: HTMLElement, first: string) {
     const file = readFile(text);
     raw = text;
     if (file.kind === "sheet") {
-      if (file.launch !== sheet?.launch) data = { linked: false, stamp: null, answers: {} };
+      if (file.launch !== sheet?.launch) data = { linked: false, stamp: null, answers: {} }, counts = {}, commits = [], agents = [], lists.clear(), logs.clear(), pictures.clear();
+      // An agent that made a picture again changes its sheet too.
+      for (const p of pictures.values()) p.fresh = false;
       sheet = file, broken = "";
     } else if (file.kind === "broken") broken = file.why;
     draw();

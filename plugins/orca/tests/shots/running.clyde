@@ -28,6 +28,22 @@
      "at": "09:04",
      "says": "Tried it on an empty board too. It fails the same way."
     }
+   ],
+   "made": [
+    {
+     "name": "Two chats, one quest",
+     "file": ".clyde/two-chats.png",
+     "says": "Both show quest 7 as theirs."
+    },
+    {
+     "name": "The board after it",
+     "file": ".clyde/board-after.png"
+    },
+    {
+     "name": "The script that shows it",
+     "file": "scripts/claim-twice.ts",
+     "says": "Claims one quest from two chats."
+    }
    ]
   },
   {
@@ -48,6 +64,13 @@
     {
      "at": "09:09",
      "says": "Wrote down 3 causes: two claims race, a stale read, the name check."
+    }
+   ],
+   "made": [
+    {
+     "name": "Possible causes",
+     "file": ".clyde/causes.md",
+     "says": "Three, with how to test each."
     }
    ]
   },

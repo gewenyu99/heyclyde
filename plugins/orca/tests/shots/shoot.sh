@@ -18,13 +18,33 @@ logs = {f: open(os.path.join(folder, f), errors="replace").read()[-200000:] for 
 stub = """<script>
 const q = new URLSearchParams(location.search);
 document.documentElement.className = q.get('theme') || 'light';
-const FX = %s, LOGS = %s, kept = JSON.parse(q.get('kept') || '{}');
+let FX = %s, LOGS = %s, kept = JSON.parse(q.get('kept') || '{}');
+// A step's log comes from the chat's record, so the sample's logs are served as one. written=1 leaves them on the sheet.
+const REC = {}, OUT = {};
+if (!q.get('written')) try {
+  const file = JSON.parse(FX);
+  for (const s of file.plan ?? []) if (s.log) {
+    REC[s.id] = s.log.map((e, i) => (OUT[s.id + i] = e.file ? LOGS[e.file] : 'It printed nothing.', { id: s.id + i, at: '2026-12-23T' + (e.at || '10:00') + ':00', by: e.by === 'You' ? 'You' : '', says: e.says, cmd: e.cmd ?? '', stamp: e.ok ? '' : e.stamp ?? '', agent: '' }));
+    REC[s.id].push({ id: s.id + 'a', at: '2026-12-23T10:00:00', by: '', says: 'Started an agent: Second look.', cmd: '', stamp: '', agent: s.id + 'a' });
+    OUT[s.id + 'a'] = 'Answered:\\n\\nIt holds.\\n\\nAsked:\\n\\nLook at this again.';
+    delete s.log;
+  }
+  if (Object.keys(REC).length) REC[''] = [{ id: 'first', at: '2026-12-23T09:00:00', by: '', says: 'Read the quest.', cmd: 'cat notes.md', stamp: '', agent: '' }], FX = JSON.stringify(file);
+} catch { /* A sample can be broken on purpose. */ }
 window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: { kind: 'text', text: FX } }), 0) },
   plugin: { request: async (n, i) => {
     (window.asked ??= []).push([n, i]);
     if (n === 'sheet.read') return { linked: true, stamp: q.get('stamp') || 'WORKING', answers: structuredClone(kept) };
     if (n === 'sheet.open') return {};
     if (n === 'sheet.log') { if (!(i.file in LOGS)) throw new Error('This log is missing.'); return { text: LOGS[i.file], cut: false }; }
+    if (n === 'sheet.steps') return { counts: Object.fromEntries(Object.entries(REC).map(([k, v]) => [k, v.length])) };
+    if (n === 'sheet.made') return { agents: q.get('written') ? [] : [{ id: 'causesa', name: 'Read the claim code', step: 'causes' }], commits: i.named.map((hash) => ({ hash: hash + '0'.repeat(33), at: '2026-12-23T10:00:00', says: "A claim stores the chat's id", files: 3, added: 41, removed: 6, step: '' })) };
+    if (n === 'sheet.diff') return { text: 'diff --git a/quests.ts b/quests.ts\\nindex 1..2\\n--- a/quests.ts\\n+++ b/quests.ts\\n@@ -38,3 +38,3 @@ claimQuest\\n const q = read(id)\\n-const mine = q.claimed_by === who.name\\n+const mine = q.claimed_chat === who.chat\\n', cut: false };
+    if (n === 'sheet.file' && /png$/.test(i.file)) { const c = document.createElement('canvas'); c.width = 900, c.height = 600; const g = c.getContext('2d'); g.fillStyle = '#dfe6f7', g.fillRect(0, 0, 900, 600), g.fillStyle = '#2f55d4', g.fillRect(60, 60, 340, 220), g.fillRect(480, 60, 340, 220); return { kind: 'picture', type: 'image/png', data: c.toDataURL().split(',')[1], next: 0 }; }
+    if (n === 'sheet.file') return { kind: 'text', text: '# Possible causes\\n\\n1. Two claims race.\\n2. A stale read.\\n3. The name check.', cut: false };
+    // Two lines in each answer, so the page has to ask for the rest.
+    if (n === 'sheet.did') { const all = i.agent ? REC[i.agent.slice(0, -1)].slice(0, 2).map((d) => ({ ...d, id: 'in' + d.id })) : i.steps.flatMap((k) => REC[k] ?? []); return { did: all.slice(i.from, i.from + 2), more: all.length > i.from + 2 }; }
+    if (n === 'sheet.output') return { text: OUT[i.id] ?? 'It printed nothing.', cut: false };
     const a = { said: i.said ?? 'approve', at: '', phase: n === 'sheet.hold' ? 'held' : 'sent' };
     for (const k of i.held ?? []) kept[k].phase = 'sent';
     return kept[i.key] = a;

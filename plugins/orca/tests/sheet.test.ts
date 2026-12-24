@@ -100,7 +100,7 @@ const planOf = (plan: unknown) => (readFile(JSON.stringify({ kind: "sheet", plan
 // still shows, and that a sheet from before plans has none, so it opens as it did.
 test("a plan's steps are read, and an older sheet has none", () => {
   assert.deepEqual(planOf([{ id: "probe", skill: "debug", why: "Something is broken", name: "Test each cause", how: "One agent per cause.", ends: "One cause explains it", agents: 4, agents_done: 2, state: "now", note: "2 of 4 done", changed: "Added a 4th agent" }]), [
-    { id: "probe", skill: "debug", why: "Something is broken", name: "Test each cause", how: "One agent per cause.", ends: "One cause explains it", agents: 4, ready: 2, state: "now", note: "2 of 4 done", changed: "Added a 4th agent", optional: false, blocks: [], log: [] },
+    { id: "probe", skill: "debug", why: "Something is broken", name: "Test each cause", how: "One agent per cause.", ends: "One cause explains it", agents: 4, ready: 2, state: "now", note: "2 of 4 done", changed: "Added a 4th agent", optional: false, blocks: [], made: [], log: [] },
   ]);
   const [bare, odd] = planOf([{ name: "Fix it" }, { name: "Push", agents: 0, state: "later", optional: true }, { how: "no name" }, 7])!;
   assert.deepEqual([bare.id, bare.agents, bare.ready, bare.state, bare.optional], ["Fix it", 1, 0, "next", false]);
@@ -112,6 +112,12 @@ test("a plan's steps are read, and an older sheet has none", () => {
 // The page says "12 agents", so a real count has to come through whole.
 test("a step keeps its count of agents up to 99, and never has more done than it has", () => {
   assert.deepEqual(planOf([{ name: "a", agents: 5000, agents_done: 9 }, { name: "d", agents: 12, agents_done: 9 }, { name: "b", agents: -2 }, { name: "c", agents: 2, agents_done: 3 }])!.map((s) => [s.agents, s.ready]), [[99, 9], [12, 9], [1, 0], [2, 2]]);
+});
+
+test("what a step made is a file, a commit or a link, and anything else is left out", () => {
+  const none = { name: "", says: "", file: "", commit: "", url: "" };
+  const [step] = planOf([{ name: "a", made: [{ name: "The list", file: "a.png", says: "Your pick." }, "b.md", "https://example.com/1", { commit: "4f1c2ab" }, { name: "Nothing" }, 7] }])!;
+  assert.deepEqual(step.made, [{ ...none, name: "The list", file: "a.png", says: "Your pick." }, { ...none, file: "b.md" }, { ...none, url: "https://example.com/1" }, { ...none, commit: "4f1c2ab" }]);
 });
 
 test("a finished step keeps its work and its log", () => {

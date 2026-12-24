@@ -51,31 +51,38 @@ The steps you'll take, in order. Write it before you change anything, then wait.
 - When a comment changes a step, change the step and say what changed in `changed`. The comment stays on the step while its `id` stays the same.
 - After Start, a comment on a step says when to read it: now, or after the running step.
 
-### A step's work and log
+### What a step made
 
-A finished step opens on a click. It shows what you leave in it, so leave enough to check the result without asking you.
+A finished step opens on a click. It shows what the step made: the pictures, documents, code and links the person would want to look at.
+
+- **`made`:** one entry for each result. `file` is a path in the workspace, `commit` a hash, `url` a link. `name` says what it is, and `says` what to look for.
+- **Pictures** (png, jpg, gif, webp) are shown side by side. A drawing, a before and after, a screenshot of the page: save it in `.clyde/` and list it.
+- **Documents** open in place: a plan, a review, a table of results, the text of a pull request. Save what you only wrote in the chat to a file, and list it.
+- **Commits** open on their changes.
+- A commit you made or an agent you started while the step was `now` is added by itself. An agent's line opens on what it answered.
+- **`blocks`:** when a step is done, move the sheet's `blocks` into the step's own `blocks`. Questions and actions show what the person answered.
+- **Log:** you don't write it. It comes from this chat's own record and stays closed until the person asks for it. Say what each command is for in its description, and keep keys and passwords out of commands.
+- Set a step to `now` before you begin it, not after. Its commits and its log go by that time.
 
 ```json
 {
   "plan": [
     {
-      "id": "probe", "skill": "debug", "name": "Test each cause", "how": "One agent per cause, at the same time.", "ends": "One cause explains every result", "agents": 2, "state": "done",
-      "note": "It's the name check. Both chats have the same name.",
-      "blocks": [{ "type": "text", "text": "The claim compares names, and two chats can share one." }],
-      "log": [
-        { "at": "09:15", "by": "Two claims race", "says": "Claimed 5 s apart. It still fails, so it isn't a race.", "cmd": "npm run claim-twice -- --gap 5", "file": "probe-race.txt", "stamp": "RULED OUT" },
-        { "at": "09:18", "by": "Name check", "says": "Gave chat B another name. Chat B is refused.", "cmd": "npm run claim-twice -- --name-b claude-home", "file": "probe-name.txt", "stamp": "CONFIRMED", "ok": true }
+      "id": "draw", "skill": "plan", "name": "Draw the page", "how": "Three agents draw one layout each.", "ends": "You pick one", "agents": 3, "state": "done",
+      "note": "You picked the list.",
+      "made": [
+        { "name": "The list", "file": ".clyde/draw-list.png", "says": "Your pick. The running step is open." },
+        { "name": "The board", "file": ".clyde/draw-board.png" },
+        { "name": "What others do", "file": ".clyde/prior-art.md", "says": "Six pages, and what to copy from each." },
+        { "commit": "4f1c2ab" },
+        { "name": "Pull request 12", "url": "https://github.com/example/board/pull/12" }
       ]
     }
   ]
 }
 ```
 
-- `blocks` is the work the step held while it ran. When the step is done, move the sheet's `blocks` into it. Questions and actions show what the person answered.
-- `log` has one entry for each thing you ran, read or tried, failures too. Add it when it happens. The running step has its log behind a "Log" button.
-- `says` is what you did and what came out. `at` is the time, and `by` the agent that did it.
-- `cmd` is the command, and `file` the name of a file in `.clyde/logs` with its whole output: `npm test > .clyde/logs/fix-1.txt 2>&1`. Don't write the output again on the sheet. The page shows the last 60,000 bytes of a file.
-- Keep keys and passwords out of a log.
+A step can also have a `log` of its own, for work the chat's record doesn't have. It takes the place of the one from the record: `[{ "at": "09:18", "by": "Name check", "says": "Chat B is refused.", "cmd": "npm run claim-twice", "file": "probe-name.txt", "stamp": "CONFIRMED", "ok": true }]`. `file` is a file in `.clyde/logs` with the whole output.
 
 ## Blocks
 

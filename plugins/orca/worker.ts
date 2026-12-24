@@ -1,5 +1,5 @@
 // Answers the page. Everything it does goes through Clyde's endpoint or the orca CLI, so the page itself never holds a token.
-import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,10 +10,12 @@ import { setup } from "./core/bot.ts";
 import { type Clyde, connectClyde } from "./core/clyde.ts";
 import { type Home, installScripts, openHome } from "./core/home.ts";
 import { json } from "./core/json.ts";
+import { type Commit, commits, diff, fileIn, readMade } from "./core/made.ts";
 import { botOf, showChat, showWall } from "./core/place.ts";
 import { sheetPath } from "./core/prompt.ts";
+import { type Did, follow, openRecord, type Trail } from "./core/record.ts";
 import { checkouts, homeless } from "./core/repos.ts";
-import { type Answer, type Answers, hides } from "./core/sheet.ts";
+import { type Answer, type Answers, hides, readFile } from "./core/sheet.ts";
 import { readBoard, readChats, start } from "./core/start.ts";
 import { latest, type Launch, launchOf, newsOf, type Quest, type Stamp, stampOf, wallOf } from "./core/wall.ts";
 
@@ -30,7 +32,7 @@ export type WallData = {
 export type SheetData = { linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers };
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
 export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
-type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web };
+type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web; record?: ReturnType<typeof openRecord> };
 
 const LOCAL = new Set(["127.0.0.1", "localhost"]);
 const browser: Web = {
@@ -41,6 +43,10 @@ const browser: Web = {
 const AUTOMATION = "Clyde pickup";
 /** How many thrown-away quests the wall can bring back. */
 const TRASH = 30;
+/** How often the sheets are looked at for a step that began. */
+const STEPS_MS = 10_000;
+/** How much of a step's log goes in one answer. The page asks for the rest. */
+const PART = 50_000;
 /** How much of a long log the page gets: its end. Orca caps the size of an answer. */
 const LOG = 60_000;
 /** How often the status bar reads the board by itself. An open wall reads it every 30 seconds, and the bar follows along. */
@@ -51,7 +57,7 @@ const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handl
   Object.fromEntries(Object.entries(handlers).map(([name, answer]) => [name, async (input: unknown) => json(await answer(input))])) as T;
 
 /** The worker's handlers, apart from Orca, so tests can give them a fake Orca and a fake Clyde. */
-export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser }: Parts) {
+export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser, record = openRecord() }: Parts) {
   const must = async (args: string[], timeoutMs?: number) => {
     const reply = await cli(args, timeoutMs);
     if (!reply.ok) throw new Error(reply.error);
@@ -77,6 +83,27 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     return next;
   };
   const sending = new Set<string>();
+
+  const trails = new Map<string, { trail: Trail; seen: number }>(), trailKey = (launch: string) => `trail:${launch}`;
+  /** When each step of a quest began. The sheet's own time says it, so a look that comes late still gets it right. */
+  async function trailOf({ id, workspace, quest }: Launch): Promise<Trail> {
+    const kept = (await orca.storage.get(trailKey(id)) ?? []) as Trail, sheet = join(workspace!, sheetPath(quest));
+    if (!trails.has(id)) trails.set(id, { trail: kept, seen: 0 });
+    const now = trails.get(id)!, time = existsSync(sheet) ? statSync(sheet).mtimeMs : 0;
+    if (!time || time === now.seen) return now.trail;
+    const file = readFile(readFileSync(sheet, "utf8"));
+    // A sheet that's half written is looked at again.
+    if (file.kind !== "sheet") return now.trail;
+    const trail = follow(now.trail, file.plan, new Date(time).toISOString()), grew = trail !== now.trail;
+    now.trail = trail, now.seen = time;
+    if (grew) await orca.storage.set(trailKey(id), trail);
+    return trail;
+  }
+  const recorded = (id: unknown) => {
+    const launch = launchBy(id);
+    if (!launch.workspace) throw new Error("This quest has no workspace.");
+    return launch as Launch & { workspace: string };
+  };
 
   /** One click, one message. The answer counts as sent once Orca says the chat took it. */
   async function send(launch: Launch, key: string, said: string, message: string, again = false, held: string[] = []): Promise<Answer> {
@@ -147,6 +174,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       if (workspace && existsSync(workspace)) await must(["worktree", "rm", "--worktree", `path:${workspace}`], 100_000);
       home.change((s) => void (s.launches[id].cleared = true));
       await orca.storage.delete(answersKey(id));
+      await orca.storage.delete(trailKey(id));
       return {};
     },
     async "pickup.set"({ on }: { on: boolean }) {
@@ -191,6 +219,39 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const current = quest && launchOf(quest, [launch]);
       return { linked: Boolean(launch.chat), answers, stamp: !quest || !current ? null : quest.state === "done" ? "DONE" : stampOf(quest, launch, chats, Date.now()) };
     },
+    /** What each step made that nobody has to write down: its commits and its agents' reports. `named` are the commits on the sheet itself. */
+    async "sheet.made"({ launch: id, named }: { launch: string; named: string[] }): Promise<{ commits: Commit[]; agents: { id: string; name: string; step: string }[] }> {
+      const launch = recorded(id), trail = await trailOf(launch);
+      return { commits: await commits(launch.workspace, launch.startedAt, trail, named), agents: await record.agents(launch.workspace, launch.startedAt, trail) };
+    },
+    async "sheet.file"({ launch, file, from }: { launch: string; file: string; from?: number }) {
+      return await readMade(recorded(launch).workspace, file, from);
+    },
+    async "sheet.diff"({ launch, commit }: { launch: string; commit: string }) {
+      return await diff(recorded(launch).workspace, commit);
+    },
+    /** Notes when a step began, on every sheet. */
+    async "sheet.follow"() {
+      for (const launch of Object.values(home.read().launches)) if (!launch.cleared && launch.workspace && existsSync(launch.workspace)) await trailOf(launch).catch(() => {});
+      return {};
+    },
+    /** How many lines each step's log has, from the chat's own record. */
+    async "sheet.steps"({ launch: id }: { launch: string }) {
+      const launch = recorded(id);
+      return { counts: await record.counts(launch.workspace, launch.startedAt, await trailOf(launch)) };
+    },
+    /** What happened in these steps, or what one agent did. */
+    async "sheet.did"({ launch: id, steps, agent, from = 0 }: { launch: string; steps?: string[]; agent?: string; from?: number }): Promise<{ did: Did[]; more: boolean }> {
+      const launch = recorded(id), did = agent ? await record.agent(launch.workspace, launch.startedAt, agent) : await record.steps(launch.workspace, launch.startedAt, await trailOf(launch), steps ?? []);
+      let end = from, size = 0;
+      // One line bigger than a part still goes, or the page would ask for it for ever.
+      while (end < did.length && ((size += Buffer.byteLength(JSON.stringify(did[end]))) < PART || end === from)) end++;
+      return { did: did.slice(from, end), more: end < did.length };
+    },
+    async "sheet.output"({ launch: id, id: line }: { launch: string; id: string }) {
+      const launch = recorded(id);
+      return await record.output(launch.workspace, launch.startedAt, line);
+    },
     /** One log's text. Only files that really are in the workspace's .clyde/logs can be read. */
     async "sheet.log"({ launch: id, file }: { launch: string; file: string }) {
       const { workspace } = launchBy(id);
@@ -211,11 +272,19 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       }
     },
     /**
-     * Shows a file of the workspace in Orca, at a line when one is given, or a tour in the browser. A sheet is written by an
-     * agent, so a file has to really be in the workspace, and a tour has to be served from this computer and still be up.
+     * Shows a file of the workspace in Orca, at a line when one is given, a tour in the browser, or a web link a step made in
+     * an Orca tab. A sheet is written by an agent, so a file has to really be in the workspace, and a tour has to be served
+     * from this computer and still be up.
      */
-    async "sheet.open"({ launch: id, file, line, url }: { launch: string; file?: string; line?: number; url?: string }) {
+    async "sheet.open"({ launch: id, file, line, url, link }: { launch: string; file?: string; line?: number; url?: string; link?: string }) {
       const { workspace } = launchBy(id);
+      if (link !== undefined) {
+        const to = URL.canParse(link) ? new URL(link) : null;
+        if (!to || !/^https?:$/.test(to.protocol) || to.username || to.password) throw new Error("Only web links can be opened.");
+        if (!workspace) throw new Error("This quest has no workspace.");
+        await must(["tab", "create", "--url", to.href, "--worktree", `path:${workspace}`, "--focus"]);
+        return {};
+      }
       if (url !== undefined) {
         const to = URL.canParse(url) ? new URL(url) : null;
         if (!to || to.protocol !== "http:" || !LOCAL.has(to.hostname) || to.username || to.password) throw new Error("A tour only opens from this computer.");
@@ -271,4 +340,5 @@ export default function activate(orca: OrcaWorkerApi): void {
   const look = () => void answers["wall.read"]({}).catch(() => {});
   look();
   setInterval(look, NEWS_MS).unref();
+  setInterval(() => void answers["sheet.follow"]({}).catch(() => {}), STEPS_MS).unref();
 }

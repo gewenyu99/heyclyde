@@ -14,14 +14,16 @@ export type Step = { name: string; state: "done" | "now" | "next"; note: string;
 export type Brief = { impact: string; status: string; needs: string };
 /** One thing that happened in a step. `file` is its whole output, in the workspace's .clyde/logs. */
 export type Entry = { at: string; by: string; says: string; cmd: string; file: string; stamp: string; ok: boolean };
+/** One thing a step made: a file in the workspace, a commit or a link. */
+export type Made = { name: string; says: string; file: string; commit: string; url: string };
 /** One step of the plan. The person can comment on it before it runs. */
 export type Stage = {
   id: string; skill: string; why: string; name: string; how: string; /** What has to be true before the next step. */ ends: string;
   /** How many agents run it, and how many are done. 0 is a step the person does. */
   agents: number; ready: number;
   state: "done" | "now" | "next" | "skipped"; note: string; /** What a comment changed in this step. */ changed: string; optional: boolean;
-  /** The work it held, kept once it's done, and what happened in it. */
-  blocks: Block[]; log: Entry[];
+  /** The work it held, kept once it's done, what it made, and what happened in it. */
+  blocks: Block[]; made: Made[]; log: Entry[];
 };
 export type Agent = { name: string; state: Step["state"]; says: string; stamp: string; ok: boolean; line: string };
 export type Finding = { says: string; at: string; by: string[]; stamp: string; ok: boolean };
@@ -72,6 +74,7 @@ function readStage(s: Bag): Stage {
   return {
     id: str(s.id) || name, skill: str(s.skill), why: str(s.why), name, how: str(s.how), ends: str(s.ends), agents, ready: count(s.agents_done, agents, 0),
     state: s.state === "done" || s.state === "now" || s.state === "skipped" ? s.state : "next", note: str(s.note), changed: str(s.changed), optional: s.optional === true, blocks: list(s.blocks).map(readBlock),
+    made: list(s.made).map((m) => (typeof m === "string" ? { [/^https?:/.test(m) ? "url" : "file"]: m } : bag(m))).map((m: Bag) => ({ name: str(m.name), says: str(m.says), file: str(m.file), commit: str(m.commit), url: str(m.url) })).filter((m) => m.file || m.commit || m.url),
     log: list(s.log).map((e) => (typeof e === "string" ? { says: e } : bag(e))).map((e: Bag) => ({ at: str(e.at), by: str(e.by), says: str(e.says) || str(e.cmd), cmd: str(e.cmd), file: str(e.file), stamp: str(e.stamp), ok: e.ok === true })).filter((e) => e.says),
   };
 }
