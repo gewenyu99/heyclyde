@@ -11,16 +11,19 @@ name="$(basename "$fx" .clyde)"; mkdir -p "$out"; out="$(cd "$out" && pwd)"
 bun build "$src/desk.ts" --outfile "$out/desk.js" --target browser --format iife >/dev/null
 cp "$src/desk.css" "$out/desk.css"; rm -rf "$out/fonts"; cp -R "$src/fonts" "$out/fonts"
 python3 - "$src/index.html" "$fx" "$out/$name.html" <<'PY'
-import sys, json
+import sys, json, os
 html = open(sys.argv[1]).read(); fx = open(sys.argv[2]).read()
+folder = os.path.join(os.path.dirname(os.path.abspath(sys.argv[2])), "logs")
+logs = {f: open(os.path.join(folder, f), errors="replace").read()[-200000:] for f in os.listdir(folder)} if os.path.isdir(folder) else {}
 stub = """<script>
 const q = new URLSearchParams(location.search);
 document.documentElement.className = q.get('theme') || 'light';
-const FX = %s, kept = JSON.parse(q.get('kept') || '{}');
+const FX = %s, LOGS = %s, kept = JSON.parse(q.get('kept') || '{}');
 window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: { kind: 'text', text: FX } }), 0) },
   plugin: { request: async (n, i) => {
     (window.asked ??= []).push([n, i]);
     if (n === 'sheet.read') return { linked: true, stamp: q.get('stamp') || 'WORKING', answers: structuredClone(kept) };
+    if (n === 'sheet.log') { if (!(i.file in LOGS)) throw new Error('This log is missing.'); return { text: LOGS[i.file], cut: false }; }
     const a = { said: i.said ?? 'approve', at: '', phase: n === 'sheet.hold' ? 'held' : 'sent' };
     for (const k of i.held ?? []) kept[k].phase = 'sent';
     return kept[i.key] = a;
@@ -28,6 +31,8 @@ window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: 
 addEventListener('load', () => setTimeout(async () => {
   await document.fonts.ready;
   if (q.get('open')) document.querySelectorAll('details').forEach((d) => d.open = true);
+  // open=1 opens every step and every log.
+  if (q.get('open')) for (let k = 0, b; k < 99 && (b = document.querySelector('.nm[aria-expanded=false], .peek[aria-expanded=false]')); k++) b.click(), await new Promise((r) => setTimeout(r, 5));
   if (q.get('note')) document.querySelectorAll('.l')[+q.get('note')]?.querySelector('button, code')?.click?.() ?? document.querySelectorAll('button.l')[+q.get('note')]?.click();
   await new Promise((r) => setTimeout(r, 900));
   const vw = document.documentElement.clientWidth, small = new Set(), cut = [], over = [];
@@ -42,14 +47,14 @@ addEventListener('load', () => setTimeout(async () => {
   }
   // Two pieces of text on top of each other can't be read, and none of the checks above sees it.
   const boxes = [], clash = []; walk.currentNode = document.getElementById('desk');
-  for (let n; (n = walk.nextNode());) { const el = n.parentElement, t = n.textContent.trim(); if (!t || !el.getClientRects().length || el.closest('.stamp')) continue;
+  for (let n; (n = walk.nextNode());) { const el = n.parentElement, t = n.textContent.trim(); if (!t || !el.getClientRects().length || el.closest('.stamp, .out .text')) continue;
     const r = document.createRange(); r.selectNodeContents(n); for (const b of r.getClientRects()) boxes.push([b, t]); }
   boxes.forEach(([a, s], i) => boxes.slice(i + 1).forEach(([b, t]) => { if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 3 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 7) clash.push(s.slice(0, 20) + ' / ' + t.slice(0, 20)); }));
   const m = document.createElement('pre'); m.id = 'metrics';
   m.textContent = JSON.stringify({ vw, pageWidth: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight, smallCount: small.size, smallest: Math.min(99, ...[...small].map(parseFloat)), small: [...small].slice(0, 4), cut, over, clash: clash.slice(0, 5) });
   document.body.append(m);
 }, 300));
-</script>""" % json.dumps(fx)
+</script>""" % tuple(json.dumps(x).replace("</", "<\\/") for x in (fx, logs))
 html = html.replace('<script type="module" src="desk.ts"></script>', stub + '<script src="desk.js"></script>')
 open(sys.argv[3], 'w').write(html)
 PY

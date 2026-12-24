@@ -1,0 +1,15 @@
+> board@1.0.0 claim-twice
+> node scripts/claim-twice.ts --quest 7 --times 10
+
+run  1  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+run  2  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+run  3  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+run  4  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+run  5  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+run  6  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+run  7  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+run  8  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+run  9  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+run 10  chat A  claimed quest 7   chat B  claimed quest 7   FAIL: 2 chats hold it
+
+10 of 10 runs failed.

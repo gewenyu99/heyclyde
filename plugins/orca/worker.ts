@@ -1,6 +1,6 @@
 // Answers the page. Everything it does goes through Clyde's endpoint or the orca CLI, so the page itself never holds a token.
-import { existsSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { OrcaWorkerApi } from "orca/worker";
 import { approve, isApproved, withdraw } from "./core/approvals.ts";
@@ -32,6 +32,8 @@ type Parts = { clyde: Clyde; orca: Orca; home: Home };
 const AUTOMATION = "Clyde pickup";
 /** How many thrown-away quests the wall can bring back. */
 const TRASH = 30;
+/** How much of a long log the page gets: its end. Orca caps the size of an answer. */
+const LOG = 60_000;
 /** How often the status bar reads the board by itself. An open wall reads it every 30 seconds, and the bar follows along. */
 const NEWS_MS = 5 * 60_000;
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
@@ -179,6 +181,25 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const quest = quests?.find((q) => q.id === launch.quest);
       const current = quest && launchOf(quest, [launch]);
       return { linked: Boolean(launch.chat), answers, stamp: !quest || !current ? null : quest.state === "done" ? "DONE" : stampOf(quest, launch, chats, Date.now()) };
+    },
+    /** One log's text. Only files that really are in the workspace's .clyde/logs can be read. */
+    async "sheet.log"({ launch: id, file }: { launch: string; file: string }) {
+      const { workspace } = launchBy(id);
+      if (!workspace) throw new Error("This quest has no workspace.");
+      const at = join(workspace, ".clyde/logs", basename(file));
+      if (!existsSync(at)) throw new Error("This log is missing.");
+      const real = realpathSync(at);
+      if (dirname(real) !== join(realpathSync(workspace), ".clyde/logs")) throw new Error("This log is outside the workspace.");
+      const fd = openSync(real, "r");
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile()) throw new Error("This log isn't a file.");
+        const bytes = Buffer.alloc(Math.min(stat.size, LOG)), read = readSync(fd, bytes, 0, bytes.length, stat.size - bytes.length);
+        // Colors from a terminal are codes here.
+        return { text: bytes.toString("utf8", 0, read).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""), cut: stat.size > LOG };
+      } finally {
+        closeSync(fd);
+      }
     },
     /** Keeps a comment on the sheet until the person sends it. An empty one is taken away. */
     async "sheet.hold"({ launch: id, key, said }: { launch: string; key: string; said: string }) {

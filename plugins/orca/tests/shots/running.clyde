@@ -15,7 +15,20 @@
    "how": "Start two chats on a local board. Claim quest 7 from both.",
    "ends": "One command fails every time",
    "state": "done",
-   "note": "Fails 10 of 10"
+   "note": "Two chats took quest 7 in 10 of 10 runs.",
+   "log": [
+    {
+     "at": "09:02",
+     "says": "Claimed quest 7 from two chats, 10 times.",
+     "cmd": "npm run claim-twice -- --quest 7 --times 10",
+     "file": "loop-1.txt",
+     "stamp": "10 OF 10 FAILED"
+    },
+    {
+     "at": "09:04",
+     "says": "Tried it on an empty board too. It fails the same way."
+    }
+   ]
   },
   {
    "id": "causes",
@@ -24,7 +37,19 @@
    "how": "Read the claim code and the last 10 double claims in the log.",
    "ends": "3 causes, each with a prediction",
    "state": "done",
-   "note": "3 causes"
+   "note": "3 causes: two claims race, a stale read, the name check.",
+   "log": [
+    {
+     "at": "09:06",
+     "says": "Read the last 10 double claims. Every pair has the same agent name.",
+     "cmd": "npm run claims -- --double --last 10",
+     "file": "causes-1.txt"
+    },
+    {
+     "at": "09:09",
+     "says": "Wrote down 3 causes: two claims race, a stale read, the name check."
+    }
+   ]
   },
   {
    "id": "probe",
@@ -36,7 +61,26 @@
    "changed": "Added a 4th agent",
    "state": "now",
    "agents_done": 2,
-   "note": "2 of 4 agents done"
+   "note": "2 of 4 agents done",
+   "log": [
+    {
+     "at": "09:15",
+     "by": "Two claims race",
+     "says": "Claimed 5 s apart. It still fails, so it isn't a race.",
+     "cmd": "npm run claim-twice -- --gap 5",
+     "file": "probe-race.txt",
+     "stamp": "RULED OUT"
+    },
+    {
+     "at": "09:18",
+     "by": "Name check",
+     "says": "Gave chat B another name. Chat B is refused.",
+     "cmd": "npm run claim-twice -- --name-b claude-home",
+     "file": "probe-name.txt",
+     "stamp": "CONFIRMED",
+     "ok": true
+    }
+   ]
   },
   {
    "id": "fix",

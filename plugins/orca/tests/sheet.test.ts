@@ -16,6 +16,8 @@ test("every example in SHEET.md is drawn as the block it shows", () => {
         const { plan } = readFile(JSON.stringify({ kind: "sheet", ...value })) as unknown as { plan?: { name: string; how: string; ends: string }[] };
         assert.equal(plan?.length, value.plan.length);
         for (const step of plan!) assert.ok(step.name && step.how && step.ends, `a step in the example is missing a part: ${JSON.stringify(step)}`);
+        // A log entry that loses a part here would open on nothing.
+        for (const [i, step] of value.plan.entries()) for (const [k, e] of (step.log ?? []).entries()) assert.deepEqual((plan as any)[i].log[k], { ok: false, ...e });
         types.push("plan");
       } else if (value.kind) {
         assert.equal(readFile(one).kind, "sheet");
@@ -98,7 +100,7 @@ const planOf = (plan: unknown) => (readFile(JSON.stringify({ kind: "sheet", plan
 // still shows, and that a sheet from before plans has none, so it opens as it did.
 test("a plan's steps are read, and an older sheet has none", () => {
   assert.deepEqual(planOf([{ id: "probe", skill: "debug", why: "Something is broken", name: "Test each cause", how: "One agent per cause.", ends: "One cause explains it", agents: 4, agents_done: 2, state: "now", note: "2 of 4 done", changed: "Added a 4th agent" }]), [
-    { id: "probe", skill: "debug", why: "Something is broken", name: "Test each cause", how: "One agent per cause.", ends: "One cause explains it", agents: 4, ready: 2, state: "now", note: "2 of 4 done", changed: "Added a 4th agent", optional: false },
+    { id: "probe", skill: "debug", why: "Something is broken", name: "Test each cause", how: "One agent per cause.", ends: "One cause explains it", agents: 4, ready: 2, state: "now", note: "2 of 4 done", changed: "Added a 4th agent", optional: false, blocks: [], log: [] },
   ]);
   const [bare, odd] = planOf([{ name: "Fix it" }, { name: "Push", agents: 0, state: "later", optional: true }, { how: "no name" }, 7])!;
   assert.deepEqual([bare.id, bare.agents, bare.ready, bare.state, bare.optional], ["Fix it", 1, 0, "next", false]);
@@ -110,6 +112,14 @@ test("a plan's steps are read, and an older sheet has none", () => {
 // The page says "12 agents", so a real count has to come through whole.
 test("a step keeps its count of agents up to 99, and never has more done than it has", () => {
   assert.deepEqual(planOf([{ name: "a", agents: 5000, agents_done: 9 }, { name: "d", agents: 12, agents_done: 9 }, { name: "b", agents: -2 }, { name: "c", agents: 2, agents_done: 3 }])!.map((s) => [s.agents, s.ready]), [[99, 9], [12, 9], [1, 0], [2, 2]]);
+});
+
+test("a finished step keeps its work and its log", () => {
+  const [step] = planOf([{ name: "a", state: "done", blocks: [{ type: "text", text: "Found it." }], log: [{ at: "09:02", by: "Name check", says: "Ran it.", cmd: "npm test", file: "a.txt", stamp: "6 PASS", ok: true }, "Read the code.", { cmd: "ls" }, { at: "09:03" }, 7] }])!;
+  assert.deepEqual(step.blocks, [{ type: "text", text: "Found it." }]);
+  const none = { at: "", by: "", cmd: "", file: "", stamp: "", ok: false };
+  assert.deepEqual(step.log, [{ at: "09:02", by: "Name check", says: "Ran it.", cmd: "npm test", file: "a.txt", stamp: "6 PASS", ok: true }, { ...none, says: "Read the code." }, { ...none, says: "ls", cmd: "ls" }]);
+  assert.deepEqual([planOf([{ name: "b" }])![0].blocks, planOf([{ name: "b" }])![0].log], [[], []]);
 });
 
 test("what each agent found, and what a review found, are read as lists", () => {
