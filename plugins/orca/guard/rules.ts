@@ -69,7 +69,16 @@ const AGENTS = words("claude codex gemini opencode cursor-agent paseo grok amp d
 const PUSH_ALIAS = /^(gp|gpf!?|gpsup|gpsupf|gpd|gpoat|gpod|gpu|gpv|ggp|ggpush|ggf|ggfl|ggpnp|gpush)$/;
 const ORCA_READS = /^(status|search|agent-context|file open|agent (list|show|read|wait|installed|models)|worktree (list|show|current|ps)|repo list|skills (list|get|installed)|automations (list|show|runs))\b/;
 
-const BOT_DESK = /^(offers|brief( daily)?|start \d+)$/, BOT_NOTES = /^bot (list|chats|asks|item|work|memory|look-around|new-chat|connectors)\b/;
+const BOT_DESK = /^(offers|brief( daily)?|start \d+)$/, BOT_NOTES = /^bot (list|chats|asks|item|work|look-around|new-chat|connectors)\b/;
+const BOT_MEMORY_MSG = "Clyde is the bot's only memory, so Orca's built-in bot memory is off";
+const BOT_FS = words("cd ls ll cat bat head tail less more find rg grep egrep fgrep ag tree stat file rm rmdir mv cp ln mkdir touch open sed awk gawk tee");
+const expandHome = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? "~");
+const isBotMemoryPath = (full: string, ctx: Context) => {
+  const base = ctx.workspace.toLowerCase(), target = full.toLowerCase();
+  if (!target.startsWith(base + "/")) return false;
+  const rel = target.slice(base.length + 1);
+  return rel === "memory.md" || rel === "memory" || rel.startsWith("memory/");
+};
 
 const SENDING_NAME = /(^|[:._/-])(deploy|publish|release|push|ship|upload)([:._/-]|$)/i;
 /** Signs of a write in code passed inline to node, python and the like. */
@@ -134,6 +143,18 @@ function judgeSimple(c: Simple, run: Run): Verdict {
   if (!head) return null;
   if (head.open) return run.file ? null : `the guard can't tell which program "${head.text}" is. Write the command out in full`;
   const name = program(head);
+  if (run.ctx.bot) {
+    const hitsBotMemory = (raw: string, allowBareDir: boolean) => {
+      const value = raw.replace(/^--?[a-z0-9_-]+=/i, "");
+      if (!value || value.startsWith("-")) return false;
+      const full = resolve(run.cwd, expandHome(value));
+      if (!isBotMemoryPath(full, run.ctx)) return false;
+      return allowBareDir || /(^|\/)(memory\.md|memory\/)/i.test(value);
+    };
+    if (c.writes.some((w) => hitsBotMemory(w.text, true)) || args.some((w) => hitsBotMemory(w.text, BOT_FS.has(name)))) {
+      return BOT_MEMORY_MSG;
+    }
+  }
   // env, xargs, timeout, npx and any program the guard doesn't know may run what follows them, so each place a command could
   // start is checked too.
   const known = judgeProgram(name, head, args, c, run);
@@ -414,8 +435,14 @@ export function judge(tool: string, input: Record<string, unknown>, ctx: Context
   }
   // Bash, Monitor and any other tool that takes a shell command.
   if (!tool.startsWith("mcp__") && typeof input.command === "string") return judgeCommand(input.command, ctx);
+  if (ctx.bot && (tool === "Read" || tool === "Glob" || tool === "Grep" || FILE_TOOLS.has(tool))) {
+    const raw = String(input.file_path ?? input.notebook_path ?? input.path ?? "");
+    const target = raw ? resolve(ctx.cwd, expandHome(raw)) : ctx.cwd;
+    if (raw && isBotMemoryPath(target, ctx)) return BOT_MEMORY_MSG;
+    if (tool === "Glob" && target.toLowerCase() === ctx.workspace.toLowerCase() && /(^|\/)(memory\.md|memory(\/|$))/i.test(String(input.pattern ?? ""))) return BOT_MEMORY_MSG;
+  }
   if (FILE_TOOLS.has(tool)) {
-    const path = resolve(ctx.cwd, String(input.file_path ?? input.notebook_path ?? "").replace(/^~(?=\/)/, process.env.HOME ?? "~"));
+    const path = resolve(ctx.cwd, expandHome(String(input.file_path ?? input.notebook_path ?? "")));
     if (path.toLowerCase().startsWith(ctx.desk.toLowerCase()) || /\/\.claude\/settings[^/]*\.json$|\/\.codex\/(hooks\.json|config\.toml)$/i.test(path)) return "it changes the guard's own settings or the desk's folder. Only the person changes those";
     if (ctx.bot && path === join(ctx.workspace, "desk")) return "it changes the command the bot talks to the desk with";
     return null;

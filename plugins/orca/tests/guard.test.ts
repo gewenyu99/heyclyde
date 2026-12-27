@@ -378,14 +378,27 @@ for (const [tool, input, passes] of TOOLS) {
 
 // The desk's own folder and most orca commands are closed to agents, which left the bot unable to do its job.
 for (const [command, passes] of [
-  ["./desk offers", true], ["./desk brief daily", true], ["./desk start 96", true], ["orca bot item list", true], ["orca bot memory forget --fact 'x'", true],
+  ["./desk offers", true], ["./desk brief daily", true], ["./desk start 96", true], ["orca bot item list", true], ["orca bot memory forget --fact 'x'", false],
   ["./desk setup", false], ["./desk start 96 && git push", false], ["./desk offers; ./other", true], ["orca bot tools add https://x.io", false], ["orca bot reply hi", false],
   ["orca orchestration worker-start --spec x", false], ["orca automations create --bot Clyde", false], ["git push", false],
+  ["cat MEMORY.md", false], ["echo note >> MEMORY.md", false], ["cat ./memory/notes.md", false], ["ls memory", false], ["cd memory && ls", false],
+  ["echo 'Clyde memory is on'", true], ["ls ~/.config/memory", true],
 ] as const) test(`the bot, ${passes ? "allowed" : "denied"}: ${command}`, () => assert.equal(judgeCommand(command, { ...ctx, bot: true }) === null, passes));
-test("only the bot gets those, and it can't rewrite its own command", () => {
+test("only the bot gets those, and it can't rewrite its own command or use built-in bot memory", () => {
   assert.ok(judgeCommand("orca bot item list", ctx));
   assert.ok(judge("Write", { file_path: "/w/desk" }, { ...ctx, bot: true }));
   assert.equal(judge("Write", { file_path: "/w/desk" }, ctx), null);
+  for (const tool of ["Read", "Write", "Edit"]) {
+    for (const file_path of ["/w/MEMORY.md", "/w/memory.md", "/w/memory/topic.md", "MEMORY.md", "memory/topic.md"]) {
+      assert.ok(judge(tool, { file_path }, { ...ctx, bot: true }), `${tool} ${file_path}`);
+    }
+  }
+  assert.equal(judge("Read", { file_path: "/w/MEMORY.md" }, ctx), null);
+  assert.equal(judge("Read", { file_path: "/w/SOUL.md" }, { ...ctx, bot: true }), null);
+  assert.equal(judge("Read", { file_path: "/other/memory/deploy.sh" }, { ...ctx, bot: true }), null);
+  assert.ok(judge("Glob", { pattern: "memory/**" }, { ...ctx, bot: true }));
+  assert.equal(judge("Glob", { path: "/other", pattern: "memory/**" }, { ...ctx, bot: true }), null);
+  assert.equal(judgeCommand("cd /other && ls memory", { ...ctx, bot: true }), null);
 });
 
 // Codex can type into a program that's already running, and no hook sees what it types. One open shell would get round every rule above.
