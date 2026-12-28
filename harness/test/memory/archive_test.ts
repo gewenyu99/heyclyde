@@ -23,6 +23,9 @@ import {
   resolveSupersedesHead,
   searchColdRecords,
   sweepOwnerColdArchive,
+  readBatch,
+  STRICT_CACHE,
+  strictCached,
 } from '../../../memory/supabase/functions/memory/archive.ts'
 import type { AgentScope } from '../../../memory/supabase/functions/memory/permissions.ts'
 
@@ -313,4 +316,25 @@ Deno.test('9. Multi-hop supersedes chain resolves head and bridges transitive bl
   const r1 = makeColdRecord({ id: 'v1', title: 'V1', created_at: '2026-10-01T00:00:00Z' })
   const r2 = makeColdRecord({ id: 'v2', title: 'V2', created_at: '2026-10-10T00:00:00Z' })
   assert.deepEqual(mergeBlame([r1], [r2]).map((r) => r.id), ['v2', 'v1'])
+})
+
+Deno.test('batches read whole are kept up to a number of bytes, oldest out first', async () => {
+  const { backend, stored } = mockBackend(), limit = STRICT_CACHE.bytes, owner = 'cache-test'
+  const batch = async (id: string) => {
+    const bytes = new TextEncoder().encode(JSON.stringify({ id, body: 'x'.repeat(400) }) + '\n')
+    const sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('')
+    stored.set(`${owner}/${sha}`, bytes)
+    return { sha256: sha, stored: 'storage', size: bytes.byteLength, created_at: new Date(), content: null }
+  }
+  STRICT_CACHE.bytes = 1000
+  try {
+    const all = [await batch('a'), await batch('b'), await batch('c')]
+    for (const b of all) assert.ok('records' in await readBatch(owner, b, {}, backend))
+    assert.equal(strictCached().batches, 2)
+    assert.ok(strictCached().bytes <= 1000)
+    stored.clear()
+    assert.deepEqual(await Promise.all(all.map(async (b) => 'records' in await readBatch(owner, b, { kept: true }, backend))), [false, true, true])
+  } finally {
+    STRICT_CACHE.bytes = limit
+  }
 })

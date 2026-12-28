@@ -388,7 +388,7 @@ test('R20 storage: a private entry\'s Storage blob gets no signed link', { skip:
   assert.equal(g.text, PRIVATE_BLOB)
   assert.ok(!g.text.includes('/object/sign/'))
   assert.equal(signs(), before)
-  assert.equal((await bed.call('GET', `/blobs/${p}`, bearer(memory.token))).status, 403)
+  assert.equal((await bed.call('GET', `/blobs/${p}`, bearer(memory.token))).status, 404, 'as for a file that never was')
   const open = await bed.call('GET', `/blobs/${q}`, bearer(memory.token))
   assert.equal(open.status, 302)
   assert.ok(String(open.headers.location).includes(`/storage/v1/object/sign/memory-blobs/${q}`), String(open.headers.location))

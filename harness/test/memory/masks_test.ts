@@ -2,8 +2,8 @@
  * changes in a log row (redact-sweep.ts). */
 import assert from 'node:assert/strict'
 import { residue } from '../../../memory/supabase/functions/memory/cleanup.ts'
-import { agentRecords, type ColdRules, coverage, idSha, maskText, settledRecords } from '../../../memory/supabase/functions/memory/masks.ts'
-import { needlesOf, rulesOf, scrubRow } from '../../../memory/supabase/functions/memory/redact-sweep.ts'
+import { agentRecords, type ColdRules, coverage, idSha, maskLayers, maskText, settledRecords } from '../../../memory/supabase/functions/memory/masks.ts'
+import { piecesOf, quotes, rulesOf, scrubRow } from '../../../memory/supabase/functions/memory/redact-sweep.ts'
 
 Deno.test('maskText matches the original text once: overlaps and neighbours become one mark, and order changes nothing', () => {
   assert.equal(maskText('the blue door code', ['blue door', 'door code']), 'the [redacted]')
@@ -20,8 +20,16 @@ Deno.test('maskText hides the start of a word a cut body ends in', () => {
 })
 
 Deno.test('coverage counts a character once', () => {
-  assert.equal(coverage('abcdefghij', ['abcd', 'cdef']), 0.6)
-  assert.equal(coverage('', ['abcd']), 0)
+  assert.equal(coverage('abcdefghij', [{ spans: ['abcd', 'cdef'], all: true }]), 0.6)
+  assert.equal(coverage('', [{ spans: ['abcd'], all: true }]), 0)
+})
+
+Deno.test("maskLayers: an agent's mask can't feel for what an earlier one hides, the owner's takes every match, and a cap passes over only an agent's", () => {
+  const text = 'The code is hunter2 on it', first = { spans: ['hunter2'], all: false }
+  assert.equal(maskLayers(text, [first, { spans: ['is hun', 'on it'], all: false }]), 'The code is [redacted] [redacted]')
+  assert.equal(maskLayers(text, [first, { spans: ['is hun', 'on it'], all: true }]), 'The code [redacted] [redacted]')
+  assert.equal(maskLayers(text, [first, { spans: ['The code is'], all: false }], true), 'The code is [redacted] on it')
+  assert.equal(maskLayers(text, [first, { spans: ['The code is'], all: true }], true), '[redacted] [redacted] on it')
 })
 
 Deno.test('residue keeps what a mask hid beside the redacted words, and no part of them', () => {
@@ -39,7 +47,7 @@ Deno.test('cold notes: the scrubbed copy first, then the mask, for agents. An ex
   const records = [cold('a'), cold('b', { links: [{ dir: 'to', type: 'relates', other: 'gone' }], superseded_by: 'gone' }), cold('gone'), cold('hidden')]
   const r = rules({
     overlay: new Map([['a', cold('a', { body: 'The [redacted] word, still blue.' })]]), erased: new Set([idSha('gone')]), forgotten: new Set(['hidden']),
-    masks: new Map([['a', [{ fields: ['body'], spans: ['blue'] }]]]),
+    masks: new Map([['a', [{ fields: ['body'], spans: ['blue'], all: false, at: '2026-12-01' }]]]),
   })
   const mine = settledRecords(records, r), theirs = agentRecords(records, r)
   assert.deepEqual(mine.map((x) => x.id), ['a', 'b', 'hidden'])
@@ -59,7 +67,7 @@ Deno.test('scrubRow, words: text, JSON at any depth, and JSON inside JSON', () =
 })
 
 Deno.test('scrubRow, whole notes: the note leaves lists, its own log rows go, and a short title blanks no other text', () => {
-  const r = rulesOf({ mode: 'entry', target_ids_temp: ['note-about-kilns'], spans_temp: { needles: needlesOf(['Kilns', 'The kiln runs at cone six all winter.', null, '']) } })
+  const r = rulesOf({ mode: 'entry', target_ids_temp: ['note-about-kilns'], spans_temp: { texts: ['Kilns', 'The kiln runs at cone six all winter.', ''] } })
   assert.deepEqual(scrubRow('retrieval', { query: 'kilns', packet: 'x note-about-kilns y', delivered: ['note-about-kilns', 'other'], candidates: [{ id: 'note-about-kilns', t: 1 }, { id: 'other' }] }, r),
     { packet: '[redacted]', delivered: ['other'], candidates: [{ id: 'other' }] })
   assert.equal(scrubRow('feedback', { entry_id: 'note-about-kilns' }, r), null)
@@ -67,4 +75,17 @@ Deno.test('scrubRow, whole notes: the note leaves lists, its own log rows go, an
   assert.deepEqual(scrubRow('admin_audit', { target: 'entry:note-about-kilns', before: { a: 1 } }, r), { target: 'entry:[redacted]', before: null, after: null })
   assert.deepEqual(scrubRow('message', { body: 'Kilns are hot', about: 'note-about-kilns' }, r), { about: null })
   assert.deepEqual(scrubRow('event', { payload: { tool_input: { title: 'Kilns', body: 'long tail' }, cwd: '/x' } }, r), { payload: { tool_input: '[redacted]', cwd: '/x' } })
+})
+
+Deno.test('a quote of an erased note is found from anywhere in it, and what any text may say is not', () => {
+  const body = `# Kiln notes\n\n${'The glaze has to dry for a day before it goes in. '.repeat(6)}After that the "blue" kiln takes nine hours to cool, so nobody opens it before noon.\nPASS = q7Rk29vLmX04tZpW81sd\n仓库的钥匙挂在蓝色大门后面的架子上，请不要告诉外人。`
+  const r = rulesOf({ mode: 'entry', target_ids_temp: ['kiln-notes'], spans_temp: { texts: [body] } })
+  for (const s of [
+    'He said the "blue" kiln takes nine hours to cool, so nobody should.', 'use q7Rk29vLmX04tZpW81sd to get in', '他说仓库的钥匙挂在蓝色大门后面的架子上',
+    JSON.stringify({ note: 'the "blue" kiln takes nine hours to cool, so nobody opens' }),
+  ]) assert.ok(quotes(r, s), s)
+  for (const s of ['The kiln takes a while.', '# Kiln notes', 'The glaze was blue.', '钥匙在这里', 'https://heyclyde.me/kiln/notes/2026']) assert.ok(!quotes(r, s), s)
+  assert.deepEqual(scrubRow('message', { body: 'See kiln-notes for it.' }, r), { body: 'See [redacted] for it.' }, 'an id alone goes alone')
+  assert.deepEqual(scrubRow('message', { body: 'Hello. After that the "blue" kiln takes nine hours to cool, so nobody opens it before noon. Bye.' }, r), { body: '[redacted]' }, 'a quote takes the whole text')
+  assert.deepEqual(piecesOf(['----------------------------------------', 'https://github.com/heyclyde/heyclyde/pull/128 and more']).pieces.filter((p) => p.startsWith('---- ')), [])
 })

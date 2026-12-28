@@ -99,6 +99,8 @@ test('control 1: a mask reaches every agent surface, the export keeps every raw 
 
   const done = await s.send('amnestics', { ids: [pier, member, old], spans: [word] })
   assert.ok(!done.error, done.text)
+  // A project's name is the person's to mask.
+  assert.equal((await bed.me(o, 'POST', '/me/amnestics', { ids: [pier, member, old], spans: [word], fields: ['project_slug'] })).status, 200)
   const zhDone = await s.send('amnestics', { ids: [zh], spans: [cjk], fields: ['body'] })
   assert.ok(!zhDone.error, zhDone.text)
 
@@ -279,6 +281,32 @@ test('control 3: a redact of words leaves no copy, masks and logs included', { s
   assert.ok((await bed.exported(o)).rows.blob.some((r) => r.media_type === COLD), 'the batch was rewritten, its other note kept')
   assert.ok((await s.send('get_entry', { id: old })).text.includes('[redacted]'))
   assert.equal(count(`memory.redact_tombstone where owner_id = '${o.id}' and mode = 'spans' and id_sha256 = '${id_sha(id)}'`), 1)
+})
+
+test('control 3, archived copies: a redact of words reaches the copy a live note has in the archive, and the newest copy is the one kept', { skip: SKIP }, async () => {
+  const o = newOwner('c3b'), s = await bed.open(o, { name: `c3b-${nonce()}` }), word = secretWord()
+  const live = await remember(s, { title: 'Dock crane maintenance plan for the whole season', body: `The crane key is ${word} now.` }), cold = `cold-${nonce()}`
+  bed.coldBatch(o.id, [{ id: live, title: 'Dock crane before', body: `The crane key was ${word} then.` }, { id: cold, title: 'Winch', body: `The first version said ${word}.` }])
+  await wait(20)
+  bed.coldBatch(o.id, [{ id: cold, title: 'Winch', body: `The second version said ${word}.` }])
+  const asked = await bed.me(o, 'POST', '/me/cleanup', { kind: 'redact', mode: 'spans', ids: [live, cold], spans: [word] })
+  assert.equal(asked.status, 200, asked.text)
+  await confirm(o, asked.data.id)
+  const holds = async () => {
+    const { rows, text } = await bed.exported(o)
+    return text.includes(word) || rows.blob.some((r) => r.content && Buffer.from(r.content.base64, 'base64').includes(word))
+  }
+  assert.equal(await holds(), false, 'an export made before the sweep has neither copy')
+  assert.ok((await s.send('get_entry', { id: cold })).text.includes('The second version said [redacted].'), 'the newest archived copy is the one agents read')
+  assert.equal(sql(`select expected_content_sha256 as h from memory.redact_tombstone where owner_id = '${o.id}' and id_sha256 = '${id_sha(cold)}' and mode = 'spans'`)[0].h,
+    sha256(['Winch', 'The second version said [redacted].', '', ''].join('\x1f')), 'and the one a restore is held to')
+  assert.equal(await bed.sweepUntil(o, asked.data.id, ['completed', 'needs_attention']), 'completed')
+  assert.deepEqual(bed.hits(o.id, word), [])
+  assert.equal(await holds(), false)
+  exec(`delete from memory.link where owner_id = '${o.id}' and '${live}' in (src, dst); delete from memory.entry where owner_id = '${o.id}' and id = '${live}'`)
+  const back = (await s.send('get_entry', { id: live })).text
+  assert.ok(back.includes('The crane key was [redacted] then.'), `without the live row the copy reads, scrubbed: ${back}`)
+  assert.ok((await s.send('get_entry', { id: cold })).text.includes('The second version'))
 })
 
 test('control 4: a forget hides the whole chain once the owner confirms, and nothing older comes back', { skip: SKIP }, async () => {
@@ -491,6 +519,57 @@ test('control 6: an old backup brings nothing back', { skip: SKIP }, async () =>
   clean(await bed.surfaces(o, [M], 'orchard fence gate workers ladders'), masked, 'after the restore')
   assert.ok((await fresh.send('search_archive', { query: 'ladder count', include: 'cold' })).text.includes('Ladder'), "the batch's other note is back")
   assert.deepEqual(sql(`select result_entry, history_entry from memory.quest where owner_id = '${o.id}'`), [{ result_entry: null, history_entry: null }])
+})
+
+test('control 6, everything else in a backup: masks, forgotten rows, messages, quests, feedback and file names', { skip: SKIP }, async () => {
+  const o = newOwner('c6b'), s = await bed.open(o, { name: `c6b-${nonce()}` }), gone = secretWord(), word = secretWord()
+  const E = await remember(s, { title: `Vineyard ${gone}`, body: `The ${gone} vines are old, and nobody has cut them back since the frost.` })
+  assert.ok(E.includes(gone), 'its id holds the title')
+  const S = await remember(s, { title: 'Vineyard gate and cellar for the harvest workers', body: `The cellar opens with ${word} during the harvest, and the gate stays open all day.`, artifacts: [{ name: `cellar-${word}.md`, kind: 'document', text: LONG }] })
+  ok(await s.send('amnestics', { ids: [E], spans: [`${gone} vines`], fields: ['body'] }))
+  ok(await s.send('amnestics', { ids: [S], spans: [word], fields: ['body'] }))
+  ok(await s.send('post_message', { to: 'claude', body: `About ${gone} and ${word}.` }))
+  ok(await s.send('post_quest', { title: `Prune ${word}`, brief: `Prune ${gone}.`, done_when: `${word} is pruned.` }))
+  exec(`insert into memory.quest_note (owner_id, quest_id, author, kind, body) select '${o.id}', id, 'x', 'post', 'Note ${word}.' from memory.quest where owner_id = '${o.id}'`)
+  await s.send('recall', { query: 'vineyard cellar' })
+  exec(`insert into memory.feedback (owner_id, retrieval_id, source, verdict, note) select '${o.id}', id, 'agent', 'used', 'It had ${word}.' from memory.retrieval where owner_id = '${o.id}' limit 1`)
+  const hidden = await s.send('forget', { ids: [E] })
+  await confirm(o, requestId(ok(hidden).text))
+  const tables = ['redact_tombstone', 'forgotten_entry', 'amnestic_mask', 'source', 'entry', 'link', 'blob', 'entry_blob', 'entry_provenance', 'mcp_session', 'retrieval', 'feedback', 'message', 'quest', 'quest_note', 'quest_blob']
+  const mine = (lines: string[]) => lines.filter((l) => JSON.parse(l).row.owner_id === o.id)
+  const old = mine(await bed.backup(BACKUP, tables))
+  for (const t of ['forgotten_entry', 'amnestic_mask', 'message', 'quest', 'quest_note', 'feedback', 'entry_blob']) {
+    assert.ok(old.some((l) => l.startsWith(`{"table":"${t}"`) && (l.includes(gone) || l.includes(word))), `the old backup has the words in ${t}`)
+  }
+  const group = (await bed.me(o, 'GET', '/me/forgotten')).data.groups[0].id
+  assert.equal((await bed.me(o, 'POST', `/me/forgotten/${group}/restore`)).status, 200)
+  for (const body of [{ mode: 'entry', ids: [E] }, { mode: 'spans', ids: [S], spans: [word] }]) {
+    const p = await bed.me(o, 'POST', '/me/cleanup', { kind: 'redact', ...body })
+    assert.equal(p.status, 200, p.text)
+    await confirm(o, p.data.id)
+    assert.equal(await bed.sweepUntil(o, p.data.id, ['completed', 'needs_attention']), 'completed')
+  }
+  // A mask made since, and kept through a scrub of other words, still counts after a restore.
+  ok(await s.send('amnestics', { ids: [S], spans: ['stays open'], fields: ['body'] }))
+  const again = await bed.me(o, 'POST', '/me/cleanup', { kind: 'redact', mode: 'spans', ids: [S], spans: ['harvest,'] })
+  await confirm(o, again.data.id)
+  assert.equal(await bed.sweepUntil(o, again.data.id, ['completed', 'needs_attention']), 'completed')
+  const now = mine(await bed.backup(BACKUP, tables))
+  const load = async (lines: string[]) => {
+    const wipe = sql(`select c.relname as t from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid and a.attname = 'owner_id'
+      where n.nspname = 'memory' and c.relkind = 'r' and c.relname not in ('account', 'device', 'entitlement', 'usage', 'burst')`).map((r) => r.t)
+    exec(`set session_replication_role = replica; ${wipe.map((t) => `delete from memory.${t} where owner_id = '${o.id}';`).join(' ')} set session_replication_role = default;`)
+    for (const part of [now.filter((l) => /^\{"table":"(redact_tombstone|forgotten_entry|amnestic_mask)"/.test(l)), lines]) {
+      const r = await request('POST', `${memory.url}/api/v1/import`, { headers: { ...bearer(memory.adminToken), 'content-type': 'application/x-ndjson' }, body: part.join('\n') + '\n', timeoutMs: 120_000 })
+      assert.equal(r.status, 200, r.text)
+    }
+  }
+  await load(old)
+  for (const w of [gone, word]) assert.deepEqual(bed.hits(o.id, w), [], `${w} did not come back`)
+  assert.equal(count(`memory.message where owner_id = '${o.id}'`), 1, 'the message is there without its text')
+  assert.equal(count(`memory.quest where owner_id = '${o.id}'`), 1)
+  await load(now)
+  assert.ok(sql(`select body from memory.entry_agent_live where owner_id = '${o.id}' and id = '${S}'`)[0].body.includes('the gate [redacted] all day'), 'the mask is back with today\'s backup')
 })
 
 test('control 7: the older edit and delete routes leave no words behind and bring nothing back', { skip: SKIP }, async () => {

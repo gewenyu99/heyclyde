@@ -30,7 +30,7 @@ export const OWNED_TABLES = [
 export const NOT_EXPORTED = ['cleanup_request', 'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'owner_cache_epoch',
   'pending_storage_delete', 'redact_job']
 
-export const VIEWS = ['entry_agent_live', 'entry_current', 'unanswered_recall', 'entries_overview', 'links_readable', 'recalls_recent', 'events_recent']
+export const VIEWS = ['entry_agent_current', 'entry_agent_live', 'entry_current', 'unanswered_recall', 'entries_overview', 'links_readable', 'recalls_recent', 'events_recent']
 
 /** One row in every owned table, for the owner memory.owner names when it runs. tag keeps ids that are unique across
  * owners (device tokens) apart. */

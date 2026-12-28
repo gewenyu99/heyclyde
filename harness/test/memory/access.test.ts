@@ -349,5 +349,5 @@ test('the migration runs again without changing anything', { skip: SKIP }, async
   apply('20261219000000_access_groups.sql')
   assert.equal(sql(`select count(*)::int as n from memory.access_group`)[0].n, before)
   const cols = sql(`select table_name from information_schema.columns where table_schema = 'memory' and column_name = 'readers' order by 1`)
-  assert.deepEqual(cols.map((c) => c.table_name), ['entry', 'entry_agent_live', 'entry_current', 'quest'])
+  assert.deepEqual(cols.map((c) => c.table_name), ['entry', 'entry_agent_current', 'entry_agent_live', 'entry_current', 'quest'])
 })

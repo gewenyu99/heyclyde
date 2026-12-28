@@ -41,7 +41,13 @@ test('Postgres masks and hashes text as the server does', { skip: SKIP }, () => 
     ['100% _of_ \\ it', ['% _'], '100[redacted]of_ \\ it'],
   ]
   for (const [text, spans, want] of cases) {
-    assert.equal(sql(`select memory.mask_text(${lit(text)}, array[${spans.map(lit).join(',')}]) as t`)[0].t, want, text)
+    assert.equal(sql(`select memory.mask_layers(${lit(text)}, ${lit(JSON.stringify([{ spans, all: false }]))}) as t`)[0].t, want, text)
+  }
+  // Layers: what an earlier mask hides, a later one of an agent can't feel for, and the owner's takes every match. masks_test.ts has the same cases.
+  for (const all of [false, true]) {
+    const layers = [{ spans: ['hunter2'], all: false }, { spans: ['is hun', 'on it'], all }], text = 'The code is hunter2 on it'
+    const want = all ? 'The code [redacted] [redacted]' : 'The code is [redacted] [redacted]'
+    assert.equal(sql(`select memory.mask_layers(${lit(text)}, ${lit(JSON.stringify(layers))}) as t`)[0].t, want)
   }
   assert.equal(sql(`select memory.entry_content_sha256('a', null, 'c', 'd') as h`)[0].h, sha256('a\x1f\x1fc\x1fd'))
 })
@@ -100,6 +106,28 @@ test('a redact of words scrubs files in Storage and the ones a quest holds, and 
   assert.ok(memory.storage!.objects.get(`${o.id}/${files[0].sha256}`)!.bytes.includes('The word is [redacted].'))
 })
 
+test('an erase confirmed while Storage is down reads the file later, and still finds what quotes it', { skip: SKIP }, async () => {
+  const o = newOwner('f3'), s = await bed.open(o, { name: `f3-${nonce()}` }), word = secretWord()
+  const line = `the harbor master keeps the ${word} ledger behind the third shelf`
+  const { sha } = await upload(s.send, Buffer.from(`${LONG.repeat(6000)}Note that ${line}.\n`), 'text/plain')
+  const id = await save(s, { title: 'Ledger places for the crew of the harbor', body: 'The list is attached.', artifacts: [{ name: 'ledger.txt', sha256: sha }] })
+  assert.ok(!(await s.send('post_message', { to: 'claude', body: `I read that ${line}, so look there.` })).error)
+  assert.ok(!(await s.send('post_message', { to: 'claude', body: 'The ledger places changed.' })).error)
+  const state = () => sql(`select state from memory.redact_job where owner_id = '${o.id}'`)[0].state
+  memory.storage!.mode.status = 500
+  const { asked } = await settle(o, { mode: 'entry', ids: [id] })
+  assert.equal(asked.counts.files_not_searched, 1, 'the owner is told')
+  assert.match((await s.send('get_entry', { id })).text, /^No entry/)
+  await bed.cron('/redact/sweep?sync=1')
+  assert.equal(state(), 'running')
+  assert.ok(memory.storage!.objects.has(`${o.id}/${sha}`), 'the file waits to be read')
+  delete memory.storage!.mode.status
+  assert.equal(await bed.sweepUntil(o, asked.id, ['completed', 'needs_attention']), 'completed')
+  assert.deepEqual(bed.hits(o.id, word), [])
+  assert.deepEqual(sql(`select body from memory.message where owner_id = '${o.id}' order by id`).map((r) => r.body), ['[redacted]', 'The ledger places changed.'])
+  assert.ok(!memory.storage!.objects.has(`${o.id}/${sha}`))
+})
+
 test('the owner masks private and approved notes, cancels a request, and an old one ends by itself', { skip: SKIP }, async () => {
   const o = newOwner('w1'), s = await bed.open(o, { name: `w1-${nonce()}` })
   const id = await save(s, { title: 'Lighthouse lamp schedule for the winter nights', body: 'The lamp burns from six to seven.' })
@@ -109,8 +137,11 @@ test('the owner masks private and approved notes, cancels a request, and an old 
   assert.equal(sql(`select body from memory.entry_agent_live where owner_id = '${o.id}' and id = '${id}'`)[0].body, '[redacted].')
   for (const kind of ['forget', 'redact']) {
     const body = { kind, ...(kind === 'redact' ? { mode: 'entry' } : {}), ids: [id] }
-    const first = (await bed.me(o, 'POST', '/me/cleanup', body)).data, second = (await bed.me(o, 'POST', '/me/cleanup', body)).data
+    const first = (await bed.me(o, 'POST', '/me/cleanup', body)).data
+    assert.equal((await bed.me(o, 'POST', '/me/cleanup', body)).data.id, first.id, 'asked twice, it is the same request')
     assert.equal((await bed.me(o, 'POST', `/me/cleanup/${first.id}/cancel`)).status, 200)
+    const second = (await bed.me(o, 'POST', '/me/cleanup', body)).data
+    assert.notEqual(second.id, first.id)
     assert.equal((await bed.me(o, 'POST', `/me/cleanup/${first.id}/confirm`, { expected_chain_hash: first.chain_hash })).status, 409)
     const [table, key] = kind === 'forget' ? ['cleanup_request', 'request_id'] : ['redact_job', 'job_id']
     exec(`update memory.${table} set expires_at = now() - interval '1 minute' where ${key} = '${second.id}'`)
