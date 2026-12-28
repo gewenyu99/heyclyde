@@ -486,3 +486,11 @@ test("the quest prompt separates the guide read and supplies a working plan for 
   assert.deepEqual([example.quest, example.launch, example.blocks], [17, "unique", []]);
   assert.equal(startOf(example.plan, {}, "WAITING FOR YOU", 0), "start");
 });
+
+test("the person's bot may choose what a bot here runs on, and nothing else about it", () => {
+  const bot = { ...ctx, bot: true }, set = "orca bot set --bot 'Site Engineer' --agent codex --model gpt-6.3-astra --effort high";
+  for (const command of [set, set + " --json", "orca bot set --bot x --effort default"]) assert.equal(judge("Bash", { command }, bot), null, command);
+  assert.ok(judge("Bash", { command: set }, ctx));
+  for (const command of ["orca bot set --bot x", "orca bot set --agent codex --model y", set + " --environment work", set + " --pairing-code z", "orca bot set --bot $B --agent codex", "orca bot set --bot --agent codex x", set + "; git push"])
+    assert.ok(judge("Bash", { command }, bot), command);
+});

@@ -76,6 +76,13 @@ const expandHome = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? "~
 /** The one plugin the person lets the bot install, from their own checkout of it. Any other path or option still waits for them. */
 const botInstalls = (args: Word[]) => args.length === 3 && args.every((w) => !w.open) && args[0].text === "plugin" && args[1].text === "install"
   && Boolean(process.env.HOME) && expandHome(args[2].text) === join(process.env.HOME!, "Developer/heyclyde/plugins/orca");
+/** The bot may pick which agent, model and effort a bot here runs on. Orca checks the choice. No flag may reach another computer. */
+const SET_FLAGS = words("--bot --agent --model --effort");
+function botSets(args: Word[]): boolean {
+  if (args.some((w) => w.open) || args[0]?.text !== "bot" || args[1]?.text !== "set") return false;
+  const rest = args.slice(2).map((w) => w.text).filter((t) => t !== "--json");
+  return rest.length > 2 && rest.length % 2 === 0 && rest.includes("--bot") && rest.every((t, i) => (i % 2 ? !t.startsWith("-") : SET_FLAGS.has(t)));
+}
 /** The bot may propose a new bot as a card. Orca makes nothing until the person presses Create on it. Only these flags, each
  * with a plain value: none that reaches another computer or hands over a workspace. */
 const OFFER_FLAGS = words("--name --purpose --template --agent --model --effort --watches --does --reports");
@@ -265,7 +272,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   if (REMOTE.has(name)) return !args.length || helps(args) ? null : `${name} reaches outside this computer`;
   if (AGENTS.has(name)) return helps(args) || /^(mcp list|config|doctor)\b/.test(verb(args)) ? null : `${name} would start another agent, and that one wouldn't have this guard`;
   if (name === "orca" || name === "orca-dev" || name === "orca-ide") {
-    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args) || botOffers(args) || botUsesComputer(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
+    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args) || botOffers(args) || botSets(args) || botUsesComputer(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
   }
   if (Object.hasOwn(HOSTS, name)) {
     if (helps(args) || args.some((w) => w.text === "--help" || w.text === "--dry-run")) return null;
