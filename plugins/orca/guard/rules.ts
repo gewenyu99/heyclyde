@@ -76,7 +76,16 @@ const expandHome = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? "~
 /** The one plugin the person lets the bot install, from their own checkout of it. Any other path or option still waits for them. */
 const botInstalls = (args: Word[]) => args.length === 3 && args.every((w) => !w.open) && args[0].text === "plugin" && args[1].text === "install"
   && Boolean(process.env.HOME) && expandHome(args[2].text) === join(process.env.HOME!, "Developer/heyclyde/plugins/orca");
-const isBotMemoryPath =(full: string, ctx: Context) => {
+/** The one push the person lets the bot make: this plugin's main to its own GitHub repo, as a whole command by itself, so never forced and
+ * never another branch. It only counts while the checkout still points at that repo. */
+function botPushes(script: string, ctx: Context): boolean {
+  const home = process.env.HOME, repo = join(home || "/", "Developer/heyclyde");
+  if (!ctx.bot || !home || !["~/Developer/heyclyde", repo].some((at) => script.trim() === `git -C ${at} push origin main`)) return false;
+  const config = ctx.read(join(repo, ".git/config")) ?? "", origins = config.split(/^(?=\[)/m).filter((s) => /^\[remote "origin"\]/i.test(s));
+  return origins.length === 1 && !/pushurl|insteadof|^\[include|mirror/im.test(config)
+    && /^\s*url\s*=\s*https:\/\/github\.com\/gewenyu99\/heyclyde\.git\s*$/m.test(origins[0]) && (origins[0].match(/^\s*url\s*=/gim) ?? []).length === 1;
+}
+const isBotMemoryPath = (full: string, ctx: Context) => {
   const base = ctx.workspace.toLowerCase(), target = full.toLowerCase();
   if (!target.startsWith(base + "/")) return false;
   const rel = target.slice(base.length + 1);
@@ -112,6 +121,7 @@ export function judgeCommand(script: string, ctx: Context): Verdict {
     const reading = safely(script)?.every((c) => c.words.length > 0 && only.has(program(c.words[0])) && !c.words[0].open && c.writes.every((w) => w.text === "/dev/null"));
     if (!reading) return "it names the guard's own settings or the desk's folder. Only the person changes those";
   }
+  if (botPushes(script, ctx)) return null;
   return judgeScript(script, { ctx, cwd: ctx.cwd, depth: 0, file: false });
 }
 

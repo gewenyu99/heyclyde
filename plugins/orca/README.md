@@ -102,7 +102,7 @@ Before a chat starts, the plugin puts a guard in the workspace's `.claude/settin
 - any command it can't read, such as `$TOOL push`
 - in Codex, a bare `bash` or `python3`, because Codex can type into it later and no hook sees that
 
-Reading and fetching pass. If the guard itself fails, it refuses the call. Clyde's bot can also run `orca plugin install ~/Developer/heyclyde/plugins/orca`, so it can update this plugin from your checkout. Any other plugin command waits for you.
+Reading and fetching pass. If the guard itself fails, it refuses the call. Clyde's bot can also run `orca plugin install ~/Developer/heyclyde/plugins/orca`, so it can update this plugin from your checkout, and `git -C ~/Developer/heyclyde push origin main` while that checkout's origin is `gewenyu99/heyclyde`. Any other plugin command or push, a forced one included, is refused.
 
 An agent that needs one of these puts the exact command on its sheet. **Approve once** lets those exact words through one time, from that workspace, after checking the commit, tracked changes and Git status against what you clicked. If another of your hooks refuses the call first, the approval stays good for the next try.
 

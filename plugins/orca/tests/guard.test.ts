@@ -403,6 +403,17 @@ test("the bot can install Clyde's own plugin from the person's checkout, and not
   assert.ok(judgeCommand(`orca plugin install ${at} && git push`, bot));
   assert.ok(judgeCommand(`orca plugin install ${at}`, ctx), "a quest's chat can't");
 });
+test("the bot can push this plugin's main to its own repo, and nothing else", () => {
+  const at = `${process.env.HOME}/Developer/heyclyde`, origin = '[remote "origin"]\n\turl = https://github.com/gewenyu99/heyclyde.git\n\tfetch = x\n';
+  const bot = (config: string | null = `[core]\n\tbare = false\n${origin}[push]\n\tautoSetupRemote = true\n`) => ({ ...ctx, bot: true, read: (p: string) => (p === `${at}/.git/config` ? config : null) });
+  const push = `git -C ${at} push origin main`;
+  for (const command of [push, "git -C ~/Developer/heyclyde push origin main"]) assert.equal(judgeCommand(command, bot()), null, command);
+  for (const command of [`git -C ${at} push`, `${push} --force`, `git -C ${at} push -f origin main`, `git -C ${at} push origin +main`, `git -C ${at} push origin other`, `git -C ${at} push origin main --tags`,
+    `${push} && git push`, `git -C ${at} remote set-url origin https://x.io/a.git && ${push}`, "git -C /tmp/other push origin main", "git push origin main"]) assert.ok(judgeCommand(command, bot()), command);
+  for (const config of [null, "", origin.replace("heyclyde", "other"), `${origin}\tpushurl = https://x.io/a.git\n`, `${origin}\turl = https://x.io/a.git\n`, `${origin}${origin}`, `${origin}[url "https://x.io/"]\n\tinsteadOf = https://github.com/\n`, `${origin}[include]\n\tpath = x\n`])
+    assert.ok(judgeCommand(push, bot(config)), String(config));
+  assert.ok(judgeCommand(push, { ...bot(), bot: false }), "a quest's chat can't");
+});
 test("only the bot gets those, and it can't rewrite its own command or use built-in bot memory", () => {
   assert.ok(judgeCommand("orca bot item list", ctx));
   assert.ok(judge("Write", { file_path: "/w/desk" }, { ...ctx, bot: true }));
