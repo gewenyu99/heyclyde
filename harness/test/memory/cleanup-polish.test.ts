@@ -49,9 +49,9 @@ async function second(o: Owner) {
   exec(`insert into memory.device (name, token_sha256, owner_id) values ('second-${nonce()}', '${sha256(token)}', '${o.id}')`)
   return await bed.open({ id: o.id, token }, { name: `second-${nonce()}` })
 }
-/** Runs SQL in one transaction that waits three seconds in the middle, and gives back once it waits. */
-async function slowly(first: string, then: string) {
-  const mark = nonce(), work = background(`${first}; select pg_sleep(3) /* ${mark} */; ${then}`)
+/** Runs SQL in one transaction that waits some seconds in the middle, and gives back once it waits. */
+async function slowly(first: string, then: string, seconds = 3) {
+  const mark = nonce(), work = background(`${first}; select pg_sleep(${seconds}) /* ${mark} */; ${then}`)
   await waitFor(() => count(`pg_stat_activity where wait_event = 'PgSleep' and query like '%${mark}%'`) > 0 || null, 20_000, 'the other transaction')
   return work
 }
@@ -384,4 +384,135 @@ test("P2-9: get_blob answers a private note's file as one that was never there",
   assert.equal(count(`memory.blob where owner_id = '${o.id}' and sha256 = '${sha}'`), 1)
   const [hidden, missing] = [await s.send('get_blob', { sha256: sha }), await s.send('get_blob', { sha256: none })]
   assert.deepEqual([hidden.error, hidden.text.replace(sha, '<sha>')], [missing.error, missing.text.replace(none, '<sha>')])
+})
+
+// What the spot-check of the fixes above found.
+
+/** Two archived notes in one batch: x, which a sweep takes something out of, and y, whose word the owner redacts while that sweep writes. */
+async function shared(tag: string) {
+  const o = newOwner(tag), s = await bed.open(o, { name: `${tag}-${nonce()}` }), wx = secretWord(), wy = secretWord(), x = `cold-x-${nonce()}`, y = `cold-y-${nonce()}`
+  const batch = bed.coldBatch(o.id, [{ id: x, title: 'Rope locker', body: `The code is ${wx}.` }, { id: y, title: 'Boat house', body: `The gate opens with ${wy} at noon.` }])
+  /** Starts the sweep and gives back while it writes the batch without x's part. */
+  const sweeping = async (delay = 2500) => {
+    const from = memory.storage!.requests.length
+    memory.storage!.mode.writeDelayMs = delay
+    const done = bed.cron('/redact/sweep?sync=1').finally(() => delete memory.storage!.mode.writeDelayMs)
+    await waitFor(() => memory.storage!.count(o.id, ['POST', 'PUT'], from) || null, 20_000, 'the sweep to write')
+    return { done }
+  }
+  /** The redact of y ends, and its word is in nothing an agent or the owner can read. */
+  const gone = async (job: string) => {
+    await finish(o, job)
+    assert.equal(count(`memory.redact_job where owner_id = '${o.id}' and state <> 'completed'`), 0, 'every job is done')
+    const read = await s.send('get_entry', { id: y })
+    assert.ok(read.text.includes('The gate opens with [redacted] at noon.') && !read.raw.includes(wy), read.text)
+    const { rows } = await bed.exported(o), files = rows.blob.map((b) => Buffer.from(b.content?.base64 ?? '', 'base64').toString())
+    assert.ok(files.some((f) => f.includes(y)) && !files.some((f) => f.includes(wy)), 'the export has the note without the word')
+    assert.deepEqual(bed.hits(o.id, wy), [])
+    assert.equal(count(`memory.cold_redact_overlay where owner_id = '${o.id}'`), 0)
+  }
+  return { o, s, wx, wy, x, y, batch, sweeping, gone }
+}
+
+test('RACE-A: words redacted while the sweep of another redact rewrites their batch are gone everywhere', { skip: SKIP }, async () => {
+  const { o, wx, wy, x, y, sweeping, gone } = await shared('ra')
+  const first = await settle(o, { mode: 'spans', ids: [x], spans: [wx] }), second = await ask(o, { mode: 'spans', ids: [y], spans: [wy] })
+  const sweep = await sweeping(), done = await yes(o, second)
+  assert.equal(done.status, 200, done.text)
+  await sweep.done
+  await finish(o, first.id)
+  await gone(second.id)
+  assert.deepEqual(bed.hits(o.id, wx), [])
+})
+
+test('RACE-A, a confirm not yet committed: the batch waits for it', { skip: SKIP }, async () => {
+  const { o, wx, wy, x, y, sweeping, gone } = await shared('rb')
+  await settle(o, { mode: 'spans', ids: [x], spans: [wx] })
+  const second = await ask(o, { mode: 'spans', ids: [y], spans: [wy] }), sweep = await sweeping(4000)
+  // The confirm writes to the audit last, so this holds it with its scrubbed copy written and seen by nobody.
+  const holding = await slowly('lock table memory.admin_audit in share mode', 'select 1', 7), confirming = yes(o, second)
+  await waitFor(() => count(`pg_stat_activity where wait_event_type = 'Lock' and query ilike '%insert into memory.admin_audit%'`) > 0 || null, 20_000, 'the confirm to wait')
+  assert.ok(memory.storage!.mode.writeDelayMs, 'the batch is still being written')
+  const done = await confirming
+  assert.equal(done.status, 200, done.text)
+  await Promise.all([sweep.done, holding.done])
+  await gone(second.id)
+})
+
+test('RACE-C: words redacted while the sweep of a deleted note rewrites their batch are gone everywhere', { skip: SKIP }, async () => {
+  const { o, wx, wy, x, y, sweeping, gone } = await shared('rc')
+  assert.equal((await bed.me(o, 'DELETE', `/me/entries/${x}`)).status, 200)
+  const second = await ask(o, { mode: 'spans', ids: [y], spans: [wy] }), sweep = await sweeping(), done = await yes(o, second)
+  assert.equal(done.status, 200, done.text)
+  await sweep.done
+  await gone(second.id)
+  assert.deepEqual(bed.hits(o.id, wx), [])
+})
+
+test('RACE-A, an export under way: the batch put in the place of another has no redacted word', { skip: SKIP }, async () => {
+  const { o, wx, wy, x, y, batch, sweeping, gone } = await shared('re')
+  // Files that fill the export's first page, so the batch comes on the second. The export goes by where rows are stored, so no row may land in the
+  // place of a deleted one.
+  exec(`delete from memory.blob where owner_id = '${o.id}'`)
+  exec('vacuum full memory.blob')
+  for (let i = 0; i < 16; i++) {
+    const bytes = Buffer.from(`File ${i} ${nonce()}`), sha = sha256(bytes)
+    memory.storage!.put(`${o.id}/${sha}`, bytes, { contentType: 'text/plain' })
+    exec(`insert into memory.blob (owner_id, sha256, media_type, size, content, stored) values ('${o.id}', '${sha}', 'text/plain', ${bytes.length}, null, 'storage')`)
+  }
+  exec(`insert into memory.blob (owner_id, sha256, media_type, size, content, stored) values ('${o.id}', '${batch}', '${COLD}', ${memory.storage!.objects.get(`${o.id}/${batch}`)!.bytes.length}, null, 'storage')`)
+  await settle(o, { mode: 'spans', ids: [x], spans: [wx] })
+  const second = await ask(o, { mode: 'spans', ids: [y], spans: [wy] }), sweep = await sweeping()
+  assert.equal((await yes(o, second)).status, 200)
+  memory.storage!.mode.readDelayMs = 300
+  const { rows } = await bed.exported(o).finally(() => delete memory.storage!.mode.readDelayMs)
+  await sweep.done
+  const notes = rows.blob.filter((b) => b.media_type === COLD).map((b) => Buffer.from(b.content?.base64 ?? '', 'base64').toString())
+  assert.ok(notes.length > 0 && !rows.blob.some((b) => b.sha256 === batch), 'the export saw the new batch')
+  assert.ok(notes.every((n) => !n.includes(wy)), 'without the word')
+  await gone(second.id)
+})
+
+test('Spot-check P2-3: the preview says that a word by itself in another sentence stays, and it does', { skip: SKIP }, async () => {
+  const o = newOwner('ns'), s = await bed.open(o, { name: `ns-${nonce()}` }), word = secretWord(), late = 'the spare key hangs behind the blue door of the pump house'
+  const id = await save(s, { title: 'Pump house routine for the night shift', body: `Mind that ${late}. Say ${word} at the gate.` })
+  await say(s, `Mind that ${late}. ${word}`)
+  const seen = await ask(o, { mode: 'entry', ids: [id] })
+  assert.match(seen.quotes, /by itself in another sentence/)
+  assert.equal((await yes(o, seen)).status, 200)
+  await finish(o, seen.id)
+  assert.deepEqual(messages(o), [`[redacted] ${word}`])
+})
+
+test('Spot-check P2-4: a delete that waits for a note the archive takes deletes it there', { skip: SKIP }, async () => {
+  const o = newOwner('dw'), s = await bed.open(o, { name: `dw-${nonce()}` }), word = secretWord()
+  const id = await save(s, { title: 'Lantern inventory for the breakwater', body: `Ten lanterns, ${word}.` })
+  // The archive's last step, as it is for any note: the batch is there, and the row goes.
+  const sha = bed.coldBatch(o.id, [{ id, title: 'Lantern inventory for the breakwater', body: `Ten lanterns, ${word}.` }]), size = memory.storage!.objects.get(`${o.id}/${sha}`)!.bytes.length
+  exec(`delete from memory.blob where owner_id = '${o.id}'`)
+  const archiving = await slowly(`select 1 from memory.entry where owner_id = '${o.id}' and id = '${id}' for update`,
+    `insert into memory.blob (owner_id, sha256, media_type, size, content, stored) values ('${o.id}', '${sha}', '${COLD}', ${size}, null, 'storage');
+     delete from memory.link where owner_id = '${o.id}' and '${id}' in (src, dst); delete from memory.entry where owner_id = '${o.id}' and id = '${id}'`)
+  const gone = await bed.me(o, 'DELETE', `/me/entries/${id}`)
+  await archiving.done
+  assert.equal(count(`memory.entry where owner_id = '${o.id}' and id = '${id}'`), 0, 'the archive took it')
+  assert.equal(gone.status, 200, gone.text)
+  assert.match((await s.send('get_entry', { id })).text, /^No entry/)
+})
+
+test('Spot-check P2-5: calls at the same moment mask no more notes than the hour has left', { skip: SKIP }, async () => {
+  const o = newOwner('hr'), s = await bed.open(o, { name: `hr-${nonce()}` }), word = secretWord()
+  const note = (i: number) => save(s, { title: `Rope locker number ${i} of the crew`, body: `The locker opens with ${word}, and the ropes hang on the left of door ${i}.` })
+  const ids = [await note(0), await note(1), await note(2), await note(3), await note(4), await note(5)]
+  assert.ok(!(await s.send('amnestics', { ids: [ids[0]], spans: [word] })).error)
+  exec(`insert into memory.admin_audit (owner_id, action, target, after, actor) select owner_id, 'amnestics_refused', 'amnestics:' || split_part(applied_by, '|', 1), '{"notes": 198}', 'agent'
+    from memory.amnestic_mask where owner_id = '${o.id}'`)
+  const sessions = await Promise.all(ids.slice(1).map(() => bed.open(o)))
+  // Reads go on and no mask is written, so every call that would count first and write later has counted.
+  const holding = await slowly('lock table memory.amnestic_mask in share mode', 'select 1')
+  const answers = await Promise.all(sessions.map((x, i) => x.send('amnestics', { ids: [ids[i + 1]], spans: [word] })))
+  await holding.done
+  assert.equal(answers.filter((a) => !a.error).length, 1, answers.map((a) => a.text).join('\n'))
+  assert.ok(answers.filter((a) => a.error).every((a) => /in an hour/.test(a.text)))
+  assert.equal(count(`memory.amnestic_mask where owner_id = '${o.id}'`), 2)
 })

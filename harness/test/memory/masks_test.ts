@@ -122,6 +122,27 @@ Deno.test('an erase looks for the secrets a note names, and for no ordinary word
   for (const w of ['required', 'string', 'process.env.SECRET', 'stored', 'https://example.com/reset1', 'sha256', 'getToken()']) assert.equal(cleaned(plain, `use ${w} here`), `use ${w} here`, w)
 })
 
+Deno.test('a secret goes where it stands by itself, and never out of a longer word or number', () => {
+  const r = erase(['The code: 471108. DB_PASSWORD=hunter2x'])
+  assert.equal(cleaned(r, 'Invoice 9471108 for 471108.50 euro, 1.471108 and x471108'), 'Invoice 9471108 for 471108.50 euro, 1.471108 and x471108')
+  assert.equal(cleaned(r, 'Type 471108. Or (471108), 471108, pin_471108.'), 'Type [redacted]. Or ([redacted]), [redacted], pin_[redacted].')
+  assert.equal(cleaned(r, JSON.stringify('Type\n471108\nthen hunter2x')), JSON.stringify('Type\n[redacted]\nthen [redacted]'))
+  assert.equal(cleaned(r, 'hunter2xy and myhunter2x'), 'hunter2xy and myhunter2x')
+  const names = erase(['code: v2.0.1\ncode: ES2022\ncode: python3\ntoken: gpt-4o-mini\ncode: 569e375'])
+  for (const w of ['v2.0.1', 'ES2022', 'python3', 'gpt-4o-mini', '569e375']) assert.equal(cleaned(names, `use ${w} here`), `use ${w} here`, w)
+})
+
+Deno.test('the ways a note names a secret', () => {
+  for (const [said, secret] of [
+    ['passwd: hunter2x', 'hunter2x'], ['credentials: hunter2x', 'hunter2x'], ['credentials: admin / hunter2x', 'hunter2x'], ['credentials: admin:hunter2x', 'hunter2x'],
+    ['password: abc12', 'abc12'], ['The password is: abc12.', 'abc12'], ['api_key: sk_live_abcdefgh', 'sk_live_abcdefgh'], ['api_key: harbor_gate_north', 'harbor_gate_north'],
+    ['token: Bearer eyJh.eyJz.c2ln4', 'eyJh.eyJz.c2ln4'], ['token: "Bearer eyJh.eyJz.c2ln4"', 'eyJh.eyJz.c2ln4'],
+    ['password: "my secret pass"', 'my secret pass'], ['{"password": "my secret pass", "port": 1}', 'my secret pass'], ['The password is “my secret pass”', 'my secret pass'],
+  ]) assert.equal(cleaned(erase([said]), `Use ${secret} there`), 'Use [redacted] there', said)
+  const plain = erase(['token: Bearer\npassword: "required"\nThe password is case-sensitive.\napi_key: your_api_key_here\ntoken: "not found here"\ncredentials: see the safe'])
+  for (const w of ['Bearer', 'required', 'case-sensitive', 'your_api_key_here', 'not found here', 'see the safe']) assert.equal(cleaned(plain, `use ${w} now`), `use ${w} now`, w)
+})
+
 Deno.test('thousands of lines that start alike are looked for in one go over a text', () => {
   const line = (i: number) => `2026-12-28 GET request ${i} took ${i * 7} ms in the ${i % 2 ? 'north' : 'south'} hall${'!'.repeat(i % 60)}`
   const r = erase([Array.from({ length: 40_000 }, (_, i) => line(i)).join('\n')]), log = Array.from({ length: 3000 }, (_, i) => `2026-12-28 PUT ${i}`).join('\n')

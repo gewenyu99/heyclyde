@@ -52,6 +52,7 @@ import {
   heldFiles,
   type JobRules,
   keepReplaced,
+  lockCleanup,
   mark,
   maybeText,
   type QuestFile,
@@ -347,6 +348,8 @@ export async function amnesticsTool(c: Caller): Promise<string> {
   const { args } = c, follow = args.include_chain ?? true;
   if (typeof follow !== "boolean") throw new Refused("include_chain must be true or false.");
   const ids = idsOf(args.ids), spans = spansOf(args.spans), fields = fieldsOf(args.fields, AGENT_FIELDS), reason = reasonOf(args.reason_code);
+  // One call at a time for a sign-in, up to its commit, so no two count the same hour and both fit. Before any note is locked.
+  await sql`select pg_advisory_xact_lock(hashtextextended('amnestics:' || memory.owner_default()::text || ':' || ${c.principal}::text, 0))`;
   const used = await usedThisHour(c.principal);
   if (used >= MASKS_AN_HOUR) throw new TooMany(used);
   const raw = await archived(c);
@@ -468,7 +471,7 @@ const filesOf = (ids: string[]) =>
 /** Keeps a request for the owner to confirm. Nothing changes yet. */
 async function request(a: Ask, ids: string[], cold: ColdRecord[], scope: AgentScope | "owner") {
   // One at a time, so the same request twice is one, and no two slip under a limit together.
-  await sql`select pg_advisory_xact_lock(hashtextextended('cleanup:' || memory.owner_default()::text, 0))`;
+  await lockCleanup(sql);
   const rules = await coldRules(sql), c = await chain(sql, ids, settledRecords(cold, rules), rules);
   if (scope === "owner") {
     for (const id of ids) if (!c.notes.has(id)) throw notFound(id);
@@ -762,7 +765,7 @@ const boundHash = async (a: ReturnType<typeof askOf>, c: Chain, plan: Plan | nul
   ]));
 const MAX_SHOWN = 100;
 const QUOTES = "Only a sentence or line that quotes these notes word for word goes, from 16 characters. A shorter or reworded quote stays, and so does a password " +
-  "that is an ordinary word. To take one of those out everywhere, first redact the words themselves (mode spans).";
+  "that is an ordinary word, or a word of theirs by itself in another sentence. To take one of those out everywhere, first redact the words themselves (mode spans).";
 
 async function shownTo(r: Row, c: Chain, cold: ColdRecord[], known: Files): Promise<Row> {
   const a = askOf(r), ids = chainOf(c);
@@ -874,12 +877,14 @@ async function quarantine(owner: string, b: Row): Promise<Row> {
 async function deleteEntry(owner: string, id: string): Promise<Row> {
   if (!ENTRY_ID.test(id)) throw new Problem(400, "That isn't an entry id.");
   // With an archive that can't be read, nothing is deleted: a copy in there would be read in the note's place.
-  const gone = await withArchive(owner, (cold) => deleteNow(owner, id, cold));
+  const gone = await withArchive(owner, (cold, _files, key) => deleteNow(owner, id, cold, key));
   if (!gone) throw new Problem(404, `No entry ${id}.`);
   return gone;
 }
-async function deleteNow(owner: string, id: string, raw: ColdRecord[]): Promise<Row | null> {
+async function deleteNow(owner: string, id: string, raw: ColdRecord[], key: string): Promise<Row | null> {
   const [row] = await sql`select id from memory.entry where owner_id = memory.owner_default() and id = ${id} for update`;
+  // The archive may have taken it while its row was waited for.
+  await unmoved(key);
   const rules = await coldRules(sql), cold = settledRecords(raw, rules), copies = cold.filter((r) => r.id === id);
   if (!row && !copies.length) return null;
   await lockNotes(sql, [id]);
@@ -925,8 +930,9 @@ async function confirm(owner: string, id: string, expected: unknown): Promise<Ro
   if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw new Problem(400, "expected_chain_hash must be the chain_hash you were shown.");
   try {
     return await withArchive(owner, async (raw, files, key) => {
-      // One confirm at a time for an owner. Each ends the requests that overlap it, so two at once would wait for each other's rows.
-      await sql`select pg_advisory_xact_lock(hashtextextended('cleanup:' || memory.owner_default()::text, 0))`;
+      // One confirm at a time for an owner. Each ends the requests that overlap it, so two at once would wait for each other's rows. The sweep
+      // puts no batch in another's place meanwhile, so the batches found next are the ones there are when this commits.
+      await lockCleanup(sql);
       const r = await find(id, true);
       if (r.state !== "pending_confirmation" || expired(r)) throw stale();
       const rules = await coldRules(sql), cold = settledRecords(raw, rules);

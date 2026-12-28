@@ -1000,6 +1000,8 @@ export async function handle(req: Request, path: string, owner: string): Promise
               for (let offset = 0; !cancelled; offset += batchSize) {
                 const rows = await sql`select * from ${sql("memory." + table)}
                   where owner_id = ${owner}::uuid order by ctid limit ${batchSize} offset ${offset}`;
+                // A redact at work may put a batch in another's place while this runs, so the rules for a page are read after its rows.
+                const now = table === "blob" && rows.length ? await exportRules(sql, owner) : rules;
                 for (const r of rows) {
                   if (cancelled) return;
                   if (table === "blob") {
@@ -1010,7 +1012,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
                       if (bytes) storedBytes += bytes.byteLength;
                     }
                     if (cancelled) return;
-                    const [row, content] = await exportBlob(r, bytes, rules);
+                    const [row, content] = await exportBlob(r, bytes, now);
                     controller.enqueue(enc.encode(JSON.stringify({
                       table,
                       row: { ...row, content: content ? { base64: encodeBase64(new Uint8Array(content)) } : null },

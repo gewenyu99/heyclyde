@@ -29,6 +29,7 @@ import {
   inBatch,
   joined,
   ledgerSha,
+  maskHits,
   maskLayers,
   maskText,
   nameSha,
@@ -295,10 +296,10 @@ export async function drain(owner: string, until = Date.now() + PASS_MS): Promis
 }
 
 // ---------------------------------------------------------------- logs
-/** What a job takes out of the logs. words go wherever they stand in a text. A sentence or line with one of the pieces in it quotes an erased
- * note, and goes. whole are too short to look for inside a text, and only count as all of it. names are the erased notes' files', which only
- * the logs of tool calls are searched for. */
-export type JobRules = { mode: "spans" | "entry"; ids: ReadonlySet<string>; words: string[]; whole: ReadonlySet<string>; names: string[]; pieces: string[]; index: Index };
+/** What a job takes out of the logs. words go wherever they stand in a text, and secrets where they aren't part of a longer word or number. A
+ * sentence or line with one of the pieces in it quotes an erased note, and goes. whole are too short to look for inside a text, and only count
+ * as all of it. names are the erased notes' files', which only the logs of tool calls are searched for. */
+export type JobRules = { mode: "spans" | "entry"; ids: ReadonlySet<string>; words: string[]; secrets: string[]; whole: ReadonlySet<string>; names: string[]; pieces: string[]; index: Index };
 /** Pieces by how many of their first characters are the key, then by those. Most keys have one piece. */
 type Index = Map<number, Map<string, string | { lengths: number[]; all: Set<string> }>>;
 
@@ -319,13 +320,42 @@ const tells = (s: string) => cjk(s) >= CJK_QUOTE || s.length >= QUOTE && (wordy(
 /** The index finds a piece by its first 16 characters, or 8 for the short ones Chinese has. A line longer than LINE is looked for by its start. */
 const KEY = 16, SHORT_KEY = 8, LINE = 400;
 
-/** What a text calls a password, a token or a code. */
-const NAMED = /(?<![a-z])(?:pass(?:word|phrase|code)?|pwd?|pin|secret|token|(?:api|access|private|secret)[ _-]?key|code|密码|口令)["'`]?\s*(?:[:=：]+|\bis\b|是|为)\s*["'`]?([^\s"'`,;，。；]+)/giu;
-/** Whether it looks like a secret. An ordinary word after "password:" isn't one: it would be taken out of every text that has it. */
-function secretLike(s: string) {
-  if (s.length < 6 || s.length > 200 || /:\/\/|^[\/~$<{[]|[(){}]|@.+\./.test(s) || /^(sha-?\d+|md5|base64|utf-?\d+|u?int\d+|oauth2?|http\d?)$/i.test(s)) return false;
-  if (/^\d{1,4}([-./:]\d{1,4})+$/.test(s)) return false;
-  return /\d|[!@#$%^&*+~?]/.test(s) || /[b-df-hj-np-tv-xz]{6}/i.test(s);
+/** What a text calls a password, a token or a code: the label when it can only name a secret, what is between, and the value, in quotes or not. */
+const NAMED = new RegExp("(?<![a-z])(?:(pass(?:wd|word|phrase|code)?|pwd?|secret|(?:api|access|private|secret)[ _-]?key|credentials?|密码|口令)|(pin|token|code))" +
+  "[\"'`]?\\s*((?:\\b(?:is|are)\\b|是|为)?\\s*[:=：]+|\\b(?:is|are)\\b|是|为)\\s*(?:(?:Bearer|Basic)\\s+)?" +
+  "(?:([\"'`])(.{1,200}?)\\4|“([^”\\n]{1,200})”|[\"'`]?([^\\s\"'`,;，。；]+))", "giu");
+/** The password in "credentials: name / password". */
+const LOGIN = /(?<![a-z])credentials?["'`]?\s*(?:[:=：]+|\b(?:is|are)\b)\s*["'`]?[^\s:/|"'`]{1,80}\s*[:/|]\s*([^\s"'`,;]+)/giu;
+/** Versions, languages and models, which any text may name after "code:" or "token:". */
+const COMMON_NAME = /^(v?\d+(\.\d+)+([-+][\w.]+)?|(es|ecma|python|py|node|deno|java|go|php|ruby|swift|rust|kotlin|c|gcc|net|ubuntu|debian|windows|macos|ios|android|postgres|pg|mysql|tls|ipv|iso|rfc)[-_]?v?\d[\d.]*|(gpt|claude|gemini|gemma|llama|mistral|qwen|deepseek|grok)[-_][\w.-]+)$/i;
+const KEY_START = /^(sk|pk|rk|gh[opsu]|github_pat|glpat|xox[abprs]|whsec)[_-].{6}/i, PLACEHOLDER = /(^|[_-])(your|example|placeholder|change|not|none|todo|required|optional|missing|env)([_-]|$)/i;
+/** Whether it looks like a secret. An ordinary word after "password:" isn't one: it would be taken out of every text that has it. `sure` is for
+ * a label that can only name a secret, and `given` for a value right after a colon, not in a sentence about it. */
+function secretLike(s: string, sure: boolean, given: boolean) {
+  if (s.length < (sure ? 5 : 6) || s.length > 4000 || /:\/\/|^[\/~$<{[]|[(){}]|@.+\./.test(s) || /^(sha-?\d+|md5|base64|utf-?\d+|u?int\d+|oauth2?|http\d?)$/i.test(s)) return false;
+  if (/^\d{1,4}([-./:]\d{1,4})+$/.test(s) || !sure && COMMON_NAME.test(s)) return false;
+  return /\d|[!@#$%^&*+~?]/.test(s) || /[b-df-hj-np-tv-xz]{6}/i.test(s) || KEY_START.test(s) || sure && given && /^[a-z]+([_-][a-z]+)+$/i.test(s) && s.length >= 12 && !PLACEHOLDER.test(s);
+}
+/** The secrets a text names, each as it stands there. */
+function secretsIn(t: string): string[] {
+  const out: string[] = [];
+  for (const [, sure, label, between, , quoted, curly, bare] of t.matchAll(NAMED)) {
+    const said = (quoted ?? curly)?.trim().replace(/^(Bearer|Basic)\s+/i, "");
+    // Words in quotes are a passphrase. Without quotes nothing says where one ends.
+    if (said && /\s/.test(said)) {
+      if (sure && said.length >= 5) out.push(said);
+      continue;
+    }
+    const s = said ?? bare.replace(/[.!?:)\]}>]+$/, "");
+    // A commit is a code any text may name.
+    if (label?.toLowerCase() === "code" && /^(?=.*[a-f])[0-9a-f]{7,40}$/i.test(s)) continue;
+    if (secretLike(s, Boolean(sure), /[:=：]/.test(between))) out.push(s);
+  }
+  for (const [, said] of t.matchAll(LOGIN)) {
+    const s = said.replace(/[.!?:)\]}>]+$/, "");
+    if (secretLike(s, true, false)) out.push(s);
+  }
+  return out;
 }
 
 /** The pieces of an erased note's texts that give a quote of it away, whole of each: its sentences and lines, and windows over all of it. And
@@ -335,10 +365,7 @@ export function piecesOf(texts: (string | null | undefined)[]): { pieces: string
   for (const raw of texts) {
     const t = (raw ?? "").trim();
     if (t.length < 2) continue;
-    for (const [, said] of t.matchAll(NAMED)) {
-      const s = said.replace(/[.!?:)\]}>]+$/, "");
-      if (secretLike(s)) secrets.add(s);
-    }
+    for (const s of secretsIn(t)) secrets.add(s);
     if (t.length < (CJK.test(t) ? CJK_QUOTE : QUOTE)) {
       whole.add(t);
       continue;
@@ -381,7 +408,7 @@ function indexOf(pieces: string[]): Index {
 }
 
 export function rulesOf(job: Row): JobRules {
-  const ids = new Set<string>(job.target_ids_temp ?? []), none = { pieces: [], names: [], index: new Map() as Index };
+  const ids = new Set<string>(job.target_ids_temp ?? []), none = { secrets: [], pieces: [], names: [], index: new Map() as Index };
   // A note deleted at /me leaves the archive the same way, and the logs keep what they said of it.
   if (job.spans_temp?.archive_only) return { mode: "spans", ids: new Set(), words: [], whole: new Set(), ...none };
   if (job.mode === "spans") return { mode: "spans", ids, words: (job.spans_temp?.spans ?? []).flatMap(variants), whole: new Set(), ...none };
@@ -389,7 +416,7 @@ export function rulesOf(job: Row): JobRules {
   const said = piecesOf(job.spans_temp?.texts ?? []), common = new Set<string>(job.spans_temp?.common ?? []), own = (s: string) => !common.has(s);
   const pieces = said.pieces.filter(own);
   return {
-    mode: "entry", ids, words: [...[...ids].filter((i) => i.length >= ID_CONTAINED), ...said.secrets.filter(own).flatMap(variants)],
+    mode: "entry", ids, words: [...ids].filter((i) => i.length >= ID_CONTAINED), secrets: said.secrets.filter(own).flatMap(variants),
     whole: new Set([...ids, ...said.whole.filter(own)]), names: job.spans_temp?.names ?? [], pieces, index: indexOf(pieces),
   };
 }
@@ -412,6 +439,19 @@ function eachPiece(r: JobRules, s: string, found: (at: number, piece: string) =>
     }
   }
 }
+/** Where a secret stands by itself. 471108 is in "the code 471108" and not in "invoice 9471108" or "471108.50". */
+function standing(s: string, secret: string): Range[] {
+  const word = (c: string | undefined) => c !== undefined && /[A-Za-z0-9]/.test(c), number = /^\d+$/.test(secret);
+  return maskHits(s, [secret]).filter(([from, to]) => {
+    // The n of a line break in JSON text is no letter.
+    const before = word(s[from - 1]) && !(/[nrt]/.test(s[from - 1]) && s[from - 2] === "\\");
+    if (before && word(s[from]) || word(s[to]) && word(s[to - 1])) return false;
+    return !(number && (/^\.\d/.test(s.slice(to, to + 2)) || /\d\.$/.test(s.slice(Math.max(0, from - 2), from))));
+  });
+}
+/** A text without the job's words and secrets. */
+const worded = (r: JobRules, s: string): string =>
+  r.secrets.length ? put(s, joined([...maskHits(s, r.words), ...r.secrets.flatMap((w) => standing(s, w))])) : maskText(s, r.words);
 /** Whether a text quotes the erased notes. */
 export function quotes(r: JobRules, s: string): boolean {
   let any = r.whole.has(s.trim());
@@ -455,19 +495,19 @@ function withoutQuotes(r: JobRules, s: string): string {
 }
 /** A text as the job leaves it: without its words, and without what quotes an erased note. The rest of it stays. */
 export const cleaned = (r: JobRules, s: string): string =>
-  r.mode === "spans" ? maskText(s, r.words) : r.whole.has(s.trim()) ? REPLACEMENT : maskText(withoutQuotes(r, s), r.words);
+  r.mode === "spans" ? maskText(s, r.words) : r.whole.has(s.trim()) ? REPLACEMENT : worded(r, withoutQuotes(r, s));
 
 /** How much of the files of the notes that stay is gone over, smallest first. */
 const COMMON_FILES = 8_000_000;
 /** Which of an erase's pieces the notes that stay say too, archived ones included. A licence's lines, or how every report starts, are in many
  * notes, and a message that has them quotes none. Files in Storage aren't read for this. */
 export async function saidElsewhere(db: Sql, owner: string, job: Row, cold: Row[]): Promise<string[]> {
-  const r = rulesOf(job), ids: string[] = job.target_ids_temp ?? [], common = new Set<string>(), secrets = r.words.filter((w) => !r.ids.has(w));
-  if (!r.pieces.length && !secrets.length && r.whole.size === r.ids.size) return [];
+  const r = rulesOf(job), ids: string[] = job.target_ids_temp ?? [], common = new Set<string>();
+  if (!r.pieces.length && !r.secrets.length && r.whole.size === r.ids.size) return [];
   const see = (s: string | null | undefined) => {
     if (!s) return;
     if (r.whole.has(s.trim())) common.add(s.trim());
-    for (const w of secrets) if (s.includes(w)) common.add(w);
+    for (const w of r.secrets) if (standing(s, w).length) common.add(w);
     eachPiece(r, s, (_, p) => {
       common.add(p);
     });
@@ -528,7 +568,7 @@ const LOGS: Record<string, LogTable> = {
   confidence_log: { text: { reason: 0 } },
 };
 
-const holds = (r: JobRules, s: string) => r.words.some((w) => s.includes(w)) || r.names.some((n) => s.includes(n)) || quotes(r, s);
+const holds = (r: JobRules, s: string) => r.words.some((w) => s.includes(w)) || r.secrets.some((w) => standing(s, w).length > 0) || r.names.some((n) => s.includes(n)) || quotes(r, s);
 
 /** A JSON value without what the job erases. An erased note's own entries in a list go with it. */
 function scrubJson(v: unknown, r: JobRules): unknown {
@@ -559,7 +599,7 @@ export function scrubRow(table: string, row: Row, r: JobRules): Row | null {
     if (typeof was !== "string") continue;
     let now = r.mode === "entry" && t.whole ? holds(r, was) ? REPLACEMENT : was
       // The name of a project is no quote of a note about it.
-      : col === "project" ? r.ids.has(was) ? REPLACEMENT : maskText(was, r.words)
+      : col === "project" ? r.ids.has(was) ? REPLACEMENT : worded(r, was)
       : cleaned(r, was);
     if (max) now = [...now].slice(0, max).join("");
     if (now !== was) patch[col] = now;
@@ -592,7 +632,7 @@ async function save(db: Sql, job: Row, set: Row) {
 const MAX_FIND = 400;
 export const findIn = (r: JobRules): string[] | null =>
   r.pieces.length > MAX_FIND ? null : [...new Set([
-    ...[...r.words, ...r.names].flatMap(variants), ...r.pieces.flatMap(variants).flatMap(variants), ...[...r.whole].map((w) => JSON.stringify(w)), ...[...r.ids].map((i) => escaped(`entry:${i}`)),
+    ...[...r.words, ...r.secrets, ...r.names].flatMap(variants), ...r.pieces.flatMap(variants).flatMap(variants), ...[...r.whole].map((w) => JSON.stringify(w)), ...[...r.ids].map((i) => escaped(`entry:${i}`)),
   ])];
 async function logPage(db: Sql, name: string, owner: string, find: string[] | null, after: string | number | null): Promise<{ rows: Row[]; last: boolean }> {
   const limit = find ? LOG_PAGE : LOG_PAGE / 5;
@@ -830,6 +870,10 @@ async function rewriteBatches(job: Row, until: number): Promise<"done" | "wait">
   }
 }
 
+/** One at a time for an owner, for the whole transaction: a request, its confirm, and a batch put in another's place. Taken before any other
+ * lock, and never held while Storage is read or written. */
+export const lockCleanup = (db: Sql) => db`select pg_advisory_xact_lock(hashtextextended('cleanup:' || memory.owner_default()::text, 0))`;
+
 /** Puts new bytes in a batch's place, or nothing when no note is left in it. The new one is read back before the old one goes. */
 async function replaceBatch(owner: string, batch: Batch, bytes: Uint8Array | null): Promise<string | null> {
   const sha = bytes ? await sha256(bytes) : null, inStorage = batch.stored === "storage";
@@ -842,13 +886,19 @@ async function replaceBatch(owner: string, batch: Batch, bytes: Uint8Array | nul
       if (!back || await sha256(back) !== sha) throw new Error("A rewritten batch didn't read back.");
     }
     await inOwner(owner, async () => {
+      // The new batch was made from what was redacted when this pass began. A redact confirmed since has a scrubbed copy that stands in for the
+      // old batch, so it stands in for the new one too, or its words would be read from there. A confirm under way is waited for.
+      await lockCleanup(sql);
       if (bytes && sha) {
+        await sql`update memory.cold_redact_overlay set batches = array_append(batches, ${sha}::text)
+          where owner_id = memory.owner_default() and ${batch.sha256} = any(batches) and not (${sha} = any(batches))`;
         if (claim) await settled(sql, sha, claim);
         await sql`insert into memory.blob (sha256, media_type, size, content, stored, created_at)
           values (${sha}, ${COLD_ARCHIVE_MEDIA_TYPE}, ${bytes.byteLength}, ${inStorage ? null : bytes}, ${batch.stored}, ${batch.created_at})
           on conflict (owner_id, sha256) do nothing`;
       }
-      await dropBatch(sql, owner, batch.sha256);
+      // A pass that took over from this one replaced it already.
+      if (!await dropBatch(sql, owner, batch.sha256)) throw new Error("This batch is gone.");
     });
   } catch (e) {
     if (sha && claim) await abandon(owner, sha, claim);
