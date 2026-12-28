@@ -13,11 +13,12 @@ import { json } from "./core/json.ts";
 import { botOf, showChat, showWall } from "./core/place.ts";
 import { sheetPath } from "./core/prompt.ts";
 import { checkouts, cloneRepo, homeless, reposOf } from "./core/repos.ts";
-import { justAnswered, needOf, REPLY, replyMessage, stampNow, stillAsked, type Waits } from "./core/need.ts";
+import { type Ask, codeOf, openList, serve } from "./core/relay.ts";
+import { justAnswered, needOf, questionKey, REPLY, replyMessage, stampNow, stillAsked, unanswered, type Waits } from "./core/need.ts";
 import { type Answer, type Answers, type File, hides, planVersion, readFile } from "./core/sheet.ts";
-import { readBoard, readChats, start } from "./core/start.ts";
+import { carryOn, findChats, findStarts, MOVED_ON, readBoard, readChats, start } from "./core/start.ts";
 import type { SheetData, WallData } from "./core/views.ts";
-import { bare, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, repoIn, stampOf, wallOf } from "./core/wall.ts";
+import { bare, canCarryOn, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, repoIn, stampOf, wallOf } from "./core/wall.ts";
 
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
 export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
@@ -44,6 +45,9 @@ const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handl
   Object.fromEntries(Object.entries(handlers).map(([name, answer]) => [name, async (input: unknown) => json(await answer(input))])) as T;
 
 /** The worker's handlers, apart from Orca, so tests can give them a fake Orca and a fake Clyde. */
+/** Ends every answer the bot gives, so the chat knows who pressed. */
+const FOR_THEM = "\n\n(Clyde's bot answered this for the person, who told it to handle this quest.)";
+
 export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser, clone = cloneRepo }: Parts) {
   /** Clones that run, as null, and the ones that failed, with why. */
   const clones = new Map<string, string | null>();
@@ -86,7 +90,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
   const canReply = (q: Quest | undefined, launch: Launch) =>
     Boolean(q && (q.state === "claimed" || q.state === "open") && !q.stopped_at && launchOf(q, [launch]));
 
-  type Message = { text: string | (() => string); again?: boolean; held?: Record<string, string>; steer?: boolean; action?: string; plan?: string; refused?: () => void };
+  type Message = { text: string | ((lost: boolean) => string); again?: boolean; held?: Record<string, string>; steer?: boolean; action?: string; plan?: string; refused?: () => void };
   /** Reserve before any wait, including reading the chat for Carry on. Only identical concurrent answers share a receipt. */
   async function send(launch: Launch, key: string, said: string, prepare: () => Message | Promise<Message>, words = said): Promise<Answer> {
     if (restarting.has(launch.quest)) throw new Error("This quest is restarting. Refresh the wall before replying.");
@@ -110,10 +114,21 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       if (!again && before?.phase === "sent" && before.said === said) return before;
       const at = new Date().toISOString();
       await store(launch.id, (now) => ({ ...now, [key]: { said, at, phase: "sending" } }));
+      let lost = false;
       // Storage can stall. Check the current start last, before any grant or send, even after a worker reload.
       try {
-        if (!canReply(await readQuest(launch.quest), launch) || launchBy(launch.id).chat !== chat)
-          throw new Error("This isn't the current chat for the quest. Open the wall to see its latest start.");
+        let q = await readQuest(launch.quest);
+        if (q) findStarts(home, [q]);
+        // Its last Carry on may not have reached it, so it may not know that it lost the quest.
+        lost = Boolean(launchBy(launch.id).carrying);
+        // Only a reply can say "claim it again first", so nothing else wakes a chat that lost its quest.
+        if (key === REPLY && action === undefined && q?.state === "open" && launchOf(q, [launchBy(launch.id)])) {
+          lost = true;
+          await carryOn({ clyde, orca: cli, home }, launch.id);
+          q = await readQuest(launch.quest);
+        }
+        if (!q || !canReply(q, launchBy(launch.id)) || launchBy(launch.id).chat !== chat) throw new Error(MOVED_ON);
+        if ((key !== REPLY || action !== undefined) && (q.state !== "claimed" || lost)) throw new Error("Its chat hasn't claimed the quest yet. Try again in a minute.");
         // Carry on can ask the chat to repair a missing or broken sheet. Other clicks need a current request.
         if (key !== REPLY || action !== undefined) {
           const file = sheetOf(launch);
@@ -132,7 +147,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       }
       let message: string;
       try {
-        message = typeof text === "string" ? text : text();
+        message = typeof text === "string" ? text : text(lost);
       } catch (e) {
         const failed: Answer = { said, at, phase: "refused", error: (e as Error).message };
         await store(launch.id, (now) => ({ ...now, [key]: failed }));
@@ -146,6 +161,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const answer: Answer = reply.ok && reply.result?.status === "accepted" ? { said, at, phase: "sent" }
         : { said, at, phase: !reply.ok && reply.sure ? "refused" : "unsure", error: reply.ok ? "Orca didn't say the chat took it." : reply.error };
       if (answer.phase === "refused") refused?.();
+      if (lost && answer.phase === "sent") home.change((s) => void delete s.launches[launch.id]?.carrying);
       // The comments this message carried went where it went. After a refusal they still wait on the sheet.
       // An edit made while Orca was answering wasn't in this message.
       const carried = (now: Answers) => answer.phase === "refused" ? [] : Object.entries(held)
@@ -210,6 +226,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
         bar("Clyde: can't be reached", "warning", e.message);
         throw e;
       });
+      findChats(home, list.at), findStarts(home, board);
       const { pickup, launches: all, repos: picked } = home.read(), launches = Object.values(all).filter((l) => !l.cleared);
       const trash = board.filter((q) => q.state === "abandoned").sort(latest).slice(0, TRASH);
       const quests = board.filter((q) => q.state === "open" || q.state === "claimed" || trash.includes(q) || launches.some((l) => l.quest === q.id));
@@ -217,6 +234,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const { short, tone, lead, rest } = newsOf(wallOf(quests, launches, chats, Date.now()));
       bar(short, tone, `${lead} ${rest}`.trim());
       return {
+        carry: launches.filter((l) => quests.some((q) => q.id === l.quest && canCarryOn(q, l, list.chats, Date.now()))).map((l) => l.id),
         quests, chats, launches, waits, bot: Boolean(botOf(home)),
         pickup: { on: Boolean(pickup.automation), paused: pickup.paused, last: pickup.last },
         repos: [...new Set(repos.toSorted((a, b) => Number(!a.orca) - Number(!b.orca) || a.slug.localeCompare(b.slug)).map((r) => r.slug))],
@@ -241,8 +259,8 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       void Promise.resolve().then(() => clone(slug)).then(() => clones.delete(slug), (e: Error) => clones.set(slug, e.message));
       return { repo: slug };
     },
-    async "quest.start"({ id, repos }: { id: number; repos?: string[] }) {
-      const { state, reason } = await start({ clyde, orca: cli, home }, { from: "desk", id, repos });
+    async "quest.start"({ id, repos, here }: { id: number; repos?: string[]; here?: boolean }) {
+      const { state, reason } = await start({ clyde, orca: cli, home }, { from: "desk", id, repos, here: here === true });
       return { state, reason };
     },
     /** Shows a quest's sheet, or its workspace while there's no sheet yet. */
@@ -255,13 +273,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     },
     /** Answers a chat that stopped without asking anything. No words means "Carry on". A chat stuck on a prompt of its own is steered. */
     async "quest.reply"({ launch: id, said = "" }: { launch: string; said?: string }) {
-      const launch = launchBy(id);
-      return await send(launch, REPLY, said || "Carry on", async () => {
-        const { chats } = await readChats(cli);
-        const { trouble } = needOf(sheetOf(launch), id, await answersNow(id));
-        return { text: `From the desk for quest #${launch.quest}: ${replyMessage(said, trouble)}`, again: true,
-          steer: ["blocked", "waiting"].includes(chats?.[launch.chat ?? ""] ?? "") };
-      });
+      return await reply(launchBy(id), said);
     },
     /** Gives a quest whose chat is gone a new one. Its workspace stays, with the work in it. */
     async "quest.restart"({ launch: id, claim }: { launch: string; claim?: string }) {
@@ -328,9 +340,11 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       return { said: await setup({ orca: cli, home }, "Clyde") };
     },
     async "sheet.read"({ launch: id, quest: shown }: { launch: string; quest?: number | null }): Promise<SheetData> {
-      const launch = home.read().launches[id];
+      let launch = home.read().launches[id];
       if (!launch || launch.cleared) return { linked: false, stamp: null, answers: {}, said: "", lost: false };
-      const [quest, { chats, said }, answers] = await Promise.all([readQuest(launch.quest), readChats(cli), answersNow(id)]);
+      const [quest, { chats, said, at }, answers] = await Promise.all([readQuest(launch.quest), readChats(cli), answersNow(id)]);
+      findChats(home, at), findStarts(home, quest ? [quest] : []);
+      launch = home.read().launches[id] ?? launch;
       const current = quest && launchOf(quest, [launch]);
       const stamp = !quest || !current ? null : quest.state === "done" ? "DONE" : stampOf(quest, launch, chats, Date.now()), stopped = stamp === "WAITING FOR YOU" && launch.chat;
       // Only offer repair if the desk's own file has this problem. A stray copy must not wake the chat.
@@ -338,7 +352,9 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const repair = wrong && file?.kind === "broken" && file.wrongQuest === shown ? file.why : "";
       return {
         ...(repair ? { repair } : {}),
-        linked: Boolean((!wrong || repair) && launch.chat && canReply(quest, launch)), answers, stamp, ...(quest && current ? { claim: claimVersion(quest) } : {}),
+        ...(quest && !wrong && canCarryOn(quest, launch, chats, Date.now()) ? { carry: true } : {}),
+        ...(launch.unguarded ? { unguarded: true } : {}),
+        linked: Boolean((!wrong || repair) && launch.chat && quest?.state === "claimed" && !launch.carrying && canReply(quest, launch)), answers, stamp, ...(quest && current ? { claim: claimVersion(quest) } : {}),
         said: stopped && needOf(file, id, answers).kind === "reply" ? await lastWords(stopped, said[stopped]) : "",
         lost: Boolean(stopped) && (!(stopped as string in chats!) || answers[REPLY]?.phase === "refused"),
       };
@@ -403,7 +419,64 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     },
     /** Approves one action for its exact words, then tells the chat. The guard uses the approval up. */
     async "sheet.approve"({ launch: id, key, text }: { launch: string; key: string; text: string }) {
-      const launch = launchBy(id);
+      return await approveOn(launchBy(id), key, text);
+    },
+    /** The bot answers for the person, who told it to. It goes the same way as a click, and the chat is told who answered. */
+    async "bot.answer"({ quest, code, pick }: Ask): Promise<string> {
+      const launch = Object.values(home.read().launches).filter((l) => l.quest === quest && !l.cleared).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))[0];
+      if (!launch) throw new Error(`The wall never started #${quest}, so it has no sheet here.`);
+      if (code === "carry-on") {
+        // A chat whose claim ran out refuses every answer until it takes its quest back.
+        await tieBack(launch);
+        const told = await reply(launch, `Carry on from where you stopped.${FOR_THEM}`);
+        if (told.phase !== "sent") throw new Error(`That may not have arrived: ${told.error ?? told.phase}`);
+        return `Told #${quest}'s chat to carry on. Answer its questions once it has claimed the quest again.`;
+      }
+      const file = sheetOf(launch);
+      if (file?.kind !== "sheet" || file.launch !== launch.id) throw new Error(`#${quest}'s sheet can't be read.`);
+      const answers = await answersNow(launch.id);
+      if (!code) return openList(quest, file, answers);
+      const block = unanswered(file, answers).find((b) => codeOf(questionKey(b)) === code);
+      if (!block) throw new Error("That question isn't open any more. List them again.");
+      const key = questionKey(block);
+      let answer: Answer, said: string;
+      if (block.type === "action") {
+        if (pick !== "approve" && pick !== "no") throw new Error("Answer a command with approve or no.");
+        said = pick;
+        answer = pick === "approve" ? await approveOn(launch, key, block.text, FOR_THEM)
+          : await send(launch, key, "no", () => ({ text: `From the sheet for quest #${quest}: don't run this:\n\n${block.text}${FOR_THEM}` }));
+      } else {
+        const option = block.options[Number(pick) - 1];
+        if (!option) throw new Error(`Pick an option from 1 to ${block.options.length}.`);
+        said = option.label;
+        answer = await send(launch, key, said, () => ({ text: `From the sheet for quest #${quest}: "${block.question}" My answer: ${said}${option.text ? ` (${option.text})` : ""}.${FOR_THEM}` }));
+      }
+      if (answer.phase !== "sent") throw new Error(`"${said}" may not have arrived: ${answer.error ?? answer.phase}`);
+      return `Sent to #${quest}: ${said}`;
+    },
+  });
+
+  /** A chat that reclaims its quest by itself leaves the board without a start time, so its sheet refuses every answer. Ties them again
+   * when no other chat could be meant. `carrying` makes the message ask for the claim first, and a chat that's refused it stops. */
+  async function tieBack({ id, quest, chat }: Launch): Promise<void> {
+    const q = await readQuest(quest);
+    if (!q || q.started_at !== null || !["open", "claimed"].includes(q.state) || launchOf(q, [launchBy(id)])) return;
+    const { chats } = await readChats(cli), own = Object.values(home.read().launches).filter((l) => l.quest === quest && !l.cleared);
+    if (own.length !== 1 || !chat || !chats || !(chat in chats)) return;
+    home.change((s) => void Object.assign(s.launches[id], { direct: true, carrying: new Date().toISOString() }));
+  }
+
+  async function reply(launch: Launch, said: string): Promise<Answer> {
+    const id = launch.id;
+    return await send(launch, REPLY, said || "Carry on", async () => {
+      const { chats } = await readChats(cli);
+      const { trouble } = needOf(sheetOf(launch), id, await answersNow(id));
+      return { text: (lost) => `From the desk for quest #${launch.quest}: ${replyMessage(said, trouble, lost ? launch.quest : 0)}`, again: true,
+        steer: ["blocked", "waiting"].includes(chats?.[launch.chat ?? ""] ?? "") };
+    });
+  }
+
+  async function approveOn(launch: Launch, key: string, text: string, by = "") {
       if (!launch.workspace) throw new Error("This quest has no workspace.");
       if (hides(text)) throw new Error("This action has characters that don't show, so it can't be approved.");
       const workspace = realpathSync(launch.workspace), more = (launch.more ?? []).map((m) => realpathSync(m.path));
@@ -415,12 +488,11 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
           refused: () => withdraw(home.approvals, workspace, text),
           text: () => {
             const commit = approve(home.approvals, workspace, text, undefined, more, clicked.work);
-            return `From the sheet for quest #${launch.quest}: approved, once, for the work as it is now at ${commit.slice(0, 9)}. Run exactly this from ${workspace}, before you change any file:\n\n${text}`;
+            return `From the sheet for quest #${launch.quest}: approved, once, for the work as it is now at ${commit.slice(0, 9)}. Run exactly this from ${workspace}, before you change any file:\n\n${text}${by}`;
           },
         };
       }, text);
-    },
-  });
+  }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -428,6 +500,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   installScripts(dirname(fileURLToPath(import.meta.url)), home.app);
   const answers = desk(orca, { clyde: connectClyde(), orca: orcaCli, home });
   for (const [name, answer] of Object.entries(answers)) orca.panels.handle(name, answer as Parameters<typeof orca.panels.handle>[1]);
+  // The bot's answers come in through the desk's folder. One look at a time.
+  let looking = false;
+  setInterval(() => {
+    if (looking) return;
+    looking = true;
+    serve(home, answers["bot.answer"]).catch((e) => console.error("relay:", e)).finally(() => (looking = false));
+  }, 1_000).unref?.();
   orca.commands.register("wall", async () => void await answers["wall.show"]());
   orca.commands.register("chat", async () => void await answers["bot.chat"]());
   // The bar says what went wrong by itself.

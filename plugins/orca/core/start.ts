@@ -7,7 +7,7 @@ import { codexNeeds, guardCodex } from "./codex.ts";
 import type { Home } from "./home.ts";
 import { questPrompt } from "./prompt.ts";
 import { type Checkout, checkouts, homeless, reposOf } from "./repos.ts";
-import { agentFor, type Chats, type Launch, type Quest, waitingIds } from "./wall.ts";
+import { agentFor, type Chats, type Launch, launchOf, type Quest, stampOf, START_MINUTES, startsHere, waitingIds } from "./wall.ts";
 import { guardWorkspace } from "./workspace.ts";
 
 export const MIN_FREE_GB = 10, REFUSALS = 3, CODEX_MODEL = "gpt-6.3-astra";
@@ -48,9 +48,67 @@ export async function readChats(orca: Orca): Promise<{ chats: Chats; at: (worksp
   return {
     said: Object.fromEntries(list.map((a) => [a.orcaSessionId, a.lastAssistantMessage ?? ""])),
     chats: Object.fromEntries(list.map((a) => [a.orcaSessionId, a.state])),
-    at: (workspace) => list.find((a) => a.kind === "chat" && a.worktreeId?.endsWith(`::${workspace}`))?.orcaSessionId,
+    // With two chats in one workspace there's no telling which one the desk started.
+    at: (workspace) => {
+      const there = list.filter((a) => a.kind === "chat" && a.worktreeId?.endsWith(`::${workspace}`));
+      return there.length === 1 ? there[0].orcaSessionId : undefined;
+    },
   };
 }
+
+/** Ties launches whose chat was never confirmed to the chat that stands in their workspace now. Reading the wall or a sheet does this too. */
+export function findChats(home: Home, at: (workspace: string) => string | undefined) {
+  const found = (l: Launch | undefined) => (l && !l.chat && !l.cleared && l.workspace ? at(l.workspace) : undefined);
+  if (!Object.values(home.read().launches).some(found)) return;
+  home.change((s) => {
+    for (const launch of Object.values(s.launches)) {
+      const chat = found(launch);
+      if (chat) Object.assign(launch, { phase: "started", chat });
+    }
+  });
+}
+
+const forget = (home: Home, quest: number) => {
+  if (Object.values(home.read().launches).some((l) => l.quest === quest && l.carrying))
+    home.change((s) => Object.values(s.launches).forEach((l) => void (l.quest === quest && delete l.carrying)));
+};
+
+/** Ties a launch to the start the desk made for it when Clyde's answer to that was lost. A start in the same minute was that one. */
+export function findStarts(home: Home, quests: Quest[]) {
+  const launches = Object.values(home.read().launches);
+  const theirs = (l: Launch) => {
+    const at = l.carrying && !l.cleared ? quests.find((q) => q.id === l.quest)?.started_at : undefined;
+    return at && Date.parse(at) > Date.parse(l.startedAt) && Math.abs(Date.parse(at) - Date.parse(l.carrying!)) < 60_000 &&
+      !launches.some((other) => other.quest === l.quest && Date.parse(other.startedAt) === Date.parse(at)) ? at : undefined;
+  };
+  if (!launches.some(theirs)) return;
+  home.change((s) => Object.values(s.launches).forEach((l) => (l.startedAt = theirs(l) ?? l.startedAt)));
+}
+
+/**
+ * Gives a quest that went back on the board to the chat this desk started for it. The server starts it again first: only one
+ * asker gets that, and a claim after it keeps the start's time, which is what ties the quest to its sheet.
+ */
+export async function carryOn({ clyde, orca, home }: Pick<Deps, "clyde" | "orca" | "home">, id: string): Promise<void> {
+  await home.locked(async () => {
+    const [board, { chats }] = await Promise.all([readBoard(clyde), readChats(orca)]);
+    findStarts(home, board);
+    const launch = home.read().launches[id];
+    const it = board.find((q) => q.id === launch?.quest);
+    if (!launch || !it || !launchOf(it, [launch])) throw new Error(MOVED_ON);
+    if (it.state === "claimed") return;
+    if (!chats) throw new Error("Orca didn't say which chats are open. Try again.");
+    if (!launch.chat || !(launch.chat in chats)) throw new Error("Its chat is gone. Start the quest again from the wall.");
+    // A start that's still good only needs its message.
+    if (stampOf(it, launch, chats, Date.now()) === "STARTED") return;
+    // Saved first, so a lost answer or a crash can't cut the chat off from its quest.
+    home.change((s) => void (s.launches[id].carrying = new Date().toISOString()));
+    const { quest, again } = await clyde("start_quest", { from: "desk", id: it.id, carry: true });
+    if (!quest?.started_at || again) throw new Error(quest?.claimed_by ? `${quest.claimed_by} has this quest now.` : MOVED_ON);
+    home.change((s) => void (s.launches[id].startedAt = quest.started_at));
+  });
+}
+export const MOVED_ON = "This isn't the current chat for the quest. Open the wall to see its latest start.";
 
 /** Looks for the chat of every launch nobody heard back about. It only ever looks. It never launches again. */
 async function settle({ orca, home }: Deps) {
@@ -70,7 +128,7 @@ async function settle({ orca, home }: Deps) {
 }
 
 /** `repos` are the ones the person picked just now, the one the chat starts in first. */
-type Ask = { from: "pile" } | { from: "desk"; id: number; repos?: string[]; restart?: { started_at: string; revision: string; checkChat: () => Promise<void> } };
+type Ask = { from: "pile" } | { from: "desk"; id: number; repos?: string[]; /** Start it though it's meant for another computer. */ here?: boolean; restart?: { started_at: string; revision: string; checkChat: () => Promise<void> } };
 export async function start(deps: Deps, ask: Ask): Promise<Outcome> {
   return await deps.home.locked(() => startLocked(deps, ask));
 }
@@ -88,7 +146,7 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
   if (ask.from === "pile") {
     const [{ chats }, board] = await Promise.all([readChats(orca), readBoard(clyde)]);
     const waiting = waitingIds(board, Object.values(home.read().launches), chats, now().getTime());
-    const cant = board.filter((q) => q.state === "open" && !agentFor(q)).map((q) => q.id);
+    const cant = board.filter((q) => q.state === "open" && !startsHere(q)).map((q) => q.id);
     // Clyde passes over a quest with no repo. When its title or the person says where it works, it's told that first.
     const pile = board.filter((q) => q.state === "open" && q.pile_rank !== null).sort((a, b) => a.pile_rank! - b.pile_rank! || a.id - b.id);
     for (const [i, q] of pile.entries()) {
@@ -98,10 +156,14 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
     taken = await clyde("start_quest", { from: "pile", waiting, skip: [...new Set([...homeless(repos, board, picked), ...cant])] });
   } else {
     // Asked before the quest is taken, so it keeps its place in the pile.
-    const it = (await readBoard(clyde)).find((q) => q.id === ask.id);
+    const board = await readBoard(clyde), it = board.find((q) => q.id === ask.id);
+    findStarts(home, board);
+    // What starts next is a new chat's, so an earlier Carry on that never got through must not take it for its own.
+    if (it?.state === "open" && (!it.started_at || it.stopped_at || now().getTime() - Date.parse(it.started_at) >= START_MINUTES * 60_000)) forget(home, it.id);
     const not = (why: string): Outcome => ({ state: "nothing", reason: `#${it!.id} ${it!.title} didn't start. ${why}.` });
     if (it?.only_you) return not("Only the person can do this quest");
     if (it && !agentFor(it)) return not(`It's for ${it.assignee}, and the desk can only start Claude and Codex, because its guard doesn't work in other agents yet`);
+    if (it?.elsewhere && it.state === "open" && !ask.here) return not(`It's meant for ${it.elsewhere}`);
     const main = it && (picked?.[it.id] || !it.project) ? reposOf(repos, it, picked)[0] : undefined;
     if (ask.restart) {
       if (!it || it.state !== "claimed" || it.claim_revision !== ask.restart.revision || it.started_at !== ask.restart.started_at)
@@ -109,18 +171,23 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
       // Orca may have resumed this chat while the desk waited for another launch or a checkout.
       await ask.restart.checkChat();
       if (!reposOf(repos, it, picked).length) return not("Choose a checkout on this computer first");
+      forget(home, it.id);
       // No fallback to move_quest: a stale client could release a different chat's claim.
       taken = await clyde("restart_quest", { id: ask.id, started_at: ask.restart.started_at, revision: ask.restart.revision });
     } else {
-      taken = await clyde("start_quest", { from: "desk", id: ask.id, ...(main ? { project: main.slug } : {}) });
+      taken = await clyde("start_quest", { from: "desk", id: ask.id, ...(main ? { project: main.slug } : {}), ...(ask.here ? { here: true } : {}) });
     }
   }
   const quest = taken.quest;
   if (!quest) return { state: "nothing", reason: WHY[taken.reason ?? ""] ?? "Clyde had nothing to start." };
   const name = `#${quest.id} ${quest.title}`;
   if (taken.again) {
-    const launch = Object.values(home.read().launches).findLast((l) => l.quest === quest.id && !l.cleared);
-    return { state: "again", reason: `${name} was already started.`, launch };
+    const launch = launchOf(quest, Object.values(home.read().launches));
+    if (launch) return { state: "again", reason: `${name} was already started.`, launch };
+    // Another computer started it, or Clyde's answer to this one was lost. Either way no chat here can be opened.
+    if (quest.state === "claimed") return { state: "again", reason: `${name} didn't start. ${quest.claimed_by} has it, in a chat this desk didn't start.` };
+    const free = new Date(Date.parse(quest.started_at!) + START_MINUTES * 60_000).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+    return { state: "again", reason: `${name} didn't start. Clyde has a start for it already, but this computer has no chat for it. If no chat claims it, you can start it here at ${free}.` };
   }
   if (!quest.started_at) throw new Error("Clyde's answer has no start time.");
 
@@ -132,6 +199,7 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
     Object.assign(launch, more);
     home.change((s) => void (s.launches[id] = { ...launch }));
   };
+  forget(home, quest.id);
   save({});
 
   /** Nothing runs for this quest, and that's certain. Clyde puts it back where it was. */
@@ -183,6 +251,7 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
 
   // Codex skips a hook the person hasn't trusted. The chat starts anyway, and is told to hold the rule itself.
   const guarded = agent !== "codex" || (await (deps.codex ?? (() => codexNeeds(home)))()) === null;
+  if (!guarded) save({ unguarded: true });
   // A quest is a workspace chat, so Orca doesn't inherit the bot's default for it.
   const model = agent === "codex" ? ["--model", CODEX_MODEL] : ["--model", CLAUDE_MODEL, "--effort", CLAUDE_EFFORT];
   const reply = await orca(["agent", "launch", "--agent", agent, ...model, "--surface", "chat", "--worktree", `path:${workspace}`, "--prompt", questPrompt(launch, home.app, guarded)], 60_000);
@@ -205,7 +274,8 @@ const chatOf = (reply: Reply): string | undefined => {
 const WHY: Record<string, string> = {
   empty: "The pile is empty.",
   full: "Every place is taken: two agents working, or five quests waiting for you.",
-  needs_repo: "Nothing in the pile can start here: each quest needs a repo on this computer, or is for another agent.",
+  needs_repo: "Nothing in the pile can start here: each quest needs a repo on this computer, or is for another agent or computer.",
+  elsewhere: "This quest is meant for another computer.",
 };
 
 /** One pickup check. The reason it gives is what the pile shows. */

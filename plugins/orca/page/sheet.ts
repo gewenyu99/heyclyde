@@ -57,7 +57,7 @@ export function showSheet(root: HTMLElement, first: string) {
   /** The stamp, and what the person can do about it. Null while the chat works, or nobody knows. */
   function standing() {
     const need = needOf(sheet && !data.repair ? sheet : { kind: "broken", why: data.repair || broken }, launchId(), data.answers), stamp = stampNow(data.stamp, need, data.answers);
-    return { stamp, need: stamp === "WAITING FOR YOU" && live() ? need : null };
+    return { stamp, need: stamp === "WAITING FOR YOU" && live() ? need : data.carry ? { ...need, kind: "reply" as const } : null };
   }
   const offering = () => { const { stamp, need } = standing(); return [stamp, need?.kind, sheet && startOf(sheet.plan, data.answers, data.stamp, asking)].join(); };
   const answered = (key: string) => data.answers[key];
@@ -66,7 +66,7 @@ export function showSheet(root: HTMLElement, first: string) {
   const dispatch = (name: string, input: object) => ask<Answer>(name, input, 180_000);
 
   async function reply(key: string, said: string, send: () => Promise<Answer>) {
-    if (!live() || answered(key)?.phase === "sending") return;
+    if (!(live() || (data.carry && key === REPLY)) || answered(key)?.phase === "sending") return;
     const launch = launchId();
     replying.add(key);
     keep({ ...data.answers, [key]: { said, at: "", phase: "sending" } });
@@ -392,14 +392,14 @@ export function showSheet(root: HTMLElement, first: string) {
     const focus = document.activeElement?.getAttribute("data-focus"), scrolled = [...root.querySelectorAll<HTMLElement>("[data-log]")].map((e) => [e.dataset.log!, e.scrollTop] as const);
     const { stamp: stands, need } = standing();
     const linked = launchId() && link !== "checked" ? h("p", { class: "aside" }, link === "checking" ? "Checking the chat…" : "Couldn't check the chat. Trying again…")
-      : h("p", { class: "aside" }, "This sheet has no current chat to answer. ", h("button", { class: "link", onclick: () => void ask("wall.show").catch((e: Error) => (says = e.message, draw())) }, "Open the wall"));
-    const stuck = need?.kind === "reply" ? stuckEl({ said: data.said, lost: data.lost, last: answered(REPLY), stamp: (a) => stamp(...STAMPS[a.phase]), field: (go) => field(REPLY, "reply", "Tell it what to do", "Send", go), reply: (said) => void reply(REPLY, said || "Carry on", () => dispatch("quest.reply", { launch: launchId(), said })), restart }) : null;
+      : h("p", { class: "aside" }, data.stamp === "STARTED" ? "The chat hasn't claimed the quest yet. " : "This sheet has no current chat to answer. ", h("button", { class: "link", onclick: () => void ask("wall.show").catch((e: Error) => (says = e.message, draw())) }, "Open the wall"));
+    const stuck = need?.kind === "reply" ? stuckEl({ lapsed: data.carry, said: data.said, lost: data.lost, last: answered(REPLY), stamp: (a) => stamp(...STAMPS[a.phase]), field: (go) => field(REPLY, "reply", "Tell it what to do", "Send", go), reply: (said) => void reply(REPLY, said || "Carry on", () => dispatch("quest.reply", { launch: launchId(), said })), restart }) : null;
     // Keep the parsed quest number for the worker's link check even when no controls are safe to show.
     const repair = data.repair || (sheet && conflictOf(sheet));
     if (!sheet || repair) {
       offered = offering();
       root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, repair || broken)), h("div", { class: "side" }, stands ? stamp(stands, stands === "WAITING FOR YOU" ? "" : "dim") : null)),
-        says ? h("p", { class: "says", role: "status" }, says) : "", stuck, data.linked ? null : linked), h("pre", { class: "snip" }, raw));
+        says ? h("p", { class: "says", role: "status" }, says) : "", stuck, data.linked || data.carry ? null : linked), h("pre", { class: "snip" }, raw));
       if (focus) root.querySelector<HTMLElement>(`[data-focus="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
       return;
     }
@@ -407,9 +407,9 @@ export function showSheet(root: HTMLElement, first: string) {
     offered = offering();
     // Before the work begins, Start says what the chat waits for. After that the chat's own stamp stands beside it.
     const state = stands && !(plan.length && !going && startOf(plan, data.answers, data.stamp, waiting)) ? stamp(stands, stands === "DONE" ? "ok" : stands === "WAITING FOR YOU" ? "" : "dim") : null;
-    if (!data.linked && stands !== "DONE" && (call.length || pairs.length || plan.length)) call.push(linked);
+    if (!data.linked && !data.carry && stands !== "DONE" && (call.length || pairs.length || plan.length)) call.push(linked);
     // The sheet's own words may name a button that isn't there, so they go when there's nothing on it to press.
-    const needs = stuck ? "The chat stopped without asking you anything." : sheet.needs || (waiting ? `${waiting > 1 ? `${waiting} questions need` : "1 question needs"} your answer.` : "");
+    const needs = stuck ? (data.carry ? "The quest went back on the board. Its answers wait until the chat has it again." : "The chat stopped without asking you anything.") : sheet.needs || (waiting ? `${waiting > 1 ? `${waiting} questions need` : "1 question needs"} your answer.` : "");
     const now = plan.find((s) => s.state === "now");
     const work = [...laid(current),
       now && live() && !waiting && !stuck ? field(stepKey(now), "now", "Comment on this step", "Add", (said) => void comment(now, said), whenEl()) : null].filter((e) => e !== null);
@@ -418,6 +418,7 @@ export function showSheet(root: HTMLElement, first: string) {
       h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, sheet.title || "Untitled sheet"),
         h("p", null, sheet.quest ? `Quest ${sheet.quest}. ` : null, [sheet.impact, sheet.status].filter(Boolean).map(visible).join(" "), " ", needs ? h("b", { class: waiting ? "mine" : undefined }, visible(needs)) : null)), h("div", { class: "side" }, state, ...planButtons())),
       says ? h("p", { class: "says", role: "status" }, says) : "", broken ? h("p", { class: "says" }, `The file can't be read right now, so this is the last version that could. ${broken}`) : "",
+      data.unguarded && stands !== "DONE" ? h("p", { class: "aside" }, "This chat started without Clyde's guard, so nothing stops it from pushing or posting.") : "",
       stuck ?? (need && data.lost ? h("p", { class: "says" }, "Its chat may be closed. ", h("button", { class: "lift", onclick: () => void restart() }, "Start it again")) : ""),
       plan.length ? planEl(plan, { started: going, asks: waiting > 0, work, open: (s) => flipped.has(s.id) !== (s.state === "next" && !NARROW.matches), toggle: (s) => flip(s.id), log: (s) => ({ open: flipped.has(`log.${s.id}`), toggle: () => flip(`log.${s.id}`), el: logEl }), inside: insideEl, more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)) }) : null,
       // The running step holds the work. With no step running, it stands under the list.

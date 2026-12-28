@@ -39,11 +39,11 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 - **The trash** takes any note you drop on it, or press Backspace on the note. No agent can take a quest in the trash. Click the bin to take one back. It holds the last 30.
 - **Pickup is off** until you flip the switch on the pile. Turning it on makes one Orca automation, "Clyde pickup", that checks the pile every 10 minutes. Turning it off removes it. The pile shows the last check and why nothing started.
 
-A quest for Codex opens Codex on GPT-6.3-Astra. Other quests open Claude on Opus 5.6 with medium effort, except one for an agent the guard below doesn't work in. That one says so on its note, and the pile passes it over.
+A quest for Codex opens Codex on GPT-6.3-Astra. Other quests open Claude on Opus 5.6 with medium effort, except one for an agent the guard below doesn't work in. That one says so on its note, and the pile passes it over. The same goes for a quest meant for another computer.
 
 ### Codex, once per computer
 
-Codex only runs hooks you trust, and skips the rest without a word. A Codex quest starts either way. Until you've done this once, its start says the chat runs without Clyde's guard, and the chat is told not to push, post, publish or deploy without your yes:
+Codex only runs hooks you trust, and skips the rest without a word. A Codex quest starts either way. Until you've done this once, its start, its row on the wall (NO GUARD) and its sheet say the chat runs without Clyde's guard, and the chat is told not to push, post, publish or deploy without your yes:
 
 1. Start a Codex quest from the wall, or run the `doctor` above. Either one adds the guard to `~/.codex/hooks.json`.
 2. In a terminal, run `codex`. It says hooks need review.
@@ -60,7 +60,7 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 | STARTED | Orca took the launch. The chat hasn't claimed the quest yet. |
 | WORKING | The chat claimed it. |
 | WAITING FOR YOU | The chat claimed it and its turn has ended, or its chat is closed. There's always something to press: its questions, **Start**, or **Carry on** and a reply when it asked nothing. |
-| STOPPED EARLY | The chat let go before it was done, or you put it back. |
+| STOPPED EARLY | The chat let go before it was done, its claim ran out, or you put it back. While its chat is still open, **Carry on** on the note or the sheet gives the quest back to that chat, with its workspace and your comments. Other answers wait until the chat has claimed it again. |
 | DIDN'T START | Ten minutes went by without a claim. |
 | COULDN'T CONFIRM | Orca's answer was lost and no chat was found. Look in Orca before you start another. |
 
@@ -82,6 +82,10 @@ First setup selects Opus 5.6 with medium effort. If Orca rejects the model, upda
 
 For Clyde's face, click the bot's picture, press **Upload** and pick [bot/clyde.png](bot/clyde.png). Turn off **Memory upkeep** in **Bot settings → Schedule** so Orca doesn't run `Tidy memory` against its built-in bot memory (Clyde is the bot's only memory, and the guard blocks `MEMORY.md`, `memory/`, and `orca bot memory`). Orca has no command for those two UI steps.
 
+When you tell Clyde's bot to handle a quest for you, `./desk answer 96` lists what that quest's sheet asks and `./desk answer 96 <code> <choice>` answers it, commands included. `./desk answer 96 carry-on` presses Carry on, which a chat needs when its claim ran out. It goes the same way as your click, and the chat is told the bot answered.
+
+`./desk todo` lists every open job of every bot in this Orca, with what needs you first. A bot whose jobs can't be read is named instead of left out.
+
 The scheduled morning brief runs `./desk brief daily` to record when it checked for finished quests. The next scheduled brief counts completions timestamped at or after the start of this check. An on-demand `./desk brief` leaves that time alone. After updating the plugin, rerun setup to refresh the instructions. If you edited `SOUL.md`, setup preserves your version, so include both commands in it.
 
 Setup writes the bot's `SOUL.md` ([bot/SOUL.md](bot/SOUL.md)), puts the guard below in its folder, sets its model, and makes two automations: a check every 10 minutes that wakes the bot only for a new urgent quest, and the brief at 09:00. Change any of them in Orca. While pickup is on, urgent quests start by themselves and the bot offers none. Each offer is also an item on the bot's Home page with **Start it** and **Not now**, and it counts as "needs you" in the sidebar. Quick work and explicitly asked work run directly in Clyde's chat; hefty projects go on the quest board.
@@ -102,7 +106,7 @@ Before a chat starts, the plugin puts a guard in the workspace's `.claude/settin
 - any command it can't read, such as `$TOOL push`
 - in Codex, a bare `bash` or `python3`, because Codex can type into it later and no hook sees that
 
-Reading and fetching pass. If the guard itself fails, it refuses the call. Clyde's bot can also run `orca plugin install ~/Developer/heyclyde/plugins/orca`, so it can update this plugin from your checkout, and `git -C ~/Developer/heyclyde push origin main` while that checkout's origin is `gewenyu99/heyclyde`. Any other plugin command or push, a forced one included, is refused.
+Reading and fetching pass. If the guard itself fails, it refuses the call. Clyde's bot can also run `orca plugin install ~/Developer/heyclyde/plugins/orca`, so it can update this plugin from your checkout, and `git -C ~/Developer/heyclyde push origin main` while that checkout's origin is `gewenyu99/heyclyde`. It can also propose a new bot as a card with `orca bot create --offer`, and only your press on that card creates it. With `orca computer` it can work this computer's apps for you, but not terminals, password apps or system settings. Any other plugin command or push, a forced one included, is refused.
 
 An agent that needs one of these puts the exact command on its sheet. **Approve once** lets those exact words through one time, from that workspace, after checking the commit, tracked changes and Git status against what you clicked. If another of your hooks refuses the call first, the approval stays good for the next try.
 

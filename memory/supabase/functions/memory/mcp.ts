@@ -839,7 +839,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   list_quests: (c) => {
     if(c.args.show !== "board")return quests.listQuests(questor(c),c.args);
     if (!atDesk(c)) throw new Refused("The shared board requires the signed-in desktop device.");
-    return quests.openDeviceBoard(c.args);
+    return quests.openDeviceBoard(c.args, c.principal);
   },
   dispatch_quest: (c) => quests.dispatchQuest(questor(c), c.args),
   move_quest: (c) => pile.moveQuest({ desk: atDesk(c), who: questor(c) }, c.args),

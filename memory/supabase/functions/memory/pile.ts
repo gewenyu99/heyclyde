@@ -2,7 +2,7 @@
 // through startQuest, whether the person accepted the quest or the pile's turn came, so one quest never gets two chats.
 import { type Row, type Sql, sql } from "./db.ts";
 import { normalizeProjectSlug } from "./permissions.ts";
-import { boardQuest, PRIORITIES, questId, reads, reopenExpired, type Who } from "./quests.ts";
+import { boardQuest, elsewhereFrom, PRIORITIES, questId, reads, reopenExpired, type Who } from "./quests.ts";
 import { ONLY_YOU_TAGS, onlyYou, startable } from "./pile-rules.ts";
 import { Refused } from "./write.ts";
 
@@ -106,7 +106,7 @@ export async function moveQuest(mover: Mover, args: Record<string, unknown>) {
 }
 
 /** The quest at the top of the pile that can start now, or why none can. The desk has no checkout for those in skip. */
-async function next(tx: Sql, waiting: number[], skip: number[]): Promise<Row | string> {
+async function next(tx: Sql, waiting: number[], skip: number[], elsewhere: (q: Row) => string | null): Promise<Row | string> {
   const live = (await tx`select id from memory.quest where started_from = 'pile'
     and (state = 'claimed' or (state = 'open' and stopped_at is null and started_at > now() - make_interval(mins => ${START_MINUTES}::int)))`).map((r) => Number(r.id));
   const idle = live.filter((id) => waiting.includes(id)).length;
@@ -114,7 +114,7 @@ async function next(tx: Sql, waiting: number[], skip: number[]): Promise<Row | s
     order by pile_rank, id for update`;
   if (!pile.length) return "empty";
   if (live.length - idle >= PLACES || idle >= WAITING) return "full";
-  return pile.find((q) => q.project && !skip.includes(Number(q.id))) ?? "needs_repo";
+  return pile.find((q) => q.project && !skip.includes(Number(q.id)) && !elsewhere(q)) ?? "needs_repo";
 }
 
 /** start_quest, for the desk alone. Takes the quest before any chat exists: a crash after this leaves a quest that says it
@@ -126,12 +126,15 @@ export async function startQuest(mover: Mover, args: Record<string, unknown>) {
   return await sql.begin(async (tx) => {
     await lockPile(tx);
     if (args.refused === true) return await putBack(tx, mover, questId(args.id), String(args.started_at ?? ""));
-    const q = from === "pile" ? await next(tx, ids(args.waiting), ids(args.skip)) : await row(tx, questId(args.id), mover);
+    const elsewhere = await elsewhereFrom(mover.who.principal, tx);
+    const q = from === "pile" ? await next(tx, ids(args.waiting), ids(args.skip), elsewhere) : await row(tx, questId(args.id), mover);
     if (typeof q === "string") return reply(null, { reason: q });
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${q.id} is ${q.state}.`);
     if (q.state === "claimed" || starting(q)) return reply(q, { again: true });
+    // The person may start it here anyway, and a chat that already runs here may carry on. Carrying on isn't a new start by hand.
+    if (elsewhere(q) && args.here !== true && args.carry !== true) return reply(null, { reason: "elsewhere" });
     if (!q.project && !project) return reply(null, { reason: "needs_repo" });
-    return await reserve(tx, mover, q, from, project);
+    return await reserve(tx, mover, q, args.carry === true && q.started_from === "pile" ? "pile" : from, project);
   });
 }
 

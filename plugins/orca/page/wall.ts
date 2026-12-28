@@ -1,5 +1,5 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
-import { agentFor, bare, claimVersion, type Bin, Board, missingFor, moved, newsOf, type Note, type Quest, repoIn, type Stamp, wallOf } from "../core/wall.ts";
+import { agentFor, startsHere, bare, claimVersion, type Bin, Board, missingFor, moved, newsOf, type Note, type Quest, repoIn, type Stamp, wallOf } from "../core/wall.ts";
 import { needText } from "../core/need.ts";
 import { type Answer, visible } from "../core/sheet.ts";
 import type { WallData } from "../core/views.ts";
@@ -10,7 +10,7 @@ const TITLES: Record<Exclude<Bin, "pile">, string> = { high: "High", normal: "No
 const BAD: Stamp[] = ["DIDN'T START", "COULDN'T CONFIRM"];
 const KEYS: Record<string, Bin> = { p: "pile", h: "high", n: "normal", l: "low" };
 const HINTS: Partial<Record<Stamp, string>> = {
-  "STOPPED EARLY": "Its chat let go before it was done.",
+  "STOPPED EARLY": "Its chat let go of it, or its claim ran out.",
   "DIDN'T START": "Its chat never claimed it.",
   "COULDN'T CONFIRM": "Orca didn't say whether the chat started. Look for it in Orca before you start another.",
 };
@@ -61,7 +61,8 @@ export function showWall(root: HTMLElement): () => void {
     board.move((quests) => moved(quests, id, "wall"), () => ask("quest.move", { id, to: "wall" })).catch(fail);
   }
   function begin(note: Note, repos?: string[]) {
-    const { id } = note.quest;
+    // "Start here anyway" is the one start a note for another computer offers.
+    const { id, elsewhere } = note.quest;
     if (starting.has(id)) return;
     if (!repos && board.value?.homeless.includes(id)) {
       asking = pickRepos(id, true);
@@ -70,7 +71,7 @@ export function showWall(root: HTMLElement): () => void {
     asking = null, open = null, tell();
     starting.add(id);
     draw();
-    ask<{ state: string; reason: string }>("quest.start", { id, repos }, START_MS)
+    ask<{ state: string; reason: string }>("quest.start", { id, repos, ...(elsewhere ? { here: true } : {}) }, START_MS)
       .then(({ state, reason }) => state === "started" || tell(reason), fail)
       .finally(() => (starting.delete(id), board.refresh()));
   }
@@ -161,8 +162,10 @@ export function showWall(root: HTMLElement): () => void {
     const { quest, stamp } = note, isOpen = open === quest.id;
     // Pickup passes these over, so the pile says which ones they are.
     const away = note.bin === "pile" && !stamp && board.value!.homeless.includes(quest.id);
+    // The chat it had can take it again, with its workspace and its sheet.
+    const carry = Boolean(note.launch && !replying.has(note.launch.id) && board.value!.carry.includes(note.launch.id));
     const el = h("div", { class: `s n${isOpen ? " open" : ""}${stamp || away ? " stamped" : ""}`, tabindex: 0, role: "button", "aria-expanded": String(isOpen), "data-id": quest.id },
-      h("div", { class: "from" }, `#${quest.id}`, h("span", null, [(homes(quest.id).length ? homes(quest.id) : quest.project ? [quest.project] : []).map(bare).join(", "), agentFor(quest) === "claude" ? "" : `for ${quest.assignee}`].filter(Boolean).join(", ")), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
+      h("div", { class: "from" }, `#${quest.id}`, h("span", null, [(homes(quest.id).length ? homes(quest.id) : quest.project ? [quest.project] : []).map(bare).join(", "), agentFor(quest) === "claude" ? "" : `for ${quest.assignee}`, quest.elsewhere ? `on ${quest.elsewhere}` : ""].filter(Boolean).join(", ")), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
       h("b", null, quest.title),
       isOpen ? h("div", { class: "more" }, h("strong", null, "Done when "), quest.done_when) : null,
       isOpen && quest.brief ? h("div", { class: "more" }, quest.brief) : null,
@@ -171,8 +174,10 @@ export function showWall(root: HTMLElement): () => void {
       isOpen ? h("div", { class: "when" }, `Posted ${day(quest.created_at)}. Changed ${day(quest.updated_at)}.`) : null,
       isOpen ? h("div", { class: "do" },
         note.bin === "pile" && agentFor(quest) ? button(away ? "Pick its repos" : "Change repos", () => (asking = pickRepos(quest.id, false, homes(quest.id)), open = null, draw())) : null,
-        note.bin !== "you" && agentFor(quest) ? button("Start now", () => begin(note)) : null,
-        note.bin !== "you" && note.bin !== "pile" && agentFor(quest) ? button("Move to the pile", () => move(note, "pile")) : null,
+        carry ? button("Carry on", () => reply(note.launch!.id, "")) : null,
+        note.bin !== "you" && startsHere(quest) ? button(carry ? "Start a new chat" : "Start now", () => begin(note)) : null,
+        note.bin !== "you" && quest.elsewhere && agentFor(quest) ? button("Start here anyway", () => begin(note)) : null,
+        note.bin !== "you" && note.bin !== "pile" && startsHere(quest) ? button("Move to the pile", () => move(note, "pile")) : null,
         note.launch?.workspace ? button("Look for its chat", act("quest.open", { launch: note.launch.id })) : null,
         button("Throw away", () => throwAway(note))) : null,
       asking?.id === quest.id ? whichRepos(note) : null,
@@ -253,14 +258,16 @@ export function showWall(root: HTMLElement): () => void {
     // What it waits for can be pressed right here. With nothing asked on its sheet, that's a reply to its chat.
     const need = you && launch ? board.value!.waits[launch.id] : undefined, stuck = need?.kind === "reply", off = Boolean(launch && replying.has(launch.id)) || starting.has(quest.id);
     const sheet = launch ? act("quest.open", { launch: launch.id }) : () => {};
+    const carry = Boolean(launch && board.value!.carry.includes(launch.id));
     const go = (text: string, does: () => void) => h("button", { class: "go", disabled: off, onclick: does }, text);
     return h("div", { class: "row", "data-row": String(quest.id) },
       h("button", { "aria-expanded": String(isOpen), onclick: () => (need?.sheet ? sheet() : stuck ? body.querySelector<HTMLElement>(`[data-reply="${CSS.escape(launch!.id)}"]`)?.focus() : toggle(quest.id)) },
         squiggle(you ? "--blue" : stamp === "STARTED" ? "--ink3" : "--vio"),
         h("b", null, tag(quest.id), quest.title),
-        h("small", { class: you ? "you" : stamp === "STARTED" ? "dim" : undefined }, stamp!, launch || !quest.claimed_by ? "" : ` · ${quest.claimed_by}`)),
+        h("small", { class: you ? "you" : stamp === "STARTED" ? "dim" : undefined }, stamp!, launch || !quest.claimed_by ? "" : ` · ${quest.claimed_by}`, launch?.unguarded ? " · NO GUARD" : "")),
       stuck && need.said ? h("blockquote", { tabindex: 0, "data-said": launch!.id }, visible(need.said)) : null,
-      isOpen || you ? h("div", { class: "do" },
+      isOpen || you || carry ? h("div", { class: "do" },
+        carry && !stuck ? go("Carry on", () => reply(launch!.id, "")) : null,
         need && !stuck ? go(needText(need), sheet) : null,
         stuck ? go("Carry on", () => reply(launch!.id, "")) : null,
         need?.lost ? go("Start it again", () => restart(quest, launch!.id)) : null,
@@ -309,7 +316,7 @@ export function showWall(root: HTMLElement): () => void {
     const named = Object.keys(TITLES) as (keyof typeof TITLES)[], full = named.filter((b) => bins[b].length), bare = named.filter((b) => !bins[b].length);
     const binEl = (bin: keyof typeof TITLES) => h("section", { class: `bin ${bin}`, "data-bin": bin, style: `--notes:${bins[bin].length}` },
       h("div", { class: "tape" }, TITLES[bin], bins[bin].length ? h("small", null, String(bins[bin].length)) : null), h("div", { class: "zone" }, ...bins[bin].map((n) => noteEl(n))));
-    const pickup = value.pickup.on && !value.pickup.paused, first = pickup && bins.pile.find((n) => !value.homeless.includes(n.quest.id) && agentFor(n.quest));
+    const pickup = value.pickup.on && !value.pickup.paused, first = pickup && bins.pile.find((n) => !value.homeless.includes(n.quest.id) && startsHere(n.quest));
     // The top note lies over the ones under it.
     const stack = bins.pile.map((n, i) => {
       const el = noteEl(n, n === first);

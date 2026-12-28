@@ -69,13 +69,37 @@ const AGENTS = words("claude codex gemini opencode cursor-agent paseo grok amp d
 const PUSH_ALIAS = /^(gp|gpf!?|gpsup|gpsupf|gpd|gpoat|gpod|gpu|gpv|ggp|ggpush|ggf|ggfl|ggpnp|gpush)$/;
 const ORCA_READS = /^(status|search|agent-context|file open|agent (list|show|read|wait|installed|models)|worktree (list|show|current|ps)|repo list|skills (list|get|installed)|automations (list|show|runs))\b/;
 
-const BOT_DESK = /^(offers|brief( daily)?|start \d+)$/, BOT_NOTES = /^bot (list|chats|asks|item|work|look-around|new-chat|connectors)\b/;
+const BOT_DESK = /^(todo|offers|brief( daily)?|start \d+|answer \d+( carry-on| [0-9a-f]{6} ([1-9]|approve|no))?)$/, BOT_NOTES = /^bot (list|chats|asks|item|work|look-around|new-chat|connectors)\b/;
 const BOT_MEMORY_MSG = "Clyde is the bot's only memory, so Orca's built-in bot memory is off";
 const BOT_FS = words("cd ls ll cat bat head tail less more find rg grep egrep fgrep ag tree stat file rm rmdir mv cp ln mkdir touch open sed awk gawk tee");
 const expandHome = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? "~");
 /** The one plugin the person lets the bot install, from their own checkout of it. Any other path or option still waits for them. */
 const botInstalls = (args: Word[]) => args.length === 3 && args.every((w) => !w.open) && args[0].text === "plugin" && args[1].text === "install"
   && Boolean(process.env.HOME) && expandHome(args[2].text) === join(process.env.HOME!, "Developer/heyclyde/plugins/orca");
+/** The bot may propose a new bot as a card. Orca makes nothing until the person presses Create on it. Only these flags, each
+ * with a plain value: none that reaches another computer or hands over a workspace. */
+const OFFER_FLAGS = words("--name --purpose --template --agent --model --effort --watches --does --reports");
+function botOffers(args: Word[]): boolean {
+  if (args.some((w) => w.open) || args[0]?.text !== "bot" || args[1]?.text !== "create") return false;
+  let offer = false;
+  for (let i = 2; i < args.length; i++) {
+    const flag = args[i].text;
+    if (flag === "--offer") offer = true;
+    else if (OFFER_FLAGS.has(flag) && args[i + 1] && !args[i + 1].text.startsWith("-")) i++;
+    else if (flag !== "--json") return false;
+  }
+  return offer;
+}
+/** The person lets the bot work this computer's apps for them. Terminals would get round this guard, and password apps and system
+ * settings hold what only the person should touch, so those stay closed. A pid doesn't say which app it is. */
+const COMPUTER_USE = /^(capabilities|list-apps|launch-app|list-windows|get-app-state|wait|click|perform-secondary-action|scroll|drag|type-text|press-key|hotkey|paste-text|set-value)$/;
+const CLOSED_APPS = /^pid:|term|warp|ghostty|kitty|alacritty|hyper|console|script|automator|shortcuts|keychain|password|bitwarden|settings|preferences|securityagent/i;
+function botUsesComputer(args: Word[]): boolean {
+  if (args.some((w) => w.open) || args[0]?.text !== "computer" || !COMPUTER_USE.test(args[1]?.text ?? "")) return false;
+  if (args.some((w) => /^--(environment|pairing-code|app=)/.test(w.text))) return false;
+  const apps = args.flatMap((w, i) => (w.text === "--app" ? [args[i + 1]?.text ?? ""] : []));
+  return apps.length ? apps.length === 1 && apps[0] !== "" && !CLOSED_APPS.test(apps[0]) : /^(capabilities|list-apps)$/.test(args[1].text);
+}
 /** The one push the person lets the bot make: this plugin's main to its own GitHub repo, as a whole command by itself, so never forced and
  * never another branch. It only counts while the checkout still points at that repo. */
 function botPushes(script: string, ctx: Context): boolean {
@@ -198,7 +222,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   const unclear = (what: string) => (run.file ? null : `the guard can't tell ${what}. Write it out in full`), typed = run.ctx.codex && !run.file;
 
   if (run.ctx.bot && head.text === "./desk" && run.cwd === run.ctx.workspace) {
-    return BOT_DESK.test(args.map((w) => w.text).join(" ")) ? null : "the bot can only use ./desk offers, ./desk brief and ./desk start with a number";
+    return BOT_DESK.test(args.map((w) => w.text).join(" ")) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief and ./desk start with a number";
   }
   if (SHELLS.has(name) || name === "source" || name === "." || name === "eval") {
     if (name === "eval") return args.some((w) => w.open) ? unclear("what eval runs") : deep(args.map((w) => w.text).join(" "));
@@ -241,7 +265,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   if (REMOTE.has(name)) return !args.length || helps(args) ? null : `${name} reaches outside this computer`;
   if (AGENTS.has(name)) return helps(args) || /^(mcp list|config|doctor)\b/.test(verb(args)) ? null : `${name} would start another agent, and that one wouldn't have this guard`;
   if (name === "orca" || name === "orca-dev" || name === "orca-ide") {
-    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
+    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args) || botOffers(args) || botUsesComputer(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
   }
   if (Object.hasOwn(HOSTS, name)) {
     if (helps(args) || args.some((w) => w.text === "--help" || w.text === "--dry-run")) return null;
