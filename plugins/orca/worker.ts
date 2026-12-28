@@ -13,7 +13,8 @@ import { json } from "./core/json.ts";
 import { botOf, showChat, showWall } from "./core/place.ts";
 import { sheetPath } from "./core/prompt.ts";
 import { checkouts, cloneRepo, homeless, reposOf } from "./core/repos.ts";
-import { justAnswered, needOf, REPLY, replyMessage, stampNow, stillAsked, type Waits } from "./core/need.ts";
+import { type Ask, codeOf, openList, serve } from "./core/relay.ts";
+import { justAnswered, needOf, questionKey, REPLY, replyMessage, stampNow, stillAsked, unanswered, type Waits } from "./core/need.ts";
 import { type Answer, type Answers, type File, hides, planVersion, readFile } from "./core/sheet.ts";
 import { carryOn, findChats, findStarts, MOVED_ON, readBoard, readChats, start } from "./core/start.ts";
 import type { SheetData, WallData } from "./core/views.ts";
@@ -44,6 +45,9 @@ const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handl
   Object.fromEntries(Object.entries(handlers).map(([name, answer]) => [name, async (input: unknown) => json(await answer(input))])) as T;
 
 /** The worker's handlers, apart from Orca, so tests can give them a fake Orca and a fake Clyde. */
+/** Ends every answer the bot gives, so the chat knows who pressed. */
+const FOR_THEM = "\n\n(Clyde's bot answered this for the person, who told it to handle this quest.)";
+
 export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser, clone = cloneRepo }: Parts) {
   /** Clones that run, as null, and the ones that failed, with why. */
   const clones = new Map<string, string | null>();
@@ -421,7 +425,37 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     },
     /** Approves one action for its exact words, then tells the chat. The guard uses the approval up. */
     async "sheet.approve"({ launch: id, key, text }: { launch: string; key: string; text: string }) {
-      const launch = launchBy(id);
+      return await approveOn(launchBy(id), key, text);
+    },
+    /** The bot answers for the person, who told it to. It goes the same way as a click, and the chat is told who answered. */
+    async "bot.answer"({ quest, code, pick }: Ask): Promise<string> {
+      const launch = Object.values(home.read().launches).filter((l) => l.quest === quest && !l.cleared).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))[0];
+      if (!launch) throw new Error(`The wall never started #${quest}, so it has no sheet here.`);
+      const file = sheetOf(launch);
+      if (file?.kind !== "sheet" || file.launch !== launch.id) throw new Error(`#${quest}'s sheet can't be read.`);
+      const answers = await answersNow(launch.id);
+      if (!code) return openList(quest, file, answers);
+      const block = unanswered(file, answers).find((b) => codeOf(questionKey(b)) === code);
+      if (!block) throw new Error("That question isn't open any more. List them again.");
+      const key = questionKey(block);
+      let answer: Answer, said: string;
+      if (block.type === "action") {
+        if (pick !== "approve" && pick !== "no") throw new Error("Answer a command with approve or no.");
+        said = pick;
+        answer = pick === "approve" ? await approveOn(launch, key, block.text, FOR_THEM)
+          : await send(launch, key, "no", () => ({ text: `From the sheet for quest #${quest}: don't run this:\n\n${block.text}${FOR_THEM}` }));
+      } else {
+        const option = block.options[Number(pick) - 1];
+        if (!option) throw new Error(`Pick an option from 1 to ${block.options.length}.`);
+        said = option.label;
+        answer = await send(launch, key, said, () => ({ text: `From the sheet for quest #${quest}: "${block.question}" My answer: ${said}${option.text ? ` (${option.text})` : ""}.${FOR_THEM}` }));
+      }
+      if (answer.phase !== "sent") throw new Error(`"${said}" may not have arrived: ${answer.error ?? answer.phase}`);
+      return `Sent to #${quest}: ${said}`;
+    },
+  });
+
+  async function approveOn(launch: Launch, key: string, text: string, by = "") {
       if (!launch.workspace) throw new Error("This quest has no workspace.");
       if (hides(text)) throw new Error("This action has characters that don't show, so it can't be approved.");
       const workspace = realpathSync(launch.workspace), more = (launch.more ?? []).map((m) => realpathSync(m.path));
@@ -433,12 +467,11 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
           refused: () => withdraw(home.approvals, workspace, text),
           text: () => {
             const commit = approve(home.approvals, workspace, text, undefined, more, clicked.work);
-            return `From the sheet for quest #${launch.quest}: approved, once, for the work as it is now at ${commit.slice(0, 9)}. Run exactly this from ${workspace}, before you change any file:\n\n${text}`;
+            return `From the sheet for quest #${launch.quest}: approved, once, for the work as it is now at ${commit.slice(0, 9)}. Run exactly this from ${workspace}, before you change any file:\n\n${text}${by}`;
           },
         };
       }, text);
-    },
-  });
+  }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -446,6 +479,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   installScripts(dirname(fileURLToPath(import.meta.url)), home.app);
   const answers = desk(orca, { clyde: connectClyde(), orca: orcaCli, home });
   for (const [name, answer] of Object.entries(answers)) orca.panels.handle(name, answer as Parameters<typeof orca.panels.handle>[1]);
+  // The bot's answers come in through the desk's folder. One look at a time.
+  let looking = false;
+  setInterval(() => {
+    if (looking) return;
+    looking = true;
+    serve(home, answers["bot.answer"]).catch((e) => console.error("relay:", e)).finally(() => (looking = false));
+  }, 1_000).unref?.();
   orca.commands.register("wall", async () => void await answers["wall.show"]());
   orca.commands.register("chat", async () => void await answers["bot.chat"]());
   // The bar says what went wrong by itself.

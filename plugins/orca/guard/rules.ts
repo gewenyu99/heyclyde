@@ -69,7 +69,7 @@ const AGENTS = words("claude codex gemini opencode cursor-agent paseo grok amp d
 const PUSH_ALIAS = /^(gp|gpf!?|gpsup|gpsupf|gpd|gpoat|gpod|gpu|gpv|ggp|ggpush|ggf|ggfl|ggpnp|gpush)$/;
 const ORCA_READS = /^(status|search|agent-context|file open|agent (list|show|read|wait|installed|models)|worktree (list|show|current|ps)|repo list|skills (list|get|installed)|automations (list|show|runs))\b/;
 
-const BOT_DESK = /^(todo|offers|brief( daily)?|start \d+)$/, BOT_NOTES = /^bot (list|chats|asks|item|work|look-around|new-chat|connectors)\b/;
+const BOT_DESK = /^(todo|offers|brief( daily)?|start \d+|answer \d+( [0-9a-f]{6} ([1-9]|approve|no))?)$/, BOT_NOTES = /^bot (list|chats|asks|item|work|look-around|new-chat|connectors)\b/;
 const BOT_MEMORY_MSG = "Clyde is the bot's only memory, so Orca's built-in bot memory is off";
 const BOT_FS = words("cd ls ll cat bat head tail less more find rg grep egrep fgrep ag tree stat file rm rmdir mv cp ln mkdir touch open sed awk gawk tee");
 const expandHome = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? "~");
@@ -222,7 +222,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   const unclear = (what: string) => (run.file ? null : `the guard can't tell ${what}. Write it out in full`), typed = run.ctx.codex && !run.file;
 
   if (run.ctx.bot && head.text === "./desk" && run.cwd === run.ctx.workspace) {
-    return BOT_DESK.test(args.map((w) => w.text).join(" ")) ? null : "the bot can only use ./desk todo, ./desk offers, ./desk brief and ./desk start with a number";
+    return BOT_DESK.test(args.map((w) => w.text).join(" ")) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief and ./desk start with a number";
   }
   if (SHELLS.has(name) || name === "source" || name === "." || name === "eval") {
     if (name === "eval") return args.some((w) => w.open) ? unclear("what eval runs") : deep(args.map((w) => w.text).join(" "));

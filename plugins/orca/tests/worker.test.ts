@@ -569,3 +569,23 @@ test("the wall reads how a clone goes, and asking twice clones once", async () =
   assert.deepEqual(await clones(), {});
   await assert.rejects(it["repo.clone"]({ repo: "nowhere" }), /owner\/repo/);
 });
+
+// The person told the bot to handle a quest. Its answers go the same way as clicks, and the chat hears who gave them.
+test("the bot lists a sheet's questions and answers them for the person", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, answer = d["bot.answer"];
+  execFileSync("git", ["init", "-q", ws]), execFileSync("git", ["-C", ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+  writeSheet(ws, [{ type: "decision", question: "Which one?", options: [{ label: "Red", text: "Warm" }, { label: "Blue" }] }, { type: "action", command: "git push", why: "Ships it." }]);
+  const list = await answer({ quest: 7 }), [ask, run] = [...list.matchAll(/^([0-9a-f]{6}) /gm)].map((m) => m[1]);
+  assert.match(list, /1\. Red: Warm/);
+  await assert.rejects(answer({ quest: 7, code: ask, pick: "3" }), /1 to 2/);
+  await assert.rejects(answer({ quest: 7, code: run, pick: "1" }), /approve or no/);
+  await assert.rejects(answer({ quest: 8 }), /never started/);
+  assert.equal(await answer({ quest: 7, code: ask, pick: "1" }), "Sent to #7: Red");
+  assert.equal(await answer({ quest: 7, code: run, pick: "approve" }), "Sent to #7: approve");
+  assert.ok(isApproved(d.home.approvals, realpathSync(ws), "git push"));
+  const sent = d.orca.calls.filter((c: string[]) => c[0] === "agent" && c[1] === "send").map((c: string[]) => c[3]);
+  assert.equal(sent.length, 2);
+  for (const text of sent) assert.match(text, /Clyde's bot answered this for the person/);
+  await assert.rejects(answer({ quest: 7, code: ask, pick: "2" }), /isn't open any more/);
+  assert.match(await answer({ quest: 7 }), /Nothing on #7's sheet/);
+});
