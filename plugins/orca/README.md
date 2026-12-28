@@ -82,6 +82,8 @@ First setup selects Opus 5.6 with medium effort. If Orca rejects the model, upda
 
 For Clyde's face, click the bot's picture, press **Upload** and pick [bot/clyde.png](bot/clyde.png). Turn off **Memory upkeep** in **Bot settings → Schedule** so Orca doesn't run `Tidy memory` against its built-in bot memory (Clyde is the bot's only memory, and the guard blocks `MEMORY.md`, `memory/`, and `orca bot memory`). Orca has no command for those two UI steps.
 
+`./desk todo` lists every open job of every bot in this Orca, with what needs you first. A bot whose jobs can't be read is named instead of left out.
+
 The scheduled morning brief runs `./desk brief daily` to record when it checked for finished quests. The next scheduled brief counts completions timestamped at or after the start of this check. An on-demand `./desk brief` leaves that time alone. After updating the plugin, rerun setup to refresh the instructions. If you edited `SOUL.md`, setup preserves your version, so include both commands in it.
 
 Setup writes the bot's `SOUL.md` ([bot/SOUL.md](bot/SOUL.md)), puts the guard below in its folder, sets its model, and makes two automations: a check every 10 minutes that wakes the bot only for a new urgent quest, and the brief at 09:00. Change any of them in Orca. While pickup is on, urgent quests start by themselves and the bot offers none. Each offer is also an item on the bot's Home page with **Start it** and **Not now**, and it counts as "needs you" in the sidebar. Quick work and explicitly asked work run directly in Clyde's chat; hefty projects go on the quest board.
@@ -102,7 +104,7 @@ Before a chat starts, the plugin puts a guard in the workspace's `.claude/settin
 - any command it can't read, such as `$TOOL push`
 - in Codex, a bare `bash` or `python3`, because Codex can type into it later and no hook sees that
 
-Reading and fetching pass. If the guard itself fails, it refuses the call. Clyde's bot can also run `orca plugin install ~/Developer/heyclyde/plugins/orca`, so it can update this plugin from your checkout, and `git -C ~/Developer/heyclyde push origin main` while that checkout's origin is `gewenyu99/heyclyde`. It can also propose a new bot as a card with `orca bot create --offer`, and only your press on that card creates it. Any other plugin command or push, a forced one included, is refused.
+Reading and fetching pass. If the guard itself fails, it refuses the call. Clyde's bot can also run `orca plugin install ~/Developer/heyclyde/plugins/orca`, so it can update this plugin from your checkout, and `git -C ~/Developer/heyclyde push origin main` while that checkout's origin is `gewenyu99/heyclyde`. It can also propose a new bot as a card with `orca bot create --offer`, and only your press on that card creates it. With `orca computer` it can work this computer's apps for you, but not terminals, password apps or system settings. Any other plugin command or push, a forced one included, is refused.
 
 An agent that needs one of these puts the exact command on its sheet. **Approve once** lets those exact words through one time, from that workspace, after checking the commit, tracked changes and Git status against what you clicked. If another of your hooks refuses the call first, the approval stays good for the next try.
 

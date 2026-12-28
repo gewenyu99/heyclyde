@@ -13,6 +13,7 @@ import { type Checkout, checkouts, homeless, reposOf } from "./repos.ts";
 import { CLAUDE_EFFORT, CLAUDE_MODEL, readBoard, readChats, start } from "./start.ts";
 import { agentFor, startsHere, type Chats, latest, launchOf, type Quest, stampOf, wallOf } from "./wall.ts";
 import { botOf, wallFile } from "./place.ts";
+import { todo } from "./todo.ts";
 import { guardFolder } from "./workspace.ts";
 
 export type Deps = { clyde: Clyde; orca: Orca; home: Home; repos?: () => Promise<Checkout[]>; codex?: () => Promise<string | null>; now?: () => Date };
@@ -195,6 +196,7 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
     if (command === "check") process.exit(await check(deps) ? 0 : 1);
     if (command === "offers") console.log(await offers(deps));
     else if (command === "brief") console.log(await brief(deps, arg === "daily"));
+    else if (command === "todo") console.log(await todo(deps.orca));
     else if (command === "start" && id) console.log((await start(deps, { from: "desk", id })).reason);
     else if (command === "doctor") {
       const { ok, text } = await doctor(deps, JSON.parse(readFileSync(join(import.meta.dirname, "../orca-plugin.json"), "utf8")).version);
@@ -206,7 +208,7 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
       installScripts(dirname(import.meta.dirname), realpathSync(deps.home.dir) + "/app");
       console.log(await setup(deps, arg || "Clyde"));
     }
-    else throw new Error("Use: desk offers, desk brief, or desk start <number>.");
+    else throw new Error("Use: desk todo, desk offers, desk brief, or desk start <number>.");
   } catch (e) {
     console.error((e as Error).message);
     process.exit(1);

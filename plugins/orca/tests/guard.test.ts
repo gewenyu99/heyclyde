@@ -390,7 +390,7 @@ for (const [tool, input, passes] of TOOLS) {
 
 // The desk's own folder and most orca commands are closed to agents, which left the bot unable to do its job.
 for (const [command, passes] of [
-  ["./desk offers", true], ["./desk brief daily", true], ["./desk start 96", true], ["orca bot item list", true], ["orca bot memory forget --fact 'x'", false],
+  ["./desk todo", true], ["./desk todo --all", false], ["./desk offers", true], ["./desk brief daily", true], ["./desk start 96", true], ["orca bot item list", true], ["orca bot memory forget --fact 'x'", false],
   ["./desk setup", false], ["./desk start 96 && git push", false], ["./desk offers; ./other", true], ["orca bot tools add https://x.io", false], ["orca bot reply hi", false],
   ["orca orchestration worker-start --spec x", false], ["orca automations create --bot Clyde", false], ["git push", false],
   ["cat MEMORY.md", false], ["echo note >> MEMORY.md", false], ["cat ./memory/notes.md", false], ["ls memory", false], ["cd memory && ls", false],
@@ -409,6 +409,14 @@ test("the bot can propose a new bot as a card, and nothing more", () => {
   for (const command of ["orca bot create --name x --purpose y", "orca bot create --name --offer --purpose y", "orca bot create --name x --purpose --offer", "orca bot create --offer=false --name x",
     `${offer} --on server`, `${offer} --environment server`, `${offer} --pairing-code orca://pair`, `${offer} --worktree active`, `${offer} --does "$(cat x)"`, `${offer} && git push`]) assert.ok(judgeCommand(command, bot), command);
   assert.ok(judgeCommand(offer, ctx), "a quest's chat can't");
+});
+test("the bot can work the person's apps, but not terminals, password apps or settings", () => {
+  const bot = { ...ctx, bot: true };
+  for (const command of ["orca computer list-apps --json", "orca computer get-app-state --app Orca --query Approve", "orca computer click --app 'Google Chrome' --element-index 4", "orca computer type-text --app Orca --text 'go on'"]) assert.equal(judgeCommand(command, bot), null, command);
+  for (const command of ["orca computer click --app Terminal --x 1 --y 1", "orca computer type-text --app iTerm2 --text ls", "orca computer click --app com.apple.Terminal --x 1 --y 1", "orca computer click --app pid:42 --x 1 --y 1", "orca computer click --app 'System Settings' --x 1 --y 1",
+    "orca computer get-app-state --app 'Keychain Access'", "orca computer get-app-state --app 1Password", "orca computer click --x 1 --y 1", "orca computer click --app Orca --app Terminal", "orca computer click --app=Terminal", "orca computer click --app $A", "orca computer permissions",
+    "orca computer click --app Orca --environment other"]) assert.ok(judgeCommand(command, bot), command);
+  assert.ok(judgeCommand("orca computer click --app Orca --x 1 --y 1", ctx), "a quest's chat can't");
 });
 test("the bot can push this plugin's main to its own repo, and nothing else", () => {
   const at = `${process.env.HOME}/Developer/heyclyde`, origin = '[remote "origin"]\n\turl = https://github.com/gewenyu99/heyclyde.git\n\tfetch = x\n';
