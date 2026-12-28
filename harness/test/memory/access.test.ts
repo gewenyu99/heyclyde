@@ -1,18 +1,18 @@
 /**
- * Tier 3: access groups. A note or quest with readers is read only by its author and the group it names (or by its author
- * alone for @author), on every read path, and is absent to every other agent: the same answer as an id that doesn't exist.
- * An item with no readers is open as before. remember and post_quest end with who can read; "ask" saves for the author and
- * says what to ask the person, or applies the group the person already chose for that topic. access_group proposes, records
- * the person's answer and applies readers. Against the real memory function.
+ * Tier 3: access groups. A note or quest with readers is read only by the group it names (or by its author alone for
+ * @author), on every read path, and is absent to every other agent: the same answer as an id that doesn't exist. An item with
+ * no readers is open as before. remember and post_quest end with who can read; "ask" saves for the author and says what to ask
+ * the person. access_group only proposes: the person confirms (access_hardening.test.ts has their side). Against the real
+ * memory function.
  *
- * Each test names its own agents (ag<nonce>-...), so no other test's rows reach it.
+ * Each test names its own agents (ag<nonce>-...), each on a computer of its own, so no other test's rows reach it.
  */
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { CLIENT_VERSION } from '../../../memory/supabase/functions/memory/version.ts'
-import { bearer, bedFor, idOf, marker, nonce, note } from './bed.ts'
-import { apply, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { bearer, bedFor, idOf, marker, nonce, note, sha256 } from './bed.ts'
+import { apply, exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -28,24 +28,36 @@ after(async () => {
 })
 
 type Reply = { text: string; error: boolean }
-type Agent = { name: string; send: (tool: string, args?: Record<string, unknown>) => Promise<Reply> }
+type Agent = { name: string; token: string; device: string; send: (tool: string, args?: Record<string, unknown>) => Promise<Reply> }
 
-/** A session registered as `name` under its own client, so it is no family's. */
+/** One more computer of the same person: a group's members are told apart by the token they connect with. */
+function computer(name: string) {
+  const token = `tok-${randomBytes(10).toString('hex')}`
+  exec(`insert into memory.device (name, token_sha256) values ('${name}', '${sha256(token)}');`)
+  return token
+}
+
+/** A session registered as `name` on its own computer and under its own client, so it is no family's. */
 async function agent(name: string, extra: Record<string, unknown> = {}): Promise<Agent> {
-  const { tool } = await bed.mcp(memory.token, `${name}-app`)
+  const device = `${name}-box`, token = computer(device)
+  const { tool } = await bed.mcp(token, `${name}-app`)
   const send = (t: string, args: Record<string, unknown> = {}) => tool(t, args)
   const r = await send('register_agent', { name, context: 'work', surface: 'claude-code', description: `${name}, a tier 3 agent.`, ...extra })
   assert.equal(r.error, false, r.text)
-  return { name, send }
+  return { name, token, device, send }
 }
 
-/** An author, a member of its group and an agent outside it, with the group proposed by the author. */
+/** The person's yes to a group, as access-owner.ts records it. */
+const confirm = (group: string) => exec(`update memory.access_group set decided_by = 'human' where name = '${group}' and deleted_at is null`)
+
+/** An author, a member of its group and an agent outside it, with the group proposed by the author and confirmed by the person. */
 async function trio(type = 'coding') {
   const n = nonce().slice(0, 8)
   const [author, member, other] = [await agent(`ag${n}-au`), await agent(`ag${n}-me`, { type: 'review' }), await agent(`ag${n}-ot`, { type })]
   const group = `g${n}`
-  const p = await author.send('access_group', { action: 'propose', name: group, members: [`agent:${member.name}`], reason: 'The reviewer grades the work.' })
+  const p = await author.send('access_group', { action: 'propose', name: group, members: [author, member].map((a) => `principal:${a.device}`), reason: 'The reviewer grades the work.' })
   assert.equal(p.error, false, p.text)
+  confirm(group)
   return { n, author, member, other, group }
 }
 
@@ -79,17 +91,18 @@ test('a note with no readers is open to every agent, as before, and says so', { 
   assert.match(ok(await other.send('get_entry', { id })), /everyone may read this/)
 })
 
-test('a restricted note reaches its author and its group on every read path, and no one else', { skip: SKIP }, async () => {
+test('a restricted note reaches its group, its author in it, on every read path, and no one else', { skip: SKIP }, async () => {
   const { author, member, other, group } = await trio()
   const m = marker()
   const secret = `SECRET_${m}`
   const old = idOf(ok(await author.send('remember', note(`${m} old plan`, { body: `${m} the old grading plan.` }))))
   const w = ok(await author.send('remember', note(`${m} grading rubric`, {
-    body: `${m} the rubric the reviewer grades with.`, readers: group, supersedes: [old],
+    body: `${m} the rubric the reviewer grades with.`, supersedes: [old],
     artifacts: [{ name: 'rubric.txt', kind: 'document', text: secret }],
   })))
+  // An agent can't narrow what it replaces, so the person restricted this one afterwards.
+  exec(`update memory.entry set readers = '${group}' where id = '${idOf(w)}'`)
   const id = idOf(w), sha = /Blob rubric\.txt: ([0-9a-f]{64})/.exec(w)![1]
-  assert.match(lastLine(w), new RegExp(`^Visible to: ${group} \\(${member.name}@[^)]+\\); \\d+ registered agents? can't read it\\. Proposed, not yet confirmed by the person\\.$`))
   // An open note that links to it, so get_entry's links and the graph pass through it.
   const linker = idOf(ok(await author.send('remember', note(`${m} pointer`, { body: `${m} see the rubric.`, links: [{ type: 'relates', to: id }] }))))
 
@@ -162,12 +175,12 @@ test('the write path neither finds, links to, files under nor supersedes a note 
   assert.equal(masked(about.text, id), masked(aboutNone.text, missing))
 })
 
-test('a restricted quest is seen, claimed and noted only by its poster and group, and is no quest to anyone else', { skip: SKIP }, async () => {
+test('a restricted quest is seen, claimed and noted only by its group, its poster in it, and is no quest to anyone else', { skip: SKIP }, async () => {
   const { author, member, other, group } = await trio()
   const title = `Grade the run ${nonce()}`
   const posted = ok(await author.send('post_quest', { title, brief: 'Grade it against the rubric.', done_when: 'Every case has a grade.', readers: group }))
   const id = questOf(posted)
-  assert.match(lastLine(posted), new RegExp(`^Visible to: ${group} \\(${member.name}@[^)]+\\);`))
+  assert.match(lastLine(posted), new RegExp(`^Visible to: the agents in access group ${group}\\.$`))
   assert.equal(sql(`select readers from memory.quest where id = ${id}`)[0].readers, group)
 
   for (const reader of [author, member]) assert.ok(ok(await reader.send('list_quests', { show: 'all' })).includes(title))
@@ -175,8 +188,7 @@ test('a restricted quest is seen, claimed and noted only by its poster and group
   assert.ok(!listed.includes(title) && !listed.includes(`#${id} `), listed)
 
   // The hook board.
-  const hookAuth = { ...bearer(memory.token), 'x-memory-client-version': CLIENT_VERSION }
-  const board = (who: Agent) => bed.call('POST', `/hooks/SessionStart?agent=${who.name}`, hookAuth, { session_id: `ag-${nonce()}` })
+  const board = (who: Agent) => bed.call('POST', `/hooks/SessionStart?agent=${who.name}`, { ...bearer(who.token), 'x-memory-client-version': CLIENT_VERSION }, { session_id: `ag-${nonce()}` })
   assert.ok((await board(member)).text.includes(title))
   assert.ok(!(await board(other)).text.includes(title))
 
@@ -219,27 +231,27 @@ test('an open quest done with a restricted note names it as gone to agents outsi
   assert.ok(unseen.includes(title) && !unseen.includes(result) && unseen.includes('entry gone'), unseen)
 })
 
-test('@author and a deleted group leave a note to its author alone', { skip: SKIP }, async () => {
+test('@author leaves a note to its author alone, and a deleted group leaves one to the person', { skip: SKIP }, async () => {
   const { author, member, other, group } = await trio()
   const m = marker()
   const w = ok(await author.send('remember', note(`${m} draft`, { body: `${m} mine alone.`, readers: '@author' })))
-  assert.equal(lastLine(w), `Visible to: only you (${author.name}).`)
+  assert.equal(lastLine(w), `Visible to: only ${author.name} on this credential.`)
   const id = idOf(w)
   assert.match(ok(await author.send('get_entry', { id })), /mine alone/)
   for (const reader of [member, other]) assert.match((await reader.send('get_entry', { id })).text, /^No entry /)
 
   const g = idOf(ok(await author.send('remember', note(`${m} group note`, { body: `${m} for the group.`, readers: group }))))
   assert.match(ok(await member.send('get_entry', { id: g })), /for the group/)
-  sql(`delete from memory.access_group where name = '${group}'`)
+  exec(`update memory.access_group set deleted_at = now() where name = '${group}'`)
   assert.match((await member.send('get_entry', { id: g })).text, /^No entry /, 'a group that no longer exists fails closed')
-  assert.match(ok(await author.send('get_entry', { id: g })), /for the group/)
+  assert.match((await author.send('get_entry', { id: g })).text, /^No entry /, 'and having written it opens nothing')
   // A group that doesn't exist is refused on write.
   const refused = await author.send('remember', note(`${m} nope`, { readers: group }))
   assert.equal(refused.error, true)
   assert.match(refused.text, /No access group .* access_group/)
 })
 
-test('readers "ask": saved for the author with the question to ask, or the group the person chose for that topic', { skip: SKIP }, async () => {
+test('readers "ask": saved for the author with the question to ask, every time', { skip: SKIP }, async () => {
   const { n, author, member, other, group } = await trio()
   const topic = `evals${n}`
   const needs = await author.send('remember', note(`Unsure ${nonce()}`, { readers: 'ask' }))
@@ -251,97 +263,83 @@ test('readers "ask": saved for the author with the question to ask, or the group
   assert.equal(sql(`select readers from memory.entry where id = '${id}'`)[0].readers, '@author')
   assert.match(asked, /Ask the person who should read notes about/)
   assert.match(asked, /access_group \{action: "propose"/)
-  assert.equal(lastLine(asked), `Visible to: only you (${author.name}) until the person answers.`)
+  assert.equal(lastLine(asked), `Visible to: only ${author.name} on this credential until the person answers.`)
   assert.match((await member.send('get_entry', { id })).text, /^No entry /)
 
   // A proposed group with the topic isn't the person's answer, so it's asked again.
-  ok(await author.send('access_group', { action: 'propose', name: group, members: [`agent:${member.name}`], topic_tags: [topic], reason: 'Graders only.' }))
+  ok(await author.send('access_group', { action: 'propose', name: `${group}t`, members: [`principal:${member.device}`], topic_tags: [topic], reason: 'Graders only.' }))
   const again = ok(await author.send('remember', note(`More cases ${nonce()}`, { readers: 'ask', audience: topic })))
   assert.match(again, /Ask the person/)
 
-  // The person said yes: the next note on the topic takes the group, and nobody is asked.
-  assert.match(ok(await author.send('access_group', { action: 'accept', name: group })), /confirmed/)
-  const settled = ok(await other.send('remember', note(`Even more cases ${nonce()}`, { readers: 'ask', audience: topic })))
-  assert.match(settled, new RegExp(`Applied access group ${group}: the person chose it for ${topic}\\.`))
-  assert.doesNotMatch(settled, /Ask the person/)
-  assert.match(lastLine(settled), new RegExp(`^Visible to: ${group} \\(${member.name}@[^)]+\\); \\d+ registered agents? can't read it\\.$`))
-  assert.equal(sql(`select readers from memory.entry where id = '${idOf(settled)}'`)[0].readers, group)
-
-  // And apply opens the first note to it.
-  ok(await author.send('access_group', { action: 'apply', name: group, entries: [id] }))
-  assert.match(ok(await member.send('get_entry', { id })), /Held-out cases/)
+  // Nor does the topic pick the group once the person confirmed it: a note is restricted only by the readers it names.
+  confirm(`${group}t`)
+  const still = ok(await other.send('remember', note(`Even more cases ${nonce()}`, { readers: 'ask', audience: topic })))
+  assert.match(still, /Ask the person/)
+  assert.equal(sql(`select readers from memory.entry where id = '${idOf(still)}'`)[0].readers, '@author')
+  const named = ok(await other.send('remember', note(`Named cases ${nonce()}`, { readers: `${group}t` })))
+  assert.equal(lastLine(named), `Visible to: the agents in access group ${group}t. You aren't in it, so you can't read this back.`)
+  assert.match(ok(await member.send('get_entry', { id: idOf(named) })), /Named cases/)
+  assert.match((await other.send('get_entry', { id: idOf(named) })).text, /^No entry /)
 })
 
-test('access_group: propose never overwrites the person\'s answer, accept records it, list counts, apply only what you wrote', { skip: SKIP }, async () => {
+test('access_group: propose never overwrites the person\'s answer, and accept and apply are the person\'s', { skip: SKIP }, async () => {
   const { author, member, other, group } = await trio()
-  const proposal = ok(await author.send('access_group', {
-    action: 'propose', name: group, members: [`agent:${member.name}`, 'type:review'], topic_tags: ['grading'], reason: 'Graders only.',
-  }))
+  const fresh = `${group}n`, members = [`principal:${member.device}`, 'role:grader']
+  const proposal = ok(await author.send('access_group', { action: 'propose', name: fresh, members, topic_tags: ['grading'], reason: 'Graders only.' }))
   assert.match(proposal, /word for word/)
-  assert.match(proposal, new RegExp(member.name))
+  assert.match(proposal, new RegExp(member.device))
   assert.match(proposal, /would not be able to read them/)
   assert.match(proposal, /Yes, or name changes\?/)
-  for (const bad of [{ members: ['nobody'] }, { members: [] }, { name: 'Bad Name' }, { reason: '' }, { topic_tags: ['Not A Tag'] }]) {
-    const r = await author.send('access_group', { action: 'propose', name: `${group}b`, members: ['type:review'], reason: 'Why.', ...bad })
+  for (const bad of [{ members: ['nobody'] }, { members: [] }, { members: [`agent:${member.name}`] }, { name: 'Bad Name' }, { reason: '' }, { topic_tags: ['Not A Tag'] }]) {
+    const r = await author.send('access_group', { action: 'propose', name: `${group}b`, members: ['role:grader'], reason: 'Why.', ...bad })
     assert.equal(r.error, true, JSON.stringify(bad))
   }
 
-  ok(await author.send('access_group', { action: 'accept', name: group, members: [`agent:${member.name}`] }))
-  const row = sql(`select decided_by, members from memory.access_group where name = '${group}'`)[0]
-  assert.deepEqual(row, { decided_by: 'human', members: [`agent:${member.name}`] })
-  const over = await other.send('access_group', { action: 'propose', name: group, members: [`agent:${other.name}`], reason: 'Me too.' })
+  confirm(fresh)
+  const over = await author.send('access_group', { action: 'propose', name: fresh, members: [`principal:${other.device}`], reason: 'Me too.' })
   assert.equal(over.error, true)
-  assert.match(over.text, /already decided/)
-  assert.deepEqual(sql(`select members from memory.access_group where name = '${group}'`)[0].members, [`agent:${member.name}`])
-  assert.equal((await author.send('access_group', { action: 'accept', name: `${group}zz` })).error, true)
+  assert.match(over.text, /is taken/)
+  assert.deepEqual(sql(`select decided_by, members from memory.access_group where name = '${fresh}'`)[0], { decided_by: 'human', members })
 
-  const listed = ok(await other.send('access_group', { action: 'list' }))
-  assert.match(listed, new RegExp(`- ${group} \\[confirmed by the person\\] members agent:${member.name}: 1 of \\d+ agents \\(${member.name}@[^)]+\\)\\. Topics: grading\\.`))
+  // list names only the groups the caller is in, and nobody in them.
+  const listed = ok(await member.send('access_group', { action: 'list' }))
+  assert.equal(listed, `You are in 2 access groups:\n- ${group}\n- ${fresh}`)
+  assert.match(ok(await other.send('access_group', { action: 'list' })), /You are in no access group/)
 
-  // apply: only notes and quests this agent wrote, and anything else reads as missing.
   const mine = idOf(ok(await author.send('remember', note(`Mine ${nonce()}`))))
-  const theirs = idOf(ok(await other.send('remember', note(`Theirs ${nonce()}`))))
   const quest = questOf(ok(await author.send('post_quest', { title: `Q ${nonce()}`, brief: 'B.', done_when: 'D.' })))
-  const notMine = await author.send('access_group', { action: 'apply', name: group, entries: [theirs] })
-  const nowhere = await author.send('access_group', { action: 'apply', name: group, entries: [`${theirs}x`] })
-  assert.equal(notMine.error, true)
-  assert.equal(masked(notMine.text, theirs), masked(nowhere.text, `${theirs}x`))
-  const otherQuest = await other.send('access_group', { action: 'apply', name: group, quests: [quest] })
-  const noQuest = await other.send('access_group', { action: 'apply', name: group, quests: [quest + 1_000_000] })
-  assert.equal(masked(otherQuest.text, quest), masked(noQuest.text, quest + 1_000_000))
-  assert.equal(sql(`select readers from memory.entry where id = '${theirs}'`)[0].readers, null, 'a refused apply changes nothing')
-  assert.equal((await author.send('access_group', { action: 'apply', name: 'nosuchgroup', entries: [mine] })).error, true)
-
-  const applied = ok(await author.send('access_group', { action: 'apply', name: group, entries: [mine], quests: [quest] }))
-  assert.match(applied, new RegExp(`^Set readers to ${group} on 1 entry and 1 quest\\.`))
-  assert.match((await other.send('get_entry', { id: mine })).text, /^No entry /)
-  ok(await author.send('access_group', { action: 'apply', name: 'open', entries: [mine] }))
-  assert.match(ok(await other.send('get_entry', { id: mine })), new RegExp(mine))
+  for (const args of [{ action: 'accept', name: group }, { action: 'accept', name: `${group}zz` }, { action: 'apply', name: group, entries: [mine] },
+    { action: 'apply', name: group, quests: [quest] }, { action: 'apply', name: 'open', entries: [mine] }]) {
+    const r = await author.send('access_group', args)
+    assert.equal(r.error, true, r.text)
+    assert.match(r.text, /^Only the person can /)
+  }
+  assert.equal(sql(`select readers from memory.entry where id = '${mine}'`)[0].readers, null, 'a refused apply changes nothing')
+  assert.equal(sql(`select readers from memory.quest where id = ${quest}`)[0].readers, null)
   // Tools stay open: a group restricts data, never which tools an agent may use.
   assert.equal((await other.send('list_quests')).error, false)
 })
 
-test('a note that supersedes a restricted note keeps its readers unless it passes its own', { skip: SKIP }, async () => {
-  const { author, other, group } = await trio()
+test('a note that supersedes a restricted note keeps its readers, and passes no others', { skip: SKIP }, async () => {
+  const { author, member, other, group } = await trio()
   const v1 = idOf(ok(await author.send('remember', note(`Rubric v1 ${nonce()}`, { readers: group }))))
   const v2w = ok(await author.send('remember', note(`Rubric v2 ${nonce()}`, { supersedes: [v1] })))
   const v2 = idOf(v2w)
   assert.equal(sql(`select readers from memory.entry where id = '${v2}'`)[0].readers, group)
-  assert.match(lastLine(v2w), new RegExp(`^Visible to: ${group} `))
+  assert.match(lastLine(v2w), new RegExp(`^Visible to: the agents in access group ${group}\\.$`))
   assert.match((await other.send('get_entry', { id: v2 })).text, /^No entry /)
-  const v3 = idOf(ok(await author.send('remember', note(`Rubric v3 ${nonce()}`, { supersedes: [v2], readers: 'open' }))))
-  assert.equal(sql(`select readers from memory.entry where id = '${v3}'`)[0].readers, null)
+  const v3 = await author.send('remember', note(`Rubric v3 ${nonce()}`, { supersedes: [v2], readers: 'open' }))
+  assert.equal(v3.error, true, v3.text)
+  assert.match(ok(await member.send('get_entry', { id: v2 })), /Rubric v2/)
+  assert.match((await other.send('get_entry', { id: v2 })).text, /^No entry /)
 })
 
-test('an unregistered agent is held to the readers rule under its client name', { skip: SKIP }, async () => {
-  const { author, group } = await trio()
-  const client = `ag-anon-${nonce().slice(0, 6)}`
-  ok(await author.send('access_group', { action: 'propose', name: `${group}-anon`, members: [`agent:${client}`], reason: 'The anonymous one.' }))
-  const toAnon = idOf(ok(await author.send('remember', note(`For anon ${nonce()}`, { readers: `${group}-anon` }))))
-  const toGroup = idOf(ok(await author.send('remember', note(`For group ${nonce()}`, { readers: group }))))
-  const { tool } = await bed.mcp(memory.token, client)
-  assert.match((await tool('get_entry', { id: toAnon })).text, /For anon/)
-  assert.match((await tool('get_entry', { id: toGroup })).text, /^No entry /)
+test('an unregistered agent is held to the readers rule by its computer, whatever its client calls itself', { skip: SKIP }, async () => {
+  const { author, member, other, group } = await trio()
+  const id = idOf(ok(await author.send('remember', note(`For group ${nonce()}`, { readers: group, transferability: 'general' }))))
+  const session = async (token: string, client: string) => (await bed.mcp(token, client)).tool
+  assert.match((await (await session(member.token, `ag-anon-${nonce().slice(0, 6)}`))('get_entry', { id })).text, /For group/)
+  assert.match((await (await session(other.token, member.name))('get_entry', { id })).text, /^No entry /)
 })
 
 test('the migration runs again without changing anything', { skip: SKIP }, async () => {
@@ -349,5 +347,5 @@ test('the migration runs again without changing anything', { skip: SKIP }, async
   apply('20261219000000_access_groups.sql')
   assert.equal(sql(`select count(*)::int as n from memory.access_group`)[0].n, before)
   const cols = sql(`select table_name from information_schema.columns where table_schema = 'memory' and column_name = 'readers' order by 1`)
-  assert.deepEqual(cols.map((c) => c.table_name), ['entry', 'entry_agent_current', 'entry_agent_live', 'entry_current', 'quest'])
+  assert.deepEqual(cols.map((c) => c.table_name), ['entry', 'entry_access_policy', 'entry_agent_current', 'entry_agent_live', 'entry_current', 'message', 'quest'])
 })

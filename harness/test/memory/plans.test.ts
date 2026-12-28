@@ -18,8 +18,10 @@ import { WEN_ID } from './tenants.ts'
 
 const PLANS = '20261116030000_plans.sql'
 const ACCESS = '20261219000000_access_groups.sql'
+const HARDEN = '20261229000000_harden_access_groups_slice1.sql'
 const PILE = '20261223000000_quest_pile.sql'
-const CLEANUP = '20261228120000_amnestics_forget_redact_v4.sql'
+const CLEANUP = '20261229120000_amnestics_forget_redact_v4.sql'
+const SHARED_BINDINGS = '20261228000000_shared_connection_bindings.sql'
 const TTL = 1500
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -103,6 +105,25 @@ test('R50: the allowlist and comp move together', { skip: SKIP }, async () => {
     assert.deepEqual(comp(), [])
     await lapse()
     assert.equal((await call('tools/call', { name: 'recall', arguments: { query: 'oolong' } })).status, 402)
+  } finally {
+    sql(`update memory.plan set seats = 1000 where id = 'free'`)
+  }
+})
+
+test('a chat opened before there was a plan is told to open a new one, not served as a stranger', { skip: SKIP }, async () => {
+  sql(`update memory.plan set seats = 0 where id = 'free'`)
+  try {
+    const o = owner('early')
+    const call = (method: string, params: Record<string, unknown>, session?: string) => request('POST', `${memory.url}/mcp`,
+      { headers: { ...bearer(o.token), ...(session ? { 'mcp-session-id': session } : {}) }, body: { jsonrpc: '2.0', id: 1, method, params }, timeoutMs: 60_000 })
+    const open = async () => String((await call('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'claude-ai' } })).headers['mcp-session-id'])
+    const recall = async (session: string) => (await call('tools/call', { name: 'recall', arguments: { query: 'oolong' } }, session)).status
+    const early = await open()
+    assert.equal(await recall(early), 402, 'the plan comes first')
+    exec(`insert into memory.entitlement (owner_id, provider, plan, state, event_at, current_period_end) values ('${o.id}', 'polar', 'clyde', 'paid', now(), now() + interval '20 days');`)
+    await lapse()
+    assert.equal(await recall(early), 404)
+    assert.equal(await recall(await open()), 200)
   } finally {
     sql(`update memory.plan set seats = 1000 where id = 'free'`)
   }
@@ -201,9 +222,11 @@ test('R50: allowlisted addresses become comp', { skip: SKIP }, async () => {
   assert.equal(sql(`select free_slot from memory.account where owner_id = '${a.id}'`)[0].free_slot, false)
   const [check] = sql(`select pg_get_constraintdef(oid) as def from pg_constraint where conname = 'entitlement_state_check'`)
   assert.match(check.def, /'comp'/)
-  // Every recall reads the access groups, the masked view and asks which chat holds a claim, and a deploy applies its migrations before the function: so does this.
+  // Every recall reads the access groups, the masked view, quest claims, and shared bindings, and a deploy applies its migrations before the function: so does this.
   apply(ACCESS)
   apply(PILE)
+  apply(SHARED_BINDINGS)
+  apply(HARDEN)
   apply(CLEANUP)
   for (const o of [a, b]) {
     const s = await bed.mcp(o.token)

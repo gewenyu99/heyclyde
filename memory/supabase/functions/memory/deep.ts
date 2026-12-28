@@ -115,9 +115,14 @@ export async function nextPage(db: Sql, p: Params, pool: string[], seen: Set<str
     used += cost;
     if (delivered.length === p.packetItems) break;
   }
-  // What's left past this page that still exists. Rows past the window aren't read, so they count as there.
-  const after = unseen.slice(unseen.indexOf(delivered.at(-1) ?? "") + 1);
-  const left = after.filter((id) => !window.includes(id) || id in rows).length;
+  // What's left past this page that this agent can still read. Past the window only that much of a row is looked at.
+  const after = delivered.length ? unseen.slice(unseen.indexOf(delivered.at(-1)!) + 1) : [];
+  const beyond = after.filter((id) => !window.includes(id));
+  const there = beyond.length
+    ? (await db`select id from memory.entry_agent_live e where e.owner_id = memory.owner_default() and e.id = any(${beyond}::text[])
+        ${entryWhereSql(db, "e", agentScope, filter)}`).length
+    : 0;
+  const left = after.filter((id) => id in rows).length + there;
   return { delivered, chunks, left: delivered.length ? left : 0, capped: candidates >= p.candidates };
 }
 

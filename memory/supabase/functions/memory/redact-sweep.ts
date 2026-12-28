@@ -10,6 +10,7 @@ import {
   COLD_ARCHIVE_MEDIA_TYPE,
   type ColdRecord,
   forgetBatch,
+  knowBatch,
   listBatches,
   readBatches,
   toNdjson,
@@ -566,6 +567,7 @@ const LOGS: Record<string, LogTable> = {
   quest_note: { text: { body: 2000 } },
   feedback: { text: { note: 0 } },
   confidence_log: { text: { reason: 0 } },
+  grant_audit: { text: { reason: 500 }, json: ["old_state", "new_state"], whole: true },
 };
 
 const holds = (r: JobRules, s: string) => r.words.some((w) => s.includes(w)) || r.secrets.some((w) => standing(s, w).length > 0) || r.names.some((n) => s.includes(n)) || quotes(r, s);
@@ -593,6 +595,7 @@ export function scrubRow(table: string, row: Row, r: JobRules): Row | null {
     if (table === "confidence_log" && target !== null && r.ids.has(target)) return null;
     if (table === "admin_audit" && target !== null && r.ids.has(target)) return { target: `entry:${REPLACEMENT}`, before: null, after: null };
     if (table === "message" && r.ids.has(row.about)) patch.about = null;
+    if (table === "grant_audit" && row.target_type === "entry" && r.ids.has(row.target_id)) patch.target_id = REPLACEMENT;
   }
   for (const [col, max] of Object.entries(t.text ?? {})) {
     const was = row[col];
@@ -637,7 +640,7 @@ export const findIn = (r: JobRules): string[] | null =>
 async function logPage(db: Sql, name: string, owner: string, find: string[] | null, after: string | number | null): Promise<{ rows: Row[]; last: boolean }> {
   const limit = find ? LOG_PAGE : LOG_PAGE / 5;
   const rows = await db`select t.* from ${db("memory." + name)} t where t.owner_id = ${owner}::uuid
-      ${after === null ? db`` : name === "retrieval" ? db`and t.id > ${after}::uuid` : db`and t.id > ${after}::bigint`}
+      ${after === null ? db`` : name === "retrieval" || name === "grant_audit" ? db`and t.id > ${after}::uuid` : db`and t.id > ${after}::bigint`}
       ${find ? db`and exists (select 1 from unnest(${find}::text[]) n where strpos(to_jsonb(t)::text, n) > 0)` : db``}
     order by t.id limit ${limit}`;
   return { rows, last: rows.length < limit };
@@ -668,6 +671,14 @@ export async function affected(db: Sql, owner: string, r: JobRules): Promise<Aff
   return out;
 }
 
+/** One line of grant_audit under its own id and time, with these of its columns changed. Only postgres may take a line out. */
+const rewriteAudit = (tx: Sql, owner: string, id: string, p: Row) => {
+  const to = (col: string) => col in p ? tx`${p[col] === null ? null : col.endsWith("_state") ? tx.json(p[col]) : p[col]}` : tx`o.${tx(col)}`;
+  return tx`with o as (delete from memory.grant_audit where owner_id = ${owner}::uuid and id = ${id}::uuid returning *)
+    insert into memory.grant_audit (owner_id, id, actor, target_type, target_id, action, old_state, new_state, reason, created_at)
+      select o.owner_id, o.id, o.actor, o.target_type, ${to("target_id")}, o.action, ${to("old_state")}, ${to("new_state")}, ${to("reason")}, o.created_at from o`;
+};
+
 /** Takes the job's words out of every log, a page at a time, as postgres, since no request may rewrite the audit. Returns false when it
  * ran out of time. */
 async function scrubLogs(job: Row, until: number): Promise<boolean> {
@@ -686,7 +697,9 @@ async function scrubLogs(job: Row, until: number): Promise<boolean> {
           if (patch === null) await tx`delete from ${tx("memory." + name)} where id = ${row.id} and owner_id = ${owner}::uuid`;
           else if (Object.keys(patch).length) {
             const set = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, v !== null && LOGS[name].json?.includes(k) ? tx.json(v) : v]));
-            await tx`update ${tx("memory." + name)} set ${tx(set)} where id = ${row.id} and owner_id = ${owner}::uuid`;
+            // A line of the grants' audit can't be changed, only written again as it was, without the words.
+            if (name === "grant_audit") await rewriteAudit(tx, owner, row.id, patch);
+            else await tx`update ${tx("memory." + name)} set ${tx(set)} where id = ${row.id} and owner_id = ${owner}::uuid`;
           }
         }
         const at = last ? { table: table + 1, id: null } : { table, id };
@@ -847,7 +860,10 @@ async function rewriteBatches(job: Row, until: number): Promise<"done" | "wait">
         }
         try {
           const sha = await replaceBatch(owner, batch, settled.length ? bytes : null);
-          if (sha) clean.add(sha);
+          if (sha) {
+            clean.add(sha);
+            knowBatch(owner, sha, settled);
+          }
         } catch (e) {
           faults.push({ sha256: batch.sha256, fault: "storage" });
           console.error("cold batch rewrite:", (e as Error).message);
@@ -1027,7 +1043,7 @@ export async function exportRules(db: Sql, owner: string): Promise<ExportRules |
 }
 
 /** The tables whose rows may quote a note, which a restore blanks unless the export was made after the last redact. */
-const MAY_QUOTE = new Set(["message", "quest", "quest_note", "feedback", "retrieval", "event", "admin_audit"]);
+const MAY_QUOTE = new Set(["message", "quest", "quest_note", "feedback", "retrieval", "event", "admin_audit", "grant_audit"]);
 /** One line of an export. The mark goes on each line that needs it, since a restore may load a backup in pieces and in several calls. */
 export const exportLine = (table: string, row: Row, rules: ExportRules | null) =>
   JSON.stringify({ table, row, ...(rules && MAY_QUOTE.has(table) ? { export: rules.mark } : {}) }) + "\n";
@@ -1070,6 +1086,8 @@ type Marks = { entry: Set<string>; spans: Map<string, { sha: string | null; at: 
 const blank = (r: Row, cols: string[]) => Object.fromEntries(cols.filter((c) => r[c]).map((c) => [c, REPLACEMENT]));
 /** Rows of the tables that hang on a note, which a restore must skip with it, by the columns that name one. */
 const CHILD: Record<string, string[]> = { entry_blob: ["entry_id"], entry_provenance: ["entry_id"], link: ["src", "dst"], co_use: ["src", "dst"], feedback: ["entry_id"] };
+/** Who may read a note, archived ones too. These rows come before the notes, so what is there yet says nothing. */
+const ACCESS = new Set(["entry_access_policy", "entry_grant"]);
 
 /** Keeps what was erased or scrubbed from coming back with an older backup. Rows go in through filter() a table at a time, and settle() makes
  * the agents' copies once a chunk has landed. An owner with no tombstone is loaded as ever. */
@@ -1145,7 +1163,11 @@ export class RestoreGuard {
       const bytes = toNdjson(kept);
       return { ...r, content: bytes, size: bytes.byteLength, sha256: await sha256(bytes) };
     }
-    if (table === "forgotten_entry" && erased(r.entry_id)) return null;
+    if ((table === "forgotten_entry" || ACCESS.has(table)) && erased(r.entry_id)) return null;
+    if (table === "grant_audit") {
+      const target = r.target_type === "entry" && erased(r.target_id) ? { target_id: REPLACEMENT } : {};
+      return { ...r, ...target, ...(old(r.created_at) ? blank(r, ["reason"]) : {}) };
+    }
     if (table === "amnestic_mask") {
       // A mask quotes what it hides. One that no scrub of its note has gone over since may quote what the scrub took out.
       const time = (at: unknown) => at ? new Date(at as string).getTime() : 0, scrub = marks.spans.get(idSha(r.entry_id));
@@ -1245,6 +1267,15 @@ export async function keepReplaced(db: Sql, owner: string, id: string): Promise<
   await db`delete from memory.entry_embedding where owner_id = ${owner}::uuid and entry_id = any(${ids}::text[])`;
   await bumpEpoch(db);
   return ids;
+}
+
+/** Who may read a note that is gone for good: its policy, and its grants with it (they cascade). A message about it keeps to the note's
+ * readers from then on, or it would open to every agent the moment nothing says any more that it was about something restricted. */
+export async function dropPolicies(db: Sql, owner: string, ids: string[]) {
+  await db`update memory.message m set readers = p.readers, readers_group = p.group_id from memory.entry_access_policy p
+    where p.owner_id = ${owner}::uuid and p.entry_id = any(${ids}::text[]) and p.readers is not null
+      and m.owner_id = p.owner_id and m.about = p.entry_id and m.readers is null`;
+  await db`delete from memory.entry_access_policy where owner_id = ${owner}::uuid and entry_id = any(${ids}::text[])`;
 }
 
 /** The masks of a deleted note, and what they made of it. Its masks quote its words. */

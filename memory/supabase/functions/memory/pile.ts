@@ -34,7 +34,8 @@ export async function fromPile(who: Who, db: Sql = sql): Promise<boolean> {
 
 async function row(tx: Sql, id: number, { desk, who }: Mover): Promise<Row> {
   const [q] = await tx`select *, xmin::text as revision from memory.quest where id = ${id} for update`;
-  if (!q || (!desk && !reads(who, q))) throw new Refused(`No quest #${id}.`);
+  // The desk is a computer's token, not the owner's sign-in, so a restricted quest is no quest to it.
+  if (!q || (desk ? q.readers !== null : !reads(who, q))) throw new Refused(`No quest #${id}.`);
   return q;
 }
 
@@ -88,6 +89,7 @@ export async function moveQuest(mover: Mover, args: Record<string, unknown>) {
       return reply(moved);
     }
     if (starting(q)) throw new Refused(`Quest #${id} is starting now.`);
+    if (q.readers !== null) throw new Refused(`Quest #${id} is for some agents only, so the pile doesn't start it. One of them can claim it.`);
     if (onlyYou(q.tags)) throw new Refused(`Quest #${id} is tagged ${q.tags.find((t: string) => ONLY_YOU_TAGS.includes(t))}: only the person can do it.`);
     if (!startable(q.assignee)) throw new Refused(`Quest #${id} is for ${q.assignee}, which the pile doesn't start.`);
     const others = (await tx`select id from memory.quest where state = 'open' and pile_rank is not null and id <> ${id} order by pile_rank, id`)
@@ -108,7 +110,8 @@ async function next(tx: Sql, waiting: number[], skip: number[], elsewhere: (q: R
   const live = (await tx`select id from memory.quest where started_from = 'pile'
     and (state = 'claimed' or (state = 'open' and stopped_at is null and started_at > now() - make_interval(mins => ${START_MINUTES}::int)))`).map((r) => Number(r.id));
   const idle = live.filter((id) => waiting.includes(id)).length;
-  const pile = await tx`select * from memory.quest where state = 'open' and pile_rank is not null order by pile_rank, id for update`;
+  const pile = await tx`select * from memory.quest where state = 'open' and pile_rank is not null and readers is null
+    order by pile_rank, id for update`;
   if (!pile.length) return "empty";
   if (live.length - idle >= PLACES || idle >= WAITING) return "full";
   return pile.find((q) => q.project && !skip.includes(Number(q.id)) && !elsewhere(q)) ?? "needs_repo";

@@ -569,3 +569,105 @@ test("the wall reads how a clone goes, and asking twice clones once", async () =
   assert.deepEqual(await clones(), {});
   await assert.rejects(it["repo.clone"]({ repo: "nowhere" }), /owner\/repo/);
 });
+
+// The person told the bot to handle a quest. Its answers go the same way as clicks, and the chat hears who gave them.
+test("the bot lists a sheet's questions and answers them for the person", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, answer = d["bot.answer"];
+  execFileSync("git", ["init", "-q", ws]), execFileSync("git", ["-C", ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+  writeSheet(ws, [{ type: "decision", question: "Which one?", options: [{ label: "Red", text: "Warm" }, { label: "Blue" }] }, { type: "action", command: "git push", why: "Ships it." }]);
+  const list = await answer({ quest: 7 }), [ask, run] = [...list.matchAll(/^([0-9a-f]{6}) /gm)].map((m) => m[1]);
+  assert.match(list, /1\. Red: Warm/);
+  await assert.rejects(answer({ quest: 7, code: ask, pick: "3" }), /1 to 2/);
+  await assert.rejects(answer({ quest: 7, code: run, pick: "1" }), /approve or no/);
+  await assert.rejects(answer({ quest: 8 }), /never started/);
+  assert.equal(await answer({ quest: 7, code: ask, pick: "1" }), "Sent to #7: Red");
+  assert.equal(await answer({ quest: 7, code: run, pick: "approve" }), "Sent to #7: approve");
+  assert.ok(isApproved(d.home.approvals, realpathSync(ws), "git push"));
+  const sent = d.orca.calls.filter((c: string[]) => c[0] === "agent" && c[1] === "send").map((c: string[]) => c[3]);
+  assert.equal(sent.length, 2);
+  for (const text of sent) assert.match(text, /Clyde's bot answered this for the person/);
+  await assert.rejects(answer({ quest: 7, code: ask, pick: "2" }), /isn't open any more/);
+  assert.match(await answer({ quest: 7 }), /Nothing on #7's sheet/);
+});
+
+// A quest whose claim ran out refused every answer the bot gave, and the bot had no way to press Carry on.
+test("the bot tells a chat whose claim ran out to take its quest back, then answers it", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, answer = d["bot.answer"];
+  writeSheet(ws, [{ type: "decision", question: "Which one?", options: [{ label: "Red" }, { label: "Blue" }] }]);
+  const code = (await answer({ quest: 7 })).match(/^([0-9a-f]{6}) /m)![1];
+  Object.assign(d.clyde.by(7), { state: "open", claimed_by: null, stopped_at: "2026-12-23T18:00:00.000Z" });
+  await assert.rejects(answer({ quest: 7, code, pick: "1" }));
+  assert.match(await answer({ quest: 7, code: "carry-on" }), /Told #7's chat/);
+  const sent = d.orca.calls.filter((c: string[]) => c[0] === "agent" && c[1] === "send");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0][3], /claim_quest, id 7/);
+  assert.match(sent[0][3], /Clyde's bot answered this for the person/);
+  Object.assign(d.clyde.by(7), { state: "claimed", claimed_by: "claude" });
+  assert.equal(await answer({ quest: 7, code, pick: "1" }), "Sent to #7: Red");
+});
+
+// A chat that took its quest back by itself cleared the board's start time, and its sheet then refused every answer.
+test("carry-on ties a sheet to its chat again after the chat reclaimed the quest by itself", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, answer = d["bot.answer"];
+  writeSheet(ws, [{ type: "decision", question: "Which one?", options: [{ label: "Red" }, { label: "Blue" }] }]);
+  const code = (await answer({ quest: 7 })).match(/^([0-9a-f]{6}) /m)![1], sends = () => d.orca.calls.filter((c: string[]) => c[0] === "agent" && c[1] === "send");
+  Object.assign(d.clyde.by(7), { started_at: null, started_from: null });
+  await assert.rejects(answer({ quest: 7, code, pick: "1" }), /current chat/);
+  // Two chats started for one quest: nobody can tell whose claim it is.
+  d.home.change((s) => void (s.launches.other = { ...s.launches.abc, id: "other", startedAt: "2026-12-23T09:00:00.000Z", chat: "chat-2" }));
+  await assert.rejects(answer({ quest: 7, code: "carry-on" }), /current chat/);
+  d.home.change((s) => void delete s.launches.other);
+  await answer({ quest: 7, code: "carry-on" });
+  assert.match(sends()[0][3], /claim_quest, id 7.*another chat has it/s);
+  assert.equal(await answer({ quest: 7, code, pick: "1" }), "Sent to #7: Red");
+  // A later start belongs to another chat, so this one is out again.
+  d.clyde.by(7).started_at = "2026-12-23T20:00:00.000Z";
+  await assert.rejects(answer({ quest: 7, code: "carry-on" }), /current chat/);
+  assert.equal(sends().length, 2);
+});
+
+test("bots.read returns plain JSON for bots, and bots.openChat validates inputs before calling Orca", async () => {
+  const baseOrca = fakeOrca();
+  const orca: typeof baseOrca.orca = async (args) => {
+    if (args[0] === "bot" && args[1] === "list") return { ok: true, result: { bots: [{ id: "b1", name: "Web Engineer", agent: "antigravity", paused: false, chats: { count: 2, home: true } }] } };
+    if (args[0] === "bot" && args[1] === "chats" && args[2] !== "open") {
+      return {
+        ok: true,
+        result: {
+          bot: "Web Engineer",
+          chats: [
+            { id: "c1", title: "Home", home: true, closed: false, lastTurn: { state: "settled", at: 1000 } },
+            { id: "c-closed", title: "Closed task", home: false, closed: true, lastTurn: { state: "settled", at: 900 } },
+          ],
+        },
+      };
+    }
+    if (args[0] === "bot" && args[1] === "item" && args[2] === "list") return { ok: true, result: { botId: "b1", botName: "Web Engineer", items: [] } };
+    if (args[0] === "bot" && args[1] === "tools") return { ok: true, result: { agent: "antigravity", own: [], inherited: [{ name: "clyde" }], hostMcpServers: false, problems: {} } };
+    return baseOrca.orca(args);
+  };
+  const d = mount();
+  const it = desk(d.host as any, { clyde: d.clyde.clyde, orca, home: d.home }) as Record<string, (i: any) => Promise<any>>;
+  const data = onlyJson(await it["bots.read"]({}));
+  assert.equal(data.bots.length, 1);
+  assert.equal(data.bots[0].name, "Web Engineer");
+  assert.equal(data.bots[0].clydeAccess.state, "missing");
+
+  await it["bots.openChat"]({ bot: "Web Engineer", chatId: "c1" });
+  assert.deepEqual(baseOrca.calls.at(-1), ["bot", "chats", "open", "c1", "--bot", "Web Engineer", "--focus"]);
+
+  for (const bad of [
+    { bot: "", chatId: "c1" },
+    { bot: 123, chatId: "c1" },
+    { bot: "Web Engineer", chatId: null },
+    { bot: "Web\nEngineer", chatId: "c1" },
+    { bot: "Web Engineer", chatId: "c1\n" },
+    { bot: "--help", chatId: "c1" },
+    { bot: "Web Engineer", chatId: "--focus" },
+    { bot: "Unknown", chatId: "c1" },
+    { bot: "Web Engineer", chatId: "missing" },
+    { bot: "Web Engineer", chatId: "c-closed" },
+  ]) {
+    await assert.rejects(it["bots.openChat"](bad));
+  }
+});

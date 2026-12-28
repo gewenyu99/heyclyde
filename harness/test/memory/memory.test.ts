@@ -17,7 +17,7 @@ import { tempDir, waitFor } from '../helpers.ts'
 import { repoRoot } from '../../src/config.ts'
 import { extractAllow, jwt, submitAllow } from './auth.ts'
 import { FAKE_DOWN, FAKE_REFUSE } from './openai.ts'
-import { apply, exec, purge, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { apply, applyOld, exec, purge, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 import { verifies } from './signing.ts'
 import { CLIENT_SURFACE_FILES } from './surface-hash.ts'
 
@@ -1030,7 +1030,7 @@ test('queue: the migration moves legacy messages into deliveries and the contrac
     from generate_series(1, 17) g`)
   sql(`insert into memory.message (sender, recipient, body, read_by, created_at)
     values ('codex', 'all', 'legacy all', array['claude', 'gemini'], '2026-10-11')`)
-  apply('20261103000000_message_queue.sql')
+  applyOld('20261103000000_message_queue.sql')
   assert.equal(countOf(readByColumns), 1, 'the expand step keeps read_by, so the old function still works')
   assert.equal(countOf(`select count(*) as n from memory.message_delivery d join memory.message m on m.id = d.message_id
     where m.recipient = 'queue11-reader'`), 17)

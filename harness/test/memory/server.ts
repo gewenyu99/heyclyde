@@ -48,6 +48,21 @@ export function apply(file: string): void {
   database(['apply', file])
 }
 
+/** Slice 1's hardening of access groups run again, with what the later migrations put over it. */
+export function reapplyHardening(): void {
+  apply('20261229000000_harden_access_groups_slice1.sql')
+  apply('20261229120000_amnestics_forget_redact_v4.sql')
+}
+
+/** One migration from before access groups run again. deliver_legacy's argument in it is called readers, which it can only be while
+ * memory.message has no column of that name, so the hardening that added the column is undone for it and applied after. */
+export function applyOld(file: string): void {
+  exec(`drop trigger if exists message_readers_group on memory.message;
+    alter table memory.message drop column if exists readers, drop column if exists readers_group;`)
+  apply(file)
+  reapplyHardening()
+}
+
 /** Schema memory rebuilt from every migration (all of them, or those before `until`), with the tea vault seeded only when
  * all of them ran. */
 export function resetDatabase(until?: string): void {

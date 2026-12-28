@@ -19,17 +19,32 @@ export type AgentScope = {
   strictProjects: boolean;
   sessionRepo?: string | null;
   principal?: string | null;
-  /** Access groups: the groups this caller is in, and the restricted entries it wrote (by provenance). Absent means none:
+  /** Access groups: the ids of the groups this caller is in, and the restricted entries a grant opens to it. Absent means none:
    * a scope reads restricted items only through these. The owner's console has no scope and reads everything. */
-  groups?: string[];
-  authored?: Set<string>;
-  /** An agent that never registered: the realm, project and computer rules don't bind it, the readers rule does. */
-  unregistered?: boolean;
+  groupIds?: string[];
+  granted?: Set<string>;
+  /** The owner shut this credential out of everything restricted, its own items included. */
+  quarantined?: boolean;
+  /** Its name is one another chat on this credential could go by just as well: it gave none, or it gave a registered agent's
+   * without being it. No @author item is its own. */
+  anonymous?: boolean;
+  /** Explicit realm intersection ceiling (e.g. empty Set for disjoint sharing bots). When defined, overrides allowedRealms(context). */
+  allowedRealmsOverride?: Set<string> | null;
+  /** Blocks all computer-scoped items (checked before falling back to principal). */
+  blockComputer?: boolean;
+  /** Prevents agentProjectsOf from falling back to sessionRepo when declared projects are empty. */
+  blockSessionRepo?: boolean;
+  /** Disables provenance/poster name+principal fallback for @author entries and quests (shared unregistered callers). */
+  noAuthorMatch?: boolean;
+  /** True when an unregistered caller is operating on a shared connection. */
+  sharedUnregistered?: boolean;
 } | null;
 
 export type EntryMeta = {
   id?: string | null;
   readers?: string | null;
+  /** The group a restricted item names, by id. A quest or message carries it, and a cold record archived before grants. */
+  readers_group?: string | null;
   /** A cold record's provenance object. A live row's is a rendered line and never counts here. */
   provenance?: unknown;
   category?: string | null;
@@ -50,6 +65,7 @@ export type EntryFilter = {
 
 export type QuestMeta = {
   readers?: string | null;
+  readers_group?: string | null;
   posted_by?: string | null;
   posted_device?: string | null;
   context?: string | null;
@@ -86,6 +102,15 @@ export function allowedRealms(ctx: string | null | undefined): Set<string> | nul
   return new Set([c]);
 }
 
+/** Effective permitted realms for a scope, honoring explicit allowedRealmsOverride (including empty Set). */
+export function effectiveAllowedRealms(
+  agent: { context?: string | null; allowedRealmsOverride?: Set<string> | null } | null | undefined,
+): Set<string> | null {
+  if (!agent) return null;
+  if (agent.allowedRealmsOverride !== undefined) return agent.allowedRealmsOverride;
+  return allowedRealms(agent.context);
+}
+
 /** Symmetric match for project slugs: exact lowercase match, or short slug matching 'owner/repo' basename.
  * Two distinct 'owner/repo' paths with different owners never collide. */
 export function projectMatches(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -103,34 +128,43 @@ export function projectMatches(a: string | null | undefined, b: string | null | 
 export function agentProjectsOf(agent: AgentScope): string[] {
   if (!agent) return [];
   const declared = (agent.projects ?? []).map((p) => p.trim().toLowerCase()).filter(Boolean);
-  const useSessionRepo = !(agent.strictProjects && declared.length > 0);
+  const useSessionRepo = !agent.blockSessionRepo && !(agent.strictProjects && declared.length > 0);
   const repos = useSessionRepo && agent.sessionRepo ? [...declared, agent.sessionRepo.trim().toLowerCase()] : declared;
   return [...new Set(repos.filter(Boolean))];
 }
 
-/** The access-group rule for an entry: open (readers null), or the caller wrote it or is in the group it names. Every query
- * whose rows reach this must select readers: a row without it reads as open, like a cold record archived before groups. */
+const inItsGroup = (agent: { groupIds?: string[] }, item: { readers_group?: string | null }) =>
+  Boolean(item.readers_group) && Boolean(agent.groupIds?.includes(String(item.readers_group)));
+
+/** The access-group rule for an entry: open (readers null), or a grant opens it to the caller. Writing a note is no grant,
+ * except on one whose readers is @author. Every query whose rows reach this must select id and readers: a row without readers
+ * reads as open, like a cold record archived before groups. */
 export function entryReadable(agent: AgentScope, entry: EntryMeta): boolean {
   if (!agent || entry.readers === null || entry.readers === undefined) return true;
-  if (agent.groups?.includes(entry.readers)) return true;
-  if (entry.id && agent.authored?.has(String(entry.id))) return true;
+  if (agent.quarantined) return false;
+  if (entry.id && agent.granted?.has(String(entry.id))) return true;
+  if (entry.readers !== "@author") return inItsGroup(agent, entry);
+  if (agent.noAuthorMatch) return false;
   const p = entry.provenance as { agent?: string | null; device?: string | null } | null | undefined;
-  return typeof p === "object" && p !== null && p.agent === agent.name && Boolean(p.device) && p.device === agent.principal;
+  return !agent.anonymous && typeof p === "object" && p !== null && p.agent === agent.name && Boolean(p.device) && p.device === agent.principal;
 }
 
-/** The access-group rule for a quest: open, or the caller posted it or is in the group it names. */
-export function questReadable(agent: { name: string; principal?: string | null; groups?: string[] } | null, quest: QuestMeta): boolean {
+/** The access-group rule for a quest: open, or the caller is in the group it names, or posted it when it's @author. Every query
+ * whose rows reach this must select readers, readers_group, posted_by and posted_device. */
+export function questReadable(
+  agent: { name: string; principal?: string | null; groupIds?: string[]; quarantined?: boolean; anonymous?: boolean; noAuthorMatch?: boolean } | null,
+  quest: QuestMeta,
+): boolean {
   if (!agent || quest.readers === null || quest.readers === undefined) return true;
-  if (agent.groups?.includes(quest.readers)) return true;
-  return quest.posted_by === agent.name && Boolean(quest.posted_device) && quest.posted_device === agent.principal;
+  if (agent.quarantined) return false;
+  if (quest.readers !== "@author") return inItsGroup(agent, quest);
+  return !agent.anonymous && !agent.noAuthorMatch && quest.posted_by === agent.name && Boolean(quest.posted_device) && quest.posted_device === agent.principal;
 }
 
 /** Whether an agent may read an entry under optional explicit recall filters.
  * Explicit filters never bypass hard realm, strict_projects, or computer ceilings, nor the readers rule. */
-export function canReadEntry(scope: AgentScope, entry: EntryMeta, explicitFilter?: EntryFilter): boolean {
-  if (!entryReadable(scope, entry)) return false;
-  // An unregistered caller has no realm, projects or computer to hold it to.
-  const agent = scope?.unregistered ? null : scope;
+export function canReadEntry(agent: AgentScope, entry: EntryMeta, explicitFilter?: EntryFilter): boolean {
+  if (!entryReadable(agent, entry)) return false;
   // 1. Explicit filters (narrowing only).
   if (explicitFilter) {
     const fc = explicitFilter.category?.trim().toLowerCase();
@@ -159,7 +193,7 @@ export function canReadEntry(scope: AgentScope, entry: EntryMeta, explicitFilter
 
   // 2. Hard realm ceiling (transferability === 'general' is universally readable; non-general binds to realm).
   if (t !== "general" && ec !== "general" && agent) {
-    const realms = allowedRealms(agent.context);
+    const realms = effectiveAllowedRealms(agent);
     if (realms !== null && !realms.has(ec)) return false;
   }
 
@@ -172,9 +206,9 @@ export function canReadEntry(scope: AgentScope, entry: EntryMeta, explicitFilter
     }
   }
 
-  // 4. Computer isolation (fail closed if computer-transferable entry lacks computer).
+  // 4. Computer isolation (fail closed if computer-transferable entry lacks computer or caller is computer-blocked).
   if (t === "computer" && agent) {
-    if (!entry.computer) return false;
+    if (!entry.computer || agent.blockComputer) return false;
     const myComp = (agent.computer ?? agent.principal)?.trim().toLowerCase();
     if (!myComp || entry.computer.trim().toLowerCase() !== myComp) return false;
   }

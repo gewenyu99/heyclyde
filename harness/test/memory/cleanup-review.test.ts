@@ -299,7 +299,7 @@ test('P2: the hourly limit follows the computer, and waiting requests are reused
   assert.notEqual(uuidIn(x.text), uuidIn(y.text), 'other words make another request')
   assert.ok(!(await s.send('forget', { ids: [ids[1]] })).error && !(await s.send('forget', { ids: [ids[2]] })).error)
   const sixth = await s.send('forget', { ids: [ids[3]] })
-  assert.ok(sixth.error && sixth.text.includes('heyclyde.me/me'), sixth.text)
+  assert.ok(sixth.error && sixth.text.includes('heyclyde.me/cleanup'), sixth.text)
   assert.equal((await bed.me(o, 'POST', '/me/cleanup', { kind: 'forget', ids: [ids[3]] })).status, 200, 'the person has no such limit')
 
   assert.ok(!(await s.send('amnestics', { ids: [ids[4]], spans: ['summer'] })).error)

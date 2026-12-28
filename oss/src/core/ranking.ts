@@ -298,7 +298,7 @@ export function renderEntry(row: Row, links: Row[], blobs: Row[] = [], ownerLabe
   row = redactEntry(row, ownerLabel);
   const out = [
     `${row.id}: ${row.title}`,
-    `pattern ${row.pattern} · ${row.authority} · ${row.scope} · valid from ${row.valid_from} · project ${row.project}`,
+    `pattern ${row.pattern} · ${row.authority} · ${row.scope} · valid from ${row.valid_from}${row.project ? ` · project ${row.project}` : ""}`,
     `kind ${row.kind ?? "observation"} · confidence ${Number(row.confidence ?? 0).toFixed(2)}${row.verified === false ? " · unverified" : ""}`,
     ...(row.provenance ? [`provenance ${row.provenance}`] : []),
     "",

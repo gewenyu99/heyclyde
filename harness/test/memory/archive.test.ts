@@ -27,6 +27,8 @@ after(async () => {
 test('cold archive end-to-end: sweep, multi-hop blame, get_entry fallback, private redaction, blob/quest/recent guards, and /export backup', { skip: SKIP }, async () => {
   const mcp = await bedFor(memory).mcp()
   const tag = nonce()
+  // Registered, so it reads back the work and personal notes it writes.
+  await mcp.tool('register_agent', { name: `cold-${tag}`, context: 'both', surface: 'claude-code', description: 'Tier 3.' })
 
   // 1. Multi-hop supersedes chain: v1 -> v2 -> v3
   const r1 = await mcp.tool('remember', note(`Cold chain v1 ${tag}`, { body: `First version body ${tag}`, category: 'architecture', context: 'work', transferability: 'project', project_slug: 'gewenyu99/heyclyde' }))

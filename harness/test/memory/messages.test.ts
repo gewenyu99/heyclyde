@@ -196,7 +196,7 @@ test('the hook acknowledges as it prints, and deferring reopens what it printed'
   assert.equal(d.state, 'deferred')
 })
 
-test('a message set aside for the person is never redelivered, dropped or expired, and any agent lists and closes it', { skip: SKIP }, async () => {
+test('a message set aside for the person is never redelivered, dropped or expired, and the agents it is between list and close it', { skip: SKIP }, async () => {
   const a = await agent('m-human-a')
   const b = await agent('m-human-b')
   const other = await agent('m-human-x')
@@ -219,24 +219,32 @@ test('a message set aside for the person is never redelivered, dropped or expire
   assert.equal(d.dropped_at, null)
   assert.equal(countOf('message', `id = ${id}`), 1)
 
-  // The start board says so in one line, within its 5.
+  // The start board says so in one line, within its 5, to the agent it was sent to and to no other.
   const token = newDevice(`m-human-dev-${nonce()}`)
-  await agent('m-human-hook', token, 'claude-code')
+  const hook = await agent('m-human-hook', token, 'claude-code')
+  const board = async () => (await bed.call('POST', '/hooks/SessionStart?agent=claude', hookAuth(token), { session_id: `m-${nonce()}` })).text
+  assert.ok(!(await board()).includes('on the person'))
+  const own = await post(a, { to: 'm-human-hook', body })
+  await hook.send('ack_messages', { ids: [own.id], status: 'needs_human' })
   const start = await bed.call('POST', '/hooks/SessionStart?agent=claude', hookAuth(token), { session_id: `m-${nonce()}` })
   assert.equal(start.status, 200, start.text)
   const lines = start.text.split('\n').filter((l) => l.trim())
   assert.ok(lines.length <= 5, start.text)
   assert.equal(lines.filter((l) => l.includes('on the person') && l.includes('needs_human: true')).length, 1, start.text)
 
-  // Any agent lists it, and listing marks nothing.
-  const listed = await other.send('check_messages', { needs_human: true })
-  assert.ok(listed.text.includes(`#${id} from m-human-a to m-human-b`) && listed.text.includes(body), listed.text)
+  // The agents it is between list it, and listing marks nothing. To any other agent it isn't there, to list or to close.
+  for (const one of [a, b]) {
+    const listed = await one.send('check_messages', { needs_human: true })
+    assert.ok(listed.text.includes(`#${id} from m-human-a to m-human-b`) && listed.text.includes(body), listed.text)
+  }
+  assert.ok(!(await other.send('check_messages', { needs_human: true })).text.includes(body))
+  assert.notEqual((await other.send('ack_messages', { ids: [id] })).text, 'Acknowledged 1 message.')
   assert.equal(delivery(id, 'm-human-b').state, 'needs_human')
   assert.equal(delivery(id, 'm-human-b').acked_at, null)
-  // Any agent closes it once the person answered.
-  assert.equal((await other.send('ack_messages', { ids: [id] })).text, 'Acknowledged 1 message.')
+  // Its sender closes it once the person answered.
+  assert.equal((await a.send('ack_messages', { ids: [id] })).text, 'Acknowledged 1 message.')
   assert.notEqual(delivery(id, 'm-human-b').acked_at, null)
-  assert.ok(!(await other.send('check_messages', { needs_human: true })).text.includes(`#${id} `))
+  assert.ok(!(await b.send('check_messages', { needs_human: true })).text.includes(`#${id} `))
 })
 
 test('dismissing everything leaves what waits on the person', { skip: SKIP }, async () => {

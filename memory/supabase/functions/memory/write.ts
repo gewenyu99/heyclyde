@@ -20,6 +20,7 @@ import {
 } from "./permissions.ts";
 import { forgetGraph } from "./search.ts";
 import { nearDuplicate } from "./neardup.ts";
+import { archivedAlready } from "./archive.ts";
 import {
   AGENT_NAME,
   AUTHORITY,
@@ -364,6 +365,7 @@ async function artifacts(value: unknown, errs: string[]): Promise<Row[]> {
 /** The invariants that need the graph: targets exist, the project is a project, and supersession never hides an
  * entry from anyone who could see it before. */
 async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
+  const supersedes: string[] = e.supersedes;
   const targets = [...new Set([e.project, ...e.links.map(([, to]: string[]) => to), ...e.supersedes].filter(Boolean))];
   // A note this agent can't read (access groups) is no note to it: it can't link to, file under or supersede it, and the
   // refusal reads the same as for an id that doesn't exist.
@@ -401,23 +403,85 @@ async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
       errs.push(`A ${e.scope} entry can only supersede entries in ${e.scope}, and ${old} is in ${o.scope}.`);
     }
   }
-  // A replacement never widens who can read: with no readers of its own it keeps the restricted note's.
-  if (!e.readersGiven) {
-    const kept = [...new Set(e.supersedes.map((old: string) => known[old]?.readers).filter(Boolean))];
-    if (kept.length > 1) errs.push(`The notes this supersedes have different readers (${kept.join(", ")}). Pass readers.`);
-    else if (kept.length) e.readers = kept[0];
+  // A replacement is read by exactly who reads what it replaces. Wider would open a restricted note, and narrower would hide an
+  // open one from everyone else, since a replaced note is no longer current. Only the owner changes who reads a note.
+  e.policy = policyOf(e.readers, e.readersGroup !== undefined ? e.readersGroup : await activeGroup(db, e.readers));
+  const old = supersedes.filter((id) => id in known);
+  if (agentScope && old.length) {
+    const policies = await policiesOf(db, old), had = old.map((id) => policies.get(id) ?? OPEN);
+    const keys = new Set(had.map((p) => p.key));
+    // @author on the replacement would mean its writer, so another agent the person let in could take the note from its author.
+    const own = keys.has("@author") && !agentScope.anonymous
+      ? new Set((await db`select entry_id from memory.entry_provenance where owner_id = memory.owner_default() and entry_id = any(${old}::text[])
+          and agent = ${agentScope.name} and device = ${agentScope.principal ?? null}`).map((r) => String(r.entry_id)))
+      : new Set<string>();
+    const others = old.filter((id, i) => had[i].key === "@author" && !own.has(id));
+    if (others.length) {
+      errs.push(`Can't supersede ${others.join(", ")}: only the agent that wrote ${others.length > 1 ? "them" : "it"} can replace ${others.length > 1 ? "them" : "it"}.`);
+    } else if (keys.size > 1) {
+      errs.push("The notes this supersedes have different readers, so one note can't replace them all. Replace them one at a time.");
+    } else if (e.readersGiven && !keys.has(e.policy.key)) {
+      errs.push(`A replacement keeps the readers of the note it supersedes: ${old.join(", ")} ${old.length > 1 ? "are" : "is"} ` +
+        `${known[old[0]].readers ? `for ${known[old[0]].readers}` : "open to all your agents"}. Leave readers out. Only the person changes who can read a note.`);
+    } else {
+      e.readers = known[old[0]].readers ?? null;
+      // What every note it replaces grants, as insert() copies it.
+      e.policy = { key: had[0].key, grants: new Set([...had[0].grants].filter((g) => had.every((p) => p.grants.has(g)))) };
+      e.keepsPolicyOf = e.readers === null ? [] : old;
+    }
   }
   const s = e.source;
   if (!(s.kind && s.title) && !(await db`select 1 from memory.source where owner_id = memory.owner_default() and id = ${s.id}`).length) {
     errs.push(`Source ${s.id} is new, so it needs a kind and a title.`);
   }
+  // A file only restricted notes hold stays with who reads them. Cited anywhere wider, it's a file memory doesn't have.
+  for (const b of e.blobs) if (b.policies && !covers(b.policies, e.policy)) errs.push(noBlob(b.sha256));
   if (errs.length) throw new Refused(errs.join("\n"));
 }
 
-/** True when this payload already landed. Refused when its id holds an entry with different content. */
+export const noBlob = (sha: string) => `memory has no blob ${sha}. Send the file with upload_blob and PUT it before citing its sha256.`;
+
+/** Who reads an item. key is comparable: open, @author, the id of the group it names, or gone when that group is no more. grants is
+ * everything that opens a restricted one, as entry_grant has it, the credentials the owner let in one by one included. */
+export type Policy = { key: string; grants: Set<string> };
+export const OPEN: Policy = { key: "open", grants: new Set() };
+export const policyOf = (readers: string | null | undefined, groupId: string | null | undefined, grants?: string[]): Policy =>
+  !readers ? OPEN : readers === "@author" ? { key: readers, grants: new Set(grants ?? [readers]) }
+    : groupId ? { key: String(groupId), grants: new Set(grants ?? [`group:${groupId}`]) } : { key: "gone", grants: new Set(grants ?? []) };
+
+/** The group a readers value names right now, by id. */
+export async function activeGroup(db: Sql, readers: string | null | undefined): Promise<string | null> {
+  if (!readers || readers === "@author") return null;
+  const [g] = await db`select id from memory.access_group where owner_id = memory.owner_default() and name = ${readers} and deleted_at is null`;
+  return g ? String(g.id) : null;
+}
+
+/** The policy of each restricted note among these, by id. A note that isn't in the answer is open. */
+export async function policiesOf(db: Sql, ids: string[]): Promise<Map<string, Policy>> {
+  if (!ids.length) return new Map();
+  return new Map((await db`select p.entry_id, p.readers, p.group_id, array(select g.source from memory.entry_grant g
+        where g.owner_id = p.owner_id and g.entry_id = p.entry_id) as grants
+      from memory.entry_access_policy p where p.owner_id = memory.owner_default() and p.entry_id = any(${ids}::text[]) and p.readers is not null`)
+    .map((p) => [String(p.entry_id), policyOf(p.readers, p.group_id, p.grants)]));
+}
+
+/** Whether a file held by items read under `held`, each of which the citer reads, may go into its item read under `policy`: an open
+ * item holds it, or everyone the new item lets in is let into one that does. @author is the citer itself. */
+export const covers = (held: Policy[], policy: Policy) => held.some((h) => h.key === "open") ||
+  (policy.key !== "open" && policy.key !== "gone" && held.some((h) => [...policy.grants].every((g) => g === "@author" || h.grants.has(g))));
+
+const archived = (id: string) => new Refused(`Entry ${id} is in the archive already, so nothing new can be written under its id. Write a new note in other words.`);
+
+/** True when this payload already landed. Refused when its id holds an entry with different content, or one that is archived. */
 async function landed(db: Sql, e: Row) {
   const [row] = await db`select payload_sha256, readers from memory.entry where owner_id = memory.owner_default() and id = ${e.id}`;
-  if (!row) return false;
+  if (!row) {
+    // The archive took the note with this id, or the person decided who reads it. Written again, it would come back as this payload
+    // says, open to everyone, whatever they decided since.
+    const [kept] = await db`select 1 from memory.entry_access_policy where owner_id = memory.owner_default() and entry_id = ${e.id}`;
+    if (kept) throw archived(e.id);
+    return false;
+  }
   if (row.payload_sha256 !== e.digest) throw new Refused(`Entry ${e.id} already exists. Write a new entry that supersedes it.`);
   e.readers = row.readers ?? null;
   return true;
@@ -477,6 +541,20 @@ async function insert(db: Sql, e: Row) {
       ${e.category}, ${e.context}, ${e.transferability}, ${e.project_slug ?? null}, ${e.computer ?? null}, ${e.readers ?? null})
     on conflict (owner_id, id) do nothing returning id`;
   if (!inserted.length) return false;
+  if (e.readers && e.readers !== "@author" && e.readersGroup !== undefined) {
+    await db`update memory.entry_access_policy set group_id = ${e.readersGroup}::uuid where owner_id = memory.owner_default() and entry_id = ${e.id}`;
+    await db`delete from memory.entry_grant where owner_id = memory.owner_default() and entry_id = ${e.id}`;
+    if (e.readersGroup) await db`insert into memory.entry_grant (entry_id, source) values (${e.id}, ${`group:${e.readersGroup}`})`;
+  }
+  // The trigger grants by the group's name as it is now. A replacement gets what the old note has: the same group, even one that is
+  // gone, and the credentials the owner let in one by one, if every note it replaces lets them in.
+  if (e.keepsPolicyOf?.length) {
+    await db`update memory.entry_access_policy n set group_id = o.group_id from memory.entry_access_policy o
+      where n.owner_id = memory.owner_default() and n.entry_id = ${e.id} and o.owner_id = n.owner_id and o.entry_id = ${e.keepsPolicyOf[0]}`;
+    await db`delete from memory.entry_grant where owner_id = memory.owner_default() and entry_id = ${e.id}`;
+    await db`insert into memory.entry_grant (entry_id, source) select ${e.id}, source from memory.entry_grant
+      where owner_id = memory.owner_default() and entry_id = any(${e.keepsPolicyOf}::text[]) group by source having count(*) = ${e.keepsPolicyOf.length}`;
+  }
   const all: [string, string][] = [
     ...(e.project ? [["part_of", e.project] as [string, string]] : []),
     ...e.supersedes.map((old: string): [string, string] => ["supersedes", old]),
@@ -506,8 +584,6 @@ const SHAPE = (b: Row) => ({ name: b.name, sha256: b.sha256, kind: b.kind, size:
 const overQuota = (need: number, used: number, cap: number) =>
   new Refused(`These blobs need ${need} bytes, and memory holds ${used} of its ${cap}. Free some space or raise blob_quota_bytes.`);
 
-const NO_BLOB = (sha: string) => `memory has no blob ${sha}. Send the file with upload_blob and PUT it before citing its sha256.`;
-
 /** Settle each artifact cited by sha256. A file sent with upload_blob is checked against what upload_blob was told (size, then
  * hash, then secrets in its text), and a file that fails is deleted. A sha256 with no file waiting is a blob memory already
  * holds, but only one some non-private entry attaches: a private blob can't be cited by hash, since that would tell anyone who
@@ -527,9 +603,13 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
   // A file a mask covers can't be cited: the new note would hand its original to every agent. It reads as one memory doesn't hold.
   const covered = await maskedCopies(sql, shas);
   const held = new Map<string, Row>();
+  const policies = await policiesOf(sql, blobRows.map((r) => r.id).filter(Boolean) as string[]);
   for (const r of blobRows) {
-    const prev = held.get(r.sha256 as string) ?? { sha256: r.sha256, size: r.size, media_type: r.media_type, stored: r.stored, public: false };
-    if (r.sensitivity && r.sensitivity !== "private" && !covered.has(r.sha256) && canReadEntry(agentScope, r)) prev.public = true;
+    const prev = held.get(r.sha256 as string) ?? { sha256: r.sha256, size: r.size, media_type: r.media_type, stored: r.stored, public: false, policies: [] as Policy[] };
+    if (r.sensitivity && r.sensitivity !== "private" && !covered.has(r.sha256) && canReadEntry(agentScope, r)) {
+      prev.public = true;
+      prev.policies.push(policies.get(String(r.id)) ?? OPEN);
+    }
     held.set(r.sha256 as string, prev);
   }
   // The cap on new bytes counts what upload_blob was told, before any file is read.
@@ -540,7 +620,8 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
   const drop = (sha: string) => sql`delete from memory.upload where principal = ${principal} and sha256 = ${sha}`;
   for (const b of cited) {
     const up = waiting.get(b.sha256), row = held.get(b.sha256);
-    if (store.isReserved(up?.media_type) || store.isReserved(row?.media_type)) throw new Refused(NO_BLOB(b.sha256));
+    // A batch of the archive, or an upload announced as one: no note can hold it.
+    if (store.isReserved(up?.media_type) || store.isReserved(row?.media_type)) throw new Refused(noBlob(b.sha256));
     let checked: store.Checked | null = null;
     if (up && store.storageOn()) {
       try {
@@ -561,9 +642,9 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
       }
       Object.assign(b, { media_type: checked.media_type, size: checked.size, text: checked.text, uploaded: true, existing: Boolean(row), stored: "storage" });
     } else if (row?.public) {
-      Object.assign(b, { media_type: row.media_type, size: row.size, existing: true, stored: row.stored });
+      Object.assign(b, { media_type: row.media_type, size: row.size, existing: true, stored: row.stored, ...(agentScope ? { policies: row.policies } : {}) });
     } else {
-      throw new Refused(NO_BLOB(b.sha256));
+      throw new Refused(noBlob(b.sha256));
     }
     b.kind ??= store.kindOf(b.media_type, b.name ?? "");
   }
@@ -632,6 +713,8 @@ export type Origin = {
   /** Access groups: who may read the note (a group, @author, or null for all), when the writer said. Left out, the note is
    * open, or keeps the readers of a restricted note it supersedes. */
   readers?: string | null;
+  /** The group readers named when it was set, for an item that takes another's readers: the name may be a new group's by now. */
+  readersGroup?: string | null;
 };
 
 /** Resolve R70 category, context, transferability, project_slug, and computer without mutating the pre-digest payload. */
@@ -683,6 +766,7 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   e.prov = { device: principal, agent: origin?.agent ?? agentName, context: origin?.context ?? null, session: origin?.session ?? null };
   e.readersGiven = origin?.readers !== undefined;
   e.readers = origin?.readers ?? null;
+  e.readersGroup = origin?.readersGroup;
   // R16: a resend answers as the first send did, near-duplicate line included.
   const similarTo = () => caller === "agent" && !e.supersedes.length && origin?.nearDup !== false
     ? nearDuplicate(e.id, origin?.agentScope ?? null) : Promise.resolve(null);
@@ -690,6 +774,9 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   if (await landed(sql, e)) {
     return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo(), readers: e.readers as string | null };
   }
+  // One nobody restricted has no policy, only its record. The ids are kept in memory once read, so this is one small query.
+  // With a batch missing nobody knows whether the note is in it, restricted, so nothing is written until it can be read again.
+  if (await archivedAlready(sql, e.id)) throw archived(e.id);
   let sessionRepo: string | null = origin?.repo ?? null;
   if (sessionRepo === null && origin?.session) {
     const [sess] = await sql`select repo from memory.mcp_session
@@ -739,9 +826,9 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   // Which blobs are new, before anything goes to Storage or takes a lock, so an obvious refusal writes nothing.
   const present = async (db: Sql) => {
     const rows = await db`select sha256, media_type from memory.blob where sha256 = any(${e.blobs.map((b: Row) => b.sha256)}::text[])`;
-    // The very bytes of an archived batch. A note that held them would take the batch out of the archive.
+    // A batch some note held would no longer count as one (archive.ts), and its notes would be gone.
     const batch = rows.find((r) => store.isReserved(r.media_type));
-    if (batch) throw new Refused(NO_BLOB(String(batch.sha256)));
+    if (batch) throw new Refused(noBlob(String(batch.sha256)));
     return new Set(rows.map((r) => r.sha256 as string));
   };
   const settle = async (db: Sql) => {

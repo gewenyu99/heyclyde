@@ -123,11 +123,11 @@ async function artifactCard(c: CardCall) {
   };
 }
 
-const questOf = (q: Row, named: Set<string>) => ({
+const questOf = (q: Row) => ({
   id: Number(q.id), title: String(q.title), brief: String(q.brief), done_when: String(q.done_when), state: String(q.state),
   priority: String(q.priority), context: String(q.context), project: q.project ?? null, tags: (q.tags ?? []) as string[], assignee: String(q.assignee),
   posted_by: String(q.posted_by), claimed_by: q.claimed_by ?? null, lease_until: iso(q.lease_until), closed_at: iso(q.closed_at),
-  evidence: q.evidence ? clip(q.evidence, 600) : null, result_entry: named.has(q.result_entry) ? q.result_entry : null,
+  evidence: q.evidence ? clip(q.evidence, 600) : null, result_entry: q.result_entry ?? null,
 });
 
 /** The quest tools: the quests the reply names, in the order it names them. */
@@ -138,14 +138,15 @@ async function questsCard(c: CardCall) {
   if (!ids.length) return { action: c.tool, head: head ?? c.text.split("\n")[0], show: c.args.show ?? "open", quests: [] };
   // Access groups: a quest this agent can't read gets no card.
   const rows = (await sql`select * from memory.quest where id = any(${ids}::bigint[])`).filter((q) => questReadable(c.agentScope ?? null, q));
-  const byId = new Map(rows.map((q) => [Number(q.id), q]));
   // A result note that is gone, or that this agent can't read, isn't named.
-  const named = new Set((await sql`select id, readers from memory.entry_agent_live
-    where owner_id = memory.owner_default() and id = any(${rows.map((q) => q.result_entry).filter(Boolean)}::text[])`)
+  const results = rows.map((q) => q.result_entry).filter(Boolean) as string[];
+  const shown = new Set((results.length ? await sql`select id, readers from memory.entry_agent_live
+      where owner_id = memory.owner_default() and id = any(${results}::text[])` : [])
     .filter((e) => entryReadable(c.agentScope ?? null, e)).map((e) => String(e.id)));
+  const byId = new Map(rows.map((q) => [Number(q.id), { ...q, result_entry: shown.has(q.result_entry) ? q.result_entry : null }]));
   return {
     action: c.tool, head: head ?? c.text.split("\n")[0], show: c.args.show ?? "open",
-    quests: ids.filter((id) => byId.has(id)).map((id) => questOf(byId.get(id)!, named)),
+    quests: ids.filter((id) => byId.has(id)).map((id) => questOf(byId.get(id)!)),
   };
 }
 

@@ -2,6 +2,7 @@
 // R62-R64 quests/graph). Every request runs inside the owner's tenant (R49), except PATCH /me/billing which updates
 // spend_limit_cents through rootSql scoped to owner_id (memory_tenant has SELECT-only on entitlement).
 import { encodeBase64 } from "jsr:@std/encoding@1/base64";
+import * as access from "./access-owner.ts";
 import { entitlementOf, forgetOwners } from "./auth.ts";
 import { OverBudget } from "./budget.ts";
 import { chargeFor, includedCostMicroUsd, METERED_KINDS, PLANNED, SUPABASE_PRO } from "./billing/cost.ts";
@@ -10,6 +11,7 @@ import { PROVIDERS } from "./billing/index.ts";
 import { deleteOwnerAccount, OwnerProtectedError } from "./billing/lapse.ts";
 import { ProviderError } from "./billing/provider.ts";
 import { EXPORT_BLOB_MAX, EXPORT_STORED_TOTAL, get as getBlob, storageOn } from "./blobs.ts";
+import { connectedApps } from "./connected-apps.ts";
 import { asTenant, root as rootSql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
 import {
@@ -82,6 +84,25 @@ function includedQuotaFor(plan: Plan, kind: typeof METERED_KINDS[number]): numbe
 /** Owner-scoped /me endpoints. */
 export async function handle(req: Request, path: string, owner: string): Promise<Response> {
   const url = new URL(req.url);
+
+  // ---------------------------------------------------------------- access groups
+  const answered = await access.handle(req, path, owner, () => readJsonObject(req));
+  if (answered) return answered;
+
+  // ---------------------------------------------------------------- what waits on the owner
+  // Agents see only the messages they sent or were sent, so this is where the rest are read and closed.
+  if (path === "/me/messages/needs-human" && req.method === "GET") {
+    const messages = await sql`select m.id, m.sender, d.recipient, m.body, m.created_at, m.reply_to, m.about
+      from memory.message_delivery d join memory.message m on m.owner_id = d.owner_id and m.id = d.message_id
+      where d.state = 'needs_human' and d.acked_at is null and d.dropped_at is null order by d.id limit 200`;
+    return json({ messages });
+  }
+  const handled = /^\/me\/messages\/(\d{1,15})\/handled$/.exec(path);
+  if (handled && req.method === "POST") {
+    const closed = await sql`update memory.message_delivery set acked_at = now(), state = 'handled'
+      where message_id = ${handled[1]}::bigint and state = 'needs_human' and acked_at is null and dropped_at is null returning id`;
+    return closed.length ? json({ handled: Number(handled[1]) }) : json({ error: `Message ${handled[1]} isn't waiting on you.` }, 404);
+  }
 
   // ---------------------------------------------------------------- onboarding & partner invite redeem
   if (path === "/me/invite/redeem" && req.method === "POST") {
@@ -914,35 +935,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
 
   // ---------------------------------------------------------------- connected apps, export, account deletion (R65 #70)
   if (path === "/me/apps" && req.method === "GET") {
-    const [acc] = await sql`select to_jsonb(a)->'oauth_apps' as apps from memory.account a where a.owner_id = ${owner}::uuid`;
-    const stored = (acc?.apps ?? {}) as Record<string, { id?: string; name?: string; granted_at?: string; revoked_at?: string | null }>;
-    const byId = new Map<string, { id: string; name: string; granted_at: string | null }>();
-    for (const [k, v] of Object.entries(stored)) {
-      if (v && !v.revoked_at) {
-        const id = String(v.id ?? k);
-        byId.set(id, { id, name: String(v.name ?? id), granted_at: v.granted_at ? String(v.granted_at) : null });
-      }
-    }
-    const [{ hasConsents }] = await rootSql`select to_regclass('auth.oauth_consents') is not null as "hasConsents"`;
-    if (hasConsents) {
-      const rows = await rootSql`select c.client_id::text as id,
-          coalesce(cl.client_name, c.client_id::text) as name,
-          c.granted_at
-        from auth.oauth_consents c
-        left join auth.oauth_clients cl on cl.id = c.client_id
-        where c.user_id = ${owner}::uuid and c.revoked_at is null
-        order by c.granted_at desc nulls last`.catch(() => []);
-      for (const r of rows) {
-        const id = String(r.id);
-        if (stored[id]?.revoked_at) continue;
-        byId.set(id, {
-          id,
-          name: String(r.name ?? id),
-          granted_at: r.granted_at ? new Date(r.granted_at).toISOString() : null,
-        });
-      }
-    }
-    return json({ apps: [...byId.values()] });
+    return json({ apps: await connectedApps(owner) });
   }
 
   if ((m = /^\/me\/apps\/([^/]+)$/.exec(path)) && req.method === "DELETE") {
@@ -981,6 +974,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       "confidence_log", "mcp_session", "mcp_client", "retrieval", "shadow_retrieval", "feedback",
       "message", "message_delivery", "board_seen", "quest", "quest_note", "quest_blob",
       "judge_cache", "upload", "event", "burst", "usage", "admin_audit", "access_group",
+      "entry_access_policy", "entry_grant", "principal_policy", "grant_audit",
     ] as const;
     const enc = new TextEncoder();
     let cancelled = false;

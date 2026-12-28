@@ -8,7 +8,7 @@ export const ORCA = process.env.CLYDE_ORCA_CLI || "/Applications/Orca.app/Conten
 export const RUNTIME = join(dirname(ORCA), "../../MacOS/Orca");
 
 /** `sure` is false when no one knows whether Orca did it: the reply was lost, late or unreadable. */
-export type Reply = { ok: true; result: any } | { ok: false; sure: boolean; error: string; data?: any };
+export type Reply = { ok: true; result: any } | { ok: false; sure: boolean; error: string; code?: string; data?: any };
 export type Orca = (args: string[], timeoutMs?: number) => Promise<Reply>;
 
 const LOST = /timeout|timed_out|unknown|lost|unavailable|disconnect|closed|aborted/i;
@@ -26,7 +26,7 @@ export function readReply(text: string, failed: string | null): Reply {
   const { code = "", message = "Orca refused.", data } = body.error ?? {};
   const outcome = data?.launchOutcome;
   const sure = outcome ? outcome !== "unknown" : data?.effectsApplied === false || (data?.effectsApplied === undefined && !LOST.test(code));
-  return { ok: false, sure, error: message, data };
+  return { ok: false, sure, error: message, ...(code ? { code: String(code) } : {}), ...(data !== undefined ? { data } : {}) };
 }
 
 /** A caller's own Orca variables make the CLI act as that chat, so only the profile is passed on. */
@@ -34,11 +34,17 @@ export function cleanEnv(env = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith("ORCA_") || k === "ORCA_USER_DATA_PATH"));
 }
 
-export const orcaCli: Orca = (args, timeoutMs = 30_000) =>
-  new Promise((resolve) => {
-    execFile(ORCA, [...args, "--json"], { env: cleanEnv(), cwd: homedir(), timeout: timeoutMs, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
-      if (error && (error as NodeJS.ErrnoException).code === "ENOENT") return resolve({ ok: false, sure: true, error: `Orca's command isn't at ${ORCA}.` });
+function runOrca(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30_000): Promise<Reply> {
+  return new Promise((resolve) => {
+    execFile(ORCA, [...args, "--json"], { env, cwd: homedir(), timeout: timeoutMs, maxBuffer: 32 << 20 }, (error, stdout, stderr) => {
+      if (error && (error as NodeJS.ErrnoException).code === "ENOENT") return resolve({ ok: false, sure: true, code: "ENOENT", error: `Orca's command isn't at ${ORCA}.` });
       const late = error?.killed ? `Orca didn't answer in ${timeoutMs / 1000} seconds.` : null;
       resolve(readReply(stdout.trim() || stderr.trim(), late ?? (error ? stderr.trim().slice(0, 200) || error.message : null)));
     });
   });
+}
+
+export const orcaCli: Orca = (args, timeoutMs = 30_000) => runOrca(args, cleanEnv(), timeoutMs);
+
+/** Runs the CLI preserving the calling bot chat's Orca session variables (for `bot item add --for` and `reassign`). */
+export const orcaCallerCli: Orca = (args, timeoutMs = 30_000) => runOrca(args, process.env, timeoutMs);

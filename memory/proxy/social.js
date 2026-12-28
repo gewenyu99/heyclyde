@@ -18,7 +18,7 @@ export function socialClient(win) {
   var TTL_MS = 10 * 60 * 1000;
   var PROVIDERS = ["google", "github"];
   // Where the tab goes after sign-in: a workspace path on this origin, else /memories. Never another origin.
-  var NEXT = /^\/(memories|graph|quests|agents|apps|usage|settings|entries)(\/[A-Za-z0-9._~%-]+)?(\?[^#\\\s]*)?$/;
+  var NEXT = /^\/(memories|graph|quests|agents|apps|access|usage|settings|entries)(\/[A-Za-z0-9._~%-]+)?(\?[^#\\\s]*)?$/;
 
   function next(raw) {
     var s = String(raw == null ? "" : raw);

@@ -390,7 +390,7 @@ for (const [tool, input, passes] of TOOLS) {
 
 // The desk's own folder and most orca commands are closed to agents, which left the bot unable to do its job.
 for (const [command, passes] of [
-  ["./desk offers", true], ["./desk brief daily", true], ["./desk start 96", true], ["orca bot item list", true], ["orca bot memory forget --fact 'x'", false],
+  ["./desk todo", true], ["./desk todo --all", false], ["./desk answer 7", true], ["./desk answer 7 a1b2c3 2", true], ["./desk answer 7 a1b2c3 approve", true], ["./desk answer 7 a1b2c3 approve; git push", false], ["./desk answer 7 a1b2c3", false], ["./desk answer 7 carry-on", true], ["./desk answer 7 carry-on now", false], ["./desk offers", true], ["./desk brief daily", true], ["./desk start 96", true], ["orca bot item list", true], ["orca bot memory forget --fact 'x'", false],
   ["./desk setup", false], ["./desk start 96 && git push", false], ["./desk offers; ./other", true], ["orca bot tools add https://x.io", false], ["orca bot reply hi", false],
   ["orca orchestration worker-start --spec x", false], ["orca automations create --bot Clyde", false], ["git push", false],
   ["cat MEMORY.md", false], ["echo note >> MEMORY.md", false], ["cat ./memory/notes.md", false], ["ls memory", false], ["cd memory && ls", false],
@@ -409,6 +409,14 @@ test("the bot can propose a new bot as a card, and nothing more", () => {
   for (const command of ["orca bot create --name x --purpose y", "orca bot create --name --offer --purpose y", "orca bot create --name x --purpose --offer", "orca bot create --offer=false --name x",
     `${offer} --on server`, `${offer} --environment server`, `${offer} --pairing-code orca://pair`, `${offer} --worktree active`, `${offer} --does "$(cat x)"`, `${offer} && git push`]) assert.ok(judgeCommand(command, bot), command);
   assert.ok(judgeCommand(offer, ctx), "a quest's chat can't");
+});
+test("the bot can work the person's apps, but not terminals, password apps or settings", () => {
+  const bot = { ...ctx, bot: true };
+  for (const command of ["orca computer list-apps --json", "orca computer get-app-state --app Orca --query Approve", "orca computer click --app 'Google Chrome' --element-index 4", "orca computer type-text --app Orca --text 'go on'"]) assert.equal(judgeCommand(command, bot), null, command);
+  for (const command of ["orca computer click --app Terminal --x 1 --y 1", "orca computer type-text --app iTerm2 --text ls", "orca computer click --app com.apple.Terminal --x 1 --y 1", "orca computer click --app pid:42 --x 1 --y 1", "orca computer click --app 'System Settings' --x 1 --y 1",
+    "orca computer get-app-state --app 'Keychain Access'", "orca computer get-app-state --app 1Password", "orca computer click --x 1 --y 1", "orca computer click --app Orca --app Terminal", "orca computer click --app=Terminal", "orca computer click --app $A", "orca computer permissions",
+    "orca computer click --app Orca --environment other"]) assert.ok(judgeCommand(command, bot), command);
+  assert.ok(judgeCommand("orca computer click --app Orca --x 1 --y 1", ctx), "a quest's chat can't");
 });
 test("the bot can push this plugin's main to its own repo, and nothing else", () => {
   const at = `${process.env.HOME}/Developer/heyclyde`, origin = '[remote "origin"]\n\turl = https://github.com/gewenyu99/heyclyde.git\n\tfetch = x\n';
@@ -436,6 +444,91 @@ test("only the bot gets those, and it can't rewrite its own command or use built
   assert.ok(judge("Glob", { pattern: "memory/**" }, { ...ctx, bot: true }));
   assert.equal(judge("Glob", { path: "/other", pattern: "memory/**" }, { ...ctx, bot: true }), null);
   assert.equal(judgeCommand("cd /other && ls memory", { ...ctx, bot: true }), null);
+});
+
+test("the bot can run ./desk bots wrangling commands with strict flags, while quest chats and desk bypasses are refused", async () => {
+  const { symlinkSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tempDir } = await import("./fakes.ts");
+  const bot = { ...ctx, bot: true };
+  for (const allowed of [
+    "./desk bots",
+    "./desk bots --json",
+    "./desk bots --json setup 'Site Engineer' --repo acme/kettle",
+    "./desk bots setup 'Site Engineer' --repo acme/kettle",
+    "./desk bots setup 'Site Engineer' --repo acme/kettle --role 'Web apps' --agent claude --model claude-opus-5-6 --effort medium --limits 'Only acme/kettle' --ask 'Ask before deploy' --json",
+    "./desk bots hand 42 'Site Engineer'",
+    "./desk bots hand '#42' 'Site Engineer' --note 'Rebalance' --done-means 'Tests pass' --confirm-retry --json",
+    "./desk bots move 42 'Site Engineer' --note 'Move work' --confirm-retry --json",
+  ]) assert.equal(judgeCommand(allowed, bot), null, `bot should allow: ${allowed}`);
+
+  for (const denied of [
+    "./desk bots setup 'Site Engineer'",
+    "./desk bots setup 'Site Engineer' --repo acme/kettle --root /tmp",
+    "./desk bots setup 'Site Engineer' --repo \"$R\"",
+    "./desk bots hand 42 \"$B\"",
+    "./desk bots hand abc 'Site Engineer'",
+    "./desk bots move 42 'Site Engineer' --unknown x",
+    "./desk bots hand 42 'Site Engineer' && git push",
+    "././desk setup",
+    "/w/desk setup",
+    "PATH=.:$PATH desk setup",
+    "env -S './desk setup'",
+    "env -S '' ./desk setup",
+    "env -C /tmp ./desk bots",
+    "env -iS 'git push'",
+    "env -S 'X=1' git push",
+    "env -S 'git' push",
+    "env -iu echo git push",
+    "sh ./desk setup",
+    "sh -o errexit ./desk bots",
+    "bash -co pipefail 'git push'",
+    "bash ./desk bots",
+    "cd /tmp && ./desk bots",
+  ]) assert.ok(judgeCommand(denied, bot), `bot should deny: ${denied}`);
+
+  assert.ok(judge("Bash", { command: "env -S 'X=1' bash -i" }, { ...ctx, codex: true }), "Codex env -S trailing bash -i denied");
+
+  const tmp = tempDir(), fakeDesk = join(tmp, "desk"), link = join(tmp, "run-link");
+  writeFileSync(fakeDesk, "#!/bin/sh\n");
+  symlinkSync(fakeDesk, link);
+
+  for (const questDenied of [
+    "./desk bots",
+    "./desk bots hand 42 'Site Engineer'",
+    "./desk bots move 42 'Site Engineer'",
+    "./desk bots setup 'Site Engineer' --repo acme/kettle",
+    "~/.orca/bots/clyde/desk bots",
+    "/home/me/.orca/bots/clyde/desk bots hand 42 'Site Engineer'",
+    "PATH=/home/me/.orca/bots/clyde:/usr/bin desk bots hand 42 'Site Engineer'",
+    "env -S '~/.orca/bots/clyde/desk bots hand 42 Site'",
+    "env -S 'X=1' ~/.orca/bots/clyde/desk bots hand 42 Web",
+    "env -vS '~/.orca/bots/clyde/desk bots hand 42 Web'",
+    "env -iu echo ~/.orca/bots/clyde/desk bots hand 42 Web",
+    "env -S 'orca bot item add --for bot:Web'",
+    "sh ./desk bots",
+    "sh -o errexit ./desk bots",
+    "sh -co errexit '~/.orca/bots/clyde/desk bots hand 42 Web'",
+    "sh -n +n ~/.orca/bots/clyde/desk bots hand 42 Web",
+    "sh -n +eo noexec ~/.orca/bots/clyde/desk bots hand 42 Web",
+    "bash -o pipefail ~/.orca/bots/clyde/desk bots",
+    `sh ${link} bots hand 42 'Site Engineer'`,
+    "node ~/Developer/heyclyde/plugins/orca/core/bot.ts bots hand 42 'Site Engineer'",
+    "node plugins/orca/core/bot.ts bots setup 'Site Engineer' --repo acme/kettle",
+    "node plugins/orca/core/./bot.ts bots",
+    "bun plugins/orca/core/bot.ts bots hand --note check 42 'Site Engineer'",
+    "deno plugins/orca/core/bot.ts bots move --note update 42 'Site Engineer'",
+    "bash ~/.orca/bots/clyde/desk bots hand 42 'Site Engineer'",
+  ]) assert.ok(judgeCommand(questDenied, ctx), `quest chat should deny: ${questDenied}`);
+
+  // Running from the real ~/.orca/bots/clyde folder must still allow ordinary inline/shell commands while denying desk bypasses
+  const realBot = { ...ctx, cwd: "/home/me/.orca/bots/clyde", workspace: "/home/me/.orca/bots/clyde", bot: true };
+  for (const okCmd of ['node -e "console.log(1)"', 'python3 -c "print(1)"', 'bash -c "git status"', "bun test", "./desk bots"]) {
+    assert.equal(judgeCommand(okCmd, realBot), null, `real bot folder should allow: ${okCmd}`);
+  }
+  for (const badCmd of ["sh ./desk bots", "bash ./desk setup", "sh ~/.orca/bots/clyde/desk bots", "node plugins/orca/core/./bot.ts bots"]) {
+    assert.ok(judgeCommand(badCmd, realBot), `real bot folder should deny: ${badCmd}`);
+  }
 });
 
 // Codex can type into a program that's already running, and no hook sees what it types. One open shell would get round every rule above.
@@ -477,4 +570,12 @@ test("the quest prompt separates the guide read and supplies a working plan for 
   assert.ok(example.kind === "sheet");
   assert.deepEqual([example.quest, example.launch, example.blocks], [17, "unique", []]);
   assert.equal(startOf(example.plan, {}, "WAITING FOR YOU", 0), "start");
+});
+
+test("the person's bot may choose what a bot here runs on, and nothing else about it", () => {
+  const bot = { ...ctx, bot: true }, set = "orca bot set --bot 'Site Engineer' --agent codex --model gpt-6.3-astra --effort high";
+  for (const command of [set, set + " --json", "orca bot set --bot x --effort default"]) assert.equal(judge("Bash", { command }, bot), null, command);
+  assert.ok(judge("Bash", { command: set }, ctx));
+  for (const command of ["orca bot set --bot x", "orca bot set --agent codex --model y", set + " --environment work", set + " --pairing-code z", "orca bot set --bot $B --agent codex", "orca bot set --bot --agent codex x", set + "; git push"])
+    assert.ok(judge("Bash", { command }, bot), command);
 });

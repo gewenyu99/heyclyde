@@ -2,7 +2,7 @@
 // nightly export and the embed sync. auth.ts decides who a request is before anything here runs.
 import "jsr:@supabase/functions-js@2/edge-runtime.d.ts";
 import * as admin from "./admin.ts";
-import { sweepAllColdArchives } from "./archive.ts";
+import { ArchiveUnreadable, sweepAllColdArchives, warmArchive } from "./archive.ts";
 import * as cleanup from "./cleanup.ts";
 import { servingArms } from "./allocation.ts";
 import { allowed, authenticate, baseOf, type Principal, viaProxy } from "./auth.ts";
@@ -33,9 +33,14 @@ const MAX_HOOK_BODY = 2_000_000;
 // 8 MiB of blobs, base64-encoded, plus the rest of the entry.
 const MAX_ENTRY_BODY = 12 * 1024 * 1024;
 const WRITE_DEADLINE_MS = 1500;
+/** How long a write waits for the archive's batches before its transaction opens. POST /entries answers within about 2 seconds, and
+ * the Paseo and Orca plugins give an MCP call 10. */
+const ARCHIVE_WAIT_MS = { http: 500, mcp: 7_000 };
+/** An MCP body with a call that writes a note. A match in the wrong place only reads the archive early. */
+const WRITES_A_NOTE = /"name"\s*:\s*"(remember|complete_quest)"/;
 // Tables the export carries, parents first, so a restore can load them in order. Embeddings are rebuilt, not kept.
 // What was erased, forgotten and masked goes first, so a restore knows it before the first note lands.
-const EXPORT = ["redact_tombstone", "forgotten_entry", "amnestic_mask", "source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "access_group", "mcp_session",
+const EXPORT = ["redact_tombstone", "forgotten_entry", "amnestic_mask", "source", "access_group", "entry_access_policy", "entry_grant", "principal_policy", "grant_audit", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "mcp_session",
   "mcp_client", "retrieval",
   "event", "feedback", "message", "message_delivery", "admin_audit", "link_type_weight", "embed_usage", "param_set", "allocation",
   "openai_usage", "quest", "quest_note", "quest_blob"];
@@ -70,21 +75,25 @@ async function hooks(req: Request, event: string, url: URL, who: Principal) {
     return json({ error: (e as admin.ApiError).error }, (e as admin.ApiError).status ?? 400);
   }
   const agent = (url.searchParams.get("agent") ?? "").toLowerCase();
+  const rawSlot = url.searchParams.get("slot");
   let body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : { body: payload };
   if (who.hooks === "metadata") body = Object.fromEntries(HOOK_METADATA.filter((k) => k in body).map((k) => [k, body[k]]));
   // Past the plan's monthly hook bytes the event is dropped and the hook still answers, so a full log never breaks an agent (R90).
   if (await limits.takeHookBytes(who.entitlement, body)) {
-    await service.hook(event, body, AGENT.test(agent) ? agent : null, who.device ?? who.role);
+    await service.hook(event, body, AGENT.test(agent) ? agent : null, who.device ?? who.role, rawSlot);
   }
   // memory-hook prints whatever comes back into the agent's context, so an answer is a decision to make. SessionStart's is the
   // board (R47): unread messages and open quests, in at most 5 lines. A board that fails costs the session nothing.
   if (event === "SessionStart" && AGENT.test(agent)) {
-    // Whether this token's app has registered an agent (R78), so clyde-hook.sh knows to make register_agent come first.
-    const registered = await quests.registered(who.device ?? who.role, agent).catch(() => null);
+    // Whether this token's app/slot has registered an unambiguous agent (R78 / #129), so clyde-hook.sh gates per bot.
+    const status = await quests.registrationStatus(who.device ?? who.role, agent, rawSlot).catch(() => null);
     const headers: Record<string, string> = { "content-type": "text/plain; charset=utf-8" };
-    if (registered !== null) headers["x-clyde-registered"] = registered ? "1" : "0";
+    if (status !== null) {
+      headers["x-clyde-registered"] = status.registered ? "1" : "0";
+      headers["x-clyde-registered-scope"] = status.scope;
+    }
     try {
-      return new Response(await quests.board(who.device ?? who.role, agent, "start"), { headers });
+      return new Response(await quests.board(who.device ?? who.role, agent, "start", rawSlot), { headers });
     } catch (e) {
       console.error(e);
       return new Response("", { headers });
@@ -101,6 +110,10 @@ async function hooks(req: Request, event: string, url: URL, who: Principal) {
   return new Response("");
 }
 
+/** What an HTTP caller may read, whatever route it takes: it is no registered agent, so it goes by its credential, under the name
+ * its writes carry. The runtime token is the owner's own service and serves every realm. */
+const httpScope = (who: Principal) => unregisteredScope(sql, "http", who.device ?? who.role, null, who.role === "runtime");
+
 /** clyde-flow's write, with the runtime token, up to approved. A device token writes as remember does. */
 async function httpRemember(req: Request, who: Principal) {
   const payload = await jsonObject(req, MAX_ENTRY_BODY);
@@ -113,7 +126,8 @@ async function httpRemember(req: Request, who: Principal) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"late">((resolve) => timer = setTimeout(() => resolve("late"), WRITE_DEADLINE_MS));
   try {
-    const write = remember(payload, who.role === "runtime" ? "runtime" : "agent", "agent", who.device ?? who.role, { agent: "http", context: null, session: null });
+    const write = remember(payload, who.role === "runtime" ? "runtime" : "agent", "agent", who.device ?? who.role,
+      { agent: "http", context: null, session: null, agentScope: await httpScope(who) });
     const result = await Promise.race([write, deadline]);
     // The write goes on, and commits with this request's transaction, so a retry of the same entry finds it (R49).
     if (result === "late") {
@@ -123,6 +137,8 @@ async function httpRemember(req: Request, who: Principal) {
     await limits.countBlobs(who.entitlement, result.blobs ?? []);
     return json({ id: result.id, blobs: result.blobs, embedded: result.embedded });
   } catch (e) {
+    // Nothing is wrong with the note: Storage couldn't be read. The harness sends it again after a 503, and drops it after a 400.
+    if (e instanceof ArchiveUnreadable) return json({ error: e.message }, 503);
     if (e instanceof Refused) return json({ error: e.message }, 400);
     throw e;
   } finally {
@@ -148,9 +164,8 @@ async function httpRecall(req: Request, who: Principal) {
   await limits.charge(who.entitlement, "recalls_month");
   try {
     // Each scope is its own session, so a run draws one arm and keeps it.
-    // An HTTP caller is no registered agent: the readers rule (access groups) holds it, under the name its writes carry.
-    const reader = await unregisteredScope(sql, "http", who.device ?? who.role);
-    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, "http", "packet", reader, filter));
+    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, "http", "packet",
+      await httpScope(who), filter));
   } catch (e) {
     if (e instanceof Refused) return json({ error: e.message }, 400);
     throw e;
@@ -162,7 +177,8 @@ const ORDER: Record<string, string> = {
   redact_tombstone: "owner_id, id_sha256, mode", forgotten_entry: "id", amnestic_mask: "owner_id, created_at, id",
   source: "owner_id, id", entry: "owner_id, id", link: "owner_id, src, dst, type", co_use: "owner_id, src, dst", question: "id",
   qrel: "question_id, entry_id", blob: "owner_id, sha256", entry_blob: "owner_id, entry_id, name", entry_provenance: "owner_id, entry_id",
-  agent: "owner_id, name", agent_binding: "owner_id, principal, client", access_group: "owner_id, name", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
+  agent: "owner_id, name", agent_binding: "owner_id, principal, client", access_group: "owner_id, id", entry_access_policy: "owner_id, entry_id", entry_grant: "owner_id, entry_id, source",
+  principal_policy: "owner_id, principal", grant_audit: "owner_id, created_at, id", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
   retrieval: "created_at, id", event: "id",
   feedback: "id", message: "id", message_delivery: "id", quest: "id", quest_note: "id", quest_blob: "quest_id, name", admin_audit: "id", link_type_weight: "src_pattern, link_type, dst_pattern", device: "id",
   embed_usage: "month", param_set: "id", allocation: "param_set", openai_usage: "month, kind",
@@ -324,6 +340,19 @@ async function tenantOf(who: Principal, method: string, path: string): Promise<{
   return { owner, console: isConsole };
 }
 
+/** Reads what a write asks of the archive before its transaction opens. Returns the request, its body still to be read. */
+async function archiveFirst(req: Request, path: string, who: Principal, owner: string): Promise<Request> {
+  if (req.method !== "POST" || who.denied) return req;
+  if (path === "/entries") {
+    await warmArchive(owner, ARCHIVE_WAIT_MS.http);
+  } else if (path === "/mcp" || path === "/mcp/") {
+    const raw = new Uint8Array(await req.arrayBuffer());
+    if (WRITES_A_NOTE.test(new TextDecoder().decode(raw))) await warmArchive(owner, ARCHIVE_WAIT_MS.mcp);
+    return new Request(req.url, { method: req.method, headers: req.headers, body: raw });
+  }
+  return req;
+}
+
 async function route(req: Request, time: (entry: string) => void): Promise<Response> {
   const url = new URL(req.url), path = routeOf(url);
   const who = await authenticate(req, path);
@@ -334,10 +363,11 @@ async function route(req: Request, time: (entry: string) => void): Promise<Respo
     // Every OpenAI token this request spends counts against its owner's plan (R38).
     return await limits.within(who.entitlement, async () => {
       const tenant = await tenantOf(who, req.method, path);
+      const asked = tenant && !tenant.console ? await archiveFirst(req, path, who, tenant.owner) : req;
       // What amnestics, forget and redact need of the archive is read before the request's transaction opens, since Storage may be slow.
-      const archive = tenant && (path === "/mcp" || path === "/mcp/") && !who.denied ? await cleanup.archiveAhead(req, tenant.owner) : null;
+      const archive = tenant && (path === "/mcp" || path === "/mcp/") && !who.denied ? await cleanup.archiveAhead(asked, tenant.owner) : null;
       const res = tenant
-        ? await asTenant(tenant.owner, () => serve(req, url, path, who, archive), { console: tenant.console, timings })
+        ? await asTenant(tenant.owner, () => serve(asked, url, path, who, archive), { console: tenant.console, timings })
         : await serve(req, url, path, who);
       if (!who.denied && who.entitlement?.plan.open && !(path === "/me" && req.method === "DELETE")) {
         const declared = res.headers.get("content-length");
@@ -401,7 +431,8 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
   if (m === "POST" && (match = /^\/hooks\/([^/]+)$/.exec(path))) return hooks(req, decodeURIComponent(match[1]), url, who);
   if (m === "GET" && (match = /^\/messages\/([^/]+)$/.exec(path))) {
     // The inbox and the quests posted since this computer's agent last saw the board, in at most 5 lines (R47).
-    const messages = await quests.board(who.device ?? who.role, decodeURIComponent(match[1]).toLowerCase(), "prompt");
+    const rawSlot = url.searchParams.get("slot");
+    const messages = await quests.board(who.device ?? who.role, decodeURIComponent(match[1]).toLowerCase(), "prompt", rawSlot);
     // A hook that sends no version predates self-update and can't fix itself or print its own line, so it hears it here.
     // One that does send a version prints its own, when its update has failed.
     // clyde-hook.sh copied from the docs before 20261117.1 sends no version and has nothing to update, so it hears nothing.
@@ -413,12 +444,12 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
   }
   if (m === "POST" && path === "/entries") return httpRemember(req, who);
   if (m === "GET" && (match = /^\/entries\/([^/]+)$/.exec(path))) {
-    const entry = await service.getEntry("http", decodeURIComponent(match[1]), null, await unregisteredScope(sql, "http", who.device ?? who.role));
+    const entry = await service.getEntry("http", decodeURIComponent(match[1]), null, await httpScope(who));
     return entry === null ? json({ error: "no such entry" }, 404) : text(entry);
   }
   if (m === "GET" && (match = /^\/blobs\/([^/]+)$/.exec(path))) {
     await limits.assertArtifacts(who.entitlement);
-    const blob = await service.readBlob(match[1], await unregisteredScope(sql, "http", who.device ?? who.role));
+    const blob = await service.readBlob(match[1], await httpScope(who));
     // One answer for a file that isn't there and for one this caller may not read, so nobody can ask which of the two it is.
     if (!blob?.public || !blob.permitted) return json({ error: "no such blob" }, 404);
     if (blob.stored === "storage") {
@@ -469,9 +500,9 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
 // runs on another origin.
 const CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type, mcp-session-id, mcp-protocol-version, x-memory-client-version, x-memory-update-failed",
+  "access-control-allow-headers": "authorization, content-type, mcp-session-id, mcp-protocol-version, x-memory-client-version, x-memory-update-failed, x-clyde-slot",
   "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "access-control-expose-headers": "mcp-session-id, retry-after, x-rows, www-authenticate, x-memory-version, x-memory-client-latest, x-memory-client-status, x-clyde-registered, server-timing",
+  "access-control-expose-headers": "mcp-session-id, retry-after, x-rows, www-authenticate, x-memory-version, x-memory-client-latest, x-memory-client-status, x-clyde-registered, x-clyde-registered-scope, server-timing",
 };
 
 Deno.serve(async (req) => {

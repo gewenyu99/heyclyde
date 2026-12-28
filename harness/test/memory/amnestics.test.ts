@@ -329,7 +329,7 @@ test('control 4: a forget hides the whole chain once the owner confirms, and not
   assert.match((await s.send('forget', { action: 'status', id: req })).text, /pending_confirmation/)
   for (const id of [C, `none-${nonce()}`]) {
     const r = await s.send('forget', { action: 'restore', ids: [id] })
-    assert.ok(r.error && r.text.includes('heyclyde.me/me'), r.text)
+    assert.ok(r.error && r.text.includes('heyclyde.me/cleanup'), r.text)
   }
   assert.equal((await s.send('forget', { action: 'restore', ids: [C] })).text, (await s.send('forget', { action: 'restore', ids: ['nothing'] })).text, 'one answer, whatever the id')
   const { seen } = await confirm(o, req)

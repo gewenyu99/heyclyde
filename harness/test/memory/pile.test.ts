@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { after, before, beforeEach, test } from 'node:test'
 import { bearer, bedFor, idOf, nonce, note } from './bed.ts'
-import { background, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { apply, background, reapplyHardening, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -362,6 +362,291 @@ test('a direct reclaim after expiry loses the old launch and cannot be restarted
   assert.equal((await d.send('restart_quest', args)).error, true)
   const after = quest(id)
   assert.deepEqual([after.claimed_by, after.started_at, after.started_from], ['restart-next', null, null])
+})
+
+// Quest #131: when a lease runs out and the same chat calls claim_quest again, keep started_at (and started_from) so its
+// Orca sheet keeps working without carry-on. Another chat, another device, another agent, or a pre-migration stopped row must
+// still clear started_at and started_from.
+test('a chat that reclaims its own lapsed quest keeps started_at, while another chat clears it', { skip: SKIP }, async () => {
+  const d = await desk(), poster = await chat('reclaim-post')
+  const worker = await chat('reclaim-same'), twin = await chat('reclaim-same'), other = await chat('reclaim-other')
+  const boardOne = async (id: number) => json(await d.send('list_quests', { show: 'board', after: id - 1, limit: 1 })).quests[0]
+
+  // 1. Same chat (same MCP session) reclaims a desk-started quest after expiry -> keeps started_at and started_from.
+  const id1 = await post(poster)
+  const first1 = (await start(d, { id: id1, from: 'desk' })).quest.started_at
+  assert.equal((await worker.send('claim_quest', { id: id1 })).error, false)
+  const staleRestart = await restartInput(d, id1)
+  older(id1, 'lease_until', 300)
+  assert.equal((await worker.send('claim_quest', { id: id1 })).error, false)
+  const q1 = await boardOne(id1)
+  assert.deepEqual([q1.state, q1.claimed_by, q1.started_at, q1.started_from, q1.stopped_at], ['claimed', 'reclaim-same', first1, 'desk', null])
+  // A stale restart click from before the lapse is still rejected, while a fresh board revision matches the kept start.
+  assert.equal((await d.send('restart_quest', staleRestart)).error, true)
+  const freshRestart = await restartInput(d, id1)
+  assert.equal(freshRestart.started_at, first1)
+  assert.notEqual(freshRestart.revision, staleRestart.revision)
+
+  // Reclaiming a second time from the same chat still keeps started_at; a third lapse reclaimed by another chat of the same
+  // agent on the same device clears started_at and started_from.
+  older(id1, 'lease_until', 300)
+  assert.equal((await worker.send('claim_quest', { id: id1 })).error, false)
+  assert.deepEqual([(await boardOne(id1)).started_at, (await boardOne(id1)).started_from], [first1, 'desk'])
+  older(id1, 'lease_until', 300)
+  assert.equal((await twin.send('claim_quest', { id: id1 })).error, false)
+  assert.deepEqual([(await boardOne(id1)).started_at, (await boardOne(id1)).started_from], [null, null])
+
+  // 2. Same chat reopened on a new MCP session tied via claude_session_id (memory.same_chat) keeps started_at & started_from='pile'.
+  const app = `chat-${randomBytes(6).toString('hex')}`
+  const tie = (s: Chat) => sql(`update memory.mcp_session set claude_session_id = '${app}' where id = '${s.id}' returning id`)
+  const id2 = await post(poster, { priority: 'urgent' })
+  const first2 = (await start(d, { from: 'pile' })).quest.started_at
+  await worker.send('recall', { query: 'oolong temperature' })
+  assert.equal(tie(worker).length, 1)
+  assert.equal((await worker.send('claim_quest', { id: id2 })).error, false)
+  older(id2, 'lease_until', 300)
+  const reopened = await chat('reclaim-same')
+  await reopened.send('recall', { query: 'oolong temperature' })
+  assert.equal(tie(reopened).length, 1)
+  assert.equal((await reopened.send('claim_quest', { id: id2 })).error, false)
+  const q2 = await boardOne(id2)
+  assert.deepEqual([q2.state, q2.claimed_by, q2.started_at, q2.started_from, q2.stopped_at], ['claimed', 'reclaim-same', first2, 'pile', null])
+  // Preserving started_from='pile' keeps the fromPile() guard intact.
+  const extra = await post(poster)
+  assert.equal((await reopened.send('move_quest', { id: extra, to: 'pile' })).error, true)
+
+  // 3. Another agent reclaiming after expiry clears started_at and started_from, even if claude_session_id matches (kills stopped_by mutation).
+  const id3 = await post(poster)
+  await start(d, { id: id3, from: 'desk' })
+  await other.send('recall', { query: 'oolong temperature' })
+  assert.equal(tie(other).length, 1)
+  assert.equal((await worker.send('claim_quest', { id: id3 })).error, false)
+  older(id3, 'lease_until', 300)
+  assert.equal((await other.send('claim_quest', { id: id3 })).error, false)
+  assert.deepEqual([(await boardOne(id3)).started_at, (await boardOne(id3)).started_from], [null, null])
+
+  // 4. Same agent name on a different device reclaiming after expiry clears started_at and started_from.
+  const id4 = await post(poster)
+  await start(d, { id: id4, from: 'desk' })
+  const localUnreg = await open('reclaim-unreg')
+  assert.equal((await localUnreg.send('claim_quest', { id: id4 })).error, false)
+  older(id4, 'lease_until', 300)
+  const otherToken = `device-${randomBytes(8).toString('hex')}`
+  sql(`insert into memory.device (name, token_sha256) values ('reclaim-other-dev', '${createHash('sha256').update(otherToken).digest('hex')}')`)
+  const remote = await open('reclaim-unreg', otherToken)
+  // Even if both devices somehow share a claude_session_id, stopped_device !== who.principal must still clear started_at.
+  const sharedApp = `chat-dev-${randomBytes(6).toString('hex')}`
+  await localUnreg.send('recall', { query: 'oolong temperature' })
+  await remote.send('recall', { query: 'oolong temperature' })
+  sql(`update memory.mcp_session set claude_session_id = '${sharedApp}' where id in ('${localUnreg.id}', '${remote.id}') returning id`)
+  const remoteClaim = await remote.send('claim_quest', { id: id4 })
+  assert.equal(remoteClaim.error, false, remoteClaim.text)
+  assert.deepEqual([(await boardOne(id4)).started_at, (await boardOne(id4)).started_from], [null, null])
+
+  // 5. Comments or bin moves while stopped preserve stopped-chat identity; fail-closed cases clear started_at.
+  const id5 = await post(poster)
+  const first5 = (await start(d, { id: id5, from: 'desk' })).quest.started_at
+  assert.equal((await worker.send('claim_quest', { id: id5 })).error, false)
+  older(id5, 'lease_until', 300)
+  assert.equal((await other.send('update_quest', { id: id5, note: 'Still waiting?' })).error, false)
+  assert.equal((await d.send('move_quest', { id: id5, to: 'high' })).error, false)
+  assert.equal((await worker.send('claim_quest', { id: id5 })).error, false)
+  assert.deepEqual([(await boardOne(id5)).started_at, (await boardOne(id5)).started_from], [first5, 'desk'])
+
+  // 5a. Legacy pre-migration stopped row (stopped_by is null) fails closed.
+  const idLegacy = await post(poster)
+  await start(d, { id: idLegacy, from: 'desk' })
+  sql(`update memory.quest set stopped_at = now() where id = ${idLegacy} returning id`)
+  assert.equal((await worker.send('claim_quest', { id: idLegacy })).error, false)
+  assert.deepEqual([(await boardOne(idLegacy)).started_at, (await boardOne(idLegacy)).started_from], [null, null])
+
+  // 5b. Reopened chat calling claim_quest BEFORE recall ties claude_session_id fails closed.
+  const idUntied = await post(poster)
+  await start(d, { id: idUntied, from: 'desk' })
+  assert.equal((await worker.send('claim_quest', { id: idUntied })).error, false)
+  older(idUntied, 'lease_until', 300)
+  const reopenedUntied = await chat('reclaim-same')
+  assert.equal((await reopenedUntied.send('claim_quest', { id: idUntied })).error, false)
+  assert.deepEqual([(await boardOne(idUntied)).started_at, (await boardOne(idUntied)).started_from], [null, null])
+})
+
+test('stopped-chat identity clears on claim, pile move, restart, rejects null/anon/default sessions, and holds under lock/race', { skip: SKIP }, async () => {
+  // Migration is idempotent when re-applied.
+  apply('20261228010000_quest_reclaim_same_chat.sql')
+  apply('20261228010000_quest_reclaim_same_chat.sql')
+  // The later migration defines same_chat again, so what follows has to hold with that one, as it's deployed.
+  reapplyHardening()
+
+  const d = await desk(), poster = await chat('race-reclaim-post')
+  const worker = await chat('race-reclaim-same'), twin = await chat('race-reclaim-same')
+  const boardOne = async (id: number) => json(await d.send('list_quests', { show: 'board', after: id - 1, limit: 1 })).quests[0]
+
+  // Voluntary abandon_quest release and desk take-back (move_quest to wall): same chat keeps started_at, twin clears it.
+  const idRel = await post(poster)
+  const firstRel = (await start(d, { id: idRel, from: 'desk' })).quest.started_at
+  assert.equal((await worker.send('claim_quest', { id: idRel })).error, false)
+  assert.equal((await worker.send('abandon_quest', { id: idRel, reason: 'pausing briefly' })).error, false)
+  assert.deepEqual([quest(idRel).stopped_by, quest(idRel).stopped_session], ['race-reclaim-same', worker.id])
+  assert.equal((await worker.send('claim_quest', { id: idRel })).error, false)
+  assert.deepEqual([(await boardOne(idRel)).started_at, quest(idRel).stopped_by, quest(idRel).stopped_device, quest(idRel).stopped_session], [firstRel, null, null, null])
+
+  // Desk take-back to wall -> same chat keeps started_at; another take-back -> twin clears started_at.
+  assert.equal((await d.send('move_quest', { id: idRel, to: 'wall' })).error, false)
+  assert.deepEqual([quest(idRel).stopped_by, quest(idRel).stopped_session], ['race-reclaim-same', worker.id])
+  assert.equal((await worker.send('claim_quest', { id: idRel })).error, false)
+  assert.equal((await boardOne(idRel)).started_at, firstRel)
+  assert.equal((await d.send('move_quest', { id: idRel, to: 'wall' })).error, false)
+  assert.equal((await twin.send('claim_quest', { id: idRel })).error, false)
+  assert.deepEqual([(await boardOne(idRel)).started_at, (await boardOne(idRel)).started_from], [null, null])
+
+  // Moving back to pile clears started_at, stopped_at, and stopped_* identity.
+  const idPile = await post(poster)
+  await start(d, { id: idPile, from: 'desk' })
+  assert.equal((await worker.send('claim_quest', { id: idPile })).error, false)
+  assert.equal((await d.send('move_quest', { id: idPile, to: 'wall' })).error, false)
+  assert.equal((await d.send('move_quest', { id: idPile, to: 'pile' })).error, false)
+  assert.deepEqual([quest(idPile).started_at, quest(idPile).stopped_at, quest(idPile).stopped_by, quest(idPile).stopped_device, quest(idPile).stopped_session], [null, null, null, null, null])
+
+  // Restart clears stopped_* after internal release + reserve.
+  const idRestart = await post(poster)
+  await start(d, { id: idRestart, from: 'desk' })
+  assert.equal((await worker.send('claim_quest', { id: idRestart })).error, false)
+  const rArgs = await restartInput(d, idRestart)
+  assert.equal((await d.send('restart_quest', rArgs)).error, false)
+  assert.deepEqual([quest(idRestart).stopped_at, quest(idRestart).stopped_by, quest(idRestart).stopped_device, quest(idRestart).stopped_session], [null, null, null, null])
+
+  // P1-1: stopped_session IS NULL (with non-null stopped_by/stopped_device) must fail closed even for same agent+device.
+  const idNullSess = await post(poster)
+  await start(d, { id: idNullSess, from: 'desk' })
+  assert.equal((await worker.send('claim_quest', { id: idNullSess })).error, false)
+  sql(`update memory.quest set claimed_session = null where id = ${idNullSess} returning id`)
+  older(idNullSess, 'lease_until', 300)
+  assert.equal((await twin.send('claim_quest', { id: idNullSess })).error, false)
+  assert.deepEqual([(await boardOne(idNullSess)).started_at, (await boardOne(idNullSess)).started_from], [null, null])
+
+  // P1-1: stateless caller omitting Mcp-Session-Id (who.session = 'anon-...') with the same agent name ('agent') and device
+  // must fail closed on a stopped quest, and a stateful chat reclaiming a prior anon-% stop must also fail closed.
+  const anonToken = `device-${randomBytes(8).toString('hex')}`
+  sql(`insert into memory.device (name, token_sha256) values ('reclaim-anon-dev', '${createHash('sha256').update(anonToken).digest('hex')}')`)
+  const statefulOnAnonDev = await open('agent', anonToken)
+  const idAnon = await post(poster)
+  await start(d, { id: idAnon, from: 'desk' })
+  assert.equal((await statefulOnAnonDev.send('claim_quest', { id: idAnon })).error, false)
+  older(idAnon, 'lease_until', 300)
+  const startOf = async (id: number) => { const q = await boardOne(id); return [q.state, q.started_at, q.started_from] }
+  const lapsed = await startOf(idAnon)
+  assert.equal(lapsed[0], 'open')
+  assert.ok(lapsed[1])
+  const anonCall = await bed.call('POST', '/mcp', bearer(anonToken),
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'claim_quest', arguments: { id: idAnon } } })
+  assert.equal(anonCall.status, 200, anonCall.text)
+  const anonRes = JSON.parse(anonCall.text).result
+  // A claim needs a session, so the call is refused and the quest stays as its last chat left it.
+  assert.equal(Boolean(anonRes.isError), true, anonCall.text)
+  assert.match(anonRes.content[0].text, /^claim_quest needs a session: .*Mcp-Session-Id/)
+  assert.deepEqual(await startOf(idAnon), lapsed)
+  assert.deepEqual([quest(idAnon).claimed_by, quest(idAnon).stopped_by, quest(idAnon).stopped_session], [null, 'agent', statefulOnAnonDev.id])
+
+  const idAnonPrev = await post(poster)
+  await start(d, { id: idAnonPrev, from: 'desk' })
+  const anonClaim1 = await bed.call('POST', '/mcp', bearer(anonToken),
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'claim_quest', arguments: { id: idAnonPrev } } })
+  assert.equal(anonClaim1.status, 200, anonClaim1.text)
+  assert.equal(Boolean(JSON.parse(anonClaim1.text).result.isError), true, anonClaim1.text)
+  assert.match(JSON.parse(anonClaim1.text).result.content[0].text, /^claim_quest needs a session: .*Mcp-Session-Id/)
+  assert.equal(quest(idAnonPrev).claimed_by, null)
+  // Rows from when such a claim went through, or from before sessions were kept: the chat claims, the row gets the old value and the
+  // lease runs out. Then neither that same chat nor a later one under its name keeps the start.
+  const laterOnAnonDev = await open('agent', anonToken)
+  let old = idAnonPrev
+  for (const claimed of [`'anon-${randomUUID()}'`, 'null']) {
+    for (const reclaimer of [statefulOnAnonDev, laterOnAnonDev]) {
+      if (old !== idAnonPrev) await start(d, { id: old, from: 'desk' })
+      assert.equal((await statefulOnAnonDev.send('claim_quest', { id: old })).error, false)
+      assert.ok((await boardOne(old)).started_at)
+      sql(`update memory.quest set claimed_session = ${claimed} where id = ${old} returning id`)
+      older(old, 'lease_until', 300)
+      assert.equal((await boardOne(old)).state, 'open')
+      assert.equal(quest(old).stopped_session, claimed === 'null' ? null : claimed.slice(1, -1))
+      assert.equal((await reclaimer.send('claim_quest', { id: old })).error, false)
+      assert.deepEqual([(await boardOne(old)).started_at, (await boardOne(old)).started_from], [null, null], claimed)
+      old = await post(poster)
+    }
+  }
+
+  // P1-2: blank, whitespace, or fallback 'default' claude_session_id must never equate two chats (SQL and hook).
+  const recalledW = await worker.send('recall', { query: 'oolong temperature' })
+  assert.equal(recalledW.error, false, recalledW.text)
+  const ridMatch = /retrieval ([0-9a-f-]+)/.exec(recalledW.text)
+  assert.ok(ridMatch, recalledW.text)
+  const hookDef = await bed.call('POST', '/hooks/PostToolUse?agent=claude', bearer(memory.token),
+    { session_id: 'default', tool_name: 'mcp__clyde__recall', tool_response: recalledW.text })
+  assert.equal(hookDef.status, 200, hookDef.text)
+  assert.equal(sql(`select claude_session_id from memory.mcp_session where id = '${worker.id}'`)[0].claude_session_id, null)
+  await twin.send('recall', { query: 'oolong temperature' })
+  for (const badId of ['default', '  default  ', '', '   ']) {
+    sql(`update memory.mcp_session set claude_session_id = '${badId}' where id in ('${worker.id}', '${twin.id}') returning id`)
+    const idBad = await post(poster)
+    await start(d, { id: idBad, from: 'desk' })
+    assert.equal((await worker.send('claim_quest', { id: idBad })).error, false)
+    older(idBad, 'lease_until', 300)
+    assert.equal((await twin.send('claim_quest', { id: idBad })).error, false)
+    assert.deepEqual([(await boardOne(idBad)).started_at, (await boardOne(idBad)).started_from], [null, null], `bad claude_session_id=${JSON.stringify(badId)}`)
+  }
+  sql(`update memory.mcp_session set claude_session_id = null where id in ('${worker.id}', '${twin.id}') returning id`)
+
+  // Deterministic lock barrier (T17/T18/G09): while another tx locks the lapsed row FOR UPDATE and is later aborted,
+  // claim_quest returns SKIP LOCKED refusal without altering stopped_*, and worker's subsequent reclaim keeps started_at.
+  const idLock = await post(poster)
+  const firstLock = (await start(d, { id: idLock, from: 'desk' })).quest.started_at
+  assert.equal((await worker.send('claim_quest', { id: idLock })).error, false)
+  older(idLock, 'lease_until', 300)
+  // Trigger reopen first so the row is open+stopped with stopped_* populated before taking the lock.
+  assert.equal((await boardOne(idLock)).state, 'open')
+  const lockObj = 913100 + (idLock % 10000)
+  const holdLock = background(`begin;
+    select id from memory.quest where id = ${idLock} for update;
+    select pg_advisory_xact_lock(7418, ${lockObj});
+    select pg_sleep(10);
+    rollback;`)
+  const holderPid = () => sql(`select pid from pg_locks where locktype = 'advisory' and classid = 7418 and objid = ${lockObj} and granted`)[0]?.pid as number | undefined
+  let pid: number | undefined
+  for (let i = 0; i < 40 && !(pid = holderPid()); i++) await new Promise((r) => setTimeout(r, 25))
+  assert.ok(pid, 'background tx holds row lock')
+  try {
+    const refusedWhileLocked = await twin.send('claim_quest', { id: idLock })
+    assert.equal(refusedWhileLocked.error, true)
+    assert.match(refusedWhileLocked.text, /being claimed by another agent right now/)
+  } finally {
+    sql(`select pg_cancel_backend(${pid})`)
+    await holdLock.done
+  }
+  // After aborted rollback, stopped_* is still intact and worker reclaims cleanly keeping started_at.
+  assert.deepEqual([quest(idLock).stopped_by, quest(idLock).stopped_session], ['race-reclaim-same', worker.id])
+  assert.equal((await worker.send('claim_quest', { id: idLock })).error, false)
+  assert.deepEqual([(await boardOne(idLock)).started_at, (await boardOne(idLock)).started_from], [firstLock, 'desk'])
+
+  // Concurrent race: same chat vs twin chat racing to reclaim a lapsed desk-started quest across alternating launch order.
+  // Exactly one wins every round, and started_at/started_from are kept iff worker won.
+  for (let round = 0; round < 6; round++) {
+    const idRace = await post(poster)
+    const first = (await start(d, { id: idRace, from: 'desk' })).quest.started_at
+    assert.equal((await worker.send('claim_quest', { id: idRace })).error, false)
+    older(idRace, 'lease_until', 300)
+    const pair = round % 2 === 0
+      ? [worker.send('claim_quest', { id: idRace }), twin.send('claim_quest', { id: idRace })]
+      : [twin.send('claim_quest', { id: idRace }), worker.send('claim_quest', { id: idRace })]
+    const replies = await Promise.all(pair)
+    const [wRes, tRes] = round % 2 === 0 ? replies : [replies[1], replies[0]]
+    assert.equal([wRes, tRes].filter((r) => !r.error).length, 1, `round ${round}: w=${wRes.text} | t=${tRes.text}`)
+    const q = quest(idRace)
+    const b = await boardOne(idRace)
+    if (!wRes.error) {
+      assert.deepEqual([q.claimed_session, b.started_at, b.started_from, q.stopped_by, q.stopped_session], [worker.id, first, 'desk', null, null])
+    } else {
+      assert.deepEqual([q.claimed_session, b.started_at, b.started_from, q.stopped_by, q.stopped_session], [twin.id, null, null, null, null])
+    }
+  }
 })
 
 // Pause the new holder's transaction until the old holder's renewal is actually waiting for it.

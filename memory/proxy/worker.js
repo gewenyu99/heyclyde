@@ -180,6 +180,10 @@ export default {
     // robots.txt on both hosts and heyclyde.me's sitemap (R72). They never reach the function.
     const file = (req.method === "GET" || req.method === "HEAD") && siteFile(url.hostname, url.pathname);
     if (file) return new Response(file.body, { headers: { "content-type": file.type, "cache-control": "public, max-age=3600" } });
+    // The owner's Access page has the other pages' kind of address, and /me/access, where its data is, leads a browser to it.
+    if (url.hostname === "heyclyde.me" && /^\/me\/access\/?$/.test(url.pathname) && req.method === "GET" && wantsPage(req)) {
+      return new Response(null, { status: 302, headers: { location: "/access", "cache-control": "no-store" } });
+    }
     if (url.hostname === "heyclyde.me" && SITE_API(url.pathname)) return pass(req, url, env, { "x-memory-host": "heyclyde.me" });
     if (url.hostname === "heyclyde.me" && SITE_AUTH.has(url.pathname)) {
       const allowed = SITE_AUTH_METHODS[url.pathname] ?? ["GET"];

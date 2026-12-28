@@ -11,6 +11,7 @@ import {
   canonicalRealm,
   CATEGORY_RE,
   canReadEntry as coreCanReadEntry,
+  effectiveAllowedRealms,
   ENTRY_CONTEXTS,
   entryReadable,
   type EntryFilter,
@@ -36,6 +37,7 @@ export {
   allowedRealms,
   canonicalRealm,
   CATEGORY_RE,
+  effectiveAllowedRealms,
   ENTRY_CONTEXTS,
   entryReadable,
   hasFilter,
@@ -78,7 +80,37 @@ export function readersSql(db: Sql, alias: string, agent: AgentScope) {
   if (!agent) return null;
   if (!/^([a-z][a-z0-9_]*)?$/.test(alias)) throw new Error(`Invalid SQL alias ${alias}`);
   const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
-  return db`(${col("readers")} is null or ${col("readers")} = any(${agent.groups ?? []}::text[]) or ${col("id")} = any(${[...(agent.authored ?? [])]}::text[]))`;
+  if (agent.quarantined) return db`${col("readers")} is null`;
+  return db`(${col("readers")} is null or ${col("id")} = any(${[...(agent.granted ?? [])]}::text[]))`;
+}
+
+/** The readers rule for a quest (questReadable) as SQL, or null for the owner. In every query that has a limit, so a quest the
+ * agent can't read never takes a place on the page. */
+export function questReadersSql(db: Sql, alias: string, agent: AgentScope) {
+  if (!agent) return null;
+  if (!/^([a-z][a-z0-9_]*)?$/.test(alias)) throw new Error(`Invalid SQL alias ${alias}`);
+  const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
+  if (agent.quarantined) return db`${col("readers")} is null`;
+  return db`(${col("readers")} is null or ${col("readers_group")} = any(${agent.groupIds ?? []}::uuid[])
+    or (${!agent.anonymous}::boolean and ${col("readers")} = '@author' and ${col("posted_by")} = ${agent.name}::text and ${col("posted_device")} = ${agent.principal ?? null}::text))`;
+}
+
+/** `and <quest readers rule>`, or nothing for the owner. */
+export function andQuestReadersSql(db: Sql, alias: string, agent: AgentScope) {
+  const r = questReadersSql(db, alias, agent);
+  return r ? db`and ${r}` : db``;
+}
+
+/** `and <this agent may read message m>`: the group the message carries, and the note or quest it's about as that stands now.
+ * Nothing for the owner. */
+export function andMessageReadersSql(db: Sql, agent: AgentScope) {
+  if (!agent) return db``;
+  const granted = agent.quarantined ? [] : [...(agent.granted ?? [])], groups = agent.quarantined ? [] : agent.groupIds ?? [];
+  return db`and (m.readers is null or m.readers_group = any(${groups}::uuid[]) or m.about = any(${granted}::text[]))
+    and not exists (select 1 from memory.entry_access_policy ap where ap.owner_id = m.owner_id and ap.entry_id = m.about
+      and ap.readers is not null and not (ap.entry_id = any(${granted}::text[])))
+    and not exists (select 1 from memory.quest aq where aq.owner_id = m.owner_id
+      and aq.id = case when m.about ~ '^quest:[0-9]{1,15}$' then substr(m.about, 7)::bigint end and not ${questReadersSql(db, "aq", agent)})`;
 }
 
 /** `and <readers rule>`, or nothing for the owner. */
@@ -89,7 +121,7 @@ export function andReadersSql(db: Sql, alias: string, agent: AgentScope) {
 
 /** Parameterized SQL filter predicates matching canReadEntry(agent, entry, filter) 1-for-1. `project` is the column the access rules go by, the
  * raw project: access_project on the agents' views, project_slug on memory.entry itself. The filter goes by the slug agents are shown. */
-export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, filter?: EntryFilter, project: "access_project" | "project_slug" = "project_slug"): any[] {
+export function entryWhereClauses(db: Sql, alias: string, agent: AgentScope, filter?: EntryFilter, project: "access_project" | "project_slug" = "project_slug"): any[] {
   if (!/^([a-z][a-z0-9_]*)?$/.test(alias)) throw new Error(`Invalid SQL alias ${alias}`);
   const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
   const clauses: any[] = [];
@@ -115,14 +147,10 @@ export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, fil
     }
   }
 
-  if (scope) {
-    const readers = readersSql(db, alias, scope);
-    if (readers) clauses.push(readers);
-  }
-  // An unregistered caller has no realm, projects or computer to hold it to.
-  const agent = scope?.unregistered ? null : scope;
+  const readers = readersSql(db, alias, agent);
+  if (readers) clauses.push(readers);
   if (agent) {
-    const realms = allowedRealms(agent.context);
+    const realms = effectiveAllowedRealms(agent);
     if (realms !== null) {
       clauses.push(db`(${col("transferability")} = 'general' or ${col("context")} = 'general' or ${col("context")} = any(${[...realms]}::text[]))`);
     }
@@ -139,7 +167,7 @@ export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, fil
       clauses.push(db`(${col("transferability")} <> 'project' or ${col(project)} is not null)`);
     }
 
-    const myComp = (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
+    const myComp = agent.blockComputer ? null : (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
     if (myComp) {
       clauses.push(db`(${col("transferability")} <> 'computer' or (${col("computer")} is not null and lower(${col("computer")}) = ${myComp}))`);
     } else {
@@ -162,7 +190,7 @@ export function entryWhereStartSql(db: Sql, alias: string, agent: AgentScope, fi
   return clauses.slice(1).reduce((acc, c) => db`${acc} and ${c}`, db`where ${clauses[0]}`);
 }
 
-/** Parameterized SQL filter predicates matching questPermitted(agent, quest, { project }) 1-for-1. */
+/** Parameterized SQL filter predicates matching questReadable(agent, quest) and questPermitted(agent, quest, { project }) 1-for-1. */
 export function questWhereSql(db: Sql, alias: string, agent: AgentScope, projectFilter?: string | null) {
   if (!/^([a-z][a-z0-9_]*)?$/.test(alias)) throw new Error(`Invalid SQL alias ${alias}`);
   const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
@@ -173,8 +201,10 @@ export function questWhereSql(db: Sql, alias: string, agent: AgentScope, project
     clauses.push(db`(${col("project")} is not null and ${sqlProjectMatch(db, col("project"), fproj)})`);
   }
 
+  const readers = questReadersSql(db, alias, agent);
+  if (readers) clauses.push(readers);
   if (agent) {
-    const realms = allowedRealms(agent.context);
+    const realms = effectiveAllowedRealms(agent);
     if (realms !== null) {
       clauses.push(db`(${col("context")} = 'both' or ${col("context")} = any(${[...realms]}::text[]))`);
     }
@@ -192,7 +222,7 @@ export function questWhereSql(db: Sql, alias: string, agent: AgentScope, project
       clauses.push(db`(${col("project")} is null or (${projOr}))`);
     }
 
-    const myComp = (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
+    const myComp = agent.blockComputer ? null : (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
     if (myComp) {
       clauses.push(db`(${col("computer")} is null or lower(${col("computer")}) = ${myComp})`);
     } else {

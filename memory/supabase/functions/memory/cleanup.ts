@@ -13,6 +13,7 @@ import {
   listBatches,
   type ReadBatch,
   readBatches,
+  withLivePolicy,
 } from "./archive.ts";
 import * as store from "./blobs.ts";
 import { afterCommit, asTenant, currentOwner, type Row, type Sql, sql } from "./db.ts";
@@ -48,6 +49,7 @@ import {
   cleaned,
   dropBatch,
   dropCopies,
+  dropPolicies,
   enqueue,
   heldFiles,
   type JobRules,
@@ -67,7 +69,7 @@ import {
 } from "./redact-sweep.ts";
 import { Refused } from "./write.ts";
 
-const OWNER_PAGE = "heyclyde.me/me";
+const OWNER_PAGE = "https://heyclyde.me/cleanup";
 const MAX_IDS = 50, MAX_SPANS = 20, MAX_SPAN = 500, MAX_AGENT_SPANS = 10, MASKS_AN_HOUR = 200;
 /** Requests that may wait for the owner: from all agents together, and from one computer or app. */
 const MAX_WAITING = 20, MAX_WAITING_EACH = 5;
@@ -157,9 +159,11 @@ async function chain(db: Sql, ids: string[], cold: ColdRecord[], rules: ColdRule
   const rows = await db`select * from memory.entry where owner_id = memory.owner_default() and id = any(${shown}::text[]) order by id
     ${opts.lock ? db`for update` : db``}`;
   const live = new Map(rows.map((r) => [String(r.id), r as Row]));
+  // An archived note says who could read it on the day it was archived. What the owner decided since counts (authorize).
+  const kept = new Map((await withLivePolicy(db, shown.filter((id) => !live.has(id) && coldById.has(id)).map((id) => ({ ...coldById.get(id)! })))).map((r) => [r.id, r]));
   const notes = new Map<string, Note>();
   for (const id of shown) {
-    const row = live.get(id) ?? coldById.get(id);
+    const row = live.get(id) ?? kept.get(id);
     if (row) notes.set(id, { id, row: row as Row, live: live.has(id) });
   }
   return { notes, under };
@@ -902,6 +906,7 @@ async function deleteNow(owner: string, id: string, raw: ColdRecord[], key: stri
     await releaseFiles(sql, owner, files.map((f) => String(f.sha256)));
   }
   await dropCopies(sql, owner, id);
+  await dropPolicies(sql, owner, [id]);
   if (c) {
     await mark(sql, owner, [idSha(id)]);
     await sql`delete from memory.redact_tombstone where owner_id = memory.owner_default() and mode = 'spans' and id_sha256 = ${idSha(id)}`;
@@ -1040,6 +1045,7 @@ async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], pla
   await sql`delete from memory.co_use where owner_id = memory.owner_default() and (src = any(${ids}::text[]) or dst = any(${ids}::text[]))`;
   await sql`delete from memory.link where owner_id = memory.owner_default() and (src = any(${ids}::text[]) or dst = any(${ids}::text[]))`;
   await sql`delete from memory.entry where owner_id = memory.owner_default() and id = any(${ids}::text[])`;
+  await dropPolicies(sql, owner, ids);
   const kept = new Set(cold.filter((x) => !erased.has(x.id)).map((x) => x.source_id));
   const sources = [...new Set([...c.notes.values()].map((n) => n.row.source_id))].filter((s) => s && !kept.has(s));
   const lost = await sql`delete from memory.source s where s.owner_id = memory.owner_default() and s.id = any(${sources}::text[])

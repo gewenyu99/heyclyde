@@ -21,6 +21,8 @@ export type Launch = {
   unguarded?: boolean;
   /** When the desk last asked Clyde to start this again for the same chat. It stays until Orca says the chat took the message. */
   carrying?: string;
+  /** Its chat took the quest back by itself after a stop, which clears the board's start time. Any later start has one, so it ends this. */
+  direct?: boolean;
   /** The workspaces in the quest's other repos. Its chat runs in `workspace` and works in all of them. */
   more?: { repo: string; path: string }[];
 };
@@ -57,7 +59,7 @@ const same = (a: string | null | undefined, b: string | null | undefined) => Boo
 
 /** The launch behind a quest's latest start, if this desk made it. */
 export const launchOf = (q: Quest, launches: Launch[]): Launch | undefined =>
-  launches.find((l) => l.quest === q.id && !l.cleared && same(l.startedAt, q.started_at));
+  launches.find((l) => l.quest === q.id && !l.cleared && (same(l.startedAt, q.started_at) || (l.direct === true && q.started_at === null)));
 
 export function stampOf(q: Quest, launch: Launch | undefined, chats: Chats, now: number): Stamp | null {
   if (q.state === "claimed") {
