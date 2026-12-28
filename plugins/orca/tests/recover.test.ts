@@ -193,23 +193,34 @@ function flaky(d: ReturnType<typeof mount>, reached: boolean) {
 }
 
 test("a new chat after a failed Carry on is never mistaken for the old one", async () => {
-  const d = mount(LAPSED), page = flaky(d, false);
+  for (const stopped_at of [LAPSED.stopped_at, null]) {
+    const d = mount({ ...LAPSED, stopped_at }), page = flaky(d, false);
+    await assert.rejects(page["quest.reply"]({ launch: "one" }), /didn't answer/);
+    // The desk reads the board while Clyde's answer to the new start is still on its way, and after it.
+    const slow = async (tool: string, args: any) => {
+      const answer = await d.clyde.clyde(tool, args);
+      if (tool === "start_quest") await page["wall.read"]();
+      return answer;
+    };
+    const { launch } = await start({ ...d.deps, clyde: slow }, { from: "desk", id: 1 });
+    Object.assign(d.q(), { state: "claimed", claimed_by: "claude" });
+    await page["wall.read"]();
+    const old = await page["sheet.read"]({ launch: "one", quest: 1 });
+    assert.deepEqual([old.linked, old.carry, old.stamp], [false, undefined, null]);
+    assert.notEqual(d.home.read().launches.one.startedAt, launch!.startedAt);
+    await assert.rejects(page["quest.reply"]({ launch: "one" }), /current chat/);
+    await assert.rejects(page["sheet.answer"]({ launch: "one", key: "k", said: "Blue", message: "Blue" }), /current chat/);
+    assert.deepEqual(d.sent(), []);
+  }
+});
+
+test("a restart that stops early leaves the old sheet as it was", async () => {
+  const d = mount(LAPSED), page = flaky(d, true);
   await assert.rejects(page["quest.reply"]({ launch: "one" }), /didn't answer/);
-  // The desk reads the board while Clyde's answer to the new start is still on its way, and after it.
-  const slow = async (tool: string, args: any) => {
-    const answer = await d.clyde.clyde(tool, args);
-    if (tool === "start_quest") await page["wall.read"]();
-    return answer;
-  };
-  const { launch } = await start({ ...d.deps, clyde: slow }, { from: "desk", id: 1 });
-  Object.assign(d.q(), { state: "claimed", claimed_by: "claude" });
-  await page["wall.read"]();
-  const old = await page["sheet.read"]({ launch: "one", quest: 1 });
-  assert.deepEqual([old.linked, old.carry, old.stamp], [false, undefined, null]);
-  assert.notEqual(d.home.read().launches.one.startedAt, launch!.startedAt);
-  await assert.rejects(page["quest.reply"]({ launch: "one" }), /current chat/);
-  await assert.rejects(page["sheet.answer"]({ launch: "one", key: "k", said: "Blue", message: "Blue" }), /current chat/);
-  assert.deepEqual(d.sent(), []);
+  Object.assign(d.q(), { state: "claimed", claimed_by: "someone", claim_revision: "42" });
+  const restart = { started_at: d.q().started_at!, revision: "42", checkChat: async () => {} };
+  assert.match((await start({ ...d.deps, repos: async () => [] }, { from: "desk", id: 1, restart })).reason, /Choose a checkout/);
+  assert.equal((await page["sheet.read"]({ launch: "one", quest: 1 })).linked, false);
 });
 
 test("while a chat may not know it lost the quest, only a Carry on that says so reaches it", async () => {

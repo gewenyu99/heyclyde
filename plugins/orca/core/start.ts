@@ -159,7 +159,7 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
     const board = await readBoard(clyde), it = board.find((q) => q.id === ask.id);
     findStarts(home, board);
     // What starts next is a new chat's, so an earlier Carry on that never got through must not take it for its own.
-    if (it && (ask.restart || (it.state === "open" && (!it.started_at || it.stopped_at)))) forget(home, it.id);
+    if (it?.state === "open" && (!it.started_at || it.stopped_at || now().getTime() - Date.parse(it.started_at) >= START_MINUTES * 60_000)) forget(home, it.id);
     const not = (why: string): Outcome => ({ state: "nothing", reason: `#${it!.id} ${it!.title} didn't start. ${why}.` });
     if (it?.only_you) return not("Only the person can do this quest");
     if (it && !agentFor(it)) return not(`It's for ${it.assignee}, and the desk can only start Claude and Codex, because its guard doesn't work in other agents yet`);
@@ -171,6 +171,7 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
       // Orca may have resumed this chat while the desk waited for another launch or a checkout.
       await ask.restart.checkChat();
       if (!reposOf(repos, it, picked).length) return not("Choose a checkout on this computer first");
+      forget(home, it.id);
       // No fallback to move_quest: a stale client could release a different chat's claim.
       taken = await clyde("restart_quest", { id: ask.id, started_at: ask.restart.started_at, revision: ask.restart.revision });
     } else {
