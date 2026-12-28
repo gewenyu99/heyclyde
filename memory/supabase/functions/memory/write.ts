@@ -310,7 +310,7 @@ async function artifacts(value: unknown, errs: string[]): Promise<Row[]> {
     const typeOk = () => {
       // The first writer's media type is the one GET /blobs sends, so it has to be a valid header value.
       if (mediaType === undefined || mediaType === null) return true;
-      if (typeof mediaType === "string" && MEDIA_TYPE_RE.test(mediaType.toLowerCase())) {
+      if (typeof mediaType === "string" && MEDIA_TYPE_RE.test(mediaType.toLowerCase()) && !store.isReserved(mediaType)) {
         mediaType = mediaType.toLowerCase();
         return true;
       }
@@ -368,7 +368,7 @@ async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
   // A note this agent can't read (access groups) is no note to it: it can't link to, file under or supersede it, and the
   // refusal reads the same as for an id that doesn't exist.
   const known: Record<string, Row> = Object.fromEntries(
-    (await db`select id, readers, pattern, authority, scope, category, context, transferability, project_slug, computer
+    (await db`select id, readers, pattern, authority, scope, category, context, transferability, project_slug, access_project, computer
       from memory.entry_agent_live where owner_id = memory.owner_default() and id = any(${targets}::text[])`)
       .filter((r) => entryReadable(agentScope, r)).map((r) => [r.id, r]),
   );
@@ -506,6 +506,8 @@ const SHAPE = (b: Row) => ({ name: b.name, sha256: b.sha256, kind: b.kind, size:
 const overQuota = (need: number, used: number, cap: number) =>
   new Refused(`These blobs need ${need} bytes, and memory holds ${used} of its ${cap}. Free some space or raise blob_quota_bytes.`);
 
+const NO_BLOB = (sha: string) => `memory has no blob ${sha}. Send the file with upload_blob and PUT it before citing its sha256.`;
+
 /** Settle each artifact cited by sha256. A file sent with upload_blob is checked against what upload_blob was told (size, then
  * hash, then secrets in its text), and a file that fails is deleted. A sha256 with no file waiting is a blob memory already
  * holds, but only one some non-private entry attaches: a private blob can't be cited by hash, since that would tell anyone who
@@ -517,7 +519,7 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
   const waiting = new Map((await sql`select sha256, size, media_type from memory.upload
     where principal = ${principal} and sha256 = any(${shas}::text[])`).map((r) => [r.sha256 as string, r]));
   const blobRows = await sql`select b.sha256, b.size, b.media_type, b.stored,
-      n.id, n.readers, n.sensitivity, n.category, n.context, n.transferability, n.project_slug, n.computer, n.pattern, n.scope
+      n.id, n.readers, n.sensitivity, n.category, n.context, n.transferability, n.project_slug, n.access_project, n.computer, n.pattern, n.scope
     from memory.blob b
     left join memory.entry_blob x on x.owner_id = b.owner_id and x.sha256 = b.sha256
     left join memory.entry_agent_live n on n.owner_id = x.owner_id and n.id = x.entry_id
@@ -538,6 +540,7 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
   const drop = (sha: string) => sql`delete from memory.upload where principal = ${principal} and sha256 = ${sha}`;
   for (const b of cited) {
     const up = waiting.get(b.sha256), row = held.get(b.sha256);
+    if (store.isReserved(up?.media_type) || store.isReserved(row?.media_type)) throw new Refused(NO_BLOB(b.sha256));
     let checked: store.Checked | null = null;
     if (up && store.storageOn()) {
       try {
@@ -560,7 +563,7 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
     } else if (row?.public) {
       Object.assign(b, { media_type: row.media_type, size: row.size, existing: true, stored: row.stored });
     } else {
-      throw new Refused(`memory has no blob ${b.sha256}. Send the file with upload_blob and PUT it before citing its sha256.`);
+      throw new Refused(NO_BLOB(b.sha256));
     }
     b.kind ??= store.kindOf(b.media_type, b.name ?? "");
   }
@@ -585,20 +588,27 @@ async function withheld(db: Sql, id: string) {
   if (r.gone) throw new Refused(UNSAVED);
 }
 
-/** Files about to be written again, off the list of files to delete. Holds each file's lock to the end of the transaction, so a sweep that is
+/** Files about to be written again, taken off the owner's list of files to delete. Holds each file's lock to the end of the transaction, so a sweep that is
  * counting who uses it waits and then sees the new row. One being deleted this moment can't be saved until that is over. */
-async function reclaim(db: Sql, shas: string[]) {
+export async function reclaim(db: Sql, shas: string[], owner: string | null = null) {
+  const o = owner ? db`${owner}::uuid` : db`memory.owner_default()`;
   for (const sha of [...new Set(shas)].sort()) {
-    await db`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${sha}))`;
+    await db`select pg_advisory_xact_lock(hashtext(${o}::text), hashtext(${sha}))`;
     const [listed] = await db`select id, claimed_until > now() as claimed from memory.pending_storage_delete
-      where owner_id = memory.owner_default() and sha256 = ${sha} and bucket_which = 'final'`;
+      where owner_id = ${o} and sha256 = ${sha} and bucket_which = 'final'`;
     if (listed && !listed.claimed) await db`delete from memory.pending_storage_delete where id = ${listed.id}`;
-    if (listed?.claimed) throw new Refused("memory is still clearing an older copy of one of these files. Send the note again in a few minutes.");
-  }
-  if (shas.length) {
-    await db`delete from memory.redact_tombstone where owner_id = memory.owner_default() and id_sha256 = any(${shas.map(fileSha)}::text[])`;
+    if (listed?.claimed) throw new Clearing();
   }
 }
+/** A file that is being deleted this moment. */
+export class Clearing extends Refused {
+  constructor() {
+    super("memory is still clearing an older copy of one of these files. Send it again in a few minutes.");
+  }
+}
+/** Files someone saves anew are kept by later restores again. */
+export const unmark = (db: Sql, shas: string[]) =>
+  db`delete from memory.redact_tombstone where owner_id = memory.owner_default() and id_sha256 = any(${shas.map(fileSha)}::text[])`;
 
 /** Write one entry as `caller`, agent or runtime. Returns {id, blobs, embedded}. Throws Refused, having written
  * nothing, when the payload breaks an invariant. Sending the same payload again returns its entry. The embedding
@@ -727,8 +737,13 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
     throw new Refused(why[0].toUpperCase() + why.slice(1));
   }
   // Which blobs are new, before anything goes to Storage or takes a lock, so an obvious refusal writes nothing.
-  const present = async (db: Sql) => new Set((await db`select sha256 from memory.blob where sha256 = any(${e.blobs.map((b: Row) => b.sha256)}::text[])`)
-    .map((r) => r.sha256 as string));
+  const present = async (db: Sql) => {
+    const rows = await db`select sha256, media_type from memory.blob where sha256 = any(${e.blobs.map((b: Row) => b.sha256)}::text[])`;
+    // The very bytes of an archived batch. A note that held them would take the batch out of the archive.
+    const batch = rows.find((r) => store.isReserved(r.media_type));
+    if (batch) throw new Refused(NO_BLOB(String(batch.sha256)));
+    return new Set(rows.map((r) => r.sha256 as string));
+  };
   const settle = async (db: Sql) => {
     if (!e.blobs.length) return;
     const have = await present(db);
@@ -744,7 +759,9 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   const put: Row[] = e.blobs.filter((b: Row) => !b.cited && !b.existing && b.stored === "storage");
   const sent: Row[] = [];
   try {
-    await reclaim(sql, e.blobs.filter((b: Row) => !b.existing).map((b: Row) => b.sha256));
+    const fresh = e.blobs.filter((b: Row) => !b.existing).map((b: Row) => b.sha256);
+    await reclaim(sql, fresh);
+    if (fresh.length) await unmark(sql, fresh);
     for (const b of put) {
       await store.put(b.sha256, b.media_type, b.content);
       sent.push(b);

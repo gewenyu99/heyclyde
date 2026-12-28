@@ -311,9 +311,9 @@ const CONSOLE_AS_POSTGRES = /^\/api\/v1\/(billing\/|secrets\/|import$)/;
 /** Whose tenant a request runs in (R49), or null to stay postgres. A device, an OAuth client or a sign-in runs as its owner.
  * The runtime token, and a sign-in whose user id isn't a uuid (only a closed, allowlisted sign-in has one), run as Wen. The
  * console runs as Wen too. Cron, the backup, the open routes and the webhooks stay postgres. */
-async function tenantOf(who: Principal, path: string): Promise<{ owner: string; console: boolean } | null> {
+async function tenantOf(who: Principal, method: string, path: string): Promise<{ owner: string; console: boolean } | null> {
   // The owner's cleanup routes wait on Storage, so they open their own short transactions instead (cleanup.ts).
-  if (who.role === "owner" && cleanup.isOwnerPath(path)) return null;
+  if (who.role === "owner" && cleanup.isOwnerPath(method, path)) return null;
   const isConsole = who.role === "admin" || who.role === "research";
   if (isConsole && CONSOLE_AS_POSTGRES.test(path)) return null;
   if (!isConsole && !["device", "owner", "runtime"].includes(who.role)) return null;
@@ -331,9 +331,11 @@ async function route(req: Request, time: (entry: string) => void): Promise<Respo
   try {
     // Every OpenAI token this request spends counts against its owner's plan (R38).
     return await limits.within(who.entitlement, async () => {
-      const tenant = await tenantOf(who, path);
+      const tenant = await tenantOf(who, req.method, path);
+      // What amnestics, forget and redact need of the archive is read before the request's transaction opens, since Storage may be slow.
+      const archive = tenant && (path === "/mcp" || path === "/mcp/") && !who.denied ? await cleanup.archiveAhead(req, tenant.owner) : null;
       const res = tenant
-        ? await asTenant(tenant.owner, () => serve(req, url, path, who), { console: tenant.console, timings })
+        ? await asTenant(tenant.owner, () => serve(req, url, path, who, archive), { console: tenant.console, timings })
         : await serve(req, url, path, who);
       if (!who.denied && who.entitlement?.plan.open && !(path === "/me" && req.method === "DELETE")) {
         const declared = res.headers.get("content-length");
@@ -348,14 +350,14 @@ async function route(req: Request, time: (entry: string) => void): Promise<Respo
   }
 }
 
-async function serve(req: Request, url: URL, path: string, who: Principal): Promise<Response> {
+async function serve(req: Request, url: URL, path: string, who: Principal, archive: cleanup.Archive | null = null): Promise<Response> {
   const m = req.method;
 
   if (path === "/healthz") {
     await sql`select 1`;
     return json({ ok: true, arms: await servingArms(sql).catch(() => config.arms), version: SERVER_VERSION, client_version: CLIENT_VERSION });
   }
-  if (path === "/mcp" || path === "/mcp/") return mcp.handle(req, who);
+  if (path === "/mcp" || path === "/mcp/") return mcp.handle(req, who, archive);
   if (path.startsWith("/billing/")) return billing.handle(req, path, url, await viaProxy(req));
   if (path.startsWith("/.well-known/oauth-protected-resource")) return oauth.resourceMetadata(await baseOf(req));
   // Google Connected Apps verifies the domain by this file (R58). Its content is a setting, empty until Google issues it.
@@ -386,7 +388,7 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
   // R55: the signed-in owner's own notes (the reviewer account; R51's site builds on these).
   if (path === "/me" || path.startsWith("/me/")) {
     if (who.role !== "owner" || !who.owner) return json({ error: "Sign in to use /me." }, 403);
-    if (cleanup.isOwnerPath(path)) return cleanup.handle(req, path, who.owner);
+    if (cleanup.isOwnerPath(m, path)) return cleanup.handle(req, path, who.owner);
     return me.handle(req, path, who.owner);
   }
   if (path.startsWith("/api/v1") || path === "/") {
@@ -415,9 +417,8 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
   if (m === "GET" && (match = /^\/blobs\/([^/]+)$/.exec(path))) {
     await limits.assertArtifacts(who.entitlement);
     const blob = await service.readBlob(match[1], await unregisteredScope(sql, "http", who.device ?? who.role));
-    if (!blob) return json({ error: "no such blob" }, 404);
-    if (!blob.public) return json({ error: service.PRIVATE_BLOB }, 403);
-    if (!blob.permitted) return json({ error: blob.deniedReason ?? "This file is outside what this agent may read." }, 403);
+    // One answer for a file that isn't there and for one this caller may not read, so nobody can ask which of the two it is.
+    if (!blob?.public || !blob.permitted) return json({ error: "no such blob" }, 404);
     if (blob.stored === "storage") {
       // A link that works for 10 minutes. A restored blob whose file wasn't in the backup is a 404.
       if (!store.storageOn()) return json({ error: service.notInBackup(match[1]) }, 404);

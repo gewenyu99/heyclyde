@@ -171,7 +171,7 @@ async function artifacts(errs: string[], raw: unknown, agentScope: AgentScope = 
     out.push({ name, sha256: sha });
   }
   // A private entry's blob can't be cited by hash: that would tell anyone who guessed the file that memory has it.
-  const rows = await sql`select x.sha256, e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+  const rows = await sql`select x.sha256, e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
     from memory.entry_blob x join memory.entry_agent_live e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = memory.owner_default() and x.sha256 = any(${out.map((o) => o.sha256)}::text[]) and e.sensitivity <> 'private'`;
   // Nor can a file a mask covers: a quest would hand its original to every agent.
@@ -552,7 +552,7 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
   const scope = whoToScope(who);
   const files = await artifacts(errs, args.artifacts, scope);
   if (entry) {
-    const [entryRow] = await sql`select id, readers, sensitivity, category, context, transferability, project_slug, computer, pattern, scope
+    const [entryRow] = await sql`select id, readers, sensitivity, category, context, transferability, project_slug, access_project, computer, pattern, scope
       from memory.entry_agent_live where owner_id = memory.owner_default() and id = ${entry}`;
     if (!entryRow || !entryReadable(scope, entryRow)) {
       errs.push(`No entry ${entry}. Remember what the work produced, then pass that entry's id.`);

@@ -79,10 +79,10 @@ async function entryCard(id: string, viewer: Viewer, agentScope: AgentScope = nu
   if (!(id in rows) || !canReadEntry(agentScope, rows[id])) return null;
   const card = memoryCard(rows[id]);
   const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title, e.id, e.readers,
-        e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+        e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
       from memory.link l join memory.entry_agent_live e on e.owner_id = l.owner_id and e.id = l.dst where l.src = ${id}
     union all select 'from', l.type, l.src, e.title, e.id, e.readers,
-        e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+        e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
       from memory.link l join memory.entry_agent_live e on e.owner_id = l.owner_id and e.id = l.src where l.dst = ${id}
     order by 1, 2, 3`;
   const links = linkRows.filter((l) => canReadEntry(agentScope, l)).slice(0, 20);
@@ -104,7 +104,7 @@ async function artifactCard(c: CardCall) {
   const head = /^Blob ([0-9a-f]{64}): ([^,]+), characters (\d+) to (\d+) of (\d+)\./.exec(c.text);
   const link = /^Blob ([0-9a-f]{64}): ([^,]+), (\d+) bytes\. Download it within 10 minutes: (https:\/\/\S+)$/.exec(c.text);
   if (!head && !link) return null;
-  const candidates = await sql`select x.name, e.id, e.readers, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+  const candidates = await sql`select x.name, e.id, e.readers, e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
     from ${agentFiles(sql)} x join memory.entry_agent_live e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = memory.owner_default() and x.sha256 = ${sha} and e.sensitivity <> 'private'
     order by x.name`;

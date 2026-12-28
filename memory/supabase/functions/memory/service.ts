@@ -377,11 +377,11 @@ export async function getEntry(session: string, id: string, viewer: Viewer = nul
   const provenance = (await provenanceLines(sql, [id], viewer)).get(id);
   if (provenance) rows[id].provenance = provenance;
   const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title, e.id, e.readers,
-        e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+        e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
       from memory.link l
       join memory.entry_agent_live e on e.owner_id = l.owner_id and e.id = l.dst where l.src = ${id}
     union all select 'from', l.type, l.src, e.title, e.id, e.readers,
-        e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+        e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
       from memory.link l join memory.entry_agent_live e on e.owner_id = l.owner_id and e.id = l.src where l.dst = ${id}
     order by 1, 2, 3`;
   const links = linkRows.filter((l) => canReadEntry(agentScope, l));
@@ -408,7 +408,7 @@ export async function readBlob(sha: string, agentScope: AgentScope = null): Prom
 
 /** Whether this agent may read a file, by the notes and quests that hold it under `clean`. */
 async function reach(blob: Row, clean: string, agentScope: AgentScope, masked = false): Promise<Row | null> {
-  const attached = await sql`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
+  const attached = await sql`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
     from memory.entry_blob x
     join memory.entry_agent_live e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}
@@ -450,7 +450,7 @@ export async function uploadBlob(principal: string, args: Record<string, unknown
     throw new Refused(`size must be 1 to ${store.MAX_STORED_BYTES} bytes.`);
   }
   const type = typeof args.media_type === "string" && args.media_type ? args.media_type.toLowerCase() : "application/octet-stream";
-  if (!MEDIA_TYPE_RE.test(type)) throw new Refused(`media_type must look like image/png, not ${JSON.stringify(args.media_type)}.`);
+  if (!MEDIA_TYPE_RE.test(type) || store.isReserved(type)) throw new Refused(`media_type must look like image/png, not ${JSON.stringify(args.media_type)}.`);
   const { used, cap } = await store.quota();
   if (used + size > cap) {
     throw new Refused(`That needs ${size} bytes, and memory holds ${used} of its ${cap}. Free some space or raise blob_quota_bytes.`);
@@ -811,7 +811,7 @@ async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw
       found = [q.posted_by, ...(q.state === "claimed" && q.claimed_by ? [q.claimed_by] : [])];
     } else {
       const [e] = !a ? [] : await db`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability,
-          e.project_slug, e.computer, e.pattern, e.scope, p.agent
+          e.project_slug, e.access_project, e.computer, e.pattern, e.scope, p.agent
         from memory.entry_agent_live e left join memory.entry_provenance p on p.owner_id = e.owner_id and p.entry_id = e.id
         where e.owner_id = memory.owner_default() and e.id = ${a}`;
       if (!e || !canReadEntry(scope, e)) throw new Refused(`about takes an entry id you can read or quest:<n>, and ${a || "it"} is neither.`);

@@ -27,7 +27,7 @@ import { provenanceLine, type Viewer } from "./provenance.ts";
 import { clip, forgetGraph, redact, renderEntry } from "./search.ts";
 import { Refused } from "./write.ts";
 
-export const COLD_ARCHIVE_MEDIA_TYPE = "application/x-clyde-cold-archive";
+export const COLD_ARCHIVE_MEDIA_TYPE = store.COLD_ARCHIVE_MEDIA_TYPE;
 export const ARCHIVE_DORMANT_FLOOR = 0.15;
 export const ARCHIVE_RUN_STALE_DAYS = 14;
 export const ARCHIVE_MISS_STREAK_MIN = 5;
@@ -307,23 +307,27 @@ export async function loadColdRecords(db: Sql, backend: ColdBlobBackend = defaul
 /** Drop the batches this instance kept that are no longer in the archive, so an erased note leaves its memory too. */
 export function forgetBatch(owner: string, sha: string) {
   const key = `${owner}:${sha}`, kept = coldCache.get(key);
-  strictCache.delete(key);
+  dropStrict(key);
   if (!kept) return;
   coldCache.delete(key);
   coldBytes -= kept.size;
 }
 
+/** The rows of memory.blob b that are the running owner's batches. A file some note or quest holds is never one, whatever type it has. */
+const batchRows = (db: Sql) => db`b.owner_id = memory.owner_default() and b.media_type = ${COLD_ARCHIVE_MEDIA_TYPE}
+  and not exists (select 1 from memory.entry_blob x where x.owner_id = b.owner_id and x.sha256 = b.sha256)
+  and not exists (select 1 from memory.quest_blob x where x.owner_id = b.owner_id and x.sha256 = b.sha256)`;
+
 /** Every cold-archive record of the active DB tenant as stored, newest batch first (R95). An owner's batches are few and small, since a
  * sweep writes at most one an hour, so all of them are read, COLD_READS at a time, and only the first time. */
 export async function rawColdRecords(db: Sql, backend: ColdBlobBackend = defaultBackend): Promise<ColdRecord[]> {
-  const blobs = await db`select owner_id::text as owner_id, sha256, stored, size
-    from memory.blob
-    where owner_id = memory.owner_default() and media_type = ${COLD_ARCHIVE_MEDIA_TYPE}
-    order by created_at desc, sha256 asc`;
+  const blobs = await db`select b.owner_id::text as owner_id, b.sha256, b.stored, b.size
+    from memory.blob b where ${batchRows(db)} order by b.created_at desc, b.sha256 asc`;
   const batches: ColdRecord[][] = blobs.map(() => []);
   const missing: number[] = [], inline: number[] = [];
   blobs.forEach((b, i) => {
-    const kept = coldCache.get(`${b.owner_id}:${b.sha256}`);
+    // A batch the strict reader has is the same one, by its hash.
+    const kept = coldCache.get(`${b.owner_id}:${b.sha256}`) ?? strictCache.get(`${b.owner_id}:${b.sha256}`);
     if (kept) batches[i] = kept.records;
     else if (b.stored === "storage") missing.push(i);
     else inline.push(i);
@@ -681,7 +685,7 @@ export async function blameEntry(
   if (!ENTRY_ID_RE.test(id)) throw new Refused("That isn't a valid entry id.");
   const nothing = `No entry or blame history found for ${id}.`;
   const [cur] = await db`select id, readers, title, confidence, created_at, sensitivity, category, context,
-      transferability, project_slug, computer, pattern, scope
+      transferability, project_slug, access_project, computer, pattern, scope
     from memory.entry_agent_live where id = ${id}`;
   // A note this agent can't read (access groups) has no history for it either: the answer for an id that doesn't exist.
   if (cur && !entryReadable(agentScope, cur)) return nothing;
@@ -763,14 +767,14 @@ export type BatchFault = "storage" | "missing" | "corrupt" | "malformed";
 export type ReadBatch = { batch: Batch; records: ColdRecord[] } | { batch: Batch; fault: BatchFault };
 
 /** Every batch of the running owner, by its row alone. */
-export const listBatches = async (db: Sql): Promise<Batch[]> => await db`select sha256, stored, size, created_at, content
-  from memory.blob where owner_id = memory.owner_default() and media_type = ${COLD_ARCHIVE_MEDIA_TYPE} order by created_at desc, sha256 asc` as unknown as Batch[];
+export const listBatches = async (db: Sql): Promise<Batch[]> => await db`select b.sha256, b.stored, b.size, b.created_at, b.content
+  from memory.blob b where ${batchRows(db)} order by b.created_at desc, b.sha256 asc` as unknown as Batch[];
 
 /** One batch whole, or why not. Nothing is skipped: a line that doesn't parse makes the batch unreadable. It reads Storage, so call it
  * outside a transaction. `kept` allows the copy this instance has, which can't differ, since a batch is named by its hash. */
 export async function readBatch(owner: string, batch: Batch, opts: { kept?: boolean } = {}, backend: ColdBlobBackend = defaultBackend): Promise<ReadBatch> {
   const kept = opts.kept ? strictCache.get(`${owner}:${batch.sha256}`) : undefined;
-  if (kept) return { batch, records: kept.map((r) => ({ ...r })) };
+  if (kept) return { batch, records: kept.records.map((r) => ({ ...r })) };
   let bytes: Uint8Array | null = batch.content;
   if (batch.stored === "storage") {
     if (!backend.storageOn()) return { batch, fault: "missing" };
@@ -793,12 +797,25 @@ export async function readBatch(owner: string, batch: Batch, opts: { kept?: bool
   } catch {
     return { batch, fault: "malformed" };
   }
-  strictCache.set(`${owner}:${batch.sha256}`, records);
-  if (strictCache.size > 200) strictCache.delete(strictCache.keys().next().value!);
+  keepStrict(`${owner}:${batch.sha256}`, records, bytes.byteLength);
   return { batch, records: records.map((r) => ({ ...r })) };
 }
-/** Batches read whole, so an owner's confirm right after a preview reads none again. */
-const strictCache = new Map<string, ColdRecord[]>();
+/** Batches read whole, oldest first, so an owner's confirm right after a preview reads none again. Held to both limits. */
+const strictCache = new Map<string, { records: ColdRecord[]; size: number }>();
+export const STRICT_CACHE = { batches: 200, bytes: 64 * 1024 * 1024 };
+let strictBytes = 0;
+function dropStrict(key: string) {
+  strictBytes -= strictCache.get(key)?.size ?? 0;
+  strictCache.delete(key);
+}
+function keepStrict(key: string, records: ColdRecord[], size: number) {
+  dropStrict(key);
+  if (size > STRICT_CACHE.bytes) return;
+  strictCache.set(key, { records, size });
+  strictBytes += size;
+  while (strictCache.size > STRICT_CACHE.batches || strictBytes > STRICT_CACHE.bytes) dropStrict(strictCache.keys().next().value!);
+}
+export const strictCached = () => ({ batches: strictCache.size, bytes: strictBytes });
 
 /** Every batch, COLD_READS at a time. */
 export async function readBatches(owner: string, batches: Batch[], opts: { kept?: boolean } = {}): Promise<ReadBatch[]> {

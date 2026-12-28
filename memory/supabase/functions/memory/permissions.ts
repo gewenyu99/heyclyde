@@ -10,7 +10,7 @@ import {
   allowedRealms,
   canonicalRealm,
   CATEGORY_RE,
-  canReadEntry,
+  canReadEntry as coreCanReadEntry,
   ENTRY_CONTEXTS,
   entryReadable,
   type EntryFilter,
@@ -35,7 +35,6 @@ export {
   agentProjectsOf,
   allowedRealms,
   canonicalRealm,
-  canReadEntry,
   CATEGORY_RE,
   ENTRY_CONTEXTS,
   entryReadable,
@@ -50,6 +49,12 @@ export {
   TRANSFERABILITIES,
 };
 export type { AgentScope, EntryFilter, EntryMeta, QuestMeta };
+
+/** The core rule, held to the raw project where a row carries it (access_project, from memory.entry_agent_live). A mask on a project's name
+ * changes what agents are shown, never what they may read. A row without it is held to the project it shows. */
+export function canReadEntry(scope: AgentScope, entry: EntryMeta & { access_project?: string | null }, filter?: EntryFilter): boolean {
+  return coreCanReadEntry(scope, entry.access_project === undefined ? entry : { ...entry, project_slug: entry.access_project }, filter);
+}
 
 function sqlProjectMatch(db: Sql, col: any, target: string) {
   const s = target.trim().toLowerCase();
@@ -78,8 +83,9 @@ export function andReadersSql(db: Sql, alias: string, agent: AgentScope) {
   return r ? db`and ${r}` : db``;
 }
 
-/** Parameterized SQL filter predicates matching canReadEntry(agent, entry, filter) 1-for-1. */
-export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, filter?: EntryFilter): any[] {
+/** Parameterized SQL filter predicates matching canReadEntry(agent, entry, filter) 1-for-1. `project` is the column with the raw project:
+ * access_project on the agents' views, project_slug on memory.entry itself. */
+export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, filter?: EntryFilter, project: "access_project" | "project_slug" = "project_slug"): any[] {
   if (!/^([a-z][a-z0-9_]*)?$/.test(alias)) throw new Error(`Invalid SQL alias ${alias}`);
   const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
   const clauses: any[] = [];
@@ -97,7 +103,7 @@ export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, fil
     }
     const fproj = filter.project?.trim().toLowerCase();
     if (fproj) {
-      clauses.push(db`(${col("project_slug")} is not null and ${sqlProjectMatch(db, col("project_slug"), fproj)})`);
+      clauses.push(db`(${col(project)} is not null and ${sqlProjectMatch(db, col(project), fproj)})`);
     }
     const ftr = filter.transferability?.trim().toLowerCase();
     if (ftr) {
@@ -122,11 +128,11 @@ export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, fil
       if (mine.length === 0) {
         clauses.push(db`${col("transferability")} <> 'project'`);
       } else {
-        const projOr = orAll(db, mine.map((ap) => sqlProjectMatch(db, col("project_slug"), ap)));
-        clauses.push(db`(${col("transferability")} <> 'project' or (${col("project_slug")} is not null and (${projOr})))`);
+        const projOr = orAll(db, mine.map((ap) => sqlProjectMatch(db, col(project), ap)));
+        clauses.push(db`(${col("transferability")} <> 'project' or (${col(project)} is not null and (${projOr})))`);
       }
     } else {
-      clauses.push(db`(${col("transferability")} <> 'project' or ${col("project_slug")} is not null)`);
+      clauses.push(db`(${col("transferability")} <> 'project' or ${col(project)} is not null)`);
     }
 
     const myComp = (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
@@ -140,14 +146,14 @@ export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, fil
   return clauses;
 }
 
-export function entryWhereSql(db: Sql, alias: string, agent: AgentScope, filter?: EntryFilter) {
-  const clauses = entryWhereClauses(db, alias, agent, filter);
+export function entryWhereSql(db: Sql, alias: string, agent: AgentScope, filter?: EntryFilter, project: "access_project" | "project_slug" = "access_project") {
+  const clauses = entryWhereClauses(db, alias, agent, filter, project);
   if (!clauses.length) return db``;
   return clauses.reduce((acc, c) => db`${acc} and ${c}`, db``);
 }
 
 export function entryWhereStartSql(db: Sql, alias: string, agent: AgentScope, filter?: EntryFilter) {
-  const clauses = entryWhereClauses(db, alias, agent, filter);
+  const clauses = entryWhereClauses(db, alias, agent, filter, "access_project");
   if (!clauses.length) return db``;
   return clauses.slice(1).reduce((acc, c) => db`${acc} and ${c}`, db`where ${clauses[0]}`);
 }

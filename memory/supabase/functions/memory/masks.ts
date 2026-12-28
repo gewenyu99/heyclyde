@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { type Row, type Sql, sql } from "./db.ts";
 
 export const REPLACEMENT = "[redacted]";
+export const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 export const MASK_FIELDS = ["title", "body", "evidence", "project_slug", "artifacts"] as const;
 export type MaskField = typeof MASK_FIELDS[number];
 
@@ -14,13 +15,18 @@ const hex = (data: string | Uint8Array) => createHash("sha256").update(data).dig
 export const idSha = (id: string) => hex(id);
 /** How a file whose words were taken out is named there. */
 export const fileSha = (sha: string) => hex(`blob:${sha}`);
+/** A file only quests may not have again: it quoted an erased note, and another note still holds it. */
+export const questFileSha = (sha: string) => hex(`quest_file:${sha}`);
+/** A file's name on one note or quest that a redact changed. */
+export const nameSha = (kind: "entry" | "quest", holder: string, name: string) => hex(`name:${kind}:${holder}:${name}`);
 /** memory.entry_content_sha256 in the migration. The two must agree. */
 export const contentShaOf = (r: Row) => hex([r.title, r.body, r.evidence, r.project_slug].map((v) => v ?? "").join("\x1f"));
 
-/** Where any of these literal strings occur in the text, as merged [start, end) ranges. The original text is matched once for every
- * span, so their order changes nothing. memory.mask_hits in the migration is the same rule, its end for a text cut short included. */
-export function maskHits(text: string, spans: readonly string[]): [number, number][] {
-  const found: [number, number][] = [];
+type Range = [number, number];
+/** Where any of these literal strings occur in the text, as merged [start, end) ranges. A match that runs into `hidden` counts for nothing.
+ * memory.mask_hits in the migration is the same rule, its end for a text cut short included. */
+export function maskHits(text: string, spans: readonly string[], hidden: readonly Range[] = []): Range[] {
+  const found: Range[] = [];
   for (const s of spans) {
     if (!s) continue;
     for (let at = text.indexOf(s); at >= 0; at = text.indexOf(s, at + 1)) found.push([at, at + s.length]);
@@ -36,18 +42,33 @@ export function maskHits(text: string, spans: readonly string[]): [number, numbe
       }
     }
   }
-  found.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const out: [number, number][] = [];
-  for (const [from, to] of found) {
+  return joined(clear(found, hidden));
+}
+
+const joined = (found: readonly Range[]): Range[] => {
+  const out: Range[] = [];
+  for (const [from, to] of [...found].sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
     const last = out[out.length - 1];
     if (last && from <= last[1]) last[1] = Math.max(last[1], to);
     else out.push([from, to]);
   }
   return out;
-}
+};
+/** The ranges that touch none of `hidden`, which is sorted and apart. */
+const clear = (found: Range[], hidden: readonly Range[]) => {
+  if (!hidden.length) return found;
+  return found.filter(([from, to]) => {
+    let lo = 0, hi = hidden.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (hidden[mid][1] <= from) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo === hidden.length || hidden[lo][0] >= to;
+  });
+};
 
-export function maskText(text: string, spans: readonly string[]): string {
-  const hits = maskHits(text, spans);
+const put = (text: string, hits: readonly Range[]) => {
   if (!hits.length) return text;
   let out = "", at = 0;
   for (const [from, to] of hits) {
@@ -55,13 +76,33 @@ export function maskText(text: string, spans: readonly string[]): string {
     at = to;
   }
   return out + text.slice(at);
-}
-export const maskOr = <T>(v: T, spans: readonly string[]): T => typeof v === "string" ? maskText(v, spans) as T : v;
+};
+export const maskText = (text: string, spans: readonly string[]): string => put(text, maskHits(text, spans));
 
-/** The share of a text these spans cover, 0 to 1. */
-export function coverage(text: string, spans: readonly string[]): number {
-  return text.length ? maskHits(text, spans).reduce((n, [from, to]) => n + to - from, 0) / text.length : 0;
+/** The most of one field, or of one file, that agents' masks may take it to. */
+export const MAX_COVERED = 0.35;
+/** What one call masked. `all` is the owner's. memory.active_masks gives a note's, oldest first. */
+export type Layer = { spans: string[]; all: boolean };
+const share = (text: string, hits: readonly Range[]) => text.length ? hits.reduce((n, [from, to]) => n + to - from, 0) / text.length : 0;
+
+/** What these masks hide, oldest first. An agent's mask only takes what the ones before it left to see: matched against the raw text, a
+ * string that runs into a hidden word would move that word's edge, and agents could spell the word out guess by guess. The owner's take
+ * every match. With `capped`, an agent's mask that would hide too much of the text is passed over. memory.mask_layers is the same rule. */
+function hiddenBy(text: string, layers: readonly Layer[], capped = false): Range[] {
+  let hits: Range[] = [];
+  for (const l of layers) {
+    const more = maskHits(text, l.spans, l.all ? [] : hits);
+    if (!more.length) continue;
+    const next = joined([...hits, ...more]);
+    if (!capped || l.all || share(text, next) <= MAX_COVERED) hits = next;
+  }
+  return hits;
 }
+export const maskLayers = (text: string, layers: readonly Layer[], capped = false): string => put(text, hiddenBy(text, layers, capped));
+const layersOr = <T>(v: T, layers: readonly Layer[]): T => typeof v === "string" && layers.length ? maskLayers(v, layers) as T : v;
+
+/** The share of a text these masks hide, 0 to 1. */
+export const coverage = (text: string, layers: readonly Layer[]): number => share(text, hiddenBy(text, layers));
 
 /** Every string in a JSON value, keys included, through `f`. */
 export function deepMap(v: unknown, f: (s: string) => string): unknown {
@@ -84,7 +125,8 @@ export type ColdRules = {
   forgotten: Set<string>;
   /** Hashes of erased ids. */
   erased: Set<string>;
-  masks: Map<string, { fields: string[]; spans: string[] }[]>;
+  /** Active masks by note, oldest first. */
+  masks: Map<string, { fields: string[]; spans: string[]; all: boolean; at: string }[]>;
   overlay: Map<string, Cold>;
 };
 
@@ -94,16 +136,26 @@ export async function coldRules(db: Sql = sql, owner: string | null = null): Pro
   const [r] = await db`select
     (select coalesce(jsonb_agg(entry_id), '[]') from memory.forgotten_entry where owner_id = ${o} and restored_at is null) as forgotten,
     (select coalesce(jsonb_agg(id_sha256), '[]') from memory.redact_tombstone where owner_id = ${o} and mode = 'entry') as erased,
-    (select coalesce(jsonb_agg(jsonb_build_object('id', entry_id, 'fields', fields, 'spans', spans) order by created_at, id), '[]')
+    (select coalesce(jsonb_agg(jsonb_build_object('id', entry_id, 'fields', fields, 'spans', spans, 'all', applied_by = 'owner', 'at', created_at)
+        order by created_at, applied_by = 'owner', id), '[]')
       from memory.amnestic_mask where owner_id = ${o} and reverted_at is null) as masks,
     (select coalesce(jsonb_agg(scrubbed_record), '[]') from memory.cold_redact_overlay where owner_id = ${o}) as overlay`;
   const masks: ColdRules["masks"] = new Map();
-  for (const m of r.masks) masks.set(m.id, [...(masks.get(m.id) ?? []), { fields: m.fields, spans: m.spans }]);
+  for (const m of r.masks) masks.set(m.id, [...(masks.get(m.id) ?? []), { fields: m.fields, spans: m.spans, all: m.all, at: m.at }]);
   return { forgotten: new Set(r.forgotten), erased: new Set(r.erased), masks, overlay: new Map(r.overlay.map((o: Cold) => [o.id, o])) };
 }
 
-const spansOn = (rules: ColdRules, id: string | null | undefined, field: MaskField) =>
-  id ? (rules.masks.get(id) ?? []).filter((m) => m.fields.includes(field)).flatMap((m) => m.spans) : [];
+/** A note's active masks on one field, as memory.active_masks gives them. */
+export function layersOn(rules: ColdRules, id: string | null | undefined, field: MaskField): Layer[] {
+  const out: (Layer & { at: string })[] = [];
+  for (const m of id ? rules.masks.get(id) ?? [] : []) {
+    if (!m.fields.includes(field)) continue;
+    const last = out[out.length - 1];
+    if (last && last.at === m.at && last.all === m.all) last.spans.push(...m.spans);
+    else out.push({ spans: [...m.spans], all: m.all, at: m.at });
+  }
+  return out;
+}
 
 /** Cold records as they are for good: scrubbed ones in place of what their batch still holds, and erased ones gone, from other notes'
  * links too. What the owner's export and a backup carry. */
@@ -133,35 +185,40 @@ export function agentRecords<T extends Cold>(records: T[], rules: ColdRules): T[
   if (!rules.masks.size) return out;
   return out.map((r) => {
     if (!rules.masks.has(r.id) && !(r.project && rules.masks.has(r.project))) return r;
-    const evidence = maskOr(r.evidence, spansOn(rules, r.id, "evidence"));
+    const evidence = layersOr(r.evidence, layersOn(rules, r.id, "evidence"));
     return {
       ...r,
-      title: maskOr(r.title, spansOn(rules, r.id, "title")),
-      body: maskOr(r.body, spansOn(rules, r.id, "body")),
+      title: layersOr(r.title, layersOn(rules, r.id, "title")),
+      body: layersOr(r.body, layersOn(rules, r.id, "body")),
       evidence,
       evidence_sha256: evidence === r.evidence ? r.evidence_sha256 : null,
-      project_slug: maskOr(r.project_slug, [...spansOn(rules, r.id, "project_slug"), ...spansOn(rules, r.project, "project_slug")]),
+      project_slug: layersOr(r.project_slug, [...layersOn(rules, r.id, "project_slug"), ...(r.project === r.id ? [] : layersOn(rules, r.project, "project_slug"))]),
+      // For the access rules alone, as in the view.
+      access_project: r.project_slug,
       payload_sha256: null,
     };
   });
 }
 
 // ---------------------------------------------------------------- files
-/** The files notes hold as agents see them, as a subquery: a masked copy under its own sha256 in place of the original, and none that
- * still waits to be masked. */
-export const agentFiles = (db: Sql) => db`(select x.owner_id, x.entry_id, x.name, x.kind, coalesce(v.masked_sha256, x.sha256) as sha256,
+/** The files notes hold as agents see them, as a subquery: a masked copy under its own sha256 in place of the original, none that still
+ * waits to be masked, and masked names. */
+export const agentFiles = (db: Sql) => db`(select x.owner_id, x.entry_id, x.kind,
+    memory.mask_layers(x.name, memory.active_masks(x.owner_id, x.entry_id, 'artifacts')) as name, coalesce(v.masked_sha256, x.sha256) as sha256,
     coalesce(v.media_type, b.media_type) as media_type, coalesce(v.masked_size, b.size) as size, v.entry_id is not null as masked
   from memory.entry_blob x join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256
   left join memory.entry_agent_blob v on v.owner_id = x.owner_id and v.entry_id = x.entry_id and v.name = x.name
   where v.stored is distinct from 'pending')`;
 
-/** Of these files, the ones a mask covers, each with its masked copy, or null while that is being made. Agents can't read or cite a covered
- * file by its own sha256. */
+/** Of these files, the ones a mask covers or a redact still has to scrub, each with its masked copy, or null while there is none. Agents
+ * can't read or cite one of these by its own sha256. */
 export async function maskedCopies(db: Sql, shas: string[]): Promise<Map<string, Row | null>> {
   if (!shas.length) return new Map();
   const rows = await db`select original_sha256, masked_sha256 as sha256, masked_size as size, media_type, stored from memory.entry_agent_blob
     where owner_id = memory.owner_default() and original_sha256 = any(${shas}::text[]) order by entry_id, name`;
   const out = new Map<string, Row | null>();
   for (const { original_sha256, ...copy } of rows) if (!out.get(original_sha256)) out.set(original_sha256, copy.stored === "pending" ? null : copy);
+  for (const { sha } of await db`select distinct s.sha from memory.redact_job j cross join lateral unnest(j.candidate_blob_shas_temp) s(sha)
+    where j.owner_id = memory.owner_default() and j.state in ('confirmed', 'running', 'needs_attention') and s.sha = any(${shas}::text[])`) out.set(sha, null);
   return out;
 }

@@ -24,7 +24,7 @@ import {
 import { parseQuestTarget, questMatches } from "./quest.ts";
 import { reopenExpired } from "./quests.ts";
 import { redactText } from "./redact.ts";
-import { dropCopies, exportBlob, exportRow, exportRules, keepReplaced, releaseFiles } from "./redact-sweep.ts";
+import { exportBlob, exportRow, exportRules } from "./redact-sweep.ts";
 import { sha256 } from "./embed.ts";
 import { forgetGraph } from "./search.ts";
 import { agentName } from "./service.ts";
@@ -547,30 +547,6 @@ export async function handle(req: Request, path: string, owner: string): Promise
     forgetGraph(owner);
     const { tsv_en: _tsv, ...clean } = updated;
     return json({ ...clean, entry: clean });
-  }
-
-  if (m && req.method === "DELETE") {
-    const id = decodeURIComponent(m[1]);
-    if (!ID.test(id)) return json({ error: "That isn't an entry id." }, 400);
-    const gone = await sql.begin(async (tx) => {
-      const [row] = await tx`select id from memory.entry where id = ${id} for update`;
-      if (!row) return null;
-      // Notes it replaced stay replaced: by the note that replaced it, or hidden, which the owner can undo.
-      const hidden = await keepReplaced(tx, owner, id);
-      const files = await tx`select sha256 from memory.entry_blob where entry_id = ${id}`;
-      await tx`delete from memory.co_use where src = ${id} or dst = ${id}`;
-      await tx`delete from memory.link where src = ${id} or dst = ${id}`;
-      await tx`update memory.entry set project = null where project = ${id} and id <> ${id}`;
-      await tx`delete from memory.entry where id = ${id}`;
-      await dropCopies(tx, owner, id);
-      await releaseFiles(tx, owner, files.map((f) => String(f.sha256)));
-      await tx`insert into memory.admin_audit (action, target, before, after)
-        values ('entry_delete', ${"entry:" + id}, null, ${tx.json({ entry_id: id, hidden: hidden.length })})`;
-      return { hidden };
-    });
-    if (!gone) return json({ error: `No entry ${id}.` }, 404);
-    forgetGraph(owner);
-    return json({ deleted: id, ...(gone.hidden.length ? { hidden_older: gone.hidden } : {}) });
   }
 
   // ---------------------------------------------------------------- graph (R63 #68)

@@ -89,7 +89,7 @@ export function searchableProjectSql(db: Sql, alias = "e") {
 /** The INDEX.md map, one line per entry, superseded entries struck through, as build.py writes it. */
 export async function indexLines(db: Sql, agentScope: AgentScope = null, filter?: EntryFilter) {
   const rows = await db`select e.id, e.title, e.authority, e.scope, e.sensitivity, e.pattern, e.kind, e.confidence, e.verified,
-      e.category, e.context, e.transferability, e.project_slug, e.computer,
+      e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer,
       p.title as project_title,
       (select string_agg(l.src, ', ' order by l.src)
         from memory.link l join memory.entry_agent_live s2 on s2.owner_id = l.owner_id and s2.id = l.src
@@ -155,7 +155,7 @@ export async function indexSearch(
 // ---------------------------------------------------------------- hybrid: keyword plus vector search
 async function englishRanks(db: Sql, query: string, limit: number, agentScope: AgentScope = null, filter?: EntryFilter): Promise<string[]> {
   // plainto_tsquery ANDs every term, which a natural-language question rarely satisfies. OR them instead.
-  const rows = await db`select e.id, ts_rank_cd(e.tsv_en, t.q) as score from memory.entry_current e
+  const rows = await db`select e.id, ts_rank_cd(e.tsv_en, t.q) as score from memory.entry_agent_current e
     cross join (select nullif(replace(plainto_tsquery('english', ${query})::text, ' & ', ' | '), '')::tsquery as q) t
     where t.q is not null and e.tsv_en @@ t.q ${entryWhereSql(db, "e", agentScope, filter)}
     order by score desc, e.id limit ${limit}`;
@@ -176,11 +176,11 @@ async function chineseRanks(db: Sql, query: string, limit: number, agentScope: A
         select e.id, extensions.pgroonga_score(e.tableoid, e.ctid) as score from memory.entry e
           where e.search_text operator(extensions.&@~) ${words}
             and not exists (select 1 from memory.entry_agent_view v where v.owner_id = e.owner_id and v.entry_id = e.id)
-            and exists (select 1 from memory.entry_current c where c.owner_id = e.owner_id and c.id = e.id)
-            ${entryWhereSql(tx, "e", agentScope, filter)}
+            and exists (select 1 from memory.entry_agent_current c where c.owner_id = e.owner_id and c.id = e.id)
+            ${entryWhereSql(tx, "e", agentScope, filter, "project_slug")}
         union all
         select e.id, extensions.pgroonga_score(m.tableoid, m.ctid) from memory.entry_agent_view m
-          join memory.entry_current e on e.owner_id = m.owner_id and e.id = m.entry_id
+          join memory.entry_agent_current e on e.owner_id = m.owner_id and e.id = m.entry_id
           where m.masked_search_text operator(extensions.&@~) ${words} ${entryWhereSql(tx, "e", agentScope, filter)}) hits
       order by score desc, id limit ${limit}`;
     // A request is one transaction (R49), so the setting is put back rather than left for the rest of it.
@@ -219,7 +219,7 @@ async function vectorRanks(db: Sql, { vec, model }: QueryVector, limit: number, 
       left join memory.entry_agent_view v on v.owner_id = x.owner_id and v.entry_id = x.entry_id
       where x.model = ${model} and x.mask_version = coalesce(v.mask_version, 0)
       order by d limit ${limit * 4})
-    select n.id from near n join memory.entry_current e on e.owner_id = n.owner_id and e.id = n.id
+    select n.id from near n join memory.entry_agent_current e on e.owner_id = n.owner_id and e.id = n.id
       ${entryWhereStartSql(db, "e", agentScope, filter)}
     order by n.d limit ${limit}`;
   timing(`vector;dur=${(performance.now() - started).toFixed(2)}`);
@@ -289,7 +289,7 @@ async function titleMatches(
     hits as (
       select e.id, e.owner_id, e.chances_left, e.created_at, count(*)::int as n,
         not exists (select 1 from memory.entry_embedding x where x.owner_id = e.owner_id and x.entry_id = e.id) as unembedded
-      from memory.entry_current e
+      from memory.entry_agent_current e
       join pats on e.title ~* pats.p
       where ${searchableProjectSql(db, "e")}
         ${entryWhereSql(db, "e", agentScope, filter)}
@@ -365,8 +365,8 @@ async function graph(db: Sql): Promise<Graph> {
   const hit = graphCaches.get(ownerKey);
   if (hit && hit.epoch === epoch && Date.now() - hit.at < 60_000) return hit;
   const links = await db`select l.src, l.dst, l.type, coalesce(l.weight, 1) as weight,
-         s.pattern as sp, s.scope as ss, s.category as sc, s.context as sctx, s.transferability as str, s.project_slug as sps, s.computer as scomp,
-         d.pattern as dp, d.scope as ds, d.category as dc, d.context as dctx, d.transferability as dtr, d.project_slug as dps, d.computer as dcomp,
+         s.pattern as sp, s.scope as ss, s.category as sc, s.context as sctx, s.transferability as str, s.access_project as sps, s.computer as scomp,
+         d.pattern as dp, d.scope as ds, d.category as dc, d.context as dctx, d.transferability as dtr, d.access_project as dps, d.computer as dcomp,
          s.readers as sr, d.readers as dr
        from memory.link l join memory.entry_agent_live s on s.owner_id = l.owner_id and s.id = l.src join memory.entry_agent_live d on d.owner_id = l.owner_id and d.id = l.dst
        where l.owner_id = memory.owner_default()
@@ -419,7 +419,7 @@ function edgesUnder(g: Graph, typeWeights: Params["linkTypeWeights"]): Edges {
 async function phraseHits(db: Sql, query: string, p: Params, agentScope: AgentScope = null, filter?: EntryFilter): Promise<string[]> {
   const patterns = phrasePatterns(query, p.candidates * 2);
   if (!patterns.length) return [];
-  const rows = await db`select e.id from memory.entry_current e
+  const rows = await db`select e.id from memory.entry_agent_current e
     where (e.title ~* any(${patterns}::text[]) or e.body ~* any(${patterns}::text[]))
       ${entryWhereSql(db, "e", agentScope, filter)}
     order by (e.title ~* any(${patterns}::text[])) desc, e.id limit ${p.candidates}`;

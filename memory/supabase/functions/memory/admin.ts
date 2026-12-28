@@ -15,7 +15,7 @@ import * as service from "./service.ts";
 import { redact, redactText } from "./redact.ts";
 import { screen } from "./judge.ts";
 import { MIN_QUOTE, squash, verifyEvidence } from "./evidence.ts";
-import { canonical, MEDIA_TYPE_RE, remember, Refused } from "./write.ts";
+import { canonical, Clearing, MEDIA_TYPE_RE, reclaim, remember, Refused, unmark } from "./write.ts";
 import { CATEGORY_RE, ENTRY_CONTEXTS, normalizeComputer, normalizeProjectSlug, TRANSFERABILITIES } from "./permissions.ts";
 import { forget as forgetEntitlements } from "./billing/entitlement.ts";
 import { entitlementOf } from "./auth.ts";
@@ -533,7 +533,7 @@ async function addArtifact(id: string, data: Row) {
   if (given.length !== 1) throw new ApiError(422, "Send text or base64, not both or neither.");
   let mediaType = data.media_type ?? null;
   if (mediaType !== null) {
-    if (typeof mediaType !== "string" || !MEDIA_TYPE_RE.test(mediaType.toLowerCase())) {
+    if (typeof mediaType !== "string" || !MEDIA_TYPE_RE.test(mediaType.toLowerCase()) || store.isReserved(mediaType)) {
       throw new ApiError(422, "media_type must look like text/markdown.");
     }
     mediaType = mediaType.toLowerCase();
@@ -567,7 +567,11 @@ async function addArtifact(id: string, data: Row) {
     if ((await tx`select 1 from memory.entry_blob where entry_id = ${id} and name = ${name}`).length) {
       throw new ApiError(409, `${id} already has an artifact named ${name}.`);
     }
-    const have = (await tx`select 1 from memory.blob where sha256 = ${sha}`).length > 0;
+    // Off the list of files to delete before anything looks at what is there, or a sweep under way could take the bytes back out.
+    await reclaim(tx, [sha]).catch(clearing);
+    await unmark(tx, [sha]);
+    const [held] = await tx`select media_type from memory.blob where sha256 = ${sha}`, have = Boolean(held);
+    if (store.isReserved(held?.media_type)) throw new ApiError(422, "These are the bytes of an archived batch, which no note can hold.");
     if (!have) {
       const { used, cap } = await store.quota(tx);
       if (used + bytes.length > cap) {
@@ -586,6 +590,11 @@ async function addArtifact(id: string, data: Row) {
     return { entry_id: id, ...after };
   });
 }
+
+const clearing = (e: unknown): never => {
+  if (e instanceof Clearing) throw new ApiError(409, e.message);
+  throw e;
+};
 
 /** Set an entry's confidence by hand, with the reason, for a groom that marks a stale fact without deleting it (R17). The
  * learner's own log, confidence_log, gets the move, and the audit gets it too. */
@@ -1075,10 +1084,11 @@ async function importParamSets(tx: Sql, rows: Row[]) {
  * keeps none. Without it the bytes stay in Postgres. A row exported without its bytes (too big, or its object was missing)
  * is a Storage row with no object, which get_blob answers as "wasn't in the backup". A backup from before Storage has no
  * stored column, and those rows are Postgres rows. */
-async function placeImportedBlob(r: Row) {
+async function placeImportedBlob(tx: Sql, r: Row) {
   r.stored = r.stored === "storage" ? "storage" : "db";
   if (r.content instanceof Uint8Array) {
     if (r.stored === "storage" && store.storageOn()) {
+      await reclaim(tx, [r.sha256], r.owner_id ?? null).catch(clearing);
       await store.put(r.sha256, r.media_type, r.content, r.owner_id ?? null);
       r.content = null;
     } else r.stored = "db";
@@ -1145,7 +1155,7 @@ async function importRows(req: Request) {
         counts[table] = (counts[table] ?? 0) + await importParamSets(tx, rows);
         continue;
       }
-      if (table === "blob") for (const r of rows) await placeImportedBlob(r);
+      if (table === "blob") for (const r of rows.sort((a, b) => String(a.sha256) < String(b.sha256) ? -1 : 1)) await placeImportedBlob(tx, r);
       if (table === "entry_blob") await fillKinds(tx, rows);
       const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))];
       for (let i = 0; i < rows.length; i += 500) {

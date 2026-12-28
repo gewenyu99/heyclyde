@@ -525,20 +525,21 @@ export const TOOLS = [
   {
     name: "amnestics",
     ...hints("Mask words in notes", false, true),
-    description: "Hides exact words in notes from every agent: they read [redacted] in their place, in the title, body, evidence, project " +
-      "and text files, live or archived. The notes themselves and the person's export don't change, and the person can undo it at " +
+    description: "Hides exact words in notes from every agent: they read [redacted] in their place, in the title, body, evidence, and " +
+      "files' names and text, live or archived. The notes themselves and the person's export don't change, and the person can undo it at " +
       "heyclyde.me/me. For a password, a name or a stale instruction that agents shouldn't keep reading.\n\n" +
       "ids: up to 50 notes. The notes they replaced are masked too, unless include_chain is false.\n" +
       "spans: up to 20 exact strings, letter case included, from 4 characters (2 in Chinese, Japanese or Korean).\n" +
-      "fields: title, body, evidence, project_slug, artifacts. All of them by default.\n" +
-      "An agent can mask up to 10 strings and 35% of a field in one note. Approved notes take the person. Needs the session id " +
+      "fields: title, body, evidence, artifacts. All of them by default. A project's name is the person's to mask.\n" +
+      "An agent can mask up to 10 strings and 35% of a field or file in one note. A larger file that would lose more than that stays " +
+      "as it was. Approved notes take the person. Needs the session id " +
       "given at initialize.",
     inputSchema: {
       type: "object", required: ["ids", "spans"],
       properties: {
         ids: { type: "array", items: { type: "string" }, description: "Note ids, up to 50" },
         spans: { type: "array", items: { type: "string" }, description: "Exact strings to hide, up to 20" },
-        fields: { type: "array", items: { type: "string", enum: ["title", "body", "evidence", "project_slug", "artifacts"] }, description: "Where to look, everywhere by default" },
+        fields: { type: "array", items: { type: "string", enum: ["title", "body", "evidence", "artifacts"] }, description: "Where to look, everywhere by default" },
         include_chain: { type: "boolean", description: "False to leave the notes these replaced as they are" },
         reason_code: str("Optional short code like stale or secret. It is kept, so it says nothing of the note"),
       },
@@ -616,6 +617,8 @@ type Call = {
   scope: AgentScope;
   /** Whether the call came in an MCP session of its own credential's, named in the header. */
   own: boolean;
+  /** The archive as it was read before this request began, for the tools that need it whole. */
+  archive: cleanup.Archive | null;
 };
 const s = (v: unknown, fallback = "") => typeof v === "string" ? v : fallback;
 /** The caller's scope: its registered profile's R70 rules and the access groups it is in. An agent that never registered is
@@ -825,7 +828,7 @@ const questor = (c: Call): quests.Who => ({
 });
 
 /** Who amnestics, forget and redact act for (cleanup.ts). */
-const asker = (c: Call): cleanup.Caller => ({ args: c.args, principal: c.principal, agent: nameOf(c), scope: c.scope, own: c.own });
+const asker = (c: Call): cleanup.Caller => ({ args: c.args, principal: c.principal, agent: nameOf(c), scope: c.scope, own: c.own, archive: c.archive });
 
 function recallFilter(args: Record<string, unknown>): EntryFilter {
   const out: EntryFilter = {};
@@ -1032,7 +1035,7 @@ async function card(c: Parameters<typeof cardData>[0]): Promise<{ _meta: Record<
 
 const QUEST_TOOLS = new Set(["dispatch_quest", "move_quest", "start_quest", "restart_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
 
-async function answer(msg: RpcMessage, session: string | null, minted: { id?: string }, who: Principal, userAgent: string | null) {
+async function answer(msg: RpcMessage, session: string | null, minted: { id?: string }, who: Principal, userAgent: string | null, archive: cleanup.Archive | null) {
   const id = msg.id;
   switch (msg.method) {
     case "initialize": {
@@ -1142,7 +1145,7 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
         const text = await run({
           session: sid, client: known.client, agent: known.agent, sessionRepo: known.sessionRepo,
           principal, physicalDevice:who.role==="device" && !!who.device && !who.device.startsWith("oauth:"), args, note: installNote(who), entitlement: who.entitlement,
-          scope: currentScope, own: known.own,
+          scope: currentScope, own: known.own, archive,
         });
         // R67: the text is what it always was. A card-rendering client also gets the card's data, in _meta, which the
         // model never reads. A registration's card shows the agent it just became.
@@ -1167,7 +1170,7 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
   }
 }
 
-export async function handle(req: Request, who: Principal): Promise<Response> {
+export async function handle(req: Request, who: Principal, archive: cleanup.Archive | null = null): Promise<Response> {
   if (req.method === "GET") return new Response(null, { status: 405, headers: { allow: "POST, DELETE" } });
   if (req.method === "DELETE") return new Response(null, { status: 200 });
   if (req.method !== "POST") return new Response(null, { status: 405 });
@@ -1188,7 +1191,7 @@ export async function handle(req: Request, who: Principal): Promise<Response> {
   for (const msg of batch ? body as RpcMessage[] : [body as RpcMessage]) {
     let reply;
     try {
-      reply = await answer(msg, session, minted, who, userAgent);
+      reply = await answer(msg, session, minted, who, userAgent, archive);
     } catch (e) {
       if (e instanceof limits.Limited) return e.response;
       throw e;

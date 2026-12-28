@@ -24,6 +24,8 @@ create table if not exists memory.amnestic_mask (
   applied_by text not null check (char_length(applied_by) between 1 and 200),
   reason_code text check (reason_code ~ '^[a-z0-9][a-z0-9_-]{0,39}$'),
   created_at timestamptz not null default now(),
+  -- When a redact last went over this mask's own strings. A restore drops a mask from before that (redact-sweep.ts).
+  checked_at timestamptz,
   reverted_at timestamptz,
   reverted_by text);
 create index if not exists amnestic_mask_active on memory.amnestic_mask (owner_id, entry_id) where reverted_at is null;
@@ -194,9 +196,9 @@ end $$;
 revoke update, delete on memory.admin_audit from memory_tenant;
 
 -- ---------------------------------------------------------------- masking
-/* Where any of these literal strings occur in t, overlaps and neighbours joined. The original text is matched once for every
-   span, so the order masks were applied in changes nothing and one mask never hides another's match. */
-create or replace function memory.mask_hits(t text, spans text[]) returns int4multirange language plpgsql immutable as $$
+/* Where any of these literal strings occur in t, overlaps and neighbours joined. A match that runs into what is hidden already counts
+   for nothing. */
+create or replace function memory.mask_hits(t text, spans text[], hidden int4multirange default '{}') returns int4multirange language plpgsql immutable as $$
 declare hits int4multirange := '{}'; s text; at integer; p integer;
 begin
   if t is null or t = '' or spans is null then return hits; end if;
@@ -207,7 +209,9 @@ begin
       p := strpos(substr(t, at), s);
       exit when p = 0;
       p := at + p - 1;
-      hits := hits + int4multirange(int4range(p, p + char_length(s)));
+      if not int4range(p, p + char_length(s)) && hidden then
+        hits := hits + int4multirange(int4range(p, p + char_length(s)));
+      end if;
       at := p + 1;
     end loop;
   end loop;
@@ -216,7 +220,9 @@ begin
     foreach s in array spans loop
       for k in reverse least(char_length(s), char_length(t)) - 1 .. 2 loop
         if right(left(t, -1), k) = left(s, k) then
-          hits := hits + int4multirange(int4range(char_length(t) - k, char_length(t)));
+          if not int4range(char_length(t) - k, char_length(t)) && hidden then
+            hits := hits + int4multirange(int4range(char_length(t) - k, char_length(t)));
+          end if;
           exit;
         end if;
       end loop;
@@ -225,9 +231,16 @@ begin
   return hits;
 end $$;
 
-create or replace function memory.mask_text(t text, spans text[]) returns text language plpgsql immutable as $$
-declare hits int4multirange := memory.mask_hits(t, spans); r int4range; out text := ''; last integer := 1;
+/* t with the masks on it, oldest first. An agent's mask only takes what the masks before it left to see: were it matched against the raw
+   text, a string that runs into a hidden word would move that word's edge, and agents could spell the word out guess by guess. The
+   owner's masks ("all") take every match. masks.ts has the same rule. */
+create or replace function memory.mask_layers(t text, layers jsonb) returns text language plpgsql immutable as $$
+declare hits int4multirange := '{}'; l jsonb; r int4range; out text := ''; last integer := 1;
 begin
+  if t is null or t = '' or layers is null then return t; end if;
+  for l in select value from jsonb_array_elements(layers) loop
+    hits := hits + memory.mask_hits(t, array(select jsonb_array_elements_text(l->'spans')), case when (l->>'all')::boolean then '{}' else hits end);
+  end loop;
   if isempty(hits) then return t; end if;
   for r in select unnest(hits) loop
     out := out || substr(t, last, lower(r) - last) || '[redacted]';
@@ -243,37 +256,43 @@ create or replace function memory.entry_content_sha256(title text, body text, ev
     || chr(31) || coalesce(project_slug, ''), 'UTF8')), 'hex')
 $$;
 
-/* Every active span on one field of a note. */
-create or replace function memory.active_spans(o uuid, e text, field text) returns text[] language sql stable as $$
-  select coalesce(array_agg(distinct s.v), '{}') from memory.amnestic_mask m cross join lateral jsonb_array_elements_text(m.spans) s(v)
-  where m.owner_id = o and m.entry_id = e and m.reverted_at is null and field = any(m.fields)
+/* The active masks on one field of a note, oldest first, for mask_layers. What one call masked is one layer. */
+create or replace function memory.active_masks(o uuid, e text, field text) returns jsonb language sql stable as $$
+  select coalesce(jsonb_agg(jsonb_build_object('spans', l.spans, 'all', l.own) order by l.created_at, l.own), '[]') from (
+    select m.created_at, m.applied_by = 'owner' as own, jsonb_agg(distinct s.v order by s.v) as spans
+    from memory.amnestic_mask m cross join lateral jsonb_array_elements_text(m.spans) s(v)
+    where m.owner_id = o and m.entry_id = e and m.reverted_at is null and field = any(m.fields)
+    group by 1, 2) l
 $$;
 
 /* Makes one live note's agent view again from its raw row and the active masks on it and on its project. No mask, no view. */
 create or replace function memory.refresh_agent_view(o uuid, e_id text) returns void language plpgsql as $$
-declare e record; p record; m_title text; m_body text; m_evidence text; m_slug text; m_project text;
+declare e record; m_title text; m_body text; m_evidence text; m_slug text; m_project text; m_search text; same boolean;
 begin
-  select id, title, body, evidence, project, project_slug into e from memory.entry where owner_id = o and id = e_id;
+  select id, title, body, evidence, project, project_slug, search_text into e from memory.entry where owner_id = o and id = e_id;
   if not found or not exists (select 1 from memory.amnestic_mask m
       where m.owner_id = o and m.reverted_at is null and (m.entry_id = e.id or m.entry_id = e.project)) then
     delete from memory.entry_agent_view where owner_id = o and entry_id = e_id;
     return;
   end if;
-  m_title := memory.mask_text(e.title, memory.active_spans(o, e.id, 'title'));
-  m_body := memory.mask_text(e.body, memory.active_spans(o, e.id, 'body'));
-  m_evidence := memory.mask_text(e.evidence, memory.active_spans(o, e.id, 'evidence'));
-  m_slug := memory.mask_text(e.project_slug, memory.active_spans(o, e.id, 'project_slug')
-    || case when e.project is null then '{}'::text[] else memory.active_spans(o, e.project, 'project_slug') end);
+  m_title := memory.mask_layers(e.title, memory.active_masks(o, e.id, 'title'));
+  m_body := memory.mask_layers(e.body, memory.active_masks(o, e.id, 'body'));
+  m_evidence := memory.mask_layers(e.evidence, memory.active_masks(o, e.id, 'evidence'));
+  m_slug := memory.mask_layers(e.project_slug, memory.active_masks(o, e.id, 'project_slug')
+    || case when e.project is null or e.project = e.id then '[]'::jsonb else memory.active_masks(o, e.project, 'project_slug') end);
   -- The project's title, as entry_search_text() adds it, but masked.
   if e.project is not null and e.project <> e.id then
-    select memory.mask_text(x.title, memory.active_spans(o, x.id, 'title')) into m_project
+    select memory.mask_layers(x.title, memory.active_masks(o, x.id, 'title')) into m_project
       from memory.entry x where x.owner_id = o and x.id = e.project;
   end if;
-  insert into memory.entry_agent_view as v (owner_id, entry_id, masked_title, masked_body, masked_evidence, masked_project_slug, masked_search_text)
-    values (o, e.id, m_title, m_body, m_evidence, m_slug, concat_ws(' ', m_title, m_body, m_evidence, m_project))
+  m_search := concat_ws(' ', m_title, m_body, m_evidence, m_project);
+  -- Version 0 is the raw text's. A mask that leaves everything a vector is made of as it was, like one on a project's slug, keeps the vector.
+  same := (m_title, m_body, m_evidence, m_search) is not distinct from (e.title, e.body, e.evidence, e.search_text);
+  insert into memory.entry_agent_view as v (owner_id, entry_id, masked_title, masked_body, masked_evidence, masked_project_slug, masked_search_text, mask_version)
+    values (o, e.id, m_title, m_body, m_evidence, m_slug, m_search, case when same then 0 else nextval('memory.mask_version_seq') end)
   on conflict (owner_id, entry_id) do update set masked_title = excluded.masked_title, masked_body = excluded.masked_body,
       masked_evidence = excluded.masked_evidence, masked_project_slug = excluded.masked_project_slug,
-      masked_search_text = excluded.masked_search_text, mask_version = nextval('memory.mask_version_seq'), updated_at = now()
+      masked_search_text = excluded.masked_search_text, mask_version = excluded.mask_version, updated_at = now()
     where (v.masked_title, v.masked_body, v.masked_evidence, v.masked_project_slug, v.masked_search_text)
       is distinct from (excluded.masked_title, excluded.masked_body, excluded.masked_evidence, excluded.masked_project_slug, excluded.masked_search_text);
 end $$;
@@ -332,7 +351,8 @@ select cron.schedule('memory-reviewer-reseed', '23 6 * * *', $$select memory.cle
 -- ---------------------------------------------------------------- what agents read
 /* memory.entry as an agent may see it: masked text in place of the raw, and nothing that is forgotten or erased. Every agent read goes
    through this view. Two halves rather than a coalesce, so each keyword index still serves its half. A note with an active mask and no
-   view row yet (a restore under way) is left out rather than shown raw. */
+   view row yet (a restore under way) is left out rather than shown raw. access_project is the raw project, last of the columns: a mask
+   changes what agents are shown, never what they may read (permissions.ts). It is for those rules alone and goes in no answer. */
 do $$
 declare
   cols text;
@@ -357,13 +377,13 @@ begin
   from pg_attribute where attrelid = 'memory.entry'::regclass and attnum > 0 and not attisdropped;
 
   execute format('create or replace view memory.entry_agent_live with (security_invoker = true) as
-    select %s from memory.entry e
+    select %s, e.project_slug as access_project from memory.entry e
       where not exists (select 1 from memory.entry_agent_view v where v.owner_id = e.owner_id and v.entry_id = e.id)
         and not exists (select 1 from memory.amnestic_mask m where m.owner_id = e.owner_id and m.entry_id = e.id and m.reverted_at is null)
         and not exists (select 1 from memory.amnestic_mask m where m.owner_id = e.owner_id and m.entry_id = e.project and m.reverted_at is null)
         and %s
     union all
-    select %s from memory.entry e join memory.entry_agent_view v on v.owner_id = e.owner_id and v.entry_id = e.id
+    select %s, e.project_slug from memory.entry e join memory.entry_agent_view v on v.owner_id = e.owner_id and v.entry_id = e.id
       where %s', cols, visible, masked, visible);
   grant select on memory.entry_agent_live to memory_tenant;
   if exists (select 1 from pg_roles where rolname = 'memory_console') then
@@ -371,8 +391,21 @@ begin
   end if;
 end $$;
 
-create or replace view memory.entry_current with (security_invoker = true) as select e.* from memory.entry_agent_live e
+-- The ones nothing replaced. Search reads entry_agent_current, for the raw project in it. entry_current keeps the columns it always had, since
+-- the migrations that made it may run again.
+create or replace view memory.entry_agent_current with (security_invoker = true) as select e.* from memory.entry_agent_live e
   where not exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes');
+do $$
+declare cols text;
+begin
+  select string_agg(format('e.%I', attname), ', ' order by attnum) into cols
+    from pg_attribute where attrelid = 'memory.entry'::regclass and attnum > 0 and not attisdropped;
+  execute format('create or replace view memory.entry_current with (security_invoker = true) as select %s from memory.entry_agent_current e', cols);
+  grant select on memory.entry_agent_current to memory_tenant;
+  if exists (select 1 from pg_roles where rolname = 'memory_console') then
+    grant select on memory.entry_agent_current to memory_console;
+  end if;
+end $$;
 
 -- ---------------------------------------------------------------- the sweep
 -- Every 5 minutes pg_cron asks the function to carry on with confirmed redacts, delete files nothing uses and drop requests nobody
