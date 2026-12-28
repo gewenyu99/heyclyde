@@ -177,9 +177,9 @@ function botUsesComputer(args: Word[]): boolean {
 }
 /** The person lets the bot use one Rex session, "agents", which they can watch. It may make it, read it, stop what runs there, and submit
  * whole commands. The guard reads those like any other command, and refuses ones that open a prompt, since it can't see what is typed there.
- * It can't follow a `cd` made earlier in that terminal. Only Rex's own command counts, and never one that reaches another session or computer. */
+ * A command is whole when it has --submit, which Rex 1.0.2 lacks, or ends in a newline. The guard can't follow a `cd` made earlier in that terminal. Only Rex's own command counts, and never one that reaches another session or computer. */
 const REX = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex", REX_SESSION = "agents";
-const REX_NO = 'the bot can only use Rex\'s "agents" session: new, ls, capture, send --submit with the whole command, and send-key ctrl+c';
+const REX_NO = 'the bot can only use Rex\'s "agents" session: new, ls, capture, send with a whole command ending in a newline, and send-key ctrl+c';
 function judgeRex(head: Word, args: Word[], stdin: boolean, submit: (text: string) => Verdict): Verdict {
   if (head.text !== REX || stdin || args.some((w) => w.open)) return REX_NO;
   const [what, ...rest] = args.map((w) => w.text);
@@ -191,7 +191,7 @@ function judgeRex(head: Word, args: Word[], stdin: boolean, submit: (text: strin
   if (what === "capture") return left.every((t) => t === "--trim" || t === "--unwrap") ? null : REX_NO;
   if (what === "send-key") return left.length === 1 && left[0] === "ctrl+c" ? null : REX_NO;
   const text = left.filter((t) => t !== "--submit");
-  if (what !== "send" || left.length !== 2 || text.length !== 1 || text[0].startsWith("-") || /[\x00-\x08\x0b-\x1f\x7f]/.test(text[0])) return REX_NO;
+  if (what !== "send" || text.length !== 1 || left.length > 2 || (left.length === 1 && !text[0].endsWith("\n")) || text[0].startsWith("-") || /[\x00-\x08\x0b-\x1f\x7f]/.test(text[0])) return REX_NO;
   return submit(text[0]);
 }
 /** The one push the person lets the bot make: this plugin's main to its own GitHub repo, as a whole command by itself, so never forced and

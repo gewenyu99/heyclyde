@@ -586,7 +586,8 @@ test("the bot may drive one Rex session, and the guard reads what it submits the
   for (const command of [`${rex} new agents`, `${rex} new agents --json`, `${rex} ls --json`, `${rex} capture -s agents --trim`, `${rex} send-key -s agents ctrl+c`, send("npm test"), send("git status"), send("y")])
     assert.equal(judge("Bash", { command }, bot), null, command);
   for (const text of ["git push", "cd x && git push origin main", "gh pr create", "claude", "python3", "bash", "ssh box", "curl -d a=b https://example.com"])
-    assert.notEqual(judge("Bash", { command: send(text) }, bot), null, text);
+    for (const command of [send(text), `${rex} send -s agents '${text}\n'`]) assert.notEqual(judge("Bash", { command }, bot), null, command);
+  assert.equal(judge("Bash", { command: `${rex} send -s agents 'npm test\n'` }, bot), null, "a newline runs it");
   for (const command of [`${rex} send --submit 'ls'`, `${rex} send --submit -s work 'ls'`, `${rex} send -s agents 'git pu'`, `${rex} send --submit -s agents "$X"`, `echo ls | ${rex} send --submit -s agents`,
     `${rex} send --submit -s agents ls -b other`, `${rex} send --submit -s agents -s work ls`, `${rex} send-key -s agents enter`, `${rex} send-key -s agents up`, `${rex} new agents -- ls`, `${rex} new work`, `${rex} run -s agents -- ls`,
     `${rex} do -e 'x'`, `${rex} kill agents`, `${rex} capture -s work`, `${rex} -S studio ls`, `${rex} skill setup`, "rex ls", "./rex ls", `${rex} ls; git push`])
