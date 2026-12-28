@@ -1,16 +1,15 @@
 // Billing's routes and the providers behind them (R38). /billing/<provider> takes that provider's signed webhooks, and
-// /billing/checkout sends a signed-in owner to the provider's checkout. Everything provider-specific lives in this folder;
+// /billing/checkout sends a signed-in owner to the provider's checkout, once setting checkout_open is on. Everything provider-specific lives in this folder;
 // the rest of the function knows only entitlement.ts and limits.ts.
 import * as guard from "./guard.ts";
 import { DOMAIN } from "../auth.ts";
 import { setting, sql } from "../db.ts";
 import { chargeFor, includedCostMicroUsd, METERED_KINDS, type Plan as PlanCost } from "./cost.ts";
 import { geoBlocked, geoOf, refusal451 } from "./entitlement.ts";
-import { runLapseCleanup } from "./lapse.ts";
+import { cancelWanted, runLapseCleanup } from "./lapse.ts";
 import { paddle } from "./paddle.ts";
 import { polar } from "./polar.ts";
 import type { Provider } from "./provider.ts";
-import { isBlocked } from "./regions.ts";
 import { receive } from "./webhooks.ts";
 
 export const PROVIDERS: Record<string, Provider> = { polar, paddle };
@@ -28,24 +27,31 @@ export const isWebhook = (path: string) => (/^\/billing\/([a-z]+)(\/webhook)?$/.
 
 const text = (body: string, status: number) => new Response(`Clyde: ${body}\n`, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
+/** Whether anyone may buy or switch a plan: the setting checkout_open, off until it says on. Off, checkout and plan switches ask
+ * no provider anything. Webhooks, cancels, refunds and usage reports don't read it, so accounts that pay keep working. */
+export const checkoutOpen = async () => (await setting("checkout_open")) === "on";
+export const NOT_FOR_SALE = "paid plans are coming soon, so there's nothing to buy yet. Your account stays as it is.";
+
 /** GET /billing/checkout?owner=<auth uid>[&plan=<id>]: 302 to the provider's checkout for that owner. 451 from a blocked
- * country, 404 for an owner memory doesn't know, 503 while billing isn't set up. */
+ * country, 403 while checkout is off or billing isn't set up, 404 for an owner memory doesn't know. Never a 5xx of its own:
+ * the Worker replaces the text of those. */
 async function checkout(req: Request, url: URL, proxied: boolean) {
   if (geoBlocked(geoOf(req, proxied))) return refusal451();
+  if (!(await checkoutOpen())) return text(NOT_FOR_SALE, 403);
   const owner = (url.searchParams.get("owner") ?? "").toLowerCase();
   const [account] = /^[0-9a-f-]{36}$/.test(owner)
-    ? await sql`select a.email, a.country, a.region, e.state, e.cancel_at_period_end, e.current_period_end
+    ? await sql`select a.email, e.state, e.cancel_at_period_end, e.current_period_end
         from memory.account a left join memory.entitlement e on e.owner_id = a.owner_id where a.owner_id = ${owner}`
     : [];
   if (!account) return text("that checkout link doesn't name an account. Sign in from your app and use the link it gives.", 404);
-  if (account.state === "blocked" || isBlocked(account.country, account.region)) return refusal451();
+  if (account.state === "blocked") return refusal451();
   if (account.state === "paid" && (!account.cancel_at_period_end || !account.current_period_end || new Date(account.current_period_end).getTime() > Date.now())) {
     return text("this account already has an active subscription.", 409);
   }
   const p = await active();
   const planId = url.searchParams.get("plan") || await setting("checkout_plan") || "clyde";
   const [plan] = await sql`select product_ids ->> ${p.name} as product from memory.plan where id = ${planId} and price_micro_usd_month > 0 and listed`;
-  if (!plan?.product || !(await p.configured())) return text("checkout isn't open yet.", 503);
+  if (!plan?.product || !(await p.configured())) return text(NOT_FOR_SALE, 403);
   const target = await p.checkout(owner, plan.product, account.email, `${DOMAIN}/billing/thanks`);
   return new Response(null, { status: 302, headers: { location: target, "cache-control": "no-store" } });
 }
@@ -162,7 +168,11 @@ async function report(req: Request) {
 
 export async function handle(req: Request, path: string, url: URL, proxied: boolean): Promise<Response> {
   if (path === "/billing/usage/report") return req.method === "POST" ? report(req) : new Response(null, { status: 405, headers: { allow: "POST" } });
-  if (path === "/billing/guard") return req.method === "POST" ? Response.json(await guard.run()) : new Response(null, { status: 405, headers: { allow: "POST" } });
+  if (path === "/billing/guard") {
+    if (req.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
+    await cancelWanted();
+    return Response.json(await guard.run());
+  }
   if (path === "/billing/lapse") {
     if (req.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
     const out = await runLapseCleanup();

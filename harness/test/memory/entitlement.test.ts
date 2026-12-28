@@ -11,13 +11,14 @@ import { randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { repoRoot } from '../../src/config.ts'
 import { request } from '../../src/request.ts'
-import { jwt, submitAllow } from './auth.ts'
+import { asksNothing } from './asks.ts'
+import { jwt, shownCode, submitAllow } from './auth.ts'
 import { bearer, bedFor, nonce, note } from './bed.ts'
 import {
   deliver, newPaddleSecret, newPolarSecret, paddleRefund, paddleSubscription, polarRefund, polarSubscription, putSecret, setSetting,
   sha, signPaddle, signPolar, startFakeProviders, type Sub, tableCounts,
 } from './billing.ts'
-import { exec, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
+import { exec, seatsForAll, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
 
 const TTL = 1500
 const PROXY = `proxy-${nonce()}`
@@ -36,6 +37,8 @@ before(async () => {
   PADDLE = newPaddleSecret()
   // Before any call reads them, since the function caches settings and secrets for a minute.
   setSetting('open_signup', 'on')
+  // Checkout is off until this says on (launch.test.ts), and this file covers what it does then.
+  setSetting('checkout_open', 'on')
   setSetting('proxy_secret_sha256', sha(PROXY))
   putSecret('polar_webhook_secret', POLAR)
   putSecret('paddle_webhook_secret', PADDLE)
@@ -43,8 +46,8 @@ before(async () => {
   putSecret('paddle_api_key', `test-paddle-api-${nonce()}`)
   sql(`update memory.plan set product_ids = '{"polar": "prod_test", "paddle": "pro_test"}' where id = 'clyde'`)
   sql(`update memory.plan set product_ids = '{"polar": "prod_starter_test", "paddle": "pro_starter_test"}' where id = 'starter'`)
-  // The free plan's 1,000 seats are open. R38's unpaid criteria are about an account that holds none, so here none are left.
-  sql(`update memory.plan set seats = 0 where id = 'free'`)
+  // R38's unpaid criteria are about an account that holds no free seat, so here none are left.
+  seatsForAll(0)
   CHECKOUT = sql(`select value from memory.setting where name = 'checkout_url'`)[0].value
 })
 
@@ -58,6 +61,15 @@ after(async () => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const lapse = () => sleep(TTL + 200)
+/** A test of the sign-in email, which a new person only gets while there are free seats. */
+const seatsOpen = (run: () => Promise<void>) => async () => {
+  sql(`update memory.plan set seats = 1000 where id = 'free'`)
+  try {
+    await run()
+  } finally {
+    sql(`update memory.plan set seats = 0 where id = 'free'`)
+  }
+}
 
 type User = { id: string; email: string; oauth: string; plain: string }
 
@@ -101,7 +113,7 @@ const stateOf = (u: User) => sql(`select state from memory.entitlement where own
 const proxied = (country: string, region?: string) =>
   ({ 'x-memory-proxy': PROXY, 'cf-ipcountry': country, ...(region ? { 'cf-region-code': region } : {}), 'x-memory-client': `198.51.100.${Math.floor(Math.random() * 200) + 1}` })
 
-test('entitlement: unpaid gets 402 on every tool, with a checkout link, touching nothing', { skip: SKIP }, async () => {
+test('entitlement: unpaid gets 402 on every tool, asked for no money, touching nothing', { skip: SKIP }, async () => {
   const u = user()
   await signIn(u)
   const before = tableCounts(), calls = memory.openai.calls.length
@@ -113,8 +125,8 @@ test('entitlement: unpaid gets 402 on every tool, with a checkout link, touching
   for (const [name, args] of tools) {
     const r = await tool(u.oauth, name, args)
     assert.equal(r.status, 402, `${name}: ${r.text}`)
-    const url = JSON.parse(r.text).checkout_url as string
-    assert.ok(url.startsWith(CHECKOUT) && url.includes(u.id), `${name}: ${r.text}`)
+    assert.match(JSON.parse(r.text).error, /no free accounts are open right now/, `${name}: ${r.text}`)
+    asksNothing(r.text, name)
   }
   assert.deepEqual(tableCounts(), before)
   assert.equal(memory.openai.calls.length - calls, 0)
@@ -167,8 +179,12 @@ test("entitlement: a lapsed user's device token gets 402", { skip: SKIP }, async
   assert.equal(tableCounts().event, events)
 })
 
-test('entitlement: a stranger signs in and connects, and only tools/call is refused', { skip: SKIP }, async () => {
-  const email = `stranger-${nonce()}@example.com`, auth = `auth-${nonce()}`
+test('entitlement: someone whose plan ended signs in and connects, and only tools/call is refused', { skip: SKIP }, async () => {
+  const email = `ended-${nonce()}@example.com`, auth = `auth-${nonce()}`, h = sha(email)
+  // A new person without a seat is stopped before this (seats.test.ts). The fake Auth makes a user's id from their address.
+  const known = `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`
+  exec(`insert into memory.account (owner_id, email, email_confirmed) values ('${known}', '${email}', true);
+    insert into memory.entitlement (owner_id, provider, plan, state, event_at) values ('${known}', 'polar', 'clyde', 'lapsed', now());`)
   const consent = `${memory.url}/oauth/consent?authorization_id=${auth}`
   const form = await request('GET', consent, { headers: proxied('US') })
   assert.equal(form.status, 200, form.text)
@@ -184,7 +200,7 @@ test('entitlement: a stranger signs in and connects, and only tools/call is refu
   memory.auth.authorizations[auth] = { redirect_uri: 'https://claude.ai/api/mcp/auth_callback', client: { id: 'claude-client', name: 'Claude' } }
   const prompt = await request('GET', `${memory.url}/oauth/approve?authorization_id=${auth}&code=code-${auth}`)
   assert.equal(prompt.status, 200, prompt.text)
-  const approved = await submitAllow(memory.url, prompt, auth)
+  const approved = await submitAllow(memory.url, prompt, auth, { code: shownCode(sent.text) })
   assert.equal(approved.status, 200, approved.text)
   assert.match(approved.text, /connected/)
   assert.ok(sql(`select redirect_url from memory.oauth_consent where authorization_id = '${auth}'`)[0].redirect_url)
@@ -197,20 +213,21 @@ test('entitlement: a stranger signs in and connects, and only tools/call is refu
   assert.equal((await recall(u.oauth)).status, 402)
 })
 
-test('sign-ins: the 4th email to one address in an hour gets 429 from any address', { skip: SKIP }, async () => {
+test('sign-ins: the 6th email to one address in an hour gets 429 from any address', { skip: SKIP }, seatsOpen(async () => {
   const victim = `victim-${nonce()}@example.com`
   const start = (email: string, ip: string) => request('POST', `${memory.url}/oauth/consent?authorization_id=auth-${nonce()}`,
     { headers: { ...proxied('US'), 'x-memory-client': ip, 'content-type': 'application/x-www-form-urlencoded' }, body: `email=${encodeURIComponent(email)}&cf-turnstile-response=pass` })
   const otps = () => memory.auth.calls.filter((c) => c.path === '/auth/v1/otp').length
-  for (const ip of ['203.0.113.31', '203.0.113.32', '203.0.113.33']) assert.equal((await start(victim, ip)).status, 200)
+  // Five, so one person can sign in to the site, the installer and two apps within the hour.
+  for (const ip of ['203.0.113.31', '203.0.113.32', '203.0.113.33', '203.0.113.35', '203.0.113.36']) assert.equal((await start(victim, ip)).status, 200)
   const n = otps()
   assert.equal((await start(victim, '203.0.113.34')).status, 429)
   assert.equal(otps() - n, 0)
   assert.equal((await start(`other-${nonce()}@example.com`, '203.0.113.34')).status, 200)
   assert.equal(otps() - n, 1)
-})
+}))
 
-test('sign-ins: the 6th from one address in an hour gets 429 and sends no email', { skip: SKIP }, async () => {
+test('sign-ins: the 6th from one address in an hour gets 429 and sends no email', { skip: SKIP }, seatsOpen(async () => {
   const start = (ip: string) => request('POST', `${memory.url}/oauth/consent?authorization_id=auth-${nonce()}`,
     { headers: { ...proxied('US'), 'x-memory-client': ip, 'content-type': 'application/x-www-form-urlencoded' }, body: `email=s-${nonce()}@example.com&cf-turnstile-response=pass` })
   for (let i = 0; i < 5; i++) assert.equal((await start('203.0.113.21')).status, 200)
@@ -218,7 +235,7 @@ test('sign-ins: the 6th from one address in an hour gets 429 and sends no email'
   assert.equal((await start('203.0.113.21')).status, 429)
   assert.equal(memory.auth.calls.filter((c) => c.path === '/auth/v1/otp').length - n, 0)
   assert.equal((await start('198.51.100.30')).status, 200)
-})
+}))
 
 test('sign-ins: a direct, unproxied sign-up is refused unless the email is allowlisted', { skip: SKIP }, async () => {
   const otps = () => memory.auth.calls.filter((c) => c.path === '/auth/v1/otp').length
@@ -591,7 +608,7 @@ const signUp = (headers: Record<string, string>, email = `geo-${nonce()}@example
 const geoCounts = () => { const c = tableCounts(); return [c.oauth_consent, c.account, c.entitlement] }
 const otpCount = () => memory.auth.calls.filter((c) => c.path === '/auth/v1/otp').length
 
-test('geo: DE, FR, GB, CH, XX and T1 sign-ups refused, CA and US allowed', { skip: SKIP }, async () => {
+test('geo: DE, FR, GB, CH, XX and T1 sign-ups refused, CA and US allowed', { skip: SKIP }, seatsOpen(async () => {
   for (const country of ['DE', 'FR', 'GB', 'CH', 'XX', 'T1']) {
     const before = geoCounts(), otps = otpCount()
     const r = await signUp(proxied(country))
@@ -605,9 +622,9 @@ test('geo: DE, FR, GB, CH, XX and T1 sign-ups refused, CA and US allowed', { ski
     assert.equal((await signUp(proxied(country, region))).status, 200, country)
     assert.equal(otpCount() - otps, 1)
   }
-})
+}))
 
-test('geo: Quebec refused, Ontario and BC allowed', { skip: SKIP }, async () => {
+test('geo: Quebec refused, Ontario and BC allowed', { skip: SKIP }, seatsOpen(async () => {
   const before = geoCounts(), otps = otpCount()
   const r = await signUp(proxied('CA', 'QC'))
   assert.equal(r.status, 451)
@@ -619,7 +636,7 @@ test('geo: Quebec refused, Ontario and BC allowed', { skip: SKIP }, async () => 
     assert.equal((await signUp(proxied('CA', region))).status, 200, region)
     assert.equal(otpCount() - n, 1)
   }
-})
+}))
 
 test('geo: no checkout link for a blocked country', { skip: SKIP }, async () => {
   const u = user()
@@ -696,11 +713,10 @@ test('geo: country headers count only through the proxy', { skip: SKIP }, async 
   assert.equal(otpCount() - n, 1)
 })
 
-test('checkout: the 402 link sends a known owner to the provider, and refuses a blocked country or a stranger', { skip: SKIP }, async () => {
+test('checkout: once open, the link sends a known owner to the provider, and refuses a blocked country or a stranger', { skip: SKIP }, async () => {
   const u = user()
   await signIn(u)
-  const link = JSON.parse((await recall(u.oauth)).text).checkout_url as string
-  const local = link.replace(CHECKOUT, `${memory.url}/billing/checkout`)
+  const local = `${memory.url}/billing/checkout?owner=${u.id}`
   const go = await request('GET', local)
   assert.equal(go.status, 302, go.text)
   assert.equal(go.headers.location, `https://sandbox.polar.test/checkout/${u.id}`)
@@ -708,7 +724,7 @@ test('checkout: the 402 link sends a known owner to the provider, and refuses a 
   assert.deepEqual(made.body.products, ['prod_test'])
   assert.equal(made.body.external_customer_id, u.id)
   assert.equal((await request('GET', local, { headers: proxied('FR') })).status, 451)
-  assert.equal((await request('GET', `${local}&plan=free`)).status, 503)
+  assert.equal((await request('GET', `${local}&plan=free`)).status, 403)
   assert.equal((await request('GET', `${memory.url}/billing/checkout?owner=${randomUUID()}`)).status, 404)
 
   const st = user()
@@ -744,7 +760,7 @@ test('checkout: the 402 link sends a known owner to the provider, and refuses a 
     const eu = user(`eu-open-${nonce()}@example.com`)
     const euCall = await tool(eu.oauth, 'recall', { query: 'oolong' }, memory.url, proxied('FR'))
     assert.equal(euCall.status, 451, euCall.text)
-    assert.equal(sql(`select free_slot, country from memory.account where owner_id = '${eu.id}'`)[0]?.free_slot, false)
+    assert.deepEqual(sql(`select free_slot from memory.account where owner_id = '${eu.id}'`), [], 'nothing is kept about someone turned away')
   } finally {
     sql(`update memory.plan set seats = 0 where id = 'free'`)
   }

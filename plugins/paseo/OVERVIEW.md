@@ -19,6 +19,8 @@ Every Paseo agent gets the `clyde_*` tools for notes, messages and quests, and C
 
 Clyde recalls notes when a turn starts on a new subject, and shows recalled notes and saved decisions as cards in the chat. Notes the agent marked as used come first with a [USED] stamp. Automatic recalls with no matches stay silent. Choose **That helped** or **That didn’t** once for the whole recall. `/clyde-recall <query>` recalls notes on demand.
 
+On a computer set to send metadata only (`MEMORY_HOOKS=metadata`, or `metadata` in `~/.config/memory/hooks`), Clyde sends no prompt text, so it doesn't recall by itself. Agents can still recall in their own words, and `/clyde-recall` still works.
+
 ## Requirements and data
 
 The plugin requires Paseo 0.16.2 or newer and a Clyde account, signed in through `~/.config/memory`. The quest board requires a Clyde plan with quests. Notes, quests, recall queries and each agent's name, project and role go to the Clyde service at the address saved there. Ratings and chat profiles are also kept in `~/.clyde`.

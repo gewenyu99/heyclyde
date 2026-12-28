@@ -1,6 +1,8 @@
-# Nightly copy of Wen's memory, off Supabase. memory/backup/export.py pages through the memory function's /export and
-# fails when a table comes back short. This job compresses and encrypts the result, proves the encrypted copy restores
-# to the same rows, and keeps it as an artifact for 30 days. Restore with memory/backup/restore.py.
+# Nightly copy of the owner's memory, off Supabase. The backup token gets the owner's rows only: other people's data never
+# goes to GitHub, and Supabase's daily backups (7 days, without stored files) hold theirs. memory/backup/export.py pages
+# through the memory function's /export and fails when a table comes back short. This job compresses and encrypts the
+# result, proves the encrypted copy restores to the same rows, and keeps it as an artifact for 30 days. Restore with
+# memory/backup/restore.py.
 name: memory-backup
 
 on:

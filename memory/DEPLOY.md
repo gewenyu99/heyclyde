@@ -18,9 +18,9 @@ Run this on the computer. No checkout and no token to copy:
 curl -fsSL https://memory.heyclyde.me/install | sh
 ```
 
-It asks for your email and sends a sign-in link there. Click it from any device, your phone included, and the installer finishes on its own. The function mints this computer a token of its own, named after its hostname or `MEMORY_DEVICE`.
+It asks for your email, sends a sign-in link there and shows a code. Open the link on any device, your phone included, type the code on its page, and the installer finishes on its own. The function mints this computer a token of its own, named after its hostname or `MEMORY_DEVICE`.
 
-memory is allowlist only. An email outside `memory.allowed_email` stops at the first step, before any email is sent, and minting a token checks the list again. Supabase Auth takes no sign-ups, so no one else can even make an account. Add someone with `insert into memory.allowed_email (email) values ('…')` and create their user in the Supabase dashboard under Authentication. The link alone signs nobody in, since the installer holds the PKCE verifier. Rerunning on a computer that's already connected reuses its token. Reinstalling one that lost it rotates the token.
+memory is allowlist only. An email outside `memory.allowed_email` stops at the first step, before any email is sent, and minting a token checks the list again. Supabase Auth takes no sign-ups, so no one else can even make an account. Add someone with `insert into memory.allowed_email (email) values ('…')` and create their user in the Supabase dashboard under Authentication. The link alone signs nobody in: opening it only shows a page, the page asks for the code in the terminal, and the installer holds the PKCE verifier. Five wrong codes end the install. An installer from before 20261228.1 shows no code, so its sign-in is refused and it has to be run again. Rerunning on a computer that's already connected reuses its token. Reinstalling one that lost it rotates the token.
 
 - **Claude Code.** The MCP server `memory` at user scope, and the hooks merged into `~/.claude/settings.json`.
 - **Codex.** `[mcp_servers.memory]` in `~/.codex/config.toml` and the hooks in `~/.codex/hooks.json`. Run `/hooks` in the Codex CLI once to trust them.
@@ -37,11 +37,11 @@ claude.ai takes memory as a custom connector. Add it once and it's in every chat
 
 1. In claude.ai, open Settings, then Connectors, then **Add custom connector**.
 2. Name it `memory` and give it `https://memory.heyclyde.me/mcp`. Leave the OAuth fields empty.
-3. Click **Connect**. The window that opens says it emailed you a sign-in link. Click the link from any device, and the window moves on to claude.ai by itself.
+3. Click **Connect**. The window that opens says it emailed you a sign-in link and shows a code. Open the link on any device, press **Continue**, type the code and press **Allow**. The window moves on to claude.ai by itself.
 
 Chats get recall, remember, feedback and messages. They have no hooks, so nothing logs a chat's events or puts the inbox in front of it unasked.
 
-How it works: Supabase Auth's OAuth 2.1 server runs the protocol, and claude.ai registers itself there. Supabase sends the sign-in to `/oauth/consent` on the function, which stands in for the consent page because Supabase serves no HTML on its own domain. It emails the one allowlisted address and keeps the PKCE verifier. The window reloads `/oauth/wait` every few seconds. The click lands on `/oauth/approve`, which signs the owner in on the server and approves the request, but only when its callback is https on claude.ai, claude.com, antigravity.google, grok.com, x.ai or gemini.google.com (those hosts exactly), or on this computer. Anything else is refused and logged to `admin_audit` as `oauth_deny`, with the `redirect_uri` it asked for, and to the function's log. `/mcp` takes the access token the client gets for an allowlisted email and treats it as a device with metadata-only hooks. Such a token can't mint device tokens. At most three sign-in emails go out in 15 minutes. If a link arrives that you didn't ask for, don't click it: the click is what grants access.
+How it works: Supabase Auth's OAuth 2.1 server runs the protocol, and claude.ai registers itself there. Supabase sends the sign-in to `/oauth/consent` on the function, which stands in for the consent page because Supabase serves no HTML on its own domain. It emails the one allowlisted address and keeps the PKCE verifier. The window reloads `/oauth/wait` every few seconds, which answers only the browser that started the sign-in. The link opens a page on the Worker (`/auth/v1/verify`), whose button spends it and lands on `/oauth/approve`. That signs the owner in on the server and asks for the window's code and an Allow, then approves the request, but only when its callback is https on claude.ai, claude.com, antigravity.google, grok.com, x.ai or gemini.google.com (those hosts exactly), or on this computer. Anything else is refused and logged to `admin_audit` as `oauth_deny`, with the `redirect_uri` it asked for, and to the function's log. `/mcp` takes the access token the client gets for an allowlisted email and treats it as a device with metadata-only hooks. Such a token can't mint device tokens. At most three sign-in emails go out in 15 minutes. If a link arrives that you didn't ask for, ignore it. Opening it grants nothing. Only type a code you see in your own window or terminal.
 
 ## Connect your apps
 
@@ -143,7 +143,7 @@ Every recall's top 12 candidates also go through the judge, and only the ones it
 
 Revoke a lost computer with `DELETE /api/v1/devices/<name>`. A computer's token stops working after 90 days unused, and rerunning the installer signs it in again. Every new computer posts a board message that your agents relay at your next prompt, so one you didn't add shows up fast.
 
-On a work computer, install with `MEMORY_HOOKS=metadata` in front of `sh`. memory then keeps only the event, session, folder and tool name from its hooks, never prompts or tool output. Switch an existing computer with `PATCH /api/v1/devices/<name>` and `{"hooks": "metadata"}`. After 10 wrong tokens from one address, it's locked out, twice as long with each further miss, up to 15 minutes.
+On a work computer, install with `curl -fsSL https://heyclyde.me/install | MEMORY_HOOKS=metadata sh`. The setting goes in front of `sh`, because in front of `curl` the installer never sees it. memory then keeps only the event, session, folder and tool name from its hooks, never prompts or tool output. Switch an existing computer with `PATCH /api/v1/devices/<name>` and `{"hooks": "metadata"}`. After 10 wrong tokens from one address, it's locked out, twice as long with each further miss, up to 15 minutes. A computer or app with a good token still gets in from there. A computer whose token was refused says it is signed out and stops sending.
 
 ## How memory learns
 
@@ -265,7 +265,7 @@ memory/deploy.sh
 
 In order, it: runs the version guard; bakes the installer's files from `supabase/functions/memory/client/` into `client/files.ts` with a signed manifest (`memory/deploy.sh --bake` does only that); stops if any migration is still pending (`supabase migration list --linked --output-format json`, so `supabase login` and `supabase link --project-ref wlhlncmgjqyidosunugv` once per computer); then deploys with the Supabase CLI. `--no-verify-jwt` is right: the function checks its own tokens in [auth.ts](supabase/functions/memory/auth.ts).
 
-**Migrations go before the function.** CI applies them on `main`. By hand, run `supabase db push --linked` first. `deploy.sh` parses the CLI's JSON (`{"migrations":[{"local":"...","remote":"..."}]}`) and stops, listing them, if any entry has a `local` version and no `remote`. It also stops if the output isn't that JSON, or lists nothing while `supabase/migrations/` holds files, since then it can't tell. The function also tolerates a database that lacks the R31 device columns (auth catches Postgres error 42703 and falls back to the plain `last_seen` update), so a deploy that races its migration can't lock a computer out.
+**The Worker goes first, then migrations, then the function.** Until the function is out, the Worker's page for an install link says Clyde is being updated, and an install has to be run again after. If the function has a problem, ship a fixed one: rolling back only the function brings back how sign-in worked before 20261228, so keep that for when nothing else will do. Then turn `open_signup` off and wait over a minute first, keep the migrations and the Worker, and delete no account until a fixed function is out: the old one gives new people no seat and asks them to pay, and a deletion there resets the person's month. CI applies migrations on `main`. By hand, run `supabase db push --linked` first. `deploy.sh` parses the CLI's JSON (`{"migrations":[{"local":"...","remote":"..."}]}`) and stops, listing them, if any entry has a `local` version and no `remote`. It also stops if the output isn't that JSON, or lists nothing while `supabase/migrations/` holds files, since then it can't tell. The function also tolerates a database that lacks the R31 device columns (auth catches Postgres error 42703 and falls back to the plain `last_seen` update), so a deploy that races its migration can't lock a computer out.
 
 Bump the version first when the change is client-visible, as above. Not every migration is safe to rerun on a database that has the later ones: `dashboard_views` fails once `dashboard_confidence` has added its columns.
 
@@ -318,27 +318,38 @@ Artifacts (R42) are blobs. Text up to 256 KB stays in `memory.blob.content`. Bin
 
 pg_cron runs `memory-blob-sweep` hourly at :17. It calls `/blobs/sweep` with the cron secret, which deletes files in `incoming/` that nobody cited within two hours, and the `memory.upload` rows that expected them.
 
-Storage objects are not in the platform database backups. The nightly export carries Storage blobs of 4 MiB or less, up to 2 GiB a run (MEMORY_EXPORT_STORED_TOTAL). Bigger files have no copy off Supabase.
+Storage objects are not in the platform database backups. The nightly export carries the owner's Storage blobs of 4 MiB or less, up to 2 GiB a run (MEMORY_EXPORT_STORED_TOTAL). The owner's bigger files, and every stored file of anyone else, have no second copy.
 
 ## Back up and restore
 
 [memory-backup.yml](../.github/workflows/memory-backup.yml) runs nightly at 08:17 UTC. It pulls `/export`, compresses and encrypts it, and keeps it as an artifact for 30 days. It needs two repository secrets, `MEMORY_BACKUP_TOKEN` and `MEMORY_BACKUP_KEY`. The key is also in `~/.config/memory/backup-key`.
 
+What protects whom:
+
+- **The owner:** the nightly export, off Supabase. With the backup token `/export` answers with the owner's rows only (setting `owner_id`), and those of any more accounts of the owner's named in the setting `backup_owners`, comma separated. Tables that hold other people or sign-ins never go out to that token.
+- **Everyone else:** Supabase's daily database backups, kept 7 days. They don't hold stored files. Other people's data never goes to GitHub.
+
 To restore, download an artifact and post it back through the console API's import, which skips rows that already exist:
 
 ```bash
 gh run download <run-id> -n memory-<run-id>
-python memory/backup/restore.py memory.ndjson.gz.enc
+python memory/backup/restore.py memory.ndjson.gz.enc --to <address of the memory function>
 ```
 
-Embeddings aren't backed up. The next sync rebuilds them, for about $0.03.
+`restore.py` goes only where `--to` says, and to the live project only with `--live` as well. It checks the whole file before it sends anything. `export.py` tries a failed step 4 times, and an export that still fails exits non-zero with no output.
+
+The nightly copy leaves embeddings out. The next sync rebuilds them, for about $0.03.
+
+With the admin token, `/export` carries every row of every table, for a restore drill by hand into an empty database. That file holds everyone's data, so keep it on your own computer, never on GitHub, and delete it after. A sign-in in progress goes out without its secrets. The project's own access tokens, the Auth users and the Vault secrets aren't restored: a new project has its own. `harness/test/memory/restore.test.ts` runs the whole drill on a local database.
+
+Each step of an export is at most 2,000 rows and about 2 MiB of JSON, or 4 MiB of files (one bigger file goes alone). On a local 1 GB database the slowest took 0.2 seconds.
 
 ## Pro plan
 
 Wen keeps the org on Pro ($25 a month, decided 2026-11-02).
 
 - **8 GB of database disk included.** memory used 93 MB on 2026-11-01, mostly hook events.
-- **Daily platform backups, kept 7 days.** The nightly encrypted export to GitHub stays as the copy that lives off Supabase.
+- **Daily platform backups, kept 7 days.** They cover everyone's rows, without stored files. The nightly encrypted export to GitHub is the owner's own copy off Supabase.
 - **No pausing when idle.**
 - **100 GB of Storage included**, which is room for blobs (R20).
 

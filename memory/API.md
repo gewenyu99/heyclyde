@@ -29,7 +29,7 @@ The research token, held by the weekly research-memory task and stored as `resea
 |---|---|
 | `/api/v1`, `/api/v1/*`, `/` | The admin token, or the research token on the research routes only |
 | `/mcp`, `/hooks/*`, `/messages/*`, `/entries`, `/entries/*`, `/blobs/*`, `/recall` | A device token, or clyde's runtime token |
-| `/export` | The backup token, or the admin token |
+| `/export` | The backup token (the owner's rows only), or the admin token (every row) |
 | `/embeddings/sync` | pg_cron's secret from Vault |
 | `/healthz` | Nothing |
 | Anything else | Nothing works. 401 |
@@ -74,7 +74,7 @@ An agent's memory is short, and its details are **artifacts**: documents, logs, 
 - **Where bytes live.** Text up to 262144 bytes stays in Postgres. Binary and bigger text go to the private Storage bucket `memory-blobs`, under their sha256. With Storage off (no `SUPABASE_SERVICE_ROLE_KEY`), everything stays in Postgres under the old 4 MiB limit, and upload_blob says so.
 - **blob_quota_bytes.** A row in `memory.setting` caps every blob together, Postgres and Storage. The default is 10 GiB (10737418240 bytes). A value that isn't a whole number of 0 or more is the default, and `0` freezes new blobs. Citing a blob memory already has costs no quota.
 - **get_blob** pages a text blob. For an image, video, audio file or any other non-text blob in Storage it answers with a link that downloads it for 10 minutes. `GET /blobs/{sha256}` redirects (302) to the same kind of link. A blob only private entries reach gets neither.
-- **/export and /import.** `/export?table=blob` carries Storage blobs of 4 MiB or less as base64, up to MEMORY_EXPORT_STORED_TOTAL bytes (2 GiB) per export, in sha256 order. Bigger blobs and missing objects go out with `content: null`, counted in `x-missing-blobs`. A blob page is cut by size too, and `x-truncated: 1` says so. `/api/v1/import` puts Storage blobs back (or into Postgres when Storage is off) and fills a missing `kind`; get_blob on a blob that wasn't in the backup answers "Blob <sha256> wasn't in the backup."
+- **/export and /import.** The backup token gets the owner's rows only, and the admin token every row of every table. A step is at most 2,000 rows and about 2 MiB, and `x-truncated: 1` says it was cut by size. Ask for the next step with `after=` and the `x-next` header as it came, so rows deleted meanwhile don't move the rest. `offset=` still works. `/api/v1/import` takes every table back. A row that names one the backup doesn't have is left out and counted in `skipped`. Into a database with no entries, the backup's plans and settings replace the migrations'. `/export?table=blob` carries Storage blobs of 4 MiB or less as base64, up to MEMORY_EXPORT_STORED_TOTAL bytes (2 GiB) per export, in sha256 order. Bigger blobs and missing objects go out with `content: null`, counted in `x-missing-blobs`. A blob page is cut by size too, and `x-truncated: 1` says so. `/api/v1/import` puts Storage blobs back (or into Postgres when Storage is off) and fills a missing `kind`; get_blob on a blob that wasn't in the backup answers "Blob <sha256> wasn't in the backup."
 - **POST /blobs/sweep** takes the cron secret and deletes uploads under `incoming/` older than 7200 seconds.
 - /mcp refuses a body over 12582912 bytes with 413.
 

@@ -2,9 +2,9 @@
 // admin token, the weekly researcher holds the research token, the nightly backup holds the backup token and pg_cron holds the
 // cron secret. Only SHA-256 hashes are
 // stored, so a database read never yields a token.
-import { blockedOrigin, entitled, type Geo, geoOf, refusal, refusal451, type Verdict } from "./billing/entitlement.ts";
+import { blockedOrigin, entitled, forget, geoOf, refusal, refusal451, type Verdict } from "./billing/entitlement.ts";
 import { isWebhook } from "./billing/index.ts";
-import { root as sql, secret, setting } from "./db.ts";
+import { root, root as sql, secret, setting } from "./db.ts";
 import { sha256 } from "./embed.ts";
 import { resourceMetadataUrl } from "./oauth.ts";
 import { reportable } from "./version.ts";
@@ -28,7 +28,7 @@ export type Principal = {
   /** For an owner: the plan and access the entitlement check found (R38). */
   entitlement?: Verdict;
   /** For an MCP client whose plan isn't open: the 402 or 451 its tools/call gets. initialize and tools/list still work, so
-   * the client connects and can show the checkout link. */
+   * the client connects and can show why. */
   denied?: Response;
   /** The Server-Timing entry of the entitlement check. */
   timing?: string;
@@ -39,8 +39,10 @@ export type Principal = {
 export function credentialFor(path: string): Kind | null {
   if (path === "/billing/usage/report" || path === "/billing/guard" || path === "/billing/lapse") return "cron";
   if (isWebhook(path)) return "webhook";
-  if (path === "/billing/checkout" || path === "/billing/thanks") return "open";
+  if (path === "/billing/checkout" || path === "/billing/thanks" || path === "/seats") return "open";
   if (path === "/healthz" || path === "/install" || path.startsWith("/install/") || path === "/invite/signup" || path === "/invite/info") return "open";
+  // The website's and the installer's own sign-in calls, through the Worker (oauth.ts).
+  if (path === "/auth/v1/otp" || path === "/auth/v1/token") return "open";
   if (path.startsWith("/oauth/") || path.startsWith("/.well-known/")) return "open";
   if (path === "/devices/claim" || path === "/me" || path.startsWith("/me/")) return "owner";
   if (path === "/" || path === "/api/v1" || path.startsWith("/api/v1/")) return "admin";
@@ -181,22 +183,29 @@ async function resolve(kind: Kind, token: string, seen: Seen, req?: Request): Pr
   return null;
 }
 
-/** Records a signed-in user's account, the owner billing keys on. A confirmed account outside blocked regions takes one of
- * the free plan's seats while any are left and free is open, and asks again at each sign-in check until it gets one (R93).
- * memory.claim_free_seat gives none to a paying account. True when the account holds a free seat. */
-export async function ensureAccount(id: string, email: string, confirmed: boolean, blocked: Geo = null): Promise<boolean> {
-  const [row] = await sql`insert into memory.account as a (owner_id, email, email_confirmed, free_slot, country, region)
-    values (${id}, ${email.toLowerCase()}, ${confirmed}, false, ${blocked?.country ?? null}, ${blocked?.region ?? null})
-    on conflict (owner_id) do update set
-      email = excluded.email,
-      email_confirmed = excluded.email_confirmed,
-      country = coalesce(a.country, excluded.country),
-      region = coalesce(a.region, excluded.region)
-    returning free_slot`;
-  if (!confirmed || blocked) return false;
-  if (row?.free_slot) return true;
-  const [{ seat }] = await sql`select memory.claim_free_seat(${id}::uuid) as seat`;
-  return Boolean(seat);
+/** Records a signed-in user's account, the owner billing keys on, and asks for one of the free plan's seats when it has none.
+ * It asks again at each sign-in check until it gets one (R93). The answer is take_free_seat's: seat, plan, or why there's
+ * none, and gone when the account was deleted after this sign-in. checked: the sign-in came through Clyde's own sign-up.
+ * blocked: from a blocked country, where nobody new gets an account or a seat. ask: false leaves the seat alone. */
+export async function ensureAccount(id: string, email: string, confirmed: boolean, jwt: string,
+  o: { checked?: boolean; blocked?: boolean; ask?: boolean } = {}): Promise<string> {
+  const iat = Number(claimsOf(jwt).iat);
+  const issued = Number.isFinite(iat) && iat > 0 ? new Date(iat * 1000).toISOString() : null;
+  const [{ kept }] = await root`select memory.keep_account(${id}::uuid, ${email}, ${confirmed}, ${Boolean(o.checked)}, ${!o.blocked},
+    ${issued}::timestamptz) as kept`;
+  if (kept !== "ok") return kept === "gone" && o.blocked ? "blocked" : kept;
+  if (!confirmed) return "unconfirmed";
+  if (o.blocked) return "blocked";
+  if (o.ask === false) return "unasked";
+  try {
+    const [{ seat }] = await root`select memory.take_free_seat(${id}::uuid) as seat`;
+    if (seat === "seat") forget(id);
+    return seat;
+  } catch (e) {
+    // No seat without an answer. They hear to try again, and the next sign-in check asks again.
+    console.error("take_free_seat:", (e as Error).name);
+    return "try_again";
+  }
 }
 
 /** The entitlement check (R38), the one place it runs: for each request's owner in authenticate, and for cron working an
@@ -244,6 +253,18 @@ export const openSignup = async () => (await setting("open_signup")) === "on";
 /** Supabase Auth didn't answer, or said it can't right now. The caller's sign-in may be fine, so nobody is told to sign in
  * again and nothing is kept (R94). */
 class AuthDown extends Error {}
+/** The sign-in is good, but sign-up is closed and this person isn't in. */
+class Closed extends Error {}
+
+export const CLOSED = "Sign-ups are closed. Clyde isn't taking new accounts right now.";
+
+/** Whether the invite code this request redeems could still be used. me.ts decides again, under its lock. */
+async function liveInvite(req: Request) {
+  const body = await req.clone().json().catch(() => null);
+  const code = typeof body?.code === "string" ? body.code.trim() : "";
+  return (await sql`select 1 from memory.invite where code = ${code} and revoked_at is null
+    and (expires_at is null or expires_at > now()) and (max_uses is null or uses < max_uses)`).length > 0;
+}
 
 /** The token's claims, else null. Supabase Auth checks the token, so a forged, expired or revoked one comes back 401. With
  * sign-in closed, only a confirmed email that's welcome gets claims. With it open, any user does, and the entitlement check
@@ -266,9 +287,17 @@ async function ownerOf(jwt: string, req?: Request) {
   const ok = Boolean(user?.email) && (await openSignup() || (confirmed && await welcome(user.email)));
   // Supabase Auth's user ids are uuids. Anything else has no owner, and can't get in with sign-in open.
   const id = UUID.test(String(user?.id ?? "")) ? String(user.id).toLowerCase() : null;
-  const claims: Record<string, unknown> | null = ok && (id || !(await openSignup())) ? { ...claimsOf(jwt), sub: id, _confirmed: confirmed } : null;
-  const blocked = req ? blockedOrigin(req, await viaProxy(req)) : null;
-  if (claims && id) await ensureAccount(id, String(user.email), confirmed, blocked);
+  // Redeeming an invite asks for no free seat: the invite brings a plan, and a seat once given stays spent. A valid one lets
+  // a new person in while sign-up is closed.
+  const redeems = req?.method === "POST" && new URL(req.url).pathname.endsWith("/me/invite/redeem");
+  const invited = !ok && redeems && confirmed && await liveInvite(req!);
+  let claims: Record<string, unknown> | null = (ok && (id || !(await openSignup()))) || (invited && id)
+    ? { ...claimsOf(jwt), sub: id, _confirmed: confirmed } : null;
+  if (!claims && confirmed && id && !(await openSignup())) throw new Closed();
+  const blocked = Boolean(req && blockedOrigin(req, await viaProxy(req)));
+  if (claims && id && await ensureAccount(id, String(user.email), confirmed, jwt, { blocked, ask: !redeems }) === "gone") claims = null;
+  // Kept only once the account and its seat were settled.
+  if (redeems || blocked) return claims;
   if (owners.size > 100) owners.clear();
   owners.set(key, { until: Date.now() + 60_000, claims });
   return claims;
@@ -289,12 +318,14 @@ export async function authenticate(req: Request, path: string): Promise<Principa
   }
   const client = await clientKey(req);
   const wait = await lockedFor(kind, client);
-  if (wait) {
-    return json({ error: `Too many wrong tokens from your address. Try again in ${wait} second${wait === 1 ? "" : "s"}.` },
-      429, { "retry-after": String(wait) });
-  }
   const header = req.headers.get("authorization") ?? "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  const locked = () =>
+    json({ error: `Too many wrong tokens from your address. Try again in ${wait} second${wait === 1 ? "" : "s"}.` },
+      429, { "retry-after": String(wait) });
+  // An agent's token is 32 random bytes or a signed JWT, so nobody guesses one. It's checked even while the address is locked
+  // out, since a home or office shares one address and a computer whose sign-in ended mustn't stop the others.
+  if (wait && !(kind === "agent" && token)) return locked();
   const reported = req.headers.get("x-memory-client-version");
   const seen: Seen = {
     version: reportable(reported) ? reported : null,
@@ -303,15 +334,19 @@ export async function authenticate(req: Request, path: string): Promise<Principa
     // The routes a hook calls: its events and its inbox.
     hook: /^\/(hooks|messages)\//.test(path),
   };
-  let who: Principal | null;
+  let who: Principal | null = null;
   try {
     who = token ? await resolve(kind, token, seen, req) : null;
   } catch (e) {
-    if (!(e instanceof AuthDown)) throw e;
-    console.error(e.message);
-    return json({ error: "Clyde can't check sign-ins right now. Try again in a minute. There's no need to sign in again." }, 503, { "retry-after": "30" });
+    if (e instanceof Closed && kind === "owner") return json({ error: CLOSED, state: "closed" }, 403);
+    if (!(e instanceof AuthDown || e instanceof Closed)) throw e;
+    if (e instanceof AuthDown) {
+      console.error(e.message);
+      return json({ error: "Clyde can't check sign-ins right now. Try again in a minute. There's no need to sign in again." }, 503, { "retry-after": "30" });
+    }
   }
   if (!who) {
+    if (wait && !isJwt(token)) return locked();
     // A JWT can't be guessed, and an expired one is how an OAuth client learns to refresh, so it costs no miss.
     if (token && !isJwt(token)) await miss(kind, client);
     // The header that points an MCP client at how to sign in (RFC 9728).
@@ -333,10 +368,12 @@ export async function authenticate(req: Request, path: string): Promise<Principa
     who.timing = `entitlement;dur=${v.ms.toFixed(2)};desc="${v.source}"`;
     const blocked = blockedOrigin(req, await viaProxy(req));
     if (!v.plan.open || (blocked && !v.allowlisted)) {
-      const refused = blocked ? refusal451() : await refusal(v, geoOf(req, await viaProxy(req)));
+      const refused = blocked ? refusal451() : refusal(v, geoOf(req, await viaProxy(req)));
       // Without a plan an owner may still read and delete what's theirs, and redeem the invite that gives them one (R93).
-      const meAllowed = refused.status !== 451 && (path === "/me" || path.startsWith("/me/")) &&
-        (["GET", "HEAD", "DELETE"].includes(req.method) || (req.method === "POST" && path === "/me/invite/redeem"));
+      // Exporting it all and deleting the account work from anywhere.
+      const meAllowed = (path === "/me" && req.method === "DELETE") || (path === "/me/export" && req.method === "GET") ||
+        (refused.status !== 451 && (path === "/me" || path.startsWith("/me/")) &&
+          (["GET", "HEAD", "DELETE"].includes(req.method) || (req.method === "POST" && path === "/me/invite/redeem")));
       if (!meAllowed) {
         refused.headers.set("server-timing", who.timing);
         if (!path.startsWith("/mcp")) return refused;

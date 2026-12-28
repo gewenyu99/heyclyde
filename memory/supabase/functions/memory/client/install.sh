@@ -3,10 +3,12 @@
 # the hooks that make Clyde each agent's only memory. No checkout needed:
 #   curl -fsSL https://heyclyde.me/install | sh
 # (https://memory.heyclyde.me/install serves the same file.) A computer with no token signs in with a link to an allowed
-# email, clicked from any device, and gets a token of its own named after this computer (or MEMORY_DEVICE). MEMORY_EMAIL
+# email, opened on any device. The link's page asks for the code shown here, and then this computer gets a token of its own,
+# named after it (or MEMORY_DEVICE). MEMORY_EMAIL
 # names the email, so the installer asks nothing. On a work computer, set MEMORY_HOOKS=metadata so Clyde keeps no prompts or
 # tool output from its hooks. Rerun it any time: it replaces only its own entries (the old memory and kb ones too), keeps
-# the user's own, and a rerun on a computer that is already set up changes nothing.
+# the user's own, and a rerun on a computer that is already set up changes nothing. It checks for what it needs first, and
+# writes nothing until the sign-in is done.
 #
 # What it leaves, in each app it finds:
 #   - an MCP server named "clyde" at https://heyclyde.me/mcp, and no "memory" or "kb" one. Claude Code and Codex get the
@@ -20,6 +22,7 @@
 #   - the app's own memory off: Claude Code's autoMemoryEnabled false, Codex's [features] memories = false.
 #   - the Clyde rule in ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md and ~/.gemini/GEMINI.md, between clyde:begin and clyde:end
 #     markers, so a rerun replaces it instead of adding it twice. An older "## Clyde" section with the old rule goes.
+# ~/.config/memory/computer is this computer's own id, so a new sign-in keeps its name, which is in ~/.config/memory/device.
 # The token lands in ~/.config/memory/token, ~/.claude.json and ~/.codex/config.toml, all readable by you only.
 #
 # It also saves Clyde's public signing key to ~/.config/memory/signing-pub.pem and installs memory-hook, the updater. When the
@@ -53,7 +56,63 @@ FILES="memory-hook claude-settings.json codex-hooks.json signing-pub.pem gemini-
 NEWER="clyde-hook.sh clyde-gate.sh clyde-rule.md antigravity-hooks.json"
 
 umask 077
-[ -n "$UPDATE" ] || mkdir -p "$DIR" "$HOME/.claude" "$HOME/.codex"
+
+# Ends with one plain line. SAVED says what was kept, once anything was written.
+SAVED=
+AGAIN="run the install command again."
+die() { printf '%s\n' "$*${SAVED:- Nothing was changed.}" >&2; exit 1; }
+stopped() {
+  trap '' INT TERM HUP
+  if [ -n "$SAVED" ]; then echo "Stopped partway. Run the install command again to finish." >&2; else echo "Stopped. Nothing was changed." >&2; fi
+  exit 130
+}
+[ -n "$UPDATE" ] || trap stopped INT TERM HUP
+
+# What this needs, before anything else. macOS has a python3 that only offers Apple's developer tools until they're installed,
+# and refuses with status 69 until their license is accepted.
+command -v curl >/dev/null 2>&1 || die "Clyde needs curl, which isn't on this computer. Install it, then $AGAIN"
+command -v python3 >/dev/null 2>&1 || die "Clyde needs python3, which isn't on this computer. Install it, then $AGAIN"
+if [ "$(command -v python3)" = /usr/bin/python3 ] && [ "$(uname)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then
+  die "Clyde needs python3, which comes with Apple's developer tools: run xcode-select --install, then $AGAIN"
+fi
+works=0
+python3 -c 'import json' >/dev/null 2>&1 || works=$?
+NAMING="MEMORY_DEVICE names this computer with up to 64 lowercase letters, digits, '.', '_' or '-', the first a letter or digit. Set MEMORY_DEVICE to a name like that, then $AGAIN"
+# named <name>: whether the server takes it as a computer's name.
+named() { python3 -c 'import re, sys; sys.exit(not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", sys.argv[1]))' "$1"; }
+case $works in
+  0) [ -n "$UPDATE" ] || [ -z "${MEMORY_DEVICE:-}" ] || named "$MEMORY_DEVICE" || die "$NAMING" ;;
+  69) die "Clyde needs python3, which won't start until you agree to Apple's Xcode license: run sudo xcodebuild -license, then $AGAIN" ;;
+  *) die "Clyde needs python3, and the python3 on this computer doesn't start. Fix it, then $AGAIN" ;;
+esac
+[ -n "$UPDATE" ] || case ${MEMORY_HOOKS:-full} in
+  full|metadata) ;;
+  *) die "MEMORY_HOOKS is full or metadata. Set one of them, then $AGAIN" ;;
+esac
+
+# ask <curl arguments>: the answer, then its HTTP status on a line of its own, 000 when there was none.
+ask() { curl -sS -m 15 -w '\n%{http_code}' "$@" 2>/dev/null || true; }
+status() { printf '%s' "$1" | tail -n 1; }
+body() { printf '%s' "$1" | sed '$d'; }
+# field <name>: that field of a JSON answer, or nothing when it has none or isn't JSON.
+field() {
+  python3 -c 'import json, sys
+try: print(json.load(sys.stdin).get(sys.argv[1]) or "")
+except Exception: pass' "$1"
+}
+# failed <answer> <what went wrong>: ends with why. A sentence from the server is printed as it is, on a line of its own.
+failed() {
+  why=$(body "$1" | field error)
+  case $why in *' '*)
+    printf '%s\n' "$why" >&2
+    [ -z "$SAVED" ] || printf '%s\n' "${SAVED# }" >&2
+    exit 1 ;;
+  esac
+  case $(status "$1") in
+    000) die "$URL is unreachable. Check your connection, then $AGAIN" ;;
+    *) die "$2 (HTTP $(status "$1")). In a few minutes, $AGAIN" ;;
+  esac
+}
 
 # The files next to this script when it was run by path from a checkout (or by memory-hook, from files it verified), else
 # fetched from the server. A script read from stdin, as `curl | sh` does, has no place of its own, and the directory it
@@ -63,13 +122,17 @@ case ${0##*/} in install.sh) HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd || e
 if [ ! -f "$HERE/memory-hook" ]; then
   # An update installs only the files memory-hook verified and left beside this script, never anything fetched here.
   [ -z "$UPDATE" ] || { echo "install.sh --update: no memory-hook beside it to install." >&2; exit 1; }
+  command -v openssl >/dev/null 2>&1 || die "Clyde needs openssl, which isn't on this computer. Install it, then $AGAIN"
   HERE=$(mktemp -d)
   trap 'rm -rf "$HERE"' EXIT
-  curl -fsS -m 15 "$URL/install/files/manifest" -o "$HERE/manifest"
-  curl -fsS -m 15 "$URL/install/files/manifest.sig" -o "$HERE/manifest.b64"
-  for f in $FILES; do
-    curl -fsS -m 15 "$URL/install/files/$f" -o "$HERE/$f"
-  done
+  # fetch <name> <file>
+  fetch() {
+    got=$(ask "$URL/install/files/$1" -o "$HERE/$2")
+    [ "$(status "$got")" = 200 ] || failed "$got" "Clyde's files couldn't be fetched"
+  }
+  fetch manifest manifest
+  fetch manifest.sig manifest.b64
+  for f in $FILES; do fetch "$f" "$f"; done
   pub=$HERE/signing-pub.pem
   [ -s "$DIR/signing-pub.pem" ] && pub=$DIR/signing-pub.pem
   openssl base64 -d -A -in "$HERE/manifest.b64" -out "$HERE/manifest.sig" 2>/dev/null &&
@@ -86,56 +149,88 @@ fi
 # A line for the person running this: on the terminal, or on stderr when there is none.
 say() { { printf '%s\n' "$*" >/dev/tty; } 2>/dev/null || printf '%s\n' "$*" >&2; }
 
-field() { python3 -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1]) or "")' "$1"; }
-
-# The HTTP status of an MCP initialize with this token: 200 when it's a live device token.
+# What an MCP initialize with this token answers, as ask gives it: 200 when it's a live device token.
 probe() {
-  curl -sS -m 15 -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H "Authorization: Bearer $1" \
+  ask -X POST "$URL/mcp" -H "Authorization: Bearer $1" \
     -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
-    --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install.sh"}}}' \
-    || echo 000
+    --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install.sh"}}}'
 }
 
-# Sign in with a link to the person's email and trade it for this computer's token. The link lands its PKCE code on the
-# server. Only this script holds the verifier, so the code alone signs nobody in.
+# Sign in with a link to the person's email and trade it for this computer's token. The server answers this install's claim
+# with a code to show here, and the link's page asks for it, so the link connects this computer and no other. The link lands
+# its PKCE code on the server. Only this script holds the verifier, so that alone signs nobody in. TOKEN comes in as the one
+# the server refused, if there was one. The new TOKEN and DEVICE are saved at once, so whatever goes wrong next, a rerun needs
+# no new sign-in.
 sign_in() {
-  conf=$(curl -fsS -m 15 "$URL/install/config")
-  auth=$(printf '%s' "$conf" | field auth); key=$(printf '%s' "$conf" | field key)
+  # The computer's own name, when MEMORY_DEVICE isn't set.
+  named "$DEVICE" || die "$NAMING"
+  got=$(ask "$URL/install/config")
+  auth=$(body "$got" | field auth); key=$(body "$got" | field key)
+  [ -n "$auth" ] && [ -n "$key" ] || failed "$got" "The sign-in couldn't start"
   if [ -n "${MEMORY_EMAIL:-}" ]; then
     email=$MEMORY_EMAIL
   else
-    printf 'Your email: ' >/dev/tty; read -r email </dev/tty
+    (: </dev/tty) 2>/dev/null || die "There is no terminal here to ask for your email. Put MEMORY_EMAIL=you@example.com in front of sh, then $AGAIN"
+    printf 'Your email: ' >/dev/tty
+    read -r email </dev/tty || die "No email was typed. When you're ready, $AGAIN"
   fi
   # Anyone not allowed stops here, before any email is sent.
   # The server also says whether the link may create the account, which it does for a new person while sign-up is open.
-  create=$(python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1]}))' "$email" |
-    curl -sS -m 15 -X POST "$URL/install/check" -H "Content-Type: application/json" --data-binary @- |
-    python3 -c 'import json, sys
-d = json.load(sys.stdin)
-if not d.get("allowed"): sys.exit(d.get("error") or "not allowed")
-print("1" if d.get("create_user") is True else "0")')
   set -- $(python3 -c 'import base64, hashlib, secrets
 v = secrets.token_urlsafe(48)
 print(v, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode(), secrets.token_urlsafe(24))')
   verifier=$1 challenge=$2 claim=$3
+  got=$(python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1], "claim": sys.argv[2], "computer": sys.argv[3]}))' "$email" "$claim" "$DEVICE" |
+    ask -X POST "$URL/install/check" -H "Content-Type: application/json" --data-binary @-)
+  [ "$(body "$got" | field allowed)" = True ] || failed "$got" "The sign-in couldn't start"
+  create=$(body "$got" | field create_user)
+  typed=$(body "$got" | field code | tr -cd '0-9A-Z-')
   redirect=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$URL/install/approve?claim=$claim")
-  python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1], "create_user": sys.argv[3] == "1", "code_challenge": sys.argv[2], "code_challenge_method": "s256"}))' \
-    "$email" "$challenge" "$create" | curl -fsS -m 15 -o /dev/null -X POST "$auth/otp?redirect_to=$redirect" \
-    -H "apikey: $key" -H "Content-Type: application/json" --data-binary @-
+  got=$(python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1], "create_user": sys.argv[3] == "True", "code_challenge": sys.argv[2], "code_challenge_method": "s256"}))' \
+    "$email" "$challenge" "$create" | ask -X POST "$auth/otp?redirect_to=$redirect" \
+    -H "apikey: $key" -H "Content-Type: application/json" --data-binary @-)
+  case $(status "$got") in 2??) ;; *) failed "$got" "The sign-in email couldn't be sent" ;; esac
+  [ -z "$typed" ] || say "Your code is $typed. The sign-in link's page asks for it."
   say "Check $email and click the sign-in link, from any device. Waiting..."
   code=
   for _ in $(seq 1 300); do
-    got=$(curl -sS -m 10 "$URL/install/claim/$claim" || true)
-    code=$(printf '%s' "$got" | field auth_code 2>/dev/null || true)
+    # 410 means no sign-in is coming, and says why.
+    got=$(ask "$URL/install/claim/$claim")
+    code=$(body "$got" | field auth_code)
     [ -n "$code" ] && break
+    [ "$(status "$got")" != 410 ] || failed "$got" "That sign-in ended"
     sleep 3
   done
-  [ -n "$code" ] || { echo "No click within 15 minutes. Run it again." >&2; exit 1; }
-  jwt=$(python3 -c 'import json, sys; print(json.dumps({"auth_code": sys.argv[1], "code_verifier": sys.argv[2]}))' "$code" "$verifier" |
-    curl -fsS -m 15 -X POST "$auth/token?grant_type=pkce" -H "apikey: $key" -H "Content-Type: application/json" --data-binary @- |
-    field access_token)
-  curl -sS -m 15 -X POST "$URL/devices/claim" -H "Authorization: Bearer $jwt" -H "Content-Type: application/json" \
-    --data "{\"name\": \"$DEVICE\", \"hooks\": \"${MEMORY_HOOKS:-full}\"}" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("token") or ""); sys.exit(0 if d.get("token") else d.get("error") or "that email can'"'"'t connect a computer")'
+  [ -n "$code" ] || die "No click within 15 minutes. Run the install command again."
+  got=$(python3 -c 'import json, sys; print(json.dumps({"auth_code": sys.argv[1], "code_verifier": sys.argv[2]}))' "$code" "$verifier" |
+    ask -X POST "$auth/token?grant_type=pkce" -H "apikey: $key" -H "Content-Type: application/json" --data-binary @-)
+  jwt=$(body "$got" | field access_token)
+  [ -n "$jwt" ] || failed "$got" "The sign-in didn't finish"
+  # This computer's id is saved before the claim, so if the claim's answer gets lost, the next run is still the same computer.
+  SAVED=" No app was changed."
+  mkdir -p "$DIR"
+  [ -s "$DIR/computer" ] || python3 -c 'import secrets; print(secrets.token_hex(16))' > "$DIR/computer"
+  asking=$(python3 -c 'import hashlib, json, sys
+name, computer, hooks, old = sys.argv[1:]
+claim = {"name": name, "computer": computer}
+if hooks: claim["hooks"] = hooks
+if old: claim["previous"] = hashlib.sha256(old.encode()).hexdigest()
+print(json.dumps(claim))' "$DEVICE" "$(cat "$DIR/computer")" "$HOOKS" "$TOKEN")
+  # Ctrl-C waits from the claim until its token is saved, since the server may have connected this computer already. The one
+  # call in between gives up after ask's 15 seconds.
+  trap '' INT TERM HUP
+  got=$(ask -X POST "$URL/devices/claim" -H "Authorization: Bearer $jwt" -H "Content-Type: application/json" --data "$asking")
+  TOKEN=$(body "$got" | field token)
+  if [ -n "$TOKEN" ]; then
+    printf '%s\n' "$URL" > "$DIR/url"
+    printf '%s\n' "$TOKEN" > "$DIR/token"
+  fi
+  trap stopped INT TERM HUP
+  [ -n "$TOKEN" ] || failed "$got" "This computer couldn't be connected"
+  name=$(body "$got" | field name); DEVICE=${name:-$DEVICE}
+  printf '%s\n' "$DEVICE" > "$DIR/device"
+  # A computer the server holds to metadata keeps it.
+  if [ -z "$HOOKS" ] && [ "$(body "$got" | field hooks)" = metadata ]; then HOOKS=metadata; echo metadata > "$DIR/hooks"; fi
 }
 
 # memory-hook, moved into place in one step, so a hook running now never reads half a file, and left alone when it already
@@ -180,7 +275,15 @@ PYLIB='
 import json, os, re, sys, tempfile
 from pathlib import Path
 
+# What goes wrong is one line, not a traceback.
+sys.excepthook = lambda kind, e, tb: print(f"{kind.__name__}: {e}", file=sys.stderr)
+
 OURS = re.compile(r"memory-hook|kb-hook|gemini-hook|clyde-hook|clyde-gate|clyde-guard|curl[^\n]*/messages/codex")
+# An MCP server that points at Clyde. Another product can have one named memory or kb, which is left alone.
+CLYDE = re.compile(r"https?://([\w-]+\.)*heyclyde\.me(?![\w.-])|/functions/v1/memory(?![\w-])")
+
+def clydes(server):
+    return bool(CLYDE.search(json.dumps(server)))
 
 def ours(h):
     return isinstance(h, dict) and bool(OURS.search(str(h.get("command", ""))))
@@ -231,21 +334,45 @@ def settled(table, want):
             return False
     return True
 
-def load(path):
-    text = path.read_text() if path.exists() else ""
-    return json.loads(text) if text.strip() else {}
+def read(path):
+    try:
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+    except ValueError:
+        sys.exit(f"{path} is not UTF-8 text, so it was left as it was.")
+    except OSError as e:
+        sys.exit(f"{path} could not be read ({e.strerror}), so it was left as it was.")
 
-def write(path, text, mode=None):
-    """Written to a file of its own beside the target and moved over it, so a reader never sees half of it, readable by
-    the user only unless mode says otherwise. Not written at all when the file already says exactly this."""
-    if path.exists() and path.read_text() == text:
-        return False
+def load(path):
+    text = read(path)
+    try:
+        return json.loads(text) if text.strip() else {}
+    except ValueError:
+        sys.exit(f"{path} is not valid JSON, so it was left as it was.")
+
+def private(path):
+    """Closes a file that holds a token to everyone but the user."""
+    if path.exists() and path.stat().st_mode & 0o077:
+        os.chmod(path, path.stat().st_mode & 0o700)
+
+def write(path, text, mode=0o600, token=False):
+    """Written to a file of its own beside the target and moved over it, so a reader never sees half of it. A link stays a
+    link, and the file it names is the one written. mode is for a new file: one that is there keeps its own, except that a
+    file with a token in it is the user alone to read. Not written at all when the file already says exactly this."""
+    path = Path(os.path.realpath(path))
+    if path.exists():
+        if read(path) == text:
+            if token:
+                private(path)
+            return False
+        mode = path.stat().st_mode & 0o777
+    if token:
+        mode &= 0o700
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(fd, "w") as out:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(text)
-        os.chmod(tmp, mode if mode is not None else 0o600)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -338,7 +465,7 @@ put_rule() {
 path, rule = Path(sys.argv[1]).expanduser(), Path(sys.argv[2]).read_text().strip()
 BEGIN, END = "<!-- clyde:begin -->", "<!-- clyde:end -->"
 block = f"{BEGIN}\n## Clyde\n\n{rule}\n{END}\n"
-text = path.read_text() if path.exists() else ""
+text = read(path)
 if BEGIN in text and END in text and text.index(BEGIN) < text.index(END):
     a, b = text.index(BEGIN), text.index(END) + len(END)
     rest = text[b:]
@@ -348,7 +475,7 @@ else:
     text = old.sub(lambda m: "" if "Clyde MCP tools" in m.group(0) or "Clyde is your only memory" in m.group(0) else m.group(0), text)
     text = text.rstrip("\n")
     text = (text + "\n\n" if text else "") + block
-write(path, text, path.stat().st_mode & 0o777 if path.exists() else 0o644)
+write(path, text, 0o644)
 ' "$1" "$HERE/clyde-rule.md"
 }
 
@@ -365,13 +492,24 @@ fetch_newer() {
   done
 }
 
+replaced() { echo "$1: replaced a server named clyde that wasn't Clyde's."; }
+
 GEMINI_EXT=$HOME/.gemini/extensions/clyde
 # Gemini CLI: the clyde extension, which is all ours (its manifest, with the MCP server Gemini CLI signs in to through OAuth,
-# and its hooks). The old memory extension goes, and so do our hooks and servers in ~/.gemini/settings.json, so nothing
+# and its hooks). Clyde's old memory extension goes, and so do our hooks and servers in ~/.gemini/settings.json, so nothing
 # runs twice.
 put_gemini() {
   python3 -c "$PYLIB"'
 home, mcp, here = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+settings = home / ".gemini/settings.json"
+# Gemini CLI allows comments there, which a rewrite would lose. A file with nothing of ours in it needs no change anyway.
+raw = settings.read_text(errors="replace") if settings.exists() else ""
+try:
+    doc = json.loads(raw) if raw.strip() else None
+except ValueError:
+    if CLYDE.search(raw) or OURS.search(raw):
+        sys.exit(f"{settings} has comments or is not valid JSON, and has an old Clyde entry to remove, so it was left as it was.")
+    doc = None
 ext = home / ".gemini/extensions/clyde"
 old = home / ".gemini/extensions/memory"
 cur = []
@@ -387,13 +525,13 @@ for server in manifest.get("mcpServers", {}).values():
 write(ext / "gemini-extension.json", dump(manifest), 0o644)
 write(ext / "hooks/hooks.json", (here / "gemini-hooks.json").read_text(), 0o644)
 try:
-    if json.loads((old / "gemini-extension.json").read_text()).get("name") == "memory":
+    was = json.loads((old / "gemini-extension.json").read_text())
+    runs = old / "hooks/hooks.json"
+    if was.get("name") == "memory" and (clydes(was) or runs.exists() and OURS.search(runs.read_text())):
         import shutil
         shutil.rmtree(old)
 except (OSError, ValueError):
     pass
-settings = home / ".gemini/settings.json"
-doc = load(settings) if settings.exists() else None
 if isinstance(doc, dict):
     if isinstance(doc.get("hooks"), dict):
         clean(doc["hooks"], list(doc["hooks"]))
@@ -403,17 +541,17 @@ if isinstance(doc, dict):
     if isinstance(servers, dict):
         for name in ("clyde", "memory", "kb"):
             s = servers.get(name)
-            if isinstance(s, dict) and re.search(r"heyclyde\.me|/functions/v1/memory", json.dumps(s)):
+            if isinstance(s, dict) and clydes(s):
                 del servers[name]
     write(settings, dump(doc))
 ' "$HOME" "$MCP_URL" "$HERE"
 }
 
 # Antigravity: clyde merged into ~/.gemini/config/mcp_config.json beside the other servers, which stay as they are, with the
-# old memory and kb entries gone; and the clyde hook group in ~/.gemini/config/hooks.json. A file that won't parse is left
-# alone.
+# Clyde's old memory and kb entries gone; and the clyde hook group in ~/.gemini/config/hooks.json. A file that won't parse is
+# left alone.
 put_antigravity() {
-  python3 -c "$PYLIB"'
+  was=$(python3 -c "$PYLIB"'
 path, entry, mcp = Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text())["mcpServers"]["clyde"], sys.argv[3]
 doc = load(path)
 servers = doc.setdefault("mcpServers", {}) if isinstance(doc, dict) else None
@@ -423,14 +561,22 @@ cur = [servers.get(k, {}).get("serverUrl") for k in ("clyde", "memory") if isins
 mcp = oauth_mcp(mcp, cur, [Path.home() / ".gemini/antigravity/mcp_oauth_tokens.json"])
 entry = {**entry, "serverUrl": mcp}
 for old in ("memory", "kb"):
-    servers.pop(old, None)
+    if old in servers and clydes(servers[old]):
+        del servers[old]
+if "clyde" in servers and not clydes(servers["clyde"]) and mcp not in json.dumps(servers["clyde"]):
+    print("other")
 servers["clyde"] = entry
 write(path, dump(doc))
-' "$HOME/.gemini/config/mcp_config.json" "$HERE/antigravity-mcp.json" "$MCP_URL" &&
-    merge_antigravity "$HOME/.gemini/config/hooks.json" "$HERE/antigravity-hooks.json" >/dev/null
+' "$HOME/.gemini/config/mcp_config.json" "$HERE/antigravity-mcp.json" "$MCP_URL") || return 1
+  [ -z "$was" ] || replaced Antigravity
+  merge_antigravity "$HOME/.gemini/config/hooks.json" "$HERE/antigravity-hooks.json" >/dev/null
 }
 
 if [ -z "$UPDATE" ]; then
+  # The privacy mode asked for now, else the one this computer already has. Empty means neither, which is full.
+  HOOKS=${MEMORY_HOOKS:-$(cat "$DIR/hooks" 2>/dev/null || true)}
+  case $HOOKS in ''|full|metadata) ;; *) HOOKS=full ;; esac
+  known=
   if [ -n "${MEMORY_TOKEN:-}" ]; then
     TOKEN=$MEMORY_TOKEN
   else
@@ -441,28 +587,40 @@ if [ -z "$UPDATE" ]; then
     pinned=${pinned%/}
     if [ -z "$pinned" ] || [ "${URL%/}" = "$pinned" ]; then
       TOKEN=$(cat "$DIR/token" 2>/dev/null || true)
+      known=$(cat "$DIR/device" 2>/dev/null || true)
     else
       TOKEN=
     fi
   fi
-  if [ -n "$TOKEN" ] && [ "$(probe "$TOKEN")" = 200 ]; then
-    echo "This computer is already connected as $DEVICE, so no sign-in. Refreshing its apps' setup."
-  else
-    TOKEN=$(sign_in)
-  fi
-  case $(probe "$TOKEN") in
-    200) ;;
-    401) echo "$URL refused the token" >&2; exit 1 ;;
-    000) echo "$URL is unreachable" >&2; exit 1 ;;
-    *) echo "$URL answered $(probe "$TOKEN")" >&2; exit 1 ;;
+  # Only a refused token needs a new sign-in. A server that is away or busy says nothing about it.
+  kept() {
+    SAVED=" Your sign-in is kept."
+    failed "$1" "$URL is busy or has a problem"
+  }
+  answer=
+  [ -z "$TOKEN" ] || answer=$(probe "$TOKEN")
+  case $(status "$answer") in
+    200)
+      DEVICE=${known:-$DEVICE}
+      echo "This computer is already connected as $DEVICE, so no sign-in. Refreshing its apps' setup." ;;
+    ''|401)
+      sign_in
+      answer=$(probe "$TOKEN")
+      case $(status "$answer") in
+        200) ;;
+        401) die "$URL refused the token it just gave. In a few minutes, $AGAIN" ;;
+        *) kept "$answer" ;;
+      esac ;;
+    *) kept "$answer" ;;
   esac
 
+  SAVED=" Clyde's own files may be incomplete."
+  mkdir -p "$DIR" "$HOME/.claude" "$HOME/.codex"
   [ "$(cat "$DIR/url" 2>/dev/null)" = "$URL" ] || printf '%s\n' "$URL" > "$DIR/url"
   [ "$(cat "$DIR/token" 2>/dev/null)" = "$TOKEN" ] || printf '%s\n' "$TOKEN" > "$DIR/token"
   if [ -n "${MEMORY_HOOKS:-}" ]; then printf '%s\n' "$MEMORY_HOOKS" > "$DIR/hooks"; fi
-  cmp -s "$HERE/signing-pub.pem" "$DIR/signing-pub.pem" 2>/dev/null || put_pub
-  put_hook
-  put_scripts
+  { cmp -s "$HERE/signing-pub.pem" "$DIR/signing-pub.pem" 2>/dev/null || put_pub; } && put_hook && put_scripts ||
+    die "Clyde's files couldn't be written to $DIR. Check that folder, then $AGAIN"
 fi
 
 # A self-update stops here. Each app's hook config is merged on its own, so a file that won't parse stops only that app's,
@@ -484,7 +642,8 @@ if [ -n "$UPDATE" ]; then
       failed=1
     fi
   fi
-  if [ -d "$GEMINI_EXT" ] || [ -d "$HOME/.gemini/extensions/memory" ]; then
+  if [ -d "$GEMINI_EXT" ] || 
+    grep -qs 'heyclyde\.me\|/functions/v1/memory\|memory-hook\|gemini-hook\|clyde-hook' "$HOME/.gemini/extensions/memory/gemini-extension.json" "$HOME/.gemini/extensions/memory/hooks/hooks.json"; then
     put_gemini || failed=1
   fi
   if grep -qs 'memory-hook\|clyde-hook' "$HOME/.gemini/config/hooks.json"; then
@@ -517,24 +676,35 @@ claude_cli() {
 }
 
 # claude_mcp <local|none> <check|write>: Claude Code's user-scope MCP servers in ~/.claude.json. check prints "settled" when
-# clyde is exactly ours (local) or absent (none), and no memory or kb entry is there. write makes it so.
+# clyde is exactly ours (local) or absent (none), and no memory or kb entry of Clyde's is there. Else it prints the names to
+# remove, and "other" when the one named clyde isn't Clyde's. write makes it so.
 claude_mcp() {
   python3 -c "$PYLIB"'
 path, want, mcp, token, act = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-doc = load(path) if path.exists() else {}
-servers = doc.get("mcpServers") if isinstance(doc, dict) else None
+doc = load(path)
+if not isinstance(doc, dict):
+    sys.exit(f"{path} is not a JSON object, so it was left as it was.")
+servers = doc.get("mcpServers")
 servers = servers if isinstance(servers, dict) else {}
 entry = {"type": "http", "url": mcp, "headers": {"Authorization": f"Bearer {token}"}}
-ok = not any(k in servers for k in ("memory", "kb")) and (servers.get("clyde") == entry if want == "local" else "clyde" not in servers)
-if act == "check":
-    print("settled" if ok else "")
+gone = [k for k in ("kb", "memory") if k in servers and clydes(servers[k])]
+if not gone and (servers.get("clyde") == entry if want == "local" else "clyde" not in servers):
+    if want == "local":
+        private(path)
+    print("settled")
     sys.exit(0)
-for k in ("memory", "kb", "clyde"):
-    servers.pop(k, None)
+if "clyde" in servers:
+    gone.append("clyde")
+if act == "check":
+    other = "clyde" in servers and not clydes(servers["clyde"]) and mcp not in json.dumps(servers["clyde"])
+    print(*gone, *(["other"] if other else []))
+    sys.exit(0)
+for k in gone:
+    del servers[k]
 if want == "local":
     servers["clyde"] = entry
 doc["mcpServers"] = servers
-write(path, dump(doc))
+write(path, dump(doc), token=want == "local")
 ' "$HOME/.claude.json" "$1" "$MCP_URL" "$TOKEN" "$2"
 }
 
@@ -548,51 +718,176 @@ if [ -d "$HOME/.gemini/config" ] || command -v antigravity >/dev/null 2>&1 || co
 if [ -n "${MEMORY_CLAUDE:-}" ]; then printf '%s\n' "$MEMORY_CLAUDE" > "$DIR/claude-mode"; fi
 MODE=${MEMORY_CLAUDE:-$(cat "$DIR/claude-mode" 2>/dev/null || true)}
 case $MODE in plugin|connector) want=none ;; *) want=local ;; esac
-if [ -z "$(claude_mcp "$want" check)" ]; then
-  if CLAUDE=$(claude_cli); then
-    for old in kb memory clyde; do "$CLAUDE" mcp remove "$old" --scope user >/dev/null 2>&1 || true; done
-    if [ "$want" = local ]; then
-      "$CLAUDE" mcp add --transport http --scope user clyde "$MCP_URL" --header "Authorization: Bearer $TOKEN" >/dev/null 2>&1 || true
+
+# Each app is set up on its own, so settings that can't be read stop only that app, with that file left as it was. Clyde itself
+# goes in before the hooks that ask for it.
+LEFT=
+left() { LEFT="${LEFT:+$LEFT, }$1"; }
+
+setup_claude() {
+  was=$(claude_mcp "$want" check) || return 1
+  if [ "$was" != settled ]; then
+    if CLAUDE=$(claude_cli); then
+      for old in ${was%other}; do "$CLAUDE" mcp remove "$old" --scope user >/dev/null 2>&1 || true; done
+      if [ "$want" = local ]; then
+        "$CLAUDE" mcp add --transport http --scope user clyde "$MCP_URL" --header "Authorization: Bearer $TOKEN" >/dev/null 2>&1 || true
+      fi
     fi
+    # Without the CLI, or when it wrote something else, the file gets exactly ours.
+    now=$(claude_mcp "$want" check) || return 1
+    [ "$now" = settled ] || claude_mcp "$want" write || return 1
+    case $was in *other) replaced "Claude Code" ;; esac
   fi
-  # Without the CLI, or when it wrote something else, the file gets exactly ours.
-  [ -n "$(claude_mcp "$want" check)" ] || claude_mcp "$want" write
+  merge ~/.claude/settings.json "$HERE/claude-settings.json" >/dev/null && put_rule ~/.claude/CLAUDE.md
+}
+if setup_claude; then
+  case $want in
+    local) echo "Claude Code: Clyde is connected as $DEVICE, with its hooks. Restart Claude Code to load them." ;;
+    *) echo "Claude Code: the Clyde $MODE brings the MCP server. The hooks are in ~/.claude/settings.json. Restart Claude Code to load them." ;;
+  esac
+else
+  left "Claude Code"
 fi
-merge ~/.claude/settings.json "$HERE/claude-settings.json" >/dev/null
-put_rule ~/.claude/CLAUDE.md
-case $want in
-  local) echo "Claude Code: Clyde is connected as $DEVICE, with its hooks. Restart Claude Code to load them." ;;
-  *) echo "Claude Code: the Clyde $MODE brings the MCP server. The hooks are in ~/.claude/settings.json. Restart Claude Code to load them." ;;
-esac
 
 # Codex: hooks in ~/.codex/hooks.json; the MCP server in config.toml with the header inline, since the Codex desktop and IDE
 # apps don't read your shell profile; and Codex's own memories off.
-merge ~/.codex/hooks.json "$HERE/codex-hooks.json" >/dev/null
-python3 -c "$PYLIB"'
+put_codex() {
+  was=$(python3 -c "$PYLIB"'
 mcp, token = sys.argv[1], sys.argv[2]
 path = Path.home() / ".codex/config.toml"
-text = path.read_text() if path.exists() else ""
-# Drop any earlier [mcp_servers.kb], [mcp_servers.memory] or [mcp_servers.clyde] table and its subtables, up to the next table.
-names = r"(kb|memory|clyde)"
-text = re.sub(r"(?ms)^\[mcp_servers\." + names + r"(\.[^\]]*)?\][^\n]*\n.*?(?=^\[(?!mcp_servers\." + names + r"[\].])|\Z)", "", text)
-# Codex memories off: [features] memories = false and [memories] generate_memories/use_memories = false.
+text = read(path)
 lines = text.rstrip("\n").split("\n") if text.strip() else []
-def set_key(section, key, value):
-    at = next((i for i, l in enumerate(lines) if l.strip() == section), None)
-    if at is None:
-        lines.extend(["", section, f"{key} = {value}"])
-        return
-    end = next((i for i in range(at + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
-    hit = next((i for i in range(at + 1, end) if re.match(rf"\s*{re.escape(key)}\s*=", lines[i])), None)
-    if hit is None:
-        lines.insert(at + 1, f"{key} = {value}")
-    else:
-        lines[hit] = f"{key} = {value}"
 
-set_key("[features]", "memories", "false")
-set_key("[memories]", "use_memories", "false")
-set_key("[memories]", "generate_memories", "false")
-text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines).strip("\n"))
+# Python before 3.11 has no TOML reader, so this knows just enough TOML to tell tables, keys and comments apart.
+KEY = re.compile(r"\s*(?:([A-Za-z0-9_-]+)|\"((?:[^\"\\]|\\.)*)\"|\x27([^\x27]*)\x27)\s*")
+
+def names(s):
+    """The dotted name that s starts with."""
+    out, at = [], 0
+    while True:
+        m = KEY.match(s, at)
+        if not m:
+            return out
+        out.append(next(g for g in m.groups() if g is not None))
+        at = m.end()
+        if s[at:at + 1] != ".":
+            return out
+        at += 1
+
+def value_end(i):
+    """The line after the value that starts on line i, which goes on while a bracket or a long string is open."""
+    depth, quote = 0, ""
+    while i < len(lines):
+        s, j = lines[i], 0
+        while j < len(s):
+            c = s[j]
+            if quote:
+                if c == "\\" and quote[0] == "\"":
+                    j += 2
+                elif s.startswith(quote, j):
+                    j += len(quote)
+                    while len(quote) == 3 and s[j:j + 1] == quote[0]:
+                        j += 1
+                    quote = ""
+                else:
+                    j += 1
+            elif c == "#":
+                break
+            elif c in "\"\x27":
+                quote = c * 3 if s.startswith(c * 3, j) else c
+                j += len(quote)
+            else:
+                depth += (c in "[{") - (c in "]}")
+                j += 1
+        if len(quote) == 1:
+            quote = ""
+        i += 1
+        if not quote and depth <= 0:
+            break
+    return i
+
+def statements():
+    """(first line, line after, the table it is in, its own name, is it a table header) for each table and key."""
+    out, table, i = [], [], 0
+    while i < len(lines):
+        s, first = lines[i].strip(), i
+        if s.startswith("["):
+            table = names(s.lstrip("["))
+            out.append((i, i + 1, table, [], True))
+            i += 1
+        elif not s or s.startswith("#"):
+            i += 1
+        else:
+            i = value_end(i)
+            out.append((first, i, table, names(s), False))
+    return out
+
+by_hand = []
+
+# Drop the [mcp_servers.clyde] table and its subtables, and the ones named memory or kb that are Clyde\x27s. Comments after the
+# last setting stay, since they belong to what comes next.
+other = False
+for name in ("kb", "memory", "clyde"):
+    want, parts = ["mcp_servers", name], []
+    for first, end, table, key, header in statements():
+        if table[:2] == want:
+            if header:
+                parts.append([first, end])
+            else:
+                parts[-1][1] = end
+        elif (table + key)[:2] == want:
+            if name == "clyde" or CLYDE.search("\n".join(lines[first:end])):
+                by_hand.append(f"remove {name} from mcp_servers")
+    body = "\n".join(l for a, b in parts for l in lines[a:b] if not l.strip().startswith("#"))
+    if not parts or (name != "clyde" and not CLYDE.search(body)):
+        continue
+    other = other or not (CLYDE.search(body) or mcp in body)
+    for first, end in reversed(parts):
+        while end < len(lines) and not lines[end].strip():
+            end += 1
+        del lines[first:end]
+if any(table + key == ["mcp_servers"] and not header for _, _, table, key, header in statements()):
+    by_hand.append("write mcp_servers as [mcp_servers.name] tables")
+
+def turn_off(section, key):
+    """Sets key = false in [section]. False when the file writes it in a form that only the person should change."""
+    at, dotted = None, False
+    for first, end, table, own, header in statements():
+        full = table + own
+        if header:
+            if table == [section] and at is None:
+                at = first
+            if table[:2] == [section, key]:
+                return False
+        elif full == [section, key]:
+            m = re.match(r"(.*?=\s*)(true|false)(\s*(?:#.*)?)$", lines[first])
+            if m and m[2] == "true" and table == [section]:
+                lines[first] = m[1] + "false" + m[3]
+                return True
+            return bool(m) and m[2] == "false"
+        elif full == [section]:
+            return bool(re.search(r"[{,]\s*\"?" + key + r"\"?\s*=\s*false\b", "\n".join(lines[first:end])))
+        elif not table and own[:1] == [section]:
+            dotted = True
+    if at is not None:
+        lines.insert(at + 1, f"{key} = false")
+    elif dotted:
+        return False
+    else:
+        lines.extend([""] * bool(lines) + [f"[{section}]", f"{key} = false"])
+    return True
+
+# Codex memories off.
+for section, keys in (("features", ["memories"]), ("memories", ["use_memories", "generate_memories"])):
+    # The last one first, since each goes in right under the header.
+    left = [k for k in reversed(keys) if not turn_off(section, k)]
+    if left:
+        by_hand.append("set " + " and ".join(f"{k} = false" for k in reversed(left)) + f" under {section}")
+if by_hand:
+    todo = "; ".join(by_hand)
+    sys.exit(f"{path} has settings in a form this does not edit, so it was left as it was. Change it by hand: {todo}.")
+
+text = "\n".join(lines).strip("\n")
 auth = json.dumps("Bearer " + token)
 block = f"[mcp_servers.clyde]\nurl = {json.dumps(mcp)}\nhttp_headers = {{ Authorization = {auth} }}\n"
 text = (text + "\n\n" if text else "") + block
@@ -601,14 +896,26 @@ try:
     tomllib.loads(text)
 except ImportError:
     pass
-write(path, text, 0o600)
-' "$MCP_URL" "$TOKEN"
-put_rule ~/.codex/AGENTS.md
-echo "Codex: Clyde is connected as $DEVICE, with its hooks. Trust them in ChatGPT Settings > Coding > Hooks (Trust all) or run /hooks in Codex CLI."
+except ValueError:
+    sys.exit(f"{path} is not valid TOML once Clyde is added, so it was left as it was.")
+write(path, text, token=True)
+if other:
+    print("other")
+' "$MCP_URL" "$TOKEN") || return 1
+  [ -z "$was" ] || replaced Codex
+}
+if put_codex && merge ~/.codex/hooks.json "$HERE/codex-hooks.json" >/dev/null && put_rule ~/.codex/AGENTS.md; then
+  echo "Codex: Clyde is connected as $DEVICE, with its hooks. Trust them in ChatGPT Settings > Coding > Hooks (Trust all) or run /hooks in Codex CLI."
+else
+  left "Codex"
+fi
 
 if [ -n "$GEMINI" ]; then
-  put_gemini
-  echo "Gemini CLI: the clyde extension is in ~/.gemini/extensions/clyde, with its hooks. Sign in when Gemini CLI asks, or run /mcp auth clyde in it."
+  if put_gemini; then
+    echo "Gemini CLI: the clyde extension is in ~/.gemini/extensions/clyde, with its hooks. Sign in when Gemini CLI asks, or run /mcp auth clyde in it."
+  else
+    left "Gemini CLI"
+  fi
 else
   echo "Gemini CLI: not found, skipped."
 fi
@@ -616,10 +923,19 @@ if [ -n "$ANTIGRAVITY" ]; then
   if put_antigravity; then
     echo "Antigravity: clyde is in ~/.gemini/config/mcp_config.json and its hooks in ~/.gemini/config/hooks.json. Sign in when Antigravity asks."
   else
-    echo "Antigravity: couldn't read ~/.gemini/config, so it was left as it was." >&2
+    left "Antigravity"
   fi
 else
   echo "Antigravity: not found, skipped."
 fi
-if [ -n "$GEMINI" ] || [ -n "$ANTIGRAVITY" ]; then put_rule ~/.gemini/GEMINI.md; fi
-echo "Done. Each app's own memory is off, and Clyde's hooks make register_agent and recall come first."
+if [ -n "$GEMINI" ] || [ -n "$ANTIGRAVITY" ]; then put_rule ~/.gemini/GEMINI.md || left "~/.gemini/GEMINI.md"; fi
+if [ -n "$LEFT" ]; then
+  echo "Done, except $LEFT. Fix the file named above, then $AGAIN"
+else
+  echo "Done. Each app's own memory is off, and Clyde's hooks make register_agent and recall come first."
+fi
+case $HOOKS in
+  metadata) echo "Privacy mode: metadata. Clyde's hooks send no prompts or tool output." ;;
+  *) echo "Privacy mode: full. To send no prompts or tool output, run it again with MEMORY_HOOKS=metadata in front of sh." ;;
+esac
+[ -z "$LEFT" ]

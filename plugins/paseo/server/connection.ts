@@ -22,6 +22,8 @@ export function inferContext(row: { role?: string; areas?: string[]; cwd?: strin
 }
 const MAX_SESSIONS = 512;
 const sessions = new Map<string, Promise<string>>();
+// The tokens whose computers the server last said are metadata-only.
+const metadataOnly = new Set<string>();
 
 function readConfigValue(dir: string, file: string): string {
   const path = join(dir, file);
@@ -49,13 +51,29 @@ function readServerId(): string {
   return createHash("sha256").update(hostname() || "local").digest("hex").slice(0, 16);
 }
 
+/** Whether prompts stay on this computer. The hooks read the same setting: MEMORY_HOOKS, then the hooks file. The server's own
+ * setting for the computer counts too, and comes with the agent's session. A setting that can't be read counts as yes. */
+export async function promptsStayHere(agent: Identity): Promise<boolean> {
+  const config = process.env.CLYDE_CONFIG_DIR || join(homedir(), ".config/memory");
+  let mode = process.env.MEMORY_HOOKS;
+  try {
+    mode ||= readFileSync(join(config, "hooks"), "utf8").trim();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return true;
+  }
+  if (mode === "metadata") return true;
+  await scopedReply(agent, null, {});
+  return metadataOnly.has(readConfigValue(config, "token"));
+}
+
 export async function agentReply(agent: Identity, tool: string, args: Record<string, unknown>) {
   return scopedReply(agent,tool,args);
 }
 export async function sharedBoardReply(args:Record<string,unknown>) {
   return scopedReply(null,"list_quests",args);
 }
-async function scopedReply(agent:Identity|null,tool:string,args:Record<string,unknown>){
+/** With no tool, only opens the agent's session. */
+async function scopedReply(agent:Identity|null,tool:string|null,args:Record<string,unknown>){
   const config = process.env.CLYDE_CONFIG_DIR || join(homedir(), ".config/memory");
   const token = readConfigValue(config, "token");
   const base = readConfigValue(config, "url").replace(/\/$/, "");
@@ -84,6 +102,8 @@ async function scopedReply(agent:Identity|null,tool:string,args:Record<string,un
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       });
       if (!response.ok) throw new Error("Clyde returned HTTP " + response.status);
+      if (response.headers.get("x-clyde-hooks") === "metadata") metadataOnly.add(token);
+      else metadataOnly.delete(token);
       const body = await response.json() as {
         error?: { message: string };
         result?: { _meta?: { "clyde/card"?: unknown }; isError?: boolean; content?: { text?: string }[] };
@@ -127,6 +147,7 @@ async function scopedReply(agent:Identity|null,tool:string,args:Record<string,un
     );
   }
   const session = await sessions.get(key)!;
+  if (!tool) return { text: "", card: undefined, session };
   const dir = join(process.env.CLYDE_HOME || join(homedir(), ".clyde"), "recall-sessions");
   const file = join(dir, hash(base, token, name) + ".json");
   const bindings = (): Record<string, string> => {

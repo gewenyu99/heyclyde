@@ -13,7 +13,7 @@ import { CEILING, chargeFor, costOf, INVOCATION_MICRO_USD, PLANNED, PROVIDER_RAT
 import { jwt } from './auth.ts'
 import { bearer, nonce, note } from './bed.ts'
 import { deliver, newPolarSecret, polarSubscription, putSecret, setSetting, signPolar, startFakeProviders } from './billing.ts'
-import { SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
+import { seatsForAll, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
 
 const TTL = 1500
 let memory: RealMemory
@@ -26,6 +26,7 @@ before(async () => {
   memory = await startRealMemory({ MEMORY_ENTITLEMENT_TTL_MS: String(TTL), POLAR_API_URL: providers.url })
   POLAR = newPolarSecret()
   setSetting('open_signup', 'on')
+  seatsForAll(100)
   putSecret('polar_webhook_secret', POLAR)
   putSecret('polar_api_token', `test-polar-api-${nonce()}`)
   // A paid plan with overage off and R38's caps, the shape R38's hard-cap criteria describe.
@@ -273,7 +274,7 @@ test('burst: shared across instances, hooks and the runtime token not counted', 
   }
 })
 
-test('free plan: the first 100 accounts, its limits give 402 with the checkout link, no artifacts, no quests, and 300k tokens', { skip: SKIP }, async () => {
+test('free plan: the first 100 accounts, its limits give 402, no artifacts, no quests, and 300k tokens', { skip: SKIP }, async () => {
   const p = await paid()
   assert.equal((await tool(p.oauth, 'list_quests', {})).status, 200)
   const u = user()
@@ -286,23 +287,21 @@ test('free plan: the first 100 accounts, its limits give 402 with the checkout l
   assert.equal((await recall(u.oauth)).status, 200)
   const over = await recall(u.oauth)
   assert.equal(over.status, 402, over.text)
-  const overBody = JSON.parse(over.text)
-  assert.ok(overBody.checkout_url.includes(u.id))
-  assert.ok(overBody.starter_checkout_url?.includes('plan=starter'))
+  assert.match(over.text, /all 50 recalls/)
   const artifact = await remember(u.oauth, { artifacts: [{ name: 'x.txt', kind: 'document', text: 'x' }] })
   assert.equal(artifact.status, 402, artifact.text)
-  assert.match(artifact.text, /artifacts/)
+  assert.match(artifact.text, /doesn't include files/)
   assert.equal((await remember(u.oauth)).status, 200)
   const tok = user()
   assert.equal((await rpc(tok.oauth, 'initialize', { protocolVersion: '2025-06-18' })).status, 200)
   seed(tok, 'openai_tokens_month', 300_000)
   const tokWrite = await remember(tok.oauth)
   assert.equal(tokWrite.status, 402, tokWrite.text)
-  assert.ok(JSON.parse(tokWrite.text).checkout_url.includes(tok.id))
+  assert.match(tokWrite.text, /all 300,000 AI tokens/)
   assert.equal((await recall(tok.oauth)).status, 200)
   try {
     // Once the seats are taken, a new account gets none, and so no plan.
-    sql(`update memory.plan set seats = (select count(*) from memory.account where free_slot) where id = 'free'`)
+    sql(`update memory.plan set seats = (select count(*) from memory.free_seat where counted) where id = 'free'`)
     const late = user()
     assert.equal((await rpc(late.oauth, 'initialize', { protocolVersion: '2025-06-18' })).status, 200)
     assert.equal(sql(`select free_slot from memory.account where owner_id = '${late.id}'`)[0].free_slot, false)
@@ -320,12 +319,12 @@ test('starter plan: hard caps give 429, artifacts work, quests give 402, and no 
 
   const quest = await tool(s.oauth, 'list_quests', {})
   assert.equal(quest.status, 402, quest.text)
-  assert.match(quest.text, /\/usage/)
+  assert.match(quest.text, /Starter plan doesn't include the quest board/)
 
   seed(s, 'recalls_month', 600)
   const capped = await recall(s.oauth)
   assert.equal(capped.status, 429, capped.text)
-  assert.match(capped.text, /\/usage/)
+  assert.match(capped.text, /all 600 recalls the Starter plan has this month\. They start again on/)
   assert.equal(overageOf(s), 0)
   await readsStillWork(s)
 })

@@ -10,7 +10,7 @@ import { request } from '../../src/request.ts'
 import { jwt } from './auth.ts'
 import { bearer, bedFor, idOf, marker, nonce, note, sha256 } from './bed.ts'
 import { setSetting } from './billing.ts'
-import { apply, exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { apply, exec, seatsForAll, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 import { WEN_ID } from './tenants.ts'
 
 const MIGRATION = '20261224000000_bounded_logs_r90.sql'
@@ -122,6 +122,8 @@ test('R90: one retention job', { skip: SKIP }, () => {
     assert.match(jobs[0].command, /memory\.purge_small_logs\(\)/)
   } finally {
     sql(`select cron.unschedule('memory-log-retention')`)
+    // That migration's number, from before the launch's 10.
+    sql(`update memory.plan set seats = 10 where id = 'free'`)
   }
 })
 
@@ -171,10 +173,18 @@ test('R90: shadows run for Wen alone', { skip: SKIP }, async () => {
   assert.ok(shadow.every((c) => !JSON.stringify(c.body).includes(word)), 'no shadow call carries their note')
 })
 
+test('R90: the free plan can use what it promises, inside the pool', { skip: SKIP }, () => {
+  const [p] = sql(`select recalls_month, remembers_month, openai_tokens_month, seats, pool_spend_cap_micro_usd_month as pool from memory.plan where id = 'free'`)
+  const tokens = Number(p.openai_tokens_month)
+  assert.ok(p.recalls_month * 5000 + p.remembers_month * 1000 <= tokens, `${tokens} tokens`)
+  // $0.15 a million tokens is 0.15 micro-USD each.
+  assert.ok(p.seats * tokens * 0.15 <= Number(p.pool), `${p.seats} seats × ${tokens} tokens against ${p.pool}`)
+})
+
 test('R90: 100 free seats', { skip: SKIP }, async () => {
-  apply(MIGRATION)
-  sql(`select cron.unschedule('memory-log-retention')`)
-  exec(`update memory.account set free_slot = false; delete from memory.entitlement where state in ('paid', 'past_due');`)
+  // The launch has 10 seats (seats.test.ts). This is the row raised to 100.
+  seatsForAll(100)
+  exec(`update memory.account set free_slot = false; delete from memory.free_seat; delete from memory.entitlement where state in ('paid', 'past_due');`)
   const ids = Array.from({ length: 101 }, () => randomUUID())
   exec(`insert into memory.account (owner_id, email, email_confirmed) values ${ids.map((id) => `('${id}', 'seat-${nonce()}@example.com', true)`).join(', ')};`)
   const got = sql(`select memory.claim_free_seat(o) as seat from unnest(array[${ids.map((i) => `'${i}'`).join(',')}]::uuid[]) o`)
@@ -188,14 +198,6 @@ test('R90: 100 free seats', { skip: SKIP }, async () => {
   })
   assert.equal(r.status, 200, r.text)
   assert.equal(count('account', `owner_id = '${late}' and not free_slot`), 1)
-})
-
-test('R90: the free plan can use what it promises, inside the pool', { skip: SKIP }, () => {
-  const [p] = sql(`select recalls_month, remembers_month, openai_tokens_month, seats, pool_spend_cap_micro_usd_month as pool from memory.plan where id = 'free'`)
-  const tokens = Number(p.openai_tokens_month)
-  assert.ok(p.recalls_month * 5000 + p.remembers_month * 1000 <= tokens, `${tokens} tokens`)
-  // $0.15 a million tokens is 0.15 micro-USD each.
-  assert.ok(p.seats * tokens * 0.15 <= Number(p.pool), `${p.seats} seats × ${tokens} tokens against ${p.pool}`)
 })
 
 test("R90: one account's spend never stops another's", { skip: SKIP }, async () => {

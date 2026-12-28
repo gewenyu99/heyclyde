@@ -5,9 +5,10 @@ import { encodeBase64 } from "jsr:@std/encoding@1/base64";
 import { entitlementOf, forgetOwners } from "./auth.ts";
 import { OverBudget } from "./budget.ts";
 import { chargeFor, includedCostMicroUsd, METERED_KINDS, PLANNED, SUPABASE_PRO } from "./billing/cost.ts";
-import { forget, type Plan } from "./billing/entitlement.ts";
-import { PROVIDERS } from "./billing/index.ts";
-import { deleteOwnerAccount, OwnerProtectedError } from "./billing/lapse.ts";
+import { forget, noSeat, type Plan, stopped } from "./billing/entitlement.ts";
+import { checkoutOpen, NOT_FOR_SALE, PROVIDERS } from "./billing/index.ts";
+import { cancelWanted, deleteOwnerAccount, OwnerProtectedError, wantCancel } from "./billing/lapse.ts";
+import { noQuests } from "./billing/limits.ts";
 import { ProviderError } from "./billing/provider.ts";
 import { EXPORT_BLOB_MAX, EXPORT_STORED_TOTAL, get as getBlob, storageOn } from "./blobs.ts";
 import { asTenant, root as rootSql, sql } from "./db.ts";
@@ -88,6 +89,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/.test(code)) {
       return json({ error: "That isn't a valid invite code." }, 400);
     }
+    let ending: string | null = null;
     const result = await rootSql.begin(async (tx) => {
       const [inv] = await tx`select code, plan, label, invited_by, note, max_uses, uses, expires_at, revoked_at
         from memory.invite where code = ${code} for update`;
@@ -112,6 +114,9 @@ export async function handle(req: Request, path: string, owner: string): Promise
       await tx`insert into memory.invite_redemption (code, owner_id, email)
         values (${code}, ${owner}::uuid, ${email})`;
       await tx`update memory.invite set uses = uses + 1 where code = ${code}`;
+      // The invite takes a paid plan's place, so its subscription ends. An owner plan stays as it is.
+      const [ent] = await tx`select plan from memory.entitlement where owner_id = ${owner}::uuid for update`;
+      if (ent && ent.plan !== "owner") ending = await wantCancel(tx, owner);
       await tx`insert into memory.entitlement (owner_id, provider, plan, state, event_at, updated_at)
         values (${owner}::uuid, 'invite', ${String(inv.plan)}, 'comp', now(), now())
         on conflict (owner_id) do update set
@@ -126,7 +131,10 @@ export async function handle(req: Request, path: string, owner: string): Promise
         body: { redeemed: true, already: false, plan: String(inv.plan), unlimited: inv.plan === "partner" || inv.plan === "owner", label: String(inv.label), invited_by: String(inv.invited_by) },
       };
     });
-    if (result.status === 200) forget(owner);
+    if (result.status === 200) {
+      forget(owner);
+      if (ending) await cancelWanted(ending);
+    }
     return json(result.body, result.status);
   }
 
@@ -140,7 +148,10 @@ export async function handle(req: Request, path: string, owner: string): Promise
       from memory.agent order by created_at desc nulls last, name limit 1`;
     const [latestEntry] = await sql`select id, title, pattern, created_at
       from memory.entry order by created_at desc nulls last, id limit 1`;
+    const v = await entitlementOf(owner), why = v.plan.open ? "" : noSeat(v);
     return json({
+      // Why Clyde's tools don't work, for someone without a seat or a plan.
+      no_seat: why ? why[0].toUpperCase() + why.slice(1) : null,
       agents: Number(counts?.agents ?? 0),
       devices: Number(counts?.devices ?? 0),
       entries: Number(counts?.entries ?? 0),
@@ -205,7 +216,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       set spend_limit_cents = ${cents}, updated_at = now()
       where owner_id = ${owner}::uuid
       returning spend_limit_cents`;
-    if (!updated) return json({ error: "No subscription entitlement found." }, 404);
+    if (!updated) return json({ error: "Your plan has no spend limit to set." }, 404);
     forget(owner);
     await sql`insert into memory.admin_audit (action, target, before, after)
       values ('billing.spend_limit', ${"owner:" + owner}, null, ${sql.json({ spend_limit_cents: cents })})`;
@@ -213,6 +224,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
   }
 
   if (path === "/me/billing/upgrade" && req.method === "POST") {
+    if (!(await checkoutOpen())) return json({ error: `Clyde: ${NOT_FOR_SALE}` }, 403);
     const body = await readJsonObject(req);
     const targetPlanId = typeof body?.plan === "string" && body.plan.trim() ? body.plan.trim().toLowerCase() : "clyde";
     const [ent] = await rootSql`select provider, subscription_id, plan, state, cancel_at_period_end, current_period_end
@@ -845,7 +857,8 @@ export async function handle(req: Request, path: string, owner: string): Promise
 
   if (path === "/me/quests" && req.method === "POST") {
     const ent = await entitlementOf(owner);
-    if (!ent.plan.open || !ent.plan.quests) return json({ error: "Quests require the Clyde plan ($12.99/mo)." }, 402);
+    if (!ent.plan.open) return stopped(noSeat(ent));
+    if (!ent.plan.quests) return stopped(noQuests(ent.plan));
     const body = await readJsonObject(req);
     if (!body) return json({ error: "Body must be a JSON object." }, 400);
 

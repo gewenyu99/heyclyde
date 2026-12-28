@@ -59,6 +59,15 @@ export function exec(statements: string): void {
   database(['exec', statements])
 }
 
+/** For suites about something else: everyone who turns up counts as having come through Clyde's own sign-up, and there are
+ * seats for all of them. seats.test.ts covers the ten seats and who may take one. */
+export function seatsForAll(seats = 1000): void {
+  exec(`create or replace function memory.test_checked() returns trigger language plpgsql as $$ begin new.checked := true; return new; end $$;
+    drop trigger if exists test_checked on memory.account;
+    create trigger test_checked before insert on memory.account for each row execute function memory.test_checked();
+    update memory.plan set seats = ${seats} where id = 'free';`)
+}
+
 /** The same in a session of its own that this test doesn't wait for, such as one that holds a lock. `done` settles when it ends. */
 export function background(statements: string): { done: Promise<void> } {
   const child = spawn(DENO, ['run', '-A', NO_NODE_MODULES, DATABASE, 'exec', statements], {
@@ -86,7 +95,7 @@ export function purge(): { ms: number; result: unknown } {
   return JSON.parse(database(['purge']))
 }
 
-function freePort(): Promise<number> {
+export function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const s = net.createServer()
     s.once('error', reject)
@@ -160,6 +169,8 @@ export async function startRealMemory(extraEnv: Record<string, string> = {}, opt
     ...process.env, SUPABASE_DB_URL: DATABASE_URL, DENO_SERVE_ADDRESS: `tcp:127.0.0.1:${port}`, MEMORY_OPENAI_URL: openai.url, MEMORY_GEMINI_URL: openai.geminiUrl,
     // R88 splits the judge's call on half the recalls. Here none, unless a test asks, so a test can count calls.
     MEMORY_JUDGE_SPLIT_SHARE: '0',
+    // Where the installer signs in: heyclyde.me's own calls, and here the fake, unless a test puts the Worker there.
+    MEMORY_SITE_AUTH_URL: `${auth.url}/auth/v1`,
     SUPABASE_URL: auth.url, SUPABASE_ANON_KEY: 'fake-anon-key', MEMORY_TURNSTILE_URL: turnstile.url, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
     ...(serviceKey ? { SUPABASE_SERVICE_ROLE_KEY: serviceKey, MEMORY_STORAGE_TIMEOUT_MS: '2000' } : {}), ...extraEnv,
   }

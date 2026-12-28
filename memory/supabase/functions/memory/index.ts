@@ -4,12 +4,15 @@ import "jsr:@supabase/functions-js@2/edge-runtime.d.ts";
 import * as admin from "./admin.ts";
 import { sweepAllColdArchives } from "./archive.ts";
 import { servingArms } from "./allocation.ts";
-import { allowed, authenticate, baseOf, type Principal, viaProxy } from "./auth.ts";
+import { allowed, authenticate, baseOf, type Principal, SITE, viaProxy } from "./auth.ts";
 import * as billing from "./billing/index.ts";
 import * as limits from "./billing/limits.ts";
+import { seatState } from "./billing/seats.ts";
 import { config } from "./config.ts";
-import { asTenant, hold, root, setting, sql, wen } from "./db.ts";
+import { asTenant, hold, setting, sql, wen } from "./db.ts";
+import { exportPage } from "./export.ts";
 import { learn } from "./learn.ts";
+import * as installs from "./installs.ts";
 import * as mcp from "./mcp.ts";
 import * as me from "./me.ts";
 import * as oauth from "./oauth.ts";
@@ -20,7 +23,6 @@ import * as store from "./blobs.ts";
 import { CLIENT_VERSION, clientStatus, fromClydeHook, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
 import type { EntryFilter } from "./permissions.ts";
-import { encodeBase64 } from "jsr:@std/encoding@1/base64";
 import { FILES } from "./client/files.ts";
 
 // The Supabase runtime's global for work that outlives the response.
@@ -31,12 +33,6 @@ const MAX_HOOK_BODY = 2_000_000;
 // 8 MiB of blobs, base64-encoded, plus the rest of the entry.
 const MAX_ENTRY_BODY = 12 * 1024 * 1024;
 const WRITE_DEADLINE_MS = 1500;
-// Tables the export carries, parents first, so a restore can load them in order. Embeddings are rebuilt, not kept.
-const EXPORT = ["source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "access_group", "mcp_session",
-  "mcp_client", "retrieval",
-  "event", "feedback", "message", "message_delivery", "admin_audit", "link_type_weight", "embed_usage", "param_set", "allocation",
-  "openai_usage", "quest", "quest_note", "quest_blob"];
-
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 const text = (body: string, status = 200) => new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
@@ -57,7 +53,7 @@ async function jsonObject(req: Request, cap: number) {
 }
 
 // What a "metadata" computer's hook payloads keep: enough to tie events to sessions and folders, never prompts or output.
-const HOOK_METADATA = ["session_id", "cwd", "git_remote", "hook_event_name", "tool_name", "matcher", "source", "reason"];
+const HOOK_METADATA = ["session_id", "cwd", "hook_event_name", "tool_name", "matcher", "source", "reason"];
 
 async function hooks(req: Request, event: string, url: URL, who: Principal) {
   let payload;
@@ -103,14 +99,15 @@ async function httpRemember(req: Request, who: Principal) {
   const payload = await jsonObject(req, MAX_ENTRY_BODY);
   if (!payload) return json({ error: "body must be a JSON object" }, 400);
   await limits.burst(who.entitlement);
+  await limits.assertRemember(who.entitlement, payload);
   const full = await limits.entriesFull(who.entitlement, payload);
   if (full) return json({ error: full }, 402);
-  await limits.assertRemember(who.entitlement, payload);
   await limits.charge(who.entitlement, "remembers_month");
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"late">((resolve) => timer = setTimeout(() => resolve("late"), WRITE_DEADLINE_MS));
   try {
-    const write = remember(payload, who.role === "runtime" ? "runtime" : "agent", "agent", who.device ?? who.role, { agent: "http", context: null, session: null });
+    const write = remember(payload, who.role === "runtime" ? "runtime" : "agent", "agent", who.device ?? who.role, { agent: "http", context: null, session: null,
+      full: (tx) => limits.entriesFull(who.entitlement, payload, tx) });
     const result = await Promise.race([write, deadline]);
     // The write goes on, and commits with this request's transaction, so a retry of the same entry finds it (R49).
     if (result === "late") {
@@ -154,97 +151,6 @@ async function httpRecall(req: Request, who: Principal) {
   }
 }
 
-// A stable order per table, so offset paging never skips or repeats a row.
-const ORDER: Record<string, string> = {
-  source: "owner_id, id", entry: "owner_id, id", link: "owner_id, src, dst, type", co_use: "owner_id, src, dst", question: "id",
-  qrel: "question_id, entry_id", blob: "owner_id, sha256", entry_blob: "owner_id, entry_id, name", entry_provenance: "owner_id, entry_id",
-  agent: "owner_id, name", agent_binding: "owner_id, principal, client", access_group: "owner_id, name", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
-  retrieval: "created_at, id", event: "id",
-  feedback: "id", message: "id", message_delivery: "id", quest: "id", quest_note: "id", quest_blob: "quest_id, name", admin_audit: "id", link_type_weight: "src_pattern, link_type, dst_pattern", device: "id",
-  embed_usage: "month", param_set: "id", allocation: "param_set", openai_usage: "month, kind",
-};
-// Every page is cut by bytes as well as rows, so its row count is only the most it takes. 2,000 rows of hook events or recalls
-// can pass 100 MB of JSON, more than the function's memory, which is what ended the nightly backup with HTTP 546 (R23).
-const PAGE = (table: string) => table === "blob" ? 500 : 2000;
-const BLOB_PAGE_BYTES = 16 * 1024 * 1024;
-const PAGE_BYTES = Number(Deno.env.get("MEMORY_EXPORT_PAGE_BYTES")) || 8 * 1024 * 1024;
-
-/** One page of the blob table. A page holds at most 500 rows and about 16 MiB of blob bytes, so the row count it returns
- * (x-rows) can be less than a full page, and x-truncated says it was cut for size. Postgres blobs go out as base64. A Storage blob
- * goes out too if it is 4 MiB or less and the export is still within MEMORY_EXPORT_STORED_TOTAL bytes of them, counted in sha256
- * order so each page can tell without remembering the last. Any other Storage blob goes out with content null, and so does one
- * whose object is missing, and x-missing-blobs counts them. */
-async function exportBlobs(offset: number) {
-  const head = await sql`select owner_id, sha256, media_type, size, stored, created_at,
-      case when stored = 'storage' and size <= ${store.EXPORT_BLOB_MAX}
-        then sum(size) filter (where stored = 'storage' and size <= ${store.EXPORT_BLOB_MAX}) over (order by owner_id, sha256) end as running
-    from memory.blob order by owner_id, sha256 limit ${PAGE("blob")} offset ${offset}`;
-  const page: Record<string, any>[] = [];
-  let bytes = 0, truncated = false;
-  for (const r of head) {
-    const carried = r.stored === "db" || (r.running !== null && r.running <= store.EXPORT_STORED_TOTAL);
-    const cost = carried ? r.size : 0;
-    if (page.length && bytes + cost > BLOB_PAGE_BYTES) {
-      truncated = true;
-      break;
-    }
-    bytes += cost;
-    page.push(r);
-  }
-  const inDb = new Map((await sql`select owner_id, sha256, content from memory.blob where stored = 'db' and sha256 = any(${page.map((r) => r.sha256)}::text[])`)
-    .map((r) => [`${r.owner_id}/${r.sha256}`, r.content as Uint8Array]));
-  let missing = 0;
-  const lines: string[] = [];
-  for (const r of page) {
-    const { running, ...row } = r;
-    let content: Uint8Array | null = null;
-    if (r.stored === "db") content = inDb.get(`${r.owner_id}/${r.sha256}`) ?? null;
-    else {
-      if (running !== null && running <= store.EXPORT_STORED_TOTAL && store.storageOn()) content = await store.get(r.sha256, r.owner_id);
-      if (!content) missing++;
-    }
-    lines.push(JSON.stringify({ table: "blob", row: { ...row, content: content ? { base64: encodeBase64(new Uint8Array(content)) } : null } }) + "\n");
-  }
-  const headers: Record<string, string> = { "content-type": "application/x-ndjson", "x-rows": String(page.length), "x-missing-blobs": String(missing) };
-  if (truncated) headers["x-truncated"] = "1";
-  return new Response(lines.join(""), { headers });
-}
-
-/** With no table, the tables to export in load order, with each one's page size and row count. With ?table=&offset=, one page of that
- * table as NDJSON, one {table, row} per line, and its row count in x-rows. Pages keep each request inside the
- * function's limits, so the export can't be cut off mid-stream. bytea goes out as base64. */
-async function exportPage(url: URL) {
-  await root`insert into memory.setting (name, value)
-    values ('export_active_until', (now() + interval '20 minutes')::text)
-    on conflict (name) do update set value = excluded.value`.catch(() => {});
-  const table = url.searchParams.get("table");
-  if (!table) {
-    const tables = [];
-    for (const t of EXPORT) tables.push({ table: t, page: PAGE(t), rows: (await sql`select count(*) as n from ${sql("memory." + t)}`)[0].n });
-    return json({ tables });
-  }
-  if (!EXPORT.includes(table)) return json({ error: `Can't export ${table}.` }, 400);
-  const offset = Number(url.searchParams.get("offset") ?? 0);
-  if (!Number.isInteger(offset) || offset < 0) return json({ error: "offset must be a whole number." }, 400);
-  if (table === "blob") return exportBlobs(offset);
-  // Postgres adds up the rows' sizes as text and sends only those that fit, always at least one, so a page never has to be
-  // held to be measured. x-truncated says it was cut for size, and the reader goes on from where it stopped.
-  const order = sql.unsafe(ORDER[table]);
-  const rows = await sql`select * from (
-      select t.*, row_number() over (order by ${order}) as page_row, count(*) over () as page_rows,
-        sum(octet_length(t::text)) over (order by ${order} rows unbounded preceding) as page_bytes
-      from (select * from ${sql("memory." + table)} order by ${order} limit ${PAGE(table)} offset ${offset}) t) p
-    where page_row = 1 or page_bytes <= ${PAGE_BYTES} order by page_row`;
-  const truncated = rows.length > 0 && rows.length < Number(rows[0].page_rows);
-  const body = rows.map(({ page_row: _row, page_rows: _rows, page_bytes: _bytes, ...row }) => {
-    if (row.content instanceof Uint8Array) row.content = { base64: encodeBase64(row.content) };
-    return JSON.stringify({ table, row }) + "\n";
-  }).join("");
-  const headers: Record<string, string> = { "content-type": "application/x-ndjson", "x-rows": String(rows.length) };
-  if (truncated) headers["x-truncated"] = "1";
-  return new Response(body, { headers });
-}
-
 // The files a new computer's installer fetches, and the release's manifest with its signature (manifest.sig). memory/deploy.sh
 // bakes ./client into ./client/files.ts: it stamps memory-hook with CLIENT_VERSION, writes a manifest of the version and
 // every file's sha256, and signs that manifest with the offline key. A computer verifies the manifest against the public key
@@ -253,45 +159,37 @@ const CLIENT_FILES = ["install.sh", "memory-hook", "claude-settings.json", "code
   "gemini-hooks.json", "gemini-extension.json", "antigravity-mcp.json", "clyde-hook.sh", "clyde-gate.sh", "clyde-rule.md",
   "antigravity-hooks.json"];
 const SERVED = new Set([...CLIENT_FILES, "manifest", "manifest.sig"]);
-const CLAIM = /^[A-Za-z0-9_-]{20,100}$/;
 
 function clientFile(name: string) {
   return FILES[name];
 }
 
-/** The installer, its files, and the sign-in hand-off. All open: nothing here reveals data or mints a token without the
- * PKCE verifier and the owner's sign-in. */
+/** The installer, its files, and the sign-in hand-off (installs.ts). All open: nothing here reveals data or mints a token
+ * without the PKCE verifier, the owner's sign-in and the code the terminal shows. */
 async function install(req: Request, path: string, url: URL) {
   if (path === "/install") return text(clientFile("install.sh"));
   if (path === "/install/check" && req.method === "POST") {
-    return oauth.installCheck(req, String((await admin.readJson(req, 4096))?.email ?? ""));
+    const body = await jsonObject(req, 4096) ?? {};
+    return oauth.installCheck(req, String(body.email ?? ""), body.claim, body.computer);
   }
   if (path === "/install/config") {
-    return json({ auth: `${Deno.env.get("SUPABASE_URL")}/auth/v1`, key: Deno.env.get("SUPABASE_ANON_KEY") });
+    // The installer sends its email and trades its code through the site's own sign-in calls, which count them.
+    return json({ auth: Deno.env.get("MEMORY_SITE_AUTH_URL") || `${SITE}/auth/v1`, key: Deno.env.get("SUPABASE_ANON_KEY") });
   }
   let m;
   if ((m = /^\/install\/files\/([^/]+)$/.exec(path)) && SERVED.has(m[1]) && clientFile(m[1])) return text(clientFile(m[1]));
+  if (path === "/install/pending" && req.method === "GET") return installs.pending(url.searchParams.get("claim") ?? "");
+  if (path === "/install/confirm" && req.method === "POST") return installs.confirm(req, await jsonObject(req, 4096) ?? {});
   if (path === "/install/approve") {
-    const claim = url.searchParams.get("claim") ?? "", code = url.searchParams.get("code") ?? "";
-    if (!CLAIM.test(claim) || !code) {
-      return text(`memory: that sign-in link didn't work. ${url.searchParams.get("error_description") ?? ""}`.trim(), 400);
-    }
-    await sql`insert into memory.install_claim (id, auth_code) values (${claim}, ${code})
-      on conflict (id) do update set auth_code = excluded.auth_code, created_at = now()`;
-    return text("memory: signed in. Go back to your terminal, it finishes on its own.\n");
+    return installs.approve(req, url, (req.headers.get("accept") ?? "").includes("application/json") && await viaProxy(req));
   }
-  if ((m = /^\/install\/claim\/([^/]+)$/.exec(path)) && CLAIM.test(m[1])) {
-    // Once only, and only within 15 minutes of the click.
-    const [row] = await sql`delete from memory.install_claim where id = ${m[1]} returning auth_code, created_at > now() - interval '15 minutes' as fresh`;
-    if (!row) return new Response(null, { status: 204 });
-    return row.fresh ? json({ auth_code: row.auth_code }) : json({ error: "That sign-in expired. Run the installer again." }, 410);
-  }
+  if ((m = /^\/install\/claim\/([^/]+)$/.exec(path)) && installs.CLAIM.test(m[1])) return installs.collect(m[1]);
   return json({ error: "No such endpoint." }, 404);
 }
 
-// The console's routes that stay postgres (R49): billing sees every owner, secrets live in Vault, and a restore loads every
-// owner's rows. The rest of the console runs as memory_console, held to Wen's rows.
-const CONSOLE_AS_POSTGRES = /^\/api\/v1\/(billing\/|secrets\/|import$)/;
+// The admin token's routes that stay postgres (R49): billing sees every owner, secrets live in Vault, and a full export and a
+// restore carry every owner's rows. The rest of the console runs as memory_console, held to Wen's rows.
+const CONSOLE_AS_POSTGRES = /^\/(export$|api\/v1\/(billing\/|secrets\/|import$))/;
 
 /** Whose tenant a request runs in (R49), or null to stay postgres. A device, an OAuth client or a sign-in runs as its owner.
  * The runtime token, and a sign-in whose user id isn't a uuid (only a closed, allowlisted sign-in has one), run as Wen. The
@@ -339,6 +237,8 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
     return json({ ok: true, arms: await servingArms(sql).catch(() => config.arms), version: SERVER_VERSION, client_version: CLIENT_VERSION });
   }
   if (path === "/mcp" || path === "/mcp/") return mcp.handle(req, who);
+  // Whether a new person would get a free seat, for the site (the Worker keeps the answer for a minute).
+  if (m === "GET" && path === "/seats") return json({ seats: await seatState() });
   if (path.startsWith("/billing/")) return billing.handle(req, path, url, await viaProxy(req));
   if (path.startsWith("/.well-known/oauth-protected-resource")) return oauth.resourceMetadata(await baseOf(req));
   // Google Connected Apps verifies the domain by this file (R58). Its content is a setting, empty until Google issues it.
@@ -360,11 +260,12 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
   }
   if (m === "GET" && path === "/invite/info") return oauth.inviteInfo(url);
   if (m === "POST" && path === "/invite/signup") return oauth.inviteSignup(req);
+  if (m === "POST" && path === "/auth/v1/otp") return oauth.siteOtp(req, url);
+  if (m === "POST" && path === "/auth/v1/token") return oauth.siteToken(req, url);
   if (path === "/install" || path.startsWith("/install/")) return install(req, path, url);
   if (m === "POST" && path === "/devices/claim") {
     const data = await admin.readJson(req);
-    await limits.assertAgentSlot(who.entitlement, String(data?.name ?? ""));
-    return admin.claimDevice(data, who.owner ?? null);
+    return admin.claimDevice(data, who.owner ?? null, (name, db) => limits.assertAgentSlot(who.entitlement, name, db));
   }
   // R55: the signed-in owner's own notes (the reviewer account; R51's site builds on these).
   if (path === "/me" || path.startsWith("/me/")) {
@@ -395,7 +296,7 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
     return entry === null ? json({ error: "no such entry" }, 404) : text(entry);
   }
   if (m === "GET" && (match = /^\/blobs\/([^/]+)$/.exec(path))) {
-    await limits.assertArtifacts(who.entitlement);
+    limits.assertArtifacts(who.entitlement);
     const blob = await service.readBlob(match[1], await unregisteredScope(sql, "http", who.device ?? who.role));
     if (!blob) return json({ error: "no such blob" }, 404);
     if (!blob.public) return json({ error: service.PRIVATE_BLOB }, 403);
@@ -428,7 +329,7 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
     return json({ swept: files, uploads: rows.length, cold_started: store.storageOn() });
   }
   if (m === "POST" && path === "/recall") return httpRecall(req, who);
-  if (m === "GET" && path === "/export") return exportPage(url);
+  if (m === "GET" && path === "/export") return exportPage(url, who.role);
   if (m === "POST" && path === "/learn") return json(await learn());
   if (m === "POST" && path === "/embeddings/sync") {
     EdgeRuntime.waitUntil(admin.runEmbeddingSync("periodic"));

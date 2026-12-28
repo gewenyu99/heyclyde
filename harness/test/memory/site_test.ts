@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import worker from '../../../memory/proxy/worker.js'
 import { CLYDE_HOOK_SH } from '../../../memory/proxy/hook.js'
 import { APP_LOGO, appCards, appSteps, DESIGN_URL, homePage, SOON, statePage } from '../../../memory/proxy/pages.js'
+import { FREE_FOR } from '../../../memory/proxy/plan.js'
 import { INDEXED as SITE_INDEXED, INDEXNOW_KEY, MOVED } from '../../../memory/proxy/site.js'
 // R79 (like-vincent #84): the guides. Imported loosely, so the rest of this file still runs before guides.js exists.
 type Guide = { path: string; kind: 'woe' | 'howto'; title: string; h1: string; faq: [string, string][] }
@@ -39,11 +40,9 @@ Deno.test('the home page has the logo, pricing and its links', async () => {
   assert.match(String(r.headers.get('content-type')), /^text\/html/)
   assert.equal(calls, 0, 'the home page needs nothing from the function')
   assert.deepEqual(h1s(html), ['Your agents have the memory of a goldfish.'])
-  assert.ok(text(html).includes('$2.99'))
-  assert.ok(text(html).includes('$12.99'))
   assert.ok(/\bStarter\b/.test(text(html)))
   assert.ok(/\bFree\b/.test(text(html)))
-  assert.ok(/<a[^>]*href="\/docs"[^>]*>[^<]*Get Clyde/.test(html), 'a Get Clyde link to the docs')
+  assert.ok(/<a[^>]*href="\/invite"[^>]*>[^<]*Get Clyde/.test(html), 'a Get Clyde link to sign-up')
   for (const href of ['/docs', '/how-it-works', '/faq', '/privacy', '/terms']) assert.ok(html.includes(`href="${href}"`), href)
   assert.ok(html.includes('/_clyde/brand/clyde-lockup-light.svg'), 'the logo')
   assert.ok(/\/_clyde\/(brand\/clyde-mascot|scenes\/[a-z]+)-light\.svg/.test(html) && /\/_clyde\/(brand\/clyde-mascot|scenes\/[a-z]+)-dark\.svg/.test(html), 'a Clyde drawing in both themes')
@@ -122,7 +121,7 @@ Deno.test('the home page has an app picker, a recall carousel and one bottom but
   const pricing = section('pricing')
   assert.ok(pricing && !/<button|cl-btn/.test(pricing), 'plan cards carry no buttons')
   const after = html.slice(html.indexOf(pricing) + pricing.length, html.indexOf('<footer'))
-  assert.deepEqual(attr(after, /<a class="cl-btn[^"]*" href="([^"]+)"/g), ['/docs'], 'one button after pricing, to /docs')
+  assert.deepEqual(attr(after, /<a class="cl-btn[^"]*" href="([^"]+)"/g), ['/invite'], 'one button after pricing, to sign-up')
   assert.ok(!/<button/.test(after), 'nothing else to press after pricing')
   assert.ok(/\.end-cta\{[^}]*justify-content:center/.test(html), 'the button is centered')
   assert.ok(html.indexOf('id="how"') < html.indexOf('id="pricing"') && html.indexOf('id="built"') < html.indexOf('id="honest"'), 'the sections keep their order')
@@ -141,13 +140,9 @@ Deno.test('pricing matches memory.plan', async () => {
   const freeRecalls = /recalls_month = (\d+)/.exec(tierSql)![1]
   const freeWrites = /remembers_month = (\d+)/.exec(tierSql)![1]
   const freeAgents = /connected_agents = (\d+)/.exec(tierSql)![1]
-  const boundedSql = Deno.readTextFileSync(new URL('../../../memory/supabase/migrations/20261224000000_bounded_logs_r90.sql', import.meta.url))
-  const freeSeats = /seats = (\d+)/.exec(boundedSql)![1]
 
   const t = text((await get('https://heyclyde.me/')).html)
   const n = (v: string) => Number(v).toLocaleString('en-US')
-  assert.ok(t.includes(`$${(Number(clyde[1]) / 1e6).toFixed(2)}`), 'clyde price')
-  assert.ok(t.includes(`$${(Number(starter[1]) / 1e6).toFixed(2)}`), 'starter price')
   for (const [label, v] of [['recalls', clyde[2]], ['writes', clyde[3]], ['computers', clyde[4]]]) {
     assert.ok(t.includes(`${n(v)} ${label}`), `clyde: ${n(v)} ${label}`)
   }
@@ -159,22 +154,21 @@ Deno.test('pricing matches memory.plan', async () => {
     assert.ok(t.includes(`${n(v)} ${label}`), `free: ${n(v)} ${label}`)
   }
   assert.ok(t.includes(`${n(freeEntries)} stored notes`), `free: ${n(freeEntries)} stored notes`)
-  assert.ok(t.includes(`first ${n(freeSeats)} users`), `free: first ${n(freeSeats)} users`)
   const plans = /<section[^>]*id="pricing"[\s\S]*?<\/section>/.exec((await get('https://heyclyde.me/')).html)?.[0] ?? ''
   assert.ok(plans && !/\bremembers\b/.test(plans), 'plans count writes, not remembers')
 })
 
-// R90 (like-vincent #95): 100 flat free seats, wherever the site says so.
+// R90 (like-vincent #95): the same number of free accounts wherever the site says it.
 Deno.test("R90: the free plan's copy", async () => {
   const said: string[] = []
   for (const path of ['/', '/docs', '/terms', '/privacy', '/llms.txt']) {
     const { r, html } = await get(`https://heyclyde.me${path}`)
     assert.equal(r.status, 200, path)
     const t = path === '/llms.txt' ? await r.text() : text(html)
-    assert.ok(!/per paid user|\+10|10 seats|1,000 users|50K tokens/.test(t), `${path} still ties free seats to paying users`)
-    if (/100 (seats|users)/.test(t)) said.push(path)
+    assert.ok(!/per paid user|\+10|100 (?:seats|users)|1,000 users|50K tokens/.test(t), `${path} still ties free seats to paying users`)
+    if (t.includes(FREE_FOR)) said.push(path)
   }
-  assert.deepEqual(said, ['/', '/terms', '/llms.txt'])
+  assert.deepEqual(said, ['/', '/docs', '/terms', '/llms.txt'])
   assert.match(text((await get('https://heyclyde.me/privacy')).html), /deleted after 7 days on Free and 30 days on Starter and Clyde/)
 })
 
@@ -194,7 +188,7 @@ Deno.test('the other pages, the 404 and the www redirect', async () => {
   assert.ok(nope.html.includes('href="/"'), 'the 404 links home')
   assert.equal(calls, 0)
   const terms = text((await get('https://heyclyde.me/terms')).html)
-  for (const place of ['European Union', 'Iceland', 'Liechtenstein', 'Norway', 'United Kingdom', 'Switzerland', 'Quebec', '14-day refund window', 'Starter', '$2.99', '$12.99']) {
+  for (const place of ['European Union', 'Iceland', 'Liechtenstein', 'Norway', 'United Kingdom', 'Switzerland', 'Quebec', 'Starter', 'coming soon']) {
     assert.ok(terms.includes(place), `terms mentions ${place}`)
   }
   const termsHtml = (await get('https://heyclyde.me/terms')).html
@@ -363,7 +357,7 @@ Deno.test('every page has the same header nav and footer', async () => {
     assert.deepEqual(attr(nav, /href="([^"]+)"/g), ['/docs', '/how-it-works', '/guides', '/faq'], `${path}: header nav`)
     assert.deepEqual(h1s(`<h1>${nav}</h1>`), ['DocsHow it worksGuidesFAQ'], `${path}: header nav labels`)
     const bar = /<header class="bar[\s\S]*?<\/header>/.exec(html)?.[0] ?? ''
-    assert.ok(/<a class="cl-btn cl-btn--primary" href="\/docs">Get Clyde<\/a>/.test(bar), `${path}: a Get Clyde button to /docs`)
+    assert.ok(/<a class="cl-btn cl-btn--primary" href="\/invite">Get Clyde<\/a>/.test(bar), `${path}: a Get Clyde button to sign-up`)
     const foot = /<footer[\s\S]*?<\/footer>/.exec(html)?.[0] ?? ''
     assert.deepEqual(attr(foot, /href="([^"]+)"/g), ['/docs', '/how-it-works', '/guides', '/faq', `mailto:${SUPPORT}`, '/privacy', '/terms', DESIGN_URL], `${path}: footer links`)
   }
@@ -403,7 +397,7 @@ Deno.test('structured data', async () => {
   assert.deepEqual(blocks.map((b) => b['@type']).sort(), ['Organization', 'SoftwareApplication', 'WebSite'], 'home: WebSite, Organization and SoftwareApplication')
   const app = blocks.find((b) => b['@type'] === 'SoftwareApplication')
   const offers = (app.offers ?? []).map((o: { price: string; priceCurrency: string }) => `${o.price} ${o.priceCurrency}`).sort()
-  assert.deepEqual(offers, ['0 USD', '12.99 USD', '2.99 USD'])
+  assert.deepEqual(offers, ['0 USD'])
   const site = blocks.find((b) => b['@type'] === 'WebSite'), org = blocks.find((b) => b['@type'] === 'Organization')
   assert.equal(site.url, 'https://heyclyde.me')
   assert.equal(org.url, 'https://heyclyde.me')
@@ -637,7 +631,7 @@ Deno.test('Round 1B: skip links, Sign in header CTA, dark/light theme-color, /do
     assert.ok(html.includes('<meta name="theme-color" content="#f4f4f1" media="(prefers-color-scheme: light)">'), `${path}: light theme-color`)
     assert.ok(html.includes('<meta name="theme-color" content="#121311" media="(prefers-color-scheme: dark)">'), `${path}: dark theme-color`)
     assert.ok(!html.includes('content="#f3f1ea"'), `${path}: no stale theme-color`)
-    assert.ok(html.includes('<span class="acts"><a class="cl-btn acts-signin" href="/memories">Sign in</a><a class="cl-btn cl-btn--primary" href="/docs">Get Clyde</a></span>'), `${path}: Sign in button before Get Clyde`)
+    assert.ok(html.includes('<span class="acts"><a class="cl-btn acts-signin" href="/memories">Sign in</a><a class="cl-btn cl-btn--primary" href="/invite">Get Clyde</a></span>'), `${path}: Sign in button before Get Clyde`)
   }
   const home = (await get('https://heyclyde.me/')).html
   assert.ok(home.includes('<span class="rc-count" aria-live="polite">1 / 6</span>'), 'carousel count is polite live region')

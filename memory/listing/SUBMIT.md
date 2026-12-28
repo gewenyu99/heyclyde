@@ -87,7 +87,7 @@ Read-only tools (6): `recall`, `recall_more`, `get_entry`, `get_blob`, `check_me
 | Field | Answer |
 |---|---|
 | Primary use cases | Use the three in `claude.use_cases`: remember decisions across apps, pick up where another agent left off, and hand work to another agent through the quest board. |
-| What users need before connecting | A Clyde account, created on first connect via one-time email link (or Google or GitHub when enabled). Free has 100 seats sharing a $5 USD/month API pool. Once free seats or limits run out, Starter is $2.99 USD/month (hard caps, no quest board) and the Clyde plan is $12.99 USD/month (includes the quest board and pay-as-you-go overage). |
+| What users need before connecting | A Clyde account, created on first connect via one-time email link (or Google or GitHub when enabled). It is free for the first 10 accounts, one seat per person, with no file attachments and no quest board. The Starter and Clyde plans are coming soon and can't be bought yet. |
 | Reads, writes, or both | Both. It reads notes, files, messages, and quests, and writes notes, files, messages, and quests. |
 
 ### Company

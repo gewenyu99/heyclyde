@@ -14,6 +14,8 @@ export const GLOBAL_TABLES = [
   'billing_event', 'billing_action', 'signup_attempt', 'oauth_consent', 'install_claim', 'openai_usage', 'embed_usage',
   // Partner invites (20261122020000_partner_invites.sql): service role only, memory_tenant holds no privilege on either.
   'invite', 'invite_redemption',
+  // The free seats by person (20261228100000_free_seats_by_person.sql): service role only too.
+  'free_seat', 'signup_count', 'deleted_account',
 ]
 
 export const OWNED_TABLES = [

@@ -7,7 +7,7 @@ import { z } from "zod";
 import { readJson } from "./state.ts";
 import {nativeFeedback,needsRecall} from "../shared/recall.ts";
 import {activity} from "./activity.ts";
-import { agentCall, agentReply, inferContext } from "./connection.ts";
+import { agentCall, agentReply, inferContext, promptsStayHere } from "./connection.ts";
 import { recallRpc } from "../shared/clyde.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -406,6 +406,8 @@ export function residents(server: PluginServerContext) {
       const page=await paseo.agents.ref(agent.id).timeline.refetch({direction:"tail",limit:32,wholeTurns:true});
       const last=[...page.entries].reverse().find(e=>e.item.type==="user_message");
       if(!last || last.item.type!=="user_message" || lastMessage.get(agent.id)===last.seqStart || !needsRecall(last.item.text,lastMessage.has(agent.id)))return;
+      // On a metadata-only computer the prompt never leaves it. The agent can still recall in its own words.
+      if(await promptsStayHere(asAgent(row)))return;
       await chat.recall(row,last.item.text,paseo);
       lastMessage.set(agent.id,last.seqStart);
     }catch(err){await chat.notice(agent.id,"recall-status","Clyde recall unavailable: "+String(err));}

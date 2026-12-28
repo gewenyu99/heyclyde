@@ -5,8 +5,10 @@
  * the gate is local, so it works for OAuth-only setups and through an outage.
  */
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, rmSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { tempDir } from '../helpers.ts'
@@ -189,4 +191,101 @@ test('Clyde down: nothing is owed or blocked, and the agent hears Clyde is busy'
   assert.match(nudge, /busy right now/)
   assert.doesNotMatch(nudge, /refused/)
   assert.equal(run('PreToolUse', { session_id: 'd1', tool_name: 'Bash', tool_input: { command: 'ls' } }, T0 + 2), '')
+})
+
+test("a repository's address: never sent in metadata mode, and without its password in full mode", async () => {
+  const dir = tempDir('clyde-remote-')
+  dirs.push(dir)
+  const script = join(dir, 'clyde-hook.sh'), repo = join(dir, 'repo')
+  writeFileSync(script, CLYDE_HOOK_SH)
+  chmodSync(script, 0o700)
+  const git = (...args: string[]) => assert.equal(spawnSync('git', args, { env: { PATH: process.env.PATH, HOME: dir } }).status, 0)
+  git('init', '-q', repo)
+  git('-C', repo, 'remote', 'add', 'origin', 'x')
+  let body: Record<string, unknown> = {}
+  const server = http.createServer((req, res) => {
+    let text = ''
+    req.on('data', (d) => (text += d))
+    req.on('end', () => { if (req.url?.startsWith('/hooks/')) body = JSON.parse(text); res.end('') })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  const start = async (remote: string, mode: string, extra = {}) => {
+    git('-C', repo, 'remote', 'set-url', 'origin', remote)
+    body = {}
+    await new Promise<void>((resolve) => {
+      const child = spawn(script, ['claude', 'SessionStart'], {
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, CLYDE_CONFIG_DIR: join(dir, 'cfg'), CLYDE_HOOK_STATE_DIR: join(dir, 'state'), CLYDE_HOOK_NOW: String(T0),
+          MEMORY_HOOKS: mode, MEMORY_TOKEN: 't', MEMORY_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, NO_PROXY: '*', no_proxy: '*' },
+      })
+      child.stdout.resume()
+      child.stdin.end(JSON.stringify({ session_id: 'r1', cwd: repo, ...extra }))
+      child.on('close', () => resolve())
+    })
+    assert.equal(body.session_id, 'r1', 'the call was made')
+    return body.git_remote
+  }
+  try {
+    for (const [remote, sent] of [
+      ['https://ada:hunter2@github.com/kettle/tea.git', 'https://github.com/kettle/tea.git'],
+      ['https://ghp_token@github.com/kettle/tea.git', 'https://github.com/kettle/tea.git'],
+      ['https://ada:p@ss@example.com:8443/@kettle/tea.git', 'https://example.com:8443/@kettle/tea.git'],
+      ['ssh://git:hunter2@example.com/tea.git', 'ssh://git@example.com/tea.git'],
+      ['git@github.com:kettle/tea.git', 'git@github.com:kettle/tea.git'],
+      ['https://github.com/kettle/tea.git', 'https://github.com/kettle/tea.git'],
+    ]) assert.equal(await start(remote, 'full'), sent, remote)
+    // What the app itself says is cleaned too.
+    assert.equal(await start('x', 'full', { git_remote: 'https://ada:hunter2@example.com/a.git' }), 'https://example.com/a.git')
+    assert.equal(await start('https://ada:hunter2@github.com/kettle/tea.git', 'metadata'), undefined)
+    assert.ok(!JSON.stringify(body).includes('kettle/tea.git'))
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+})
+
+test("a sign-in that ended:the hook says so once a session, blocks nothing and stops sending", async () => {
+  const dir = tempDir('clyde-ended-')
+  dirs.push(dir)
+  const script = join(dir, 'clyde-hook.sh')
+  writeFileSync(script, CLYDE_HOOK_SH)
+  chmodSync(script, 0o700)
+  let calls = 0, status = 401
+  const server = http.createServer((req, res) => { calls++; req.resume(); res.writeHead(status); res.end() })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  const run = (event: string, payload: unknown, now: number, token = 'ended') => new Promise<string>((resolve) => {
+    const child = spawn(script, ['claude', event], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, CLYDE_CONFIG_DIR: join(dir, 'cfg'), CLYDE_HOOK_STATE_DIR: join(dir, 'state'), CLYDE_HOOK_NOW: String(now),
+        CLYDE_PASEO_AGENT: '', MEMORY_TOKEN: token, MEMORY_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, NO_PROXY: '*', no_proxy: '*' },
+    })
+    let out = ''
+    child.stdout.on('data', (d) => (out += d))
+    child.stdin.end(JSON.stringify(payload))
+    child.on('close', () => resolve(out.trim()))
+  })
+  const work = { session_id: 'e1', prompt: 'plan the billing webhook retry work for stripe' }
+  try {
+    const first = await run('UserPromptSubmit', work, T0)
+    assert.match(first, /signed out/)
+    assert.match(first, /curl -fsSL https:\/\/heyclyde\.me\/install \| sh/)
+    assert.doesNotMatch(first, /busy right now|refused/)
+    assert.equal(calls, 1)
+    assert.equal(await run('PreToolUse', { session_id: 'e1', tool_name: 'Bash', tool_input: { command: 'ls' } }, T0 + 1), '')
+    assert.equal(await run('UserPromptSubmit', { session_id: 'e1', prompt: 'now write the migration for the invoices table' }, T0 + 60), '', 'once is enough')
+    assert.match(await run('SessionStart', { session_id: 'e2' }, T0 + 70), /signed out/)
+    await run('Stop', { session_id: 'e1' }, T0 + 80)
+    assert.equal(calls, 1, 'nothing more was sent')
+    // A new token goes out at once, and an old one is tried again after an hour in case the server was wrong.
+    status = 200
+    assert.doesNotMatch(await run('SessionStart', { session_id: 'e3' }, T0 + 90, 'new'), /signed out/)
+    assert.ok(calls > 1)
+    status = 401
+    await run('UserPromptSubmit', { ...work, session_id: 'e4' }, T0 + 100)
+    const held = calls
+    status = 200
+    assert.doesNotMatch(await run('SessionStart', { session_id: 'e5' }, T0 + 3800), /signed out/)
+    assert.ok(calls > held)
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
 })

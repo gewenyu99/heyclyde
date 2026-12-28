@@ -71,7 +71,7 @@ Deno.test('a body over 500 characters overflows to <id>-detail.md for an agent u
   assert.ok(e.body.length <= 500 && e.body.endsWith('…'), e.body)
   assert.deepEqual(e.blobs.map((b: { name: string }) => b.name), [`${e.id}-detail.md`])
   assert.deepEqual(e.trimmed, { chars: e.body.length, artifact: `${e.id}-detail.md` })
-  await assert.rejects(validate(base, 'agent', 'agent', null, false), (e: Error) => e instanceof Refused && /artifact/.test(e.message) && /500/.test(e.message))
+  await assert.rejects(validate(base, 'agent', 'agent', null, false), (e: Error) => e instanceof Refused && /Shorten it/.test(e.message) && /500/.test(e.message) && !/artifact/.test(e.message))
   assert.equal((await validate({ ...base, long: true }, 'agent')).body.length, 501)
   assert.equal((await validate({ ...base, body: 'x'.repeat(500) }, 'agent')).body.length, 500)
   await assert.rejects(validate({ ...base, body: 'x'.repeat(4001), long: true }, 'agent'), /limit is 4000/)

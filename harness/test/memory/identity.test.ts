@@ -602,7 +602,9 @@ test('R19: the export carries every agent, binding and provenance row, and a res
     assert.equal(listed.find((t) => t.table === table)!.rows, sql(`select count(*)::int as n from memory.${table}`)[0].n)
     const dbRows = sql(`select * from memory.${table} order by ${order}`).map((r) =>
       table === 'agent' && r.device_id !== null && r.device_id !== undefined ? { ...r, device_id: Number(r.device_id) } : r)
-    assert.deepEqual(rowsOf(await page(table)), dbRows)
+    // The export keeps Postgres's own times, to the microsecond. JavaScript's stop at milliseconds.
+    const inMs = (r: Record<string, any>) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v && /(_at|_seen)$/.test(k) ? new Date(v).toISOString() : v]))
+    assert.deepEqual(rowsOf(await page(table)).map(inMs), dbRows)
   }
   const ndjson = [await page('agent'), await page('agent_binding'), await page('mcp_client'), await page('entry_provenance')].join('')
   sql('delete from memory.agent')

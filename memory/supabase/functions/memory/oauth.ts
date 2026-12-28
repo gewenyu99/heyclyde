@@ -2,13 +2,17 @@
 // client registration, the authorize and token endpoints. It hands the owner to a consent page at
 // site_url + /oauth/consent, which would normally be HTML. Supabase serves no HTML from its own domain, so the function
 // stands in with plain text there, and with JSON for the Worker at memory.heyclyde.me, which renders the pages (R46). It
-// emails the allowlisted owner a sign-in link, and the waiting window reloads itself
-// until that link is clicked, on this device or any other. The click signs the owner in on the server, approves the
-// request, and the window moves on to the client with its code.
-import { allowed, clientKey, DOMAIN, ensureAccount, entitlementOf, openSignup, viaProxy, welcome } from "./auth.ts";
-import { checkoutLink, geoBlocked, geoOf } from "./billing/entitlement.ts";
+// emails the allowlisted owner a sign-in link, and the waiting window shows a code and reloads itself until the link's page,
+// on this device or any other, gets that code and an Allow. Then the window moves on to the client.
+//
+// A request belongs to the browser that started its sign-in (START_COOKIE), whichever way: only that window shows the code
+// or goes on to the client, and nobody else can start another sign-in for the request while one is under way.
+import { allowed, clientKey, CLOSED, DOMAIN, ensureAccount, entitlementOf, openSignup, SITE, viaProxy, welcome } from "./auth.ts";
+import { codeFor, codeHash, hashOf, MAX_TRIES, randomToken, same, wrongCode } from "./codes.ts";
+import { geoBlocked, geoOf, NO_SEAT, SEATLESS } from "./billing/entitlement.ts";
 import { REFUSAL } from "./billing/regions.ts";
 import { root, secret, setting, sql } from "./db.ts";
+import * as installs from "./installs.ts";
 
 const AUTH = () => `${Deno.env.get("SUPABASE_URL")}/auth/v1`;
 const ID = /^[A-Za-z0-9_-]{8,100}$/;
@@ -34,21 +38,28 @@ const GOOGLE_PATH = /^\/[ra]\/[^/]+/;
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 // At most this many sign-in emails in 15 minutes, so the open consent page can't flood the owner's inbox.
 const MAX_EMAILS = 3;
-// With sign-in open (R38): at most 3 sign-in emails to one address an hour, from anywhere, and at most 5 sign-ins started
-// from one client address an hour.
-const MAX_PER_EMAIL = 3, MAX_PER_CLIENT = 5;
+// With sign-in open (R38): at most 5 sign-in emails to one person an hour, from anywhere, and at most 5 sign-ins started
+// from one client address an hour. That's room for one person to sign in to the site, the installer and two apps. The
+// installer's question before its email (/install/check) counts apart, since it sends nothing.
+const MAX_PER_EMAIL = 5, MAX_PER_CLIENT = 5, MAX_CHECKS = 20;
+// Emails to new people in any 24 hours, all together: the setting new_email_daily_max, else this. People already in aren't counted.
+const NEW_EMAILS_A_DAY = 30;
 const EMAIL = /^[^\s@<>"]{1,64}@[^\s@<>"]{1,255}\.[^\s@<>"]{2,63}$/;
-// A Google or GitHub sign-in is bound to the browser that started it: /oauth/provider sets this cookie to
+// Each cookie carries its request's id in its name, so two tabs finish two sign-ins.
+// START_COOKIE is the browser that started a request's sign-in. Its hash is on the row, and the window's code comes from it.
+// BIND_COOKIE: a Google or GitHub sign-in is bound to the browser that started it: /oauth/provider sets this cookie to
 // <authorization_id>.<bind> and puts bind in the callback's address, and /oauth/approve?direct=1 trades the code only when
-// both match. A callback opened in another browser, or one an attacker started and sent on, is refused before any code is
-// spent. __Host- keeps it on memory.heyclyde.me alone, and SameSite=Lax still sends it on the provider's redirect back.
+// both match. A callback opened in another browser is refused before any code is spent.
+// ALLOW_COOKIE is the browser that has the Allow page open.
+// __Host- keeps them on memory.heyclyde.me alone, and SameSite=Lax still sends them on the provider's redirect back.
+const START_COOKIE = "__Host-clyde_start";
 const BIND_COOKIE = "__Host-clyde_oauth";
 const ALLOW_COOKIE = "__Host-clyde_allow";
 const BIND = /^[A-Za-z0-9_-]{16,64}$/;
-const bindCookie = (value: string, maxAge: number) => `${BIND_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
-const allowCookie = (value: string, maxAge: number) => `${ALLOW_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
-export const CLEAR_BIND = bindCookie("", 0);
-export const CLEAR_ALLOW = allowCookie("", 0);
+const cookie = (name: string, id: string, value: string, maxAge: number) =>
+  `${name}_${id}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+// Longer than a row can live: 15 minutes to open the link and 15 more to press Allow. The row is what expires.
+const startCookie = (id: string, secret: string) => cookie(START_COOKIE, id, secret, 60 * 60);
 
 const text = (body: string, status = 200, headers: Record<string, string> = {}) =>
   new Response(body + "\n", { status, headers: { "content-type": "text/plain; charset=utf-8", ...headers } });
@@ -84,22 +95,27 @@ export function resourceMetadata(base: string) {
 
 export const resourceMetadataUrl = (base: string) => `${base}/.well-known/oauth-protected-resource`;
 
-function same(a: string, b: string) {
-  if (!a || !b || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
 function cookieOf(req: Request, name: string) {
   const jar = (req.headers.get("cookie") ?? "").split(/;\s*/);
   return jar.find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1) ?? "";
 }
 
+/** This browser's secret for this request, from its cookie, or "". */
+function startedWith(req: Request, id: string) {
+  const held = cookieOf(req, `${START_COOKIE}_${id}`);
+  return BIND.test(held) ? held : "";
+}
+
+/** Whether this browser started the sign-in on this row. */
+async function startedHere(req: Request, id: string, starter: unknown) {
+  const held = startedWith(req, id);
+  return Boolean(held) && same(await hashOf(held), String(starter ?? ""));
+}
+
 /** Whether this browser started the provider sign-in for this request (BIND_COOKIE). */
 function boundHere(req: Request, id: string, bind: string | null) {
   if (!bind || !BIND.test(bind)) return false;
-  return same(cookieOf(req, BIND_COOKIE), `${id}.${bind}`);
+  return same(cookieOf(req, `${BIND_COOKIE}_${id}`), `${id}.${bind}`);
 }
 
 function b64url(bytes: Uint8Array) {
@@ -109,15 +125,61 @@ function b64url(bytes: Uint8Array) {
 async function auth(path: string, init: RequestInit & { jwt?: string } = {}) {
   const headers: Record<string, string> = { apikey: Deno.env.get("SUPABASE_ANON_KEY") ?? "", "content-type": "application/json" };
   if (init.jwt) headers.authorization = `Bearer ${init.jwt}`;
-  const r = await fetch(`${AUTH()}${path}`, { ...init, headers, signal: AbortSignal.timeout(15_000) });
-  const body = await r.json().catch(() => ({}));
-  return { ok: r.ok, status: r.status, body };
+  try {
+    const r = await fetch(`${AUTH()}${path}`, { ...init, headers, signal: AbortSignal.timeout(15_000) });
+    const body = await r.json().catch(() => ({}));
+    return { ok: r.ok, status: r.status, body };
+  } catch (e) {
+    console.error(`Supabase Auth didn't answer: ${(e as Error).name}`);
+    return { ok: false, status: 503, body: { msg: "Supabase Auth didn't answer" } as Record<string, any> };
+  }
 }
 
-function waiting(p: Page, base: string, id: string, state: string, line: string, extra: Record<string, unknown> = {}) {
-  if (p.json) return page(p, state, line, 200, extra);
-  return text(`memory: ${line}\n\nThis page checks every few seconds and moves on by itself once you click the link.`, 200,
-    { refresh: `3; url=${base}/oauth/wait?authorization_id=${encodeURIComponent(id)}`, "cache-control": "no-store" });
+/** Supabase Auth can't right now, which says nothing about the sign-in. */
+const down = (r: { status: number }) => r.status === 429 || r.status >= 500;
+const BUSY = "Clyde's sign-in server is busy.";
+
+/** The window that asked, while it waits. After an email it shows the code that the link's page asks for. */
+async function waiting(p: Page, req: Request, base: string, id: string, state: string, line: string, sent: { to: string; secret: string } | null) {
+  const code = sent ? await codeFor(sent.secret) : "";
+  const extra = sent ? { email: sent.to, code } : {};
+  const headers = { "set-cookie": startCookie(id, sent?.secret ?? startedWith(req, id)) };
+  if (p.json) return page(p, state, line, 200, extra, headers);
+  return text(`memory: ${line}${code ? `\n\nThe link's page asks for this code: ${code}` : ""}\n\nThis page checks every few seconds and moves on by itself once you allow it there.`, 200,
+    { ...headers, refresh: `3; url=${base}/oauth/wait?authorization_id=${encodeURIComponent(id)}`, "cache-control": "no-store" });
+}
+
+/** For any browser but the one that started this sign-in, whatever state it's in. */
+const elsewhere = (p: Page, status = 200) =>
+  page(p, "elsewhere", "this sign-in is open in another browser window. Finish it there, or start connecting again from the app.", status);
+
+/** Starts this request's sign-in in this browser, or starts it over. Null when another browser has one under way. Everything
+ * an earlier try left on the row goes. */
+async function start(req: Request, id: string, verifier: string): Promise<{ secret: string; starter: string } | null> {
+  const secret = startedWith(req, id) || randomToken();
+  const starter = await hashOf(secret);
+  const [row] = await sql`insert into memory.oauth_consent as c (authorization_id, code_verifier, starter, code_hash)
+    values (${id}, ${verifier}, ${starter}, ${await codeHash(id, await codeFor(secret))})
+    on conflict (authorization_id) do update set
+      code_verifier = excluded.code_verifier,
+      starter = excluded.starter,
+      code_hash = excluded.code_hash,
+      tries = 0,
+      sent_to = null,
+      deciding_at = null,
+      held_redirect = null,
+      failed = null,
+      client_name = null,
+      redirect_url = null,
+      pending_jwt = null,
+      pending_user = null,
+      decision_token = null,
+      callback_uri = null,
+      direct = false,
+      created_at = now()
+    where c.starter = excluded.starter or c.created_at <= now() - ${FRESH}::interval
+    returning authorization_id`;
+  return row ? { secret, starter } : null;
 }
 
 function masked(email: string) {
@@ -126,46 +188,39 @@ function masked(email: string) {
 }
 
 /** Where Supabase sends the owner: email the sign-in link once per request, then wait. */
-async function consent(p: Page, base: string, id: string) {
-  const [row] = await sql`select created_at > now() - ${FRESH}::interval as fresh from memory.oauth_consent
-    where authorization_id = ${id}`;
-  if (row?.fresh) return waiting(p, base, id, "check_email", "the sign-in link is in your email.");
+async function consent(p: Page, req: Request, base: string, id: string) {
   const emails = await sql`select email from memory.allowed_email order by email limit 2`;
   if (!emails.length) return page(p, "error", "connecting a client needs an allowed email.", 500);
   // Several allowlisted addresses (Wen and the reviewer account, R55): the page asks which, and only those get a link.
-  if (emails.length > 1) return await emailForm(p, id);
+  if (emails.length > 1) return await emailForm(p, req, id);
   const [{ n }] = await sql`select count(*)::int as n from memory.oauth_consent where created_at > now() - ${FRESH}::interval`;
   if (n >= MAX_EMAILS) return page(p, "error", "too many sign-ins in the last 15 minutes. Try again later.", 429);
 
-  return sendLink(p, base, id, emails[0].email, false);
+  return sendLink(p, req, base, id, emails[0].email, false);
 }
 
 /** Store a PKCE verifier for this request and email the sign-in link that lands on /oauth/approve. */
-async function sendLink(p: Page, base: string, id: string, email: string, create: boolean) {
-  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+async function sendLink(p: Page, req: Request, base: string, id: string, email: string, create: boolean, unsent = async () => {}) {
+  const verifier = randomToken(32);
   const challenge = b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
-  await sql`insert into memory.oauth_consent (authorization_id, code_verifier) values (${id}, ${verifier})
-    on conflict (authorization_id) do update set
-      code_verifier = excluded.code_verifier,
-      client_name = null,
-      redirect_url = null,
-      pending_jwt = null,
-      pending_user = null,
-      decision_token = null,
-      callback_uri = null,
-      direct = false,
-      created_at = now()`;
+  const mine = await start(req, id, verifier);
+  if (!mine) {
+    await unsent();
+    return elsewhere(p, 409);
+  }
   const redirect = encodeURIComponent(`${base}/oauth/approve?authorization_id=${encodeURIComponent(id)}`);
   const sent = await auth(`/otp?redirect_to=${redirect}`, {
     method: "POST",
     body: JSON.stringify({ email, create_user: create, code_challenge: challenge, code_challenge_method: "s256" }),
   });
   if (!sent.ok) {
-    await sql`delete from memory.oauth_consent where authorization_id = ${id}`;
-    return page(p, "error", `couldn't send the sign-in email (${sent.body.msg ?? sent.body.error_description ?? sent.status}).`, 502);
+    await unsent();
+    await sql`delete from memory.oauth_consent where authorization_id = ${id} and code_verifier = ${verifier}`;
+    return askAgain(p, req, id, email, notSent(sent), 502);
   }
   const to = masked(email);
-  return waiting(p, base, id, "check_email", `sent a sign-in link to ${to}. Open it on any device to connect.`, { email: to });
+  await sql`update memory.oauth_consent set sent_to = ${to} where authorization_id = ${id} and code_verifier = ${verifier}`;
+  return waiting(p, req, base, id, "check_email", `sent a sign-in link to ${to}. Open it on any device to connect.`, { to, secret: mine.secret });
 }
 
 let providerCache: { at: number; list: string[] } | null = null;
@@ -193,9 +248,11 @@ async function enabledProviders(): Promise<string[]> {
 
 /** With sign-in open (R38), the consent page asks for an email first: state ask_email for the Worker's page, a plain
  * form for a caller straight to the function. The form posts back to the same URL. */
-async function emailForm(p: Page, id: string) {
-  const [key, providers] = await Promise.all([setting("turnstile_site_key"), enabledProviders()]);
-  if (p.json) return page(p, "ask_email", "enter your email and we'll send a sign-in link.", 200, await askData(id));
+async function emailForm(p: Page, req: Request, id: string) {
+  // The browser gets its cookie with the form, so a form sent twice is still one browser. It counts for nothing until then.
+  const headers = { "set-cookie": startCookie(id, startedWith(req, id) || randomToken()) };
+  if (p.json) return page(p, "ask_email", "enter your email and we'll send a sign-in link.", 200, await askData(id), headers);
+  const providers = await enabledProviders();
   const links = providers.length
     ? `<p>${providers.map((pr) => `<a href="/oauth/provider?authorization_id=${encodeURIComponent(id)}&provider=${pr}">Continue with ${pr === "google" ? "Google" : "GitHub"}</a>`).join(" | ")}</p>`
     : "";
@@ -205,7 +262,7 @@ async function emailForm(p: Page, id: string) {
 <form method="post" action="?authorization_id=${encodeURIComponent(id)}"><label>Your email <input type="email" name="email" required autofocus></label>
 <label>Password, only if your account has one <input type="password" name="password" autocomplete="current-password"></label>
 <button type="submit">Send the link</button></form></body></html>`,
-    { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    { status: 200, headers: { ...headers, "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
 /** What the Worker needs to draw the email form: where it posts, Turnstile's site key and the social sign-ins on offer. */
@@ -220,14 +277,67 @@ async function askData(id: string) {
 
 /** R80: a sign-up the person can fix by trying again (a bad address, a Turnstile check that didn't pass) puts the form
  * back with what they typed and the reason, rather than a dead end. Nothing is written or sent. */
-async function askAgain(p: Page, id: string, email: string, error: string) {
-  return page(p, "ask_email", error, 400, { ...(await askData(id)), email: email.slice(0, 254), error });
+async function askAgain(p: Page, req: Request, id: string, email: string, error: string, status = 400) {
+  return page(p, "ask_email", error, status, { ...(await askData(id)), email: email.slice(0, 254), error },
+    { "set-cookie": startCookie(id, startedWith(req, id) || randomToken()) });
+}
+
+const notSent = (sent: { status: number; body: Record<string, any> }) =>
+  `Couldn't send the sign-in email (${sent.body.msg ?? sent.body.error_description ?? sent.status}). Try again in a minute.`;
+
+/** Why a sign-in can't go ahead: its page's state, the reason in words, and the status. */
+type No = { state: "error" | "closed" | "no_seat"; why: string; status: number };
+const UNSURE: No = { state: "error", why: "Clyde couldn't check sign-ups just now, and nothing was sent. Try again in a minute.", status: 503 };
+const FULL: No = {
+  state: "no_seat", status: 403,
+  why: "No free accounts are open right now, so Clyde can't take new people. No email was sent. If you already have an account, use the address you signed up with.",
+};
+
+/** Whether this address may sign in, before anything is sent: a new person needs sign-up open and a free seat, or an invite.
+ * Someone already in always may. */
+async function standing(email: string, invited = false): Promise<{ fresh: boolean } | No> {
+  try {
+    const open = await openSignup();
+    if (!open && !invited) return await welcome(email) ? { fresh: false } : { state: "closed", why: CLOSED, status: 403 };
+    const [{ is }] = await root`select memory.signup_standing(${email}) as is`;
+    if (is === "known") return { fresh: false };
+    if (is === "try_again") return UNSURE;
+    if (is === "full" && !invited) {
+      await root`select memory.count_signup('full')`;
+      return FULL;
+    }
+    return { fresh: true };
+  } catch (e) {
+    console.error("standing:", (e as Error).name);
+    return UNSURE;
+  }
+}
+
+/** Counts one try before it's made, so tries sent together can't pass a limit. unsent() takes back an email that didn't go
+ * out. passed: this person came through sign-up's checks, which a free seat asks for. */
+async function counted(req: Request, kind: "email" | "provider" | "password" | "check", email: string,
+  o: { fresh?: boolean; passed?: boolean } = {}): Promise<{ unsent: () => Promise<void> } | No> {
+  try {
+    const daily = Number.parseInt(await setting("new_email_daily_max"), 10);
+    const [r] = await root`select * from memory.reserve_email(${await clientKey(req)}, ${email}, ${kind}, ${Boolean(o.fresh)}, ${Boolean(o.passed)},
+      ${MAX_PER_EMAIL}, ${kind === "check" ? MAX_CHECKS : MAX_PER_CLIENT}, ${daily >= 0 ? daily : NEW_EMAILS_A_DAY})`;
+    if (r.why === "address") return { state: "error", why: "Too many sign-in emails to that address in the last hour. Try again later.", status: 429 };
+    if (r.why === "client") return { state: "error", why: "Too many sign-ins from your address in the last hour. Try again later.", status: 429 };
+    if (r.why === "day") {
+      return { state: "error", why: "Clyde has sent all the sign-up emails it sends new people in a day. No email was sent. Try again tomorrow.", status: 429 };
+    }
+    if (r.why) return UNSURE;
+    return { unsent: async () => { await root`select memory.unsend_email(${r.id})`; } };
+  } catch (e) {
+    console.error("counted:", (e as Error).name);
+    return UNSURE;
+  }
 }
 
 /** POST /oauth/consent with sign-in open: email a sign-in link to whoever asked, creating their account. Refused from a
  * blocked country (451), straight to the function rather than through memory.heyclyde.me unless the email is allowlisted
  * (403), and past the hourly caps (429). Nothing is written or sent for a refusal. */
-type Form = { email: string; human: string; password: string; decision: string; decisionToken: string };
+type Form = { email: string; human: string; password: string; decision: string; decisionToken: string; code: string };
 
 /** A consent POST's fields, from a form or JSON, read once: email, Turnstile, password, or Allow/Deny fields. */
 async function readForm(req: Request): Promise<Form> {
@@ -242,9 +352,10 @@ async function readForm(req: Request): Promise<Form> {
         password: String(body?.password ?? ""),
         decision: String(body?.decision ?? ""),
         decisionToken: String(body?.decision_token ?? ""),
+        code: String(body?.code ?? ""),
       };
     } catch {
-      return { email: "", human: "", password: "", decision: "", decisionToken: "" };
+      return { email: "", human: "", password: "", decision: "", decisionToken: "", code: "" };
     }
   }
   const form = new URLSearchParams(raw);
@@ -254,6 +365,7 @@ async function readForm(req: Request): Promise<Form> {
     password: form.get("password") ?? "",
     decision: form.get("decision") ?? "",
     decisionToken: form.get("decision_token") ?? "",
+    code: form.get("code") ?? "",
   };
 }
 
@@ -261,7 +373,7 @@ async function signUp(p: Page, req: Request, base: string, id: string, form: For
   let { email } = form;
   const human = form.human;
   email = email.trim().toLowerCase();
-  if (!EMAIL.test(email)) return askAgain(p, id, email, "That isn't an email address. Check it and send again.");
+  if (!EMAIL.test(email)) return askAgain(p, req, id, email, "That isn't an email address. Check it and send again.");
   const proxied = await viaProxy(req);
   if (!proxied && !(await allowed(email))) return page(p, "error", `sign in at ${DOMAIN}, not this address.`, 403);
   if (geoBlocked(geoOf(req, proxied))) return page(p, "blocked", REFUSAL, 451);
@@ -269,16 +381,12 @@ async function signUp(p: Page, req: Request, base: string, id: string, form: For
   // R54: Turnstile says a person sent it. With no secret set, the door stays shut rather than open to bots.
   const check = await turnstile(human, client);
   if (check === null) return page(p, "error", "sign-up isn't ready yet. Try again later.", 503);
-  if (!check) return askAgain(p, id, email, "Clyde couldn't tell a person sent that. Wait for the check to finish, then send again.");
-  const [{ to, from }] = await sql`select
-      count(*) filter (where email = ${email})::int as to,
-      count(*) filter (where client = ${client})::int as from
-    from memory.signup_attempt where at > now() - interval '1 hour'`;
-  if (to >= MAX_PER_EMAIL) return page(p, "error", "too many sign-in emails to that address in the last hour. Try again later.", 429);
-  if (from >= MAX_PER_CLIENT) return page(p, "error", "too many sign-ins from your address in the last hour. Try again later.", 429);
-  await sql`delete from memory.signup_attempt where at < now() - interval '1 day'`;
-  await sql`insert into memory.signup_attempt (client, email) values (${client}, ${email})`;
-  return sendLink(p, base, id, email, create);
+  if (!check) return askAgain(p, req, id, email, "Clyde couldn't tell a person sent that. Wait for the check to finish, then send again.");
+  const who = await standing(email);
+  if ("why" in who) return who.state === "error" ? askAgain(p, req, id, email, who.why, who.status) : page(p, who.state, who.why, who.status, { retry: true });
+  const go = await counted(req, "email", email, { fresh: who.fresh, passed: true });
+  if ("why" in go) return askAgain(p, req, id, email, go.why, go.status);
+  return sendLink(p, req, base, id, email, create, go.unsent);
 }
 
 const TURNSTILE_URL = () => Deno.env.get("MEMORY_TURNSTILE_URL") || "https://challenges.cloudflare.com/turnstile/v0/siteverify";
@@ -317,20 +425,22 @@ function clientAllowed(uri: string) {
  * and a cancelled or failed one offers this request's sign-in page again. */
 async function approve(p: Page, req: Request, id: string, code: string | null, error: { code: string | null; text: string | null },
   direct = false, bind: string | null = null) {
-  const [row] = await sql`select code_verifier, redirect_url, pending_jwt, client_name from memory.oauth_consent
-    where authorization_id = ${id} and created_at > now() - ${FRESH}::interval`;
+  const row = await pendingRow(id);
   if (!row) return page(p, "expired", "that sign-in expired. Start connecting again from the app.", 410);
+  // Reloaded in the browser that has the Allow page open: the same page again.
+  if (row.pending_jwt && allowsHere(req, id, row)) return await ask(p, id, row);
   if (direct && !code) {
     const line = error.code === "access_denied"
       ? "sign-in was cancelled at the provider. Nothing was shared. Go back to sign-in to try again or use your email."
       : `the provider couldn't sign you in${error.text ? ` (${error.text.slice(0, 200)})` : ""}. Go back to sign-in to try again or use your email.`;
     return page(p, error.code === "access_denied" ? "denied" : "error", line, 400, { retry: true });
   }
-  if (direct && !boundHere(req, id, bind)) {
+  if (direct && !(boundHere(req, id, bind) && await startedHere(req, id, row.starter))) {
     return page(p, "error", "that sign-in didn't start in this browser, so Clyde ignored it. Go back to sign-in and start again here.", 403, { retry: true });
   }
+  if (row.failed) return ended(p, String(row.failed));
   // A link works once. Opened again after it already approved/denied this request, it's done, not failed.
-  if (!code && row.redirect_url && !row.pending_jwt) {
+  if (row.redirect_url && !row.pending_jwt) {
     let denied = false;
     try { denied = Boolean(new URL(String(row.redirect_url)).searchParams.get("error")); } catch { /* ignore */ }
     if (denied) {
@@ -340,23 +450,82 @@ async function approve(p: Page, req: Request, id: string, code: string | null, e
     return page(p, "connected", `connected${row.client_name ? ` ${row.client_name}` : ""}. Go back to the window that asked. It finishes by itself.`, 200);
   }
   if (!code) return page(p, "error", `that sign-in link didn't work. ${error.text ?? ""}`.trim(), 400);
+  if (!row.code_verifier) return page(p, "error", "that sign-in link was already used. Go back to the window that asked and start again.", 400);
+  // A sign-in from before codes has none to ask for.
+  if (!row.starter || !row.code_hash) return page(p, "expired", "that sign-in expired. Start connecting again from the app.", 410);
 
   const session = await auth("/token?grant_type=pkce", {
     method: "POST", body: JSON.stringify({ auth_code: code, code_verifier: row.code_verifier }),
   });
+  if (down(session)) return page(p, "error", `${BUSY} Reload this page to try again.`, 503);
   // This session only approves. It lapses within the hour, and its refresh token is never kept.
   const jwt = session.body.access_token, user = session.body.user;
   if (!session.ok || !jwt) {
     return direct
       ? page(p, "error", "that sign-in code didn't work or was already used. Go back to sign-in and start again.", 400, { retry: true })
-      : page(p, "error", "that sign-in link didn't work. Start connecting again from the app.", 400);
+      : page(p, "error", "that sign-in link didn't work. If you asked for more than one, use the newest email. Otherwise start connecting again from the app.", 400);
   }
   const proxied = await viaProxy(req);
-  if (direct && user?.email && !(await allowed(user.email)) && geoBlocked(geoOf(req, proxied))) {
+  if (user?.email && !(await allowed(user.email)) && geoBlocked(geoOf(req, proxied))) {
     return page(p, "blocked", REFUSAL, 451);
   }
-  return await finish(p, id, jwt, user, direct);
+  return await finish(p, id, jwt, user, direct, row.code_verifier, { checked: true });
 }
+
+const FAILED = "too many wrong codes, so that sign-in ended. Start connecting again from the app.";
+
+/** Ends a sign-in that can't go on, and leaves why for its waiting window. */
+const over = (id: string, verifier: string, why: string) => sql`update memory.oauth_consent set failed = ${why}, code_verifier = ''
+  where authorization_id = ${id} and code_verifier = ${verifier}`;
+
+/** The page for a sign-in that ended. */
+function ended(p: Page, why: string, headers: Record<string, string> = {}) {
+  if (why === "closed") return page(p, "closed", CLOSED, 403, {}, headers);
+  if (SEATLESS[why]) return page(p, "no_seat", SEATLESS[why], 403, { retry: true }, headers);
+  return page(p, "error", FAILED, 403, {}, headers);
+}
+
+/** Why a new person who just signed in has no free seat, or null when they have one, a plan, or something in Clyde already. */
+async function seatless(user: Record<string, any>, jwt: string, checked: boolean): Promise<string | null> {
+  const id = String(user.id ?? "").toLowerCase();
+  if (!UUID.test(id)) return null;
+  try {
+    const why = await ensureAccount(id, String(user.email), true, jwt, { checked });
+    if (!["full", "same_person", "try_again"].includes(why) || !(await openSignup())) return null;
+    return (await root`select 1 from memory.entitlement where owner_id = ${id}::uuid`).length ? null : why;
+  } catch (e) {
+    console.error("seatless:", (e as Error).name);
+    return "try_again";
+  }
+}
+
+/** This request's row while it's fresh. */
+async function pendingRow(id: string) {
+  const [row] = await sql`select code_verifier, starter, code_hash, sent_to, failed, redirect_url, held_redirect, pending_jwt, pending_user,
+      decision_token, callback_uri, client_name, direct
+    from memory.oauth_consent where authorization_id = ${id} and created_at > now() - ${FRESH}::interval`;
+  return row;
+}
+
+/** Whether this browser has this request's Allow page open. The row's token is <the form's half>.<the cookie's half>. */
+function allowsHere(req: Request, id: string, row: Record<string, any>) {
+  const [, half = ""] = String(row.decision_token ?? "").split(".");
+  return Boolean(half) && same(cookieOf(req, `${ALLOW_COOKIE}_${id}`), `${id}.${half}`);
+}
+
+/** The signed-in user a row keeps, whichever way the driver gives the JSON back. */
+function userOf(row: Record<string, any>): Record<string, any> {
+  let raw: unknown = row.pending_user ?? {};
+  if (typeof raw === "string") {
+    try { raw = JSON.parse(raw); } catch { raw = {}; }
+  }
+  return (raw && typeof raw === "object" ? raw : {}) as Record<string, any>;
+}
+
+/** Forgets the sign-in on a row whose decision is over, keeping where its window goes next. */
+const spend = (id: string, token: string) => sql`update memory.oauth_consent
+  set pending_jwt = null, pending_user = null, decision_token = null, held_redirect = null, deciding_at = null, code_verifier = ''
+  where authorization_id = ${id} and decision_token = ${token}`;
 
 /** Call Supabase Auth's /consent, write admin_audit, and record an approved app on the owner's account. */
 async function applyConsent(
@@ -370,12 +539,13 @@ async function applyConsent(
   user: Record<string, any>,
   extraAudit: Record<string, unknown> = {},
   headers: Record<string, string> = {},
-): Promise<{ redirect?: string; error?: Response }> {
+): Promise<{ redirect?: string; error?: Response; busy?: boolean }> {
   const decided = await auth(`/oauth/authorizations/${encodeURIComponent(id)}/consent`, {
     method: "POST",
     jwt,
     body: JSON.stringify({ action }),
   });
+  if (down(decided)) return { busy: true };
   if (!decided.ok || !decided.body.redirect_url) {
     return { error: page(p, "error", `couldn't ${action} that request (${decided.status}).`, 502, {}, headers) };
   }
@@ -392,6 +562,15 @@ async function applyConsent(
   return { redirect: String(decided.body.redirect_url) };
 }
 
+/** Leaves where a direct sign-in goes for its own browser to collect at /oauth/wait. */
+async function onward(id: string, redirect: string, name: string, headers: Record<string, string>) {
+  await sql`update memory.oauth_consent set redirect_url = ${redirect}, client_name = ${name}, created_at = now() where authorization_id = ${id}`;
+  return new Response(null, {
+    status: 303,
+    headers: { ...headers, location: `/oauth/wait?authorization_id=${encodeURIComponent(id)}`, "cache-control": "no-store" },
+  });
+}
+
 /** Deliver an approved redirect to the direct caller or the waiting window, respecting form-action 'self'. */
 async function complete(
   p: Page,
@@ -399,86 +578,116 @@ async function complete(
   redirect: string,
   name: string,
   user: Record<string, any>,
+  jwt: string,
   direct: boolean,
   headers: Record<string, string> = {},
 ): Promise<Response> {
-  if (direct && p.json) {
-    await sql`insert into memory.oauth_consent (authorization_id, code_verifier, redirect_url, client_name, direct)
-      values (${id}, '', ${redirect}, ${name}, true)
-      on conflict (authorization_id) do update
-      set code_verifier = '', redirect_url = excluded.redirect_url, client_name = excluded.client_name,
-        pending_jwt = null, pending_user = null, decision_token = null, callback_uri = null, direct = true, created_at = now()`;
-    return new Response(null, {
-      status: 303,
-      headers: { ...headers, location: `/oauth/wait?authorization_id=${encodeURIComponent(id)}`, "cache-control": "no-store" },
-    });
-  }
+  // The browser that started a direct sign-in is the one that pressed Allow, and /oauth/wait answers only that one.
+  if (direct && p.json) return await onward(id, redirect, name, headers);
   if (direct) {
     await sql`delete from memory.oauth_consent where authorization_id = ${id}`;
     return new Response(null, { status: 302, headers: { ...headers, location: redirect, "cache-control": "no-store" } });
   }
   await sql`update memory.oauth_consent set redirect_url = ${redirect}, client_name = ${name} where authorization_id = ${id}`;
-  const full = await freeTierFull(user);
-  return page(p, "connected", `connected ${name}. Go back to the window that asked. It finishes by itself.${full ? ` ${full.line}` : ""}`, 200,
-    { client: name, ...(full ? { free_full: true, checkout_url: full.url } : {}) }, headers);
+  const full = await freeTierFull(user, jwt);
+  return page(p, "connected", `connected ${name}. Go back to the window that asked. It finishes by itself.${full ? ` But ${NO_SEAT}` : ""}`, 200,
+    { client: name, ...(full ? { free_full: true } : {}) }, headers);
 }
 
-/** With a signed-in session: refuse disallowed callbacks immediately, or show an explicit Allow step naming the client
- * and callback host before calling Supabase Auth's /consent. Direct browser sign-ins bounce through /oauth/wait on decision. */
-async function finish(p: Page, id: string, jwt: string, user: Record<string, any>, direct: boolean): Promise<Response> {
+/** With a signed-in session: keep it on the row for the one browser that has it open, and ask there. Nothing is approved here. */
+async function finish(p: Page, id: string, jwt: string, user: Record<string, any>, direct: boolean, verifier: string,
+  o: { cookies?: string[]; checked?: boolean } = {}): Promise<Response> {
   // A Google or GitHub account counts only with an email the provider verified, the same bar an email link sets.
   if (!(user?.email && user.email_confirmed_at)) {
     return page(p, "error", "that account has no verified email, so Clyde can't tell whose it is. Verify the email with your provider, or sign in with your email.", 403);
   }
   if (!(await openSignup() || await welcome(user.email))) {
-    return page(p, "error", "that account isn't on Clyde's allowlist.", 403);
+    await over(id, verifier, "closed");
+    return page(p, "closed", CLOSED, 403);
   }
-  const details = await auth(`/oauth/authorizations/${encodeURIComponent(id)}`, { jwt });
-  if (!details.ok) return page(p, "error", `Supabase didn't recognize that request (${details.body.msg ?? details.status}).`, 400);
-  const name = String(details.body.client?.name ?? details.body.client?.client_name ?? "an app");
-  if (details.body.redirect_url) {
-    return await complete(p, id, String(details.body.redirect_url), name, user, direct);
+  const no = await seatless(user, jwt, Boolean(o.checked));
+  if (no) {
+    await over(id, verifier, no);
+    return page(p, "no_seat", SEATLESS[no], no === "try_again" ? 503 : 403, { retry: true });
   }
-  const target = String(details.body.redirect_uri ?? "");
-  if (!clientAllowed(target)) {
-    const out = await applyConsent(p, jwt, id, details, "deny", name, target, user);
-    if (out.error) return out.error;
-    console.warn(`memory: oauth_deny for ${name}: redirect_uri ${target}`);
-    if (!direct) await sql`update memory.oauth_consent set redirect_url = ${out.redirect!} where authorization_id = ${id}`;
-    return page(p, "refused", `refused ${name}. Its callback, ${target}, isn't one Clyde approves (Claude, ChatGPT, OpenAI, Antigravity, Grok, the Gemini app, or localhost).`, 403,
-      { client: name, callback: target });
-  }
-  const formToken = b64url(crypto.getRandomValues(new Uint8Array(24)));
-  const cookieBind = b64url(crypto.getRandomValues(new Uint8Array(24)));
-  const token = `${formToken}.${cookieBind}`;
+  const cookieBind = randomToken();
   const storedUser = { id: user.id ?? null, email: user.email, email_confirmed_at: user.email_confirmed_at };
-  await sql`insert into memory.oauth_consent (
-      authorization_id, code_verifier, client_name, redirect_url,
-      pending_jwt, pending_user, decision_token, callback_uri, direct
-    ) values (
-      ${id}, '', ${name}, null,
-      ${jwt}, ${sql.json(storedUser)}, ${token}, ${target}, ${direct}
-    )
-    on conflict (authorization_id) do update set
+  // Only over the sign-in this session came from: one started over meanwhile keeps its own.
+  const [row] = await sql`update memory.oauth_consent set
       code_verifier = '',
-      client_name = excluded.client_name,
-      redirect_url = null,
-      pending_jwt = excluded.pending_jwt,
-      pending_user = excluded.pending_user,
-      decision_token = excluded.decision_token,
-      callback_uri = excluded.callback_uri,
-      direct = excluded.direct,
-      created_at = now()`;
-  const host = callbackHost(target);
-  const cookie = allowCookie(`${id}.${cookieBind}`, 15 * 60);
+      pending_jwt = ${jwt},
+      pending_user = ${sql.json(storedUser)},
+      decision_token = ${`${randomToken()}.${cookieBind}`},
+      direct = ${direct},
+      created_at = now()
+    where authorization_id = ${id} and code_verifier = ${verifier}
+    returning decision_token, direct, pending_jwt, pending_user, callback_uri, client_name, held_redirect`;
+  if (!row) return page(p, "error", "that sign-in was started over. Go back to the window that asked.", 409);
+  const res = await ask(p, id, row);
+  for (const c of [cookie(ALLOW_COOKIE, id, `${id}.${cookieBind}`, 15 * 60), ...(o.cookies ?? [])]) res.headers.append("set-cookie", c);
+  return res;
+}
+
+/** What this account's saved apps call the one that comes back to this address, or null unless they agree on one name. A
+ * program on this computer picks a new port each time, so its port doesn't count. */
+async function savedName(user: Record<string, any>, target: string): Promise<string | null> {
+  if (!UUID.test(String(user?.id ?? ""))) return null;
+  const port = "^(https?://(?:localhost|127[.]0[.]0[.]1|\\[::1\\])):[0-9]+";
+  // An account's first app is saved under its id, so its approval has the name.
+  const names = await sql`select distinct case when app.value->>'name' = app.key then g.after->>'name' else app.value->>'name' end as name
+    from memory.account a
+    cross join lateral jsonb_each(coalesce(to_jsonb(a)->'oauth_apps', '{}'::jsonb)) app
+    join memory.admin_audit g on g.action = 'oauth_approve' and g.target = 'client:' || app.key
+    where a.owner_id = ${String(user.id)}::uuid and app.value->>'revoked_at' is null
+      and regexp_replace(regexp_replace(g.after->>'redirect_uri', '[?#].*$', ''), ${port}, '\\1') = regexp_replace(${target}, ${port}, '\\1')
+    limit 2`.catch((e) => { console.error("saved app name:", e.message); return []; });
+  return names.length === 1 && names[0].name ? String(names[0].name) : null;
+}
+
+/** The Allow step, naming the client, its callback and the account. A client whose callback isn't approved is refused here. An
+ * emailed link's page also asks for the code the waiting window shows, since that window is where the approval goes. */
+async function ask(p: Page, id: string, row: Record<string, any>, error = "", status = 200, typed = ""): Promise<Response> {
+  const user = userOf(row), jwt = String(row.pending_jwt), direct = Boolean(row.direct);
+  let name = String(row.client_name ?? "an app"), target = String(row.callback_uri ?? "");
+  if (!target) {
+    const details = await auth(`/oauth/authorizations/${encodeURIComponent(id)}`, { jwt });
+    if (down(details)) return page(p, "error", `${BUSY} You're signed in, and nothing was lost. Try again in a minute.`, 503, { reopen: true });
+    if (!details.ok) {
+      await spend(id, String(row.decision_token));
+      return page(p, "error", `Supabase didn't recognize that request (${details.body.msg ?? details.status}).`, 400);
+    }
+    name = String(details.body.client?.name ?? details.body.client?.client_name ?? "an app");
+    // An app this account approved before comes back already settled, with only where it goes. It still waits for Allow, since
+    // approving it once says nothing about who is asking now.
+    const settled = details.body.redirect_url ? String(details.body.redirect_url) : null;
+    target = settled ? settled.split(/[?#]/)[0] : String(details.body.redirect_uri ?? "");
+    if (settled) name = await savedName(user, target) ?? name;
+    if (!clientAllowed(target)) {
+      let redirect: string | null = null;
+      if (!settled) {
+        const out = await applyConsent(p, jwt, id, details, "deny", name, target, user);
+        if (out.busy) return page(p, "error", `${BUSY} Try again in a minute.`, 503, { reopen: true });
+        if (out.error) return out.error;
+        redirect = out.redirect!;
+      }
+      await spend(id, String(row.decision_token));
+      if (!direct && redirect) await sql`update memory.oauth_consent set redirect_url = ${redirect} where authorization_id = ${id}`;
+      return refused(p, name, target);
+    }
+    await sql`update memory.oauth_consent set client_name = ${name}, callback_uri = ${target}, held_redirect = ${settled}
+      where authorization_id = ${id} and decision_token = ${row.decision_token}`;
+  }
+  const host = callbackHost(target), [formToken] = String(row.decision_token).split(".");
   if (p.json) {
-    return page(p, "confirm_allow", `Allow ${name} to use your Clyde? Callback: ${host}.`, 200, {
+    return page(p, "confirm_allow", error || `Allow ${name} to use your Clyde? Callback: ${host}.`, status, {
       client: name,
       callback: target,
       callback_host: host,
       email: String(user.email),
       decision_token: formToken,
-    }, { "set-cookie": cookie });
+      ...(direct ? {} : { needs_code: true, typed: typed.slice(0, 20) }),
+      ...(error ? { error } : {}),
+    });
   }
   const action = `approve?authorization_id=${encodeURIComponent(id)}`;
   return new Response(
@@ -488,109 +697,122 @@ async function finish(p: Page, id: string, jwt: string, user: Record<string, any
 <p>Signed in as <strong>${esc(String(user.email))}</strong>.</p>
 <p>Callback host: <code>${esc(host)}</code></p>
 <p>Callback URL: <code>${esc(target)}</code></p>
-<form method="post" action="${esc(action)}">
+${error ? `<p role="alert">${esc(error)}</p>\n` : ""}<form method="post" action="${esc(action)}">
 <input type="hidden" name="decision_token" value="${esc(formToken)}">
-<button type="submit" name="decision" value="allow">Allow ${esc(name)}</button>
-<button type="submit" name="decision" value="deny">Deny</button>
+${direct ? "" : `<p><label>Code from the window that asked <input name="code" value="${esc(typed.slice(0, 20))}" autocomplete="off" autocapitalize="characters" required></label></p>
+<p>Only type a code you see in your own window. If someone gave you one, press Deny.</p>
+`}<button type="submit" name="decision" value="allow">Allow ${esc(name)}</button>
+<button type="submit" name="decision" value="deny" formnovalidate>Deny</button>
 </form></body></html>`,
-    {
-      status: 200,
-      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "set-cookie": cookie },
-    },
+    { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } },
   );
 }
 
-/** POST /oauth/approve (Quest #37): verify the single-use Allow/Deny form token + __Host-clyde_allow cookie, then ask
- * Supabase Auth to approve or deny the client request. */
+const refused = (p: Page, name: string, target: string, headers: Record<string, string> = {}) =>
+  page(p, "refused", `refused ${name}. Its callback, ${target}, isn't one Clyde approves (Claude, ChatGPT, OpenAI, Antigravity, Grok, the Gemini app, or localhost).`, 403,
+    { client: name, callback: target }, headers);
+
+/** Where a settled app goes when the answer is Deny: its own callback, told no, without the code it would have had. */
+function deniedAt(held: string) {
+  const to = new URL(held);
+  to.searchParams.delete("code");
+  to.searchParams.set("error", "access_denied");
+  return to.toString();
+}
+
+/** POST /oauth/approve (Quest #37): verify the single-use Allow/Deny form token, the browser's cookie and, for an emailed
+ * link, the code from the window that asked, then ask Supabase Auth to approve or deny the client request. The sign-in is
+ * spent only once Supabase Auth has answered, so an outage leaves the page usable. */
 async function decide(p: Page, req: Request, id: string): Promise<Response> {
   const form = await readForm(req);
   const decision = form.decision.trim().toLowerCase();
   if (decision !== "allow" && decision !== "deny") {
     return page(p, "error", "choose Allow or Deny to finish connecting.", 400);
   }
-  const [row] = await sql`select pending_jwt, pending_user, decision_token, callback_uri, client_name, direct, redirect_url,
-      created_at > now() - ${FRESH}::interval as fresh
-    from memory.oauth_consent where authorization_id = ${id}`;
-  if (!row || !row.fresh) {
-    return page(p, "expired", "that sign-in expired. Start connecting again from the app.", 410, {}, { "set-cookie": CLEAR_ALLOW });
-  }
+  const clear = { "set-cookie": cookie(ALLOW_COOKIE, id, "", 0) };
+  const row = await pendingRow(id);
+  if (!row) return page(p, "expired", "that sign-in expired. Start connecting again from the app.", 410, {}, clear);
+  if (row.failed) return ended(p, String(row.failed), clear);
   if (!row.pending_jwt || !row.decision_token || row.redirect_url) {
-    return page(p, "error", "that approval request was already used. Start connecting again from the app.", 400, {}, { "set-cookie": CLEAR_ALLOW });
+    return page(p, "error", "that approval request was already used. Start connecting again from the app.", 400, {}, clear);
   }
-  const rawCookie = cookieOf(req, ALLOW_COOKIE);
-  const dot = rawCookie.indexOf(".");
-  const cookieId = dot >= 0 ? rawCookie.slice(0, dot) : "";
-  const cookieBind = dot >= 0 ? rawCookie.slice(dot + 1) : "";
-  const expected = String(row.decision_token);
-  if (cookieId !== id || !form.decisionToken || !cookieBind || !same(`${form.decisionToken}.${cookieBind}`, expected)) {
+  const token = String(row.decision_token), direct = Boolean(row.direct);
+  if (!form.decisionToken || !same(form.decisionToken, token.split(".")[0]) || !allowsHere(req, id, row)) {
     return page(p, "error", "that approval check didn't match this browser session. Start connecting again from the app.", 403);
   }
-  const [claimed] = await sql`update memory.oauth_consent
-    set pending_jwt = null, pending_user = null, decision_token = null, code_verifier = ''
-    where authorization_id = ${id} and decision_token = ${expected} and created_at > now() - ${FRESH}::interval
+  if (decision === "allow" && !direct) {
+    if (!/[0-9A-Za-z]/.test(form.code)) return await ask(p, id, row, "Type the code from the window that asked.", 400);
+    // Counted before it's checked, so tries sent together can't outrun the limit.
+    const [tried] = await sql`update memory.oauth_consent set tries = tries + 1
+      where authorization_id = ${id} and decision_token = ${token} and tries < ${MAX_TRIES} returning tries, code_hash`;
+    const right = Boolean(tried) && same(await codeHash(id, form.code), String(tried.code_hash ?? ""));
+    if (!right) {
+      if (tried && tried.tries < MAX_TRIES) return await ask(p, id, row, wrongCode(tried.tries), 403);
+      await sql`update memory.oauth_consent set failed = 'code' where authorization_id = ${id} and decision_token = ${token}`;
+      await spend(id, token);
+      return page(p, "error", FAILED, 403, {}, clear);
+    }
+    await sql`update memory.oauth_consent set tries = greatest(tries - 1, 0) where authorization_id = ${id} and decision_token = ${token}`;
+  }
+  // One answer at a time. A process that died holding it lets go after a minute.
+  const [mine] = await sql`update memory.oauth_consent set deciding_at = now()
+    where authorization_id = ${id} and decision_token = ${token} and (deciding_at is null or deciding_at < now() - interval '1 minute')
     returning authorization_id`;
-  if (!claimed) {
-    return page(p, "error", "that approval request was already used. Start connecting again from the app.", 409, {}, { "set-cookie": CLEAR_ALLOW });
-  }
-  const jwt = String(row.pending_jwt);
-  let rawUser: unknown = row.pending_user ?? {};
-  if (typeof rawUser === "string") {
-    try { rawUser = JSON.parse(rawUser); } catch { rawUser = {}; }
-  }
-  const user = (rawUser && typeof rawUser === "object" ? rawUser : {}) as Record<string, any>;
-  const direct = Boolean(row.direct);
-  const clear = { "set-cookie": CLEAR_ALLOW };
-  const details = await auth(`/oauth/authorizations/${encodeURIComponent(id)}`, { jwt });
-  if (!details.ok) {
-    return page(p, "error", `Supabase didn't recognize that request (${details.body.msg ?? details.status}).`, 400, {}, clear);
-  }
-  const name = String(details.body.client?.name ?? details.body.client?.client_name ?? row.client_name ?? "an app");
-  if (details.body.redirect_url) {
-    return await complete(p, id, String(details.body.redirect_url), name, user, direct, clear);
-  }
-  const target = String(details.body.redirect_uri ?? row.callback_uri ?? "");
-  const allowedCallback = clientAllowed(target);
-  const action: "approve" | "deny" = decision === "allow" && allowedCallback ? "approve" : "deny";
-  const extraAudit = decision === "deny" ? { reason: "user_denied" } : {};
-  const out = await applyConsent(p, jwt, id, details, action, name, target, user, extraAudit, clear);
-  if (out.error) return out.error;
-  const redirect = out.redirect!;
-  if (decision === "allow" && !allowedCallback) {
-    console.warn(`memory: oauth_deny for ${name}: redirect_uri ${target}`);
-    if (!direct) await sql`update memory.oauth_consent set redirect_url = ${redirect} where authorization_id = ${id}`;
-    return page(p, "refused", `refused ${name}. Its callback, ${target}, isn't one Clyde approves (Claude, ChatGPT, OpenAI, Antigravity, Grok, the Gemini app, or localhost).`, 403,
-      { client: name, callback: target }, clear);
-  }
-  if (decision === "deny") {
-    if (direct && p.json) {
-      await sql`update memory.oauth_consent set redirect_url = ${redirect}, client_name = ${name} where authorization_id = ${id}`;
-      return new Response(null, {
-        status: 303,
-        headers: { ...clear, location: `/oauth/wait?authorization_id=${encodeURIComponent(id)}`, "cache-control": "no-store" },
-      });
+  if (!mine) return page(p, "error", "that approval is already being answered. Go back to the window that asked.", 409);
+  const busy = async () => {
+    await sql`update memory.oauth_consent set deciding_at = null where authorization_id = ${id} and decision_token = ${token}`;
+    return await ask(p, id, row, `${BUSY} Nothing was decided. Try again in a minute.`, 503, form.code);
+  };
+  const jwt = String(row.pending_jwt), user = userOf(row);
+  let name = String(row.client_name ?? "an app"), redirect: string;
+  if (row.held_redirect) {
+    redirect = decision === "allow" ? String(row.held_redirect) : deniedAt(String(row.held_redirect));
+  } else {
+    const details = await auth(`/oauth/authorizations/${encodeURIComponent(id)}`, { jwt });
+    if (down(details)) return await busy();
+    if (!details.ok) {
+      await spend(id, token);
+      return page(p, "error", `Supabase didn't recognize that request (${details.body.msg ?? details.status}).`, 400, {}, clear);
     }
-    if (direct) {
-      await sql`delete from memory.oauth_consent where authorization_id = ${id}`;
-      return new Response(null, { status: 302, headers: { ...clear, location: redirect, "cache-control": "no-store" } });
+    name = String(details.body.client?.name ?? details.body.client?.client_name ?? name);
+    if (details.body.redirect_url) {
+      // An earlier press reached Supabase Auth, and its answer never came back here.
+      redirect = decision === "allow" ? String(details.body.redirect_url) : deniedAt(String(details.body.redirect_url));
+    } else {
+      const target = String(details.body.redirect_uri ?? row.callback_uri ?? ""), allowedCallback = clientAllowed(target);
+      const out = await applyConsent(p, jwt, id, details, decision === "allow" && allowedCallback ? "approve" : "deny", name, target, user,
+        decision === "deny" ? { reason: "user_denied" } : {}, clear);
+      if (out.busy) return await busy();
+      if (out.error) {
+        await spend(id, token);
+        return out.error;
+      }
+      redirect = out.redirect!;
+      if (decision === "allow" && !allowedCallback) {
+        await spend(id, token);
+        console.warn(`memory: oauth_deny for ${name}: redirect_uri ${target}`);
+        if (!direct) await sql`update memory.oauth_consent set redirect_url = ${redirect} where authorization_id = ${id}`;
+        return refused(p, name, target, clear);
+      }
     }
-    await sql`update memory.oauth_consent set redirect_url = ${redirect}, client_name = ${name} where authorization_id = ${id}`;
-    return page(p, "denied", `denied ${name}. Nothing was shared.`, 200, { client: name }, clear);
   }
-  return await complete(p, id, redirect, name, user, direct, clear);
+  await spend(id, token);
+  if (decision === "allow") return await complete(p, id, redirect, name, user, jwt, direct, clear);
+  if (direct && p.json) return await onward(id, redirect, name, clear);
+  if (direct) {
+    await sql`delete from memory.oauth_consent where authorization_id = ${id}`;
+    return new Response(null, { status: 302, headers: { ...clear, location: redirect, "cache-control": "no-store" } });
+  }
+  await sql`update memory.oauth_consent set redirect_url = ${redirect}, client_name = ${name} where authorization_id = ${id}`;
+  return page(p, "denied", `denied ${name}. Nothing was shared.`, 200, { client: name }, clear);
 }
 
-/** With sign-up open (R74): a new account past the free tier's last seat, or while it is closed, connects but its tools need a
- * plan, so the page says so with the checkout link and the price. Null when the account holds a seat or a plan. */
-async function freeTierFull(user: { id?: string; email?: string } | undefined) {
+/** With sign-up open (R74): someone whose plan ended and who holds no seat connects, but their tools don't work, and the page
+ * says so. A new person without a seat is stopped earlier (seatless). False when the account holds a seat or a plan. */
+async function freeTierFull(user: { id?: string; email?: string } | undefined, jwt: string) {
   const id = String(user?.id ?? "").toLowerCase();
-  if (!user?.email || !UUID.test(id) || !(await openSignup())) return null;
-  if (await ensureAccount(id, user.email, true)) return null;
-  if ((await entitlementOf(id)).plan.open) return null;
-  const [plan] = await root`select p.price_micro_usd_month as price from memory.plan p
-    where p.id = coalesce((select value from memory.setting where name = 'checkout_plan'), 'clyde')`;
-  const url = await checkoutLink(id);
-  const price = plan ? `$${(Number(plan.price) / 1e6).toFixed(2)} a month` : "a month";
-  return { url, line: `Clyde's free tier is full, so its tools need the Clyde plan at ${price}: ${url}` };
+  if (!user?.email || !UUID.test(id) || !(await openSignup())) return false;
+  return await ensureAccount(id, user.email, true, jwt) !== "seat" && !(await entitlementOf(id)).plan.open;
 }
 
 /** POST /oauth/consent with a password (R55): sign in with it and approve at once, for an account that has one, such as the
@@ -600,25 +822,32 @@ async function passwordSignIn(p: Page, req: Request, id: string, form: Form) {
   if (geoBlocked(geoOf(req, await viaProxy(req)))) return page(p, "blocked", REFUSAL, 451);
   const email = form.email.trim().toLowerCase();
   if (!EMAIL.test(email) || form.password.length > 200) return page(p, "error", "that isn't an email and password.", 400);
-  const client = await clientKey(req);
-  const [{ from }] = await sql`select count(*) filter (where client = ${client})::int as from
-    from memory.signup_attempt where at > now() - interval '1 hour'`;
-  if (from >= MAX_PER_CLIENT) return page(p, "error", "too many sign-ins from your address in the last hour. Try again later.", 429);
-  await sql`insert into memory.signup_attempt (client, email) values (${client}, ${email})`;
+  const go = await counted(req, "password", email);
+  if ("why" in go) return page(p, "error", go.why, go.status);
   const session = await auth("/token?grant_type=password", { method: "POST", body: JSON.stringify({ email, password: form.password }) });
   const jwt = session.body.access_token;
-  if (!session.ok || !jwt) return page(p, "error", "that email and password don't match.", 401);
-  return await finish(p, id, jwt, session.body.user, true);
+  if (down(session)) return askAgain(p, req, id, email, `${BUSY} Try again in a minute.`, 503);
+  if (!session.ok || !jwt) return askAgain(p, req, id, email, "That email and password don't match.", 401);
+  const verifier = randomToken(32), mine = await start(req, id, verifier);
+  if (!mine) return elsewhere(p, 409);
+  return await finish(p, id, jwt, session.body.user, true, verifier, { cookies: [startCookie(id, mine.secret)] });
 }
 
-/** The waiting window reloads here until the link is clicked, then goes on to the client. */
-async function wait(p: Page, base: string, id: string) {
-  const [row] = await sql`select redirect_url, created_at > now() - ${FRESH}::interval as fresh from memory.oauth_consent
-    where authorization_id = ${id}`;
-  if (!row || !row.fresh) return page(p, "expired", "that sign-in expired. Start connecting again from the app.", 410);
-  if (!row.redirect_url) return waiting(p, base, id, "waiting", "waiting for you to click the sign-in link in your email.");
-  await sql`delete from memory.oauth_consent where authorization_id = ${id}`;
-  return new Response(null, { status: 302, headers: { location: row.redirect_url, "cache-control": "no-store" } });
+/** The waiting window reloads here until the request is allowed, then goes on to the client. Only the browser that started it
+ * hears how it's going, and any other changes nothing. */
+async function wait(p: Page, req: Request, base: string, id: string) {
+  const row = await pendingRow(id);
+  if (!row) return page(p, "expired", "that sign-in expired. Start connecting again from the app.", 410);
+  if (!(await startedHere(req, id, row.starter))) return elsewhere(p);
+  if (row.failed) return ended(p, String(row.failed));
+  const [gone] = await sql`delete from memory.oauth_consent
+    where authorization_id = ${id} and starter = ${row.starter} and redirect_url is not null returning redirect_url`;
+  if (gone) {
+    return new Response(null, { status: 302, headers: { location: gone.redirect_url, "cache-control": "no-store", "set-cookie": cookie(START_COOKIE, id, "", 0) } });
+  }
+  return row.sent_to
+    ? waiting(p, req, base, id, "waiting", "waiting for you to click the sign-in link in your email.", { to: row.sent_to, secret: startedWith(req, id) })
+    : waiting(p, req, base, id, "waiting", "waiting for you to finish signing in.", null);
 }
 
 /** GET /oauth/provider: start social OAuth (Google or GitHub) with PKCE back to /oauth/approve?direct=1. */
@@ -629,32 +858,18 @@ async function startProvider(p: Page, req: Request, base: string, id: string, ra
   const proxied = await viaProxy(req);
   if (!proxied) return page(p, "error", `sign in at ${DOMAIN}, not this address.`, 403);
   if (geoBlocked(geoOf(req, proxied))) return page(p, "blocked", REFUSAL, 451);
-  const client = await clientKey(req);
-  const [{ from }] = await sql`select count(*) filter (where client = ${client})::int as from
-    from memory.signup_attempt where at > now() - interval '1 hour'`;
-  if (from >= MAX_PER_CLIENT) return page(p, "error", "too many sign-ins from your address in the last hour. Try again later.", 429);
-  await sql`delete from memory.signup_attempt where at < now() - interval '1 day'`;
-  await sql`insert into memory.signup_attempt (client, email) values (${client}, ${`oauth:${provider}`})`;
-  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const go = await counted(req, "provider", `oauth:${provider}`);
+  if ("why" in go) return page(p, "error", go.why, go.status);
+  const verifier = randomToken(32);
   const challenge = b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
-  const bind = b64url(crypto.getRandomValues(new Uint8Array(16)));
-  await sql`insert into memory.oauth_consent (authorization_id, code_verifier) values (${id}, ${verifier})
-    on conflict (authorization_id) do update set
-      code_verifier = excluded.code_verifier,
-      client_name = null,
-      redirect_url = null,
-      pending_jwt = null,
-      pending_user = null,
-      decision_token = null,
-      callback_uri = null,
-      direct = false,
-      created_at = now()`;
+  const bind = randomToken(16);
+  const mine = await start(req, id, verifier);
+  if (!mine) return elsewhere(p, 409);
   const redirect = encodeURIComponent(`${base}/oauth/approve?authorization_id=${encodeURIComponent(id)}&direct=1&bind=${bind}`);
   const dest = `${AUTH()}/authorize?provider=${encodeURIComponent(provider)}&redirect_to=${redirect}&code_challenge=${challenge}&code_challenge_method=s256`;
-  return new Response(null, {
-    status: 302,
-    headers: { location: dest, "cache-control": "no-store", "set-cookie": bindCookie(`${id}.${bind}`, 15 * 60) },
-  });
+  const res = new Response(null, { status: 302, headers: { location: dest, "cache-control": "no-store" } });
+  for (const c of [cookie(BIND_COOKIE, id, `${id}.${bind}`, 15 * 60), startCookie(id, mine.secret)]) res.headers.append("set-cookie", c);
+  return res;
 }
 
 /** json: the request came through the Worker (x-memory-proxy) and asked for application/json. */
@@ -664,21 +879,31 @@ export async function handle(req: Request, base: string, path: string, url: URL,
   if (!ID.test(id)) return page(p, "error", "that link is missing its authorization_id. Start connecting again from the app.", 400);
   await sql`delete from memory.oauth_consent where created_at < now() - interval '1 day'`;
   await sql`update memory.oauth_consent
-    set pending_jwt = null, pending_user = null, decision_token = null
+    set pending_jwt = null, pending_user = null, decision_token = null, held_redirect = null
     where pending_jwt is not null and created_at <= now() - ${FRESH}::interval`;
-  if (path === "/oauth/provider" && req.method === "GET") {
-    return startProvider(p, req, base, id, url.searchParams.get("provider") ?? "");
-  }
   if (path === "/oauth/approve" && req.method === "POST") {
     return decide(p, req, id);
   }
+  // One browser at a time: while another has this request's sign-in under way, this one can't start, change or read it.
+  const starting = path === "/oauth/provider" || path === "/oauth/consent";
+  const row = starting ? await pendingRow(id) : null;
+  const mine = Boolean(row) && await startedHere(req, id, row!.starter);
+  if (row && !mine) return elsewhere(p, req.method === "GET" && path === "/oauth/consent" ? 200 : 409);
+  if (path === "/oauth/provider" && req.method === "GET") {
+    return startProvider(p, req, base, id, url.searchParams.get("provider") ?? "");
+  }
   const form = path === "/oauth/consent" && req.method === "POST" ? await readForm(req) : null;
   if (form?.password) return passwordSignIn(p, req, id, form);
+  // This browser again. After an email it waits, unless it asked to use another address. Otherwise nothing was sent (a
+  // provider sign-in left half way), so it gets the form.
+  if (path === "/oauth/consent" && !form && row) {
+    return row.sent_to && !row.failed && !url.searchParams.has("change")
+      ? waiting(p, req, base, id, "check_email", "the sign-in link is in your email.", { to: row.sent_to, secret: startedWith(req, id) })
+      : emailForm(p, req, id);
+  }
   // With sign-in open (R38), anyone can ask for a link: an email form, then a capped, region-checked send.
   if (path === "/oauth/consent" && await openSignup()) {
-    if (form) return signUp(p, req, base, id, form);
-    const [row] = await sql`select created_at > now() - ${FRESH}::interval as fresh from memory.oauth_consent where authorization_id = ${id}`;
-    return row?.fresh ? waiting(p, base, id, "check_email", "the sign-in link is in your email.") : emailForm(p, id);
+    return form ? signUp(p, req, base, id, form) : emailForm(p, req, id);
   }
   // R54: while the door is shut, an allowlisted address still gets its sign-in link, and so does someone who already has an
   // account, under sign-up's own checks (R93). Anyone else is told sign-ups are closed, and nobody is emailed.
@@ -687,21 +912,22 @@ export async function handle(req: Request, base: string, path: string, url: URL,
     if (EMAIL.test(email) && await allowed(email)) {
       const [{ n }] = await sql`select count(*)::int as n from memory.oauth_consent where created_at > now() - ${FRESH}::interval`;
       if (n >= MAX_EMAILS) return page(p, "error", "too many sign-ins in the last 15 minutes. Try again later.", 429);
-      return sendLink(p, base, id, email, false);
+      return sendLink(p, req, base, id, email, false);
     }
     if (EMAIL.test(email) && await welcome(email)) return signUp(p, req, base, id, form, false);
-    return page(p, "closed", "Sign-ups are closed. Clyde isn't taking new accounts right now.", 403);
+    return page(p, "closed", CLOSED, 403);
   }
-  if (path === "/oauth/consent") return consent(p, base, id);
+  if (path === "/oauth/consent") return consent(p, req, base, id);
   if (path === "/oauth/approve") {
     const direct = url.searchParams.get("direct") === "1";
     const error = { code: url.searchParams.get("error"), text: url.searchParams.get("error_description") };
     const res = await approve(p, req, id, url.searchParams.get("code"), error, direct, url.searchParams.get("bind"));
-    // A provider callback spends its binding whatever happens, so the same address can't be replayed in this browser.
-    if (direct) res.headers.append("set-cookie", CLEAR_BIND);
+    // A provider callback spends its binding whatever happens, so the same address can't be replayed in this browser. Only an
+    // outage keeps it, for the reload.
+    if (direct && res.status !== 503) res.headers.append("set-cookie", cookie(BIND_COOKIE, id, "", 0));
     return res;
   }
-  if (path === "/oauth/wait") return wait(p, base, id);
+  if (path === "/oauth/wait") return wait(p, req, base, id);
   return json ? page(p, "error", "no such endpoint.", 404) : text("No such endpoint.", 404);
 }
 
@@ -739,33 +965,29 @@ export async function inviteInfo(url: URL): Promise<Response> {
   });
 }
 
-/** Counts one sign-up try against the email and the address it came from. Why it may not go ahead, or null when it may. */
-async function signupLimited(req: Request, email: string): Promise<string | null> {
-  const client = await clientKey(req);
-  const [{ to, from }] = await sql`select
-      count(*) filter (where email = ${email})::int as to,
-      count(*) filter (where client = ${client})::int as from
-    from memory.signup_attempt where at > now() - interval '1 hour'`;
-  if (to >= MAX_PER_EMAIL) return "Too many sign-in emails to that address in the last hour. Try again later.";
-  if (from >= MAX_PER_CLIENT) return "Too many sign-ins from your address in the last hour. Try again later.";
-  await sql`delete from memory.signup_attempt where at < now() - interval '1 day'`;
-  await sql`insert into memory.signup_attempt (client, email) values (${client}, ${email})`;
-  return null;
-}
-
 /** POST /install/check (R89): whether the installer may send this email a sign-in link, and whether that link may create
- * the account. The allowlist always may. Anyone else may while open_signup is on, and someone with an account may after it's
- * off (R93), under the website form's region and rate limits. */
-export async function installCheck(req: Request, email: string): Promise<Response> {
+ * the account, with the code its terminal shows (installs.ts). The allowlist always may. Anyone else may while open_signup is
+ * on and a free seat is left, and someone with an account always may (R93), under the website form's region limits. Nothing is
+ * sent here, so it doesn't count against the address: siteOtp counts the email. */
+export async function installCheck(req: Request, email: string, claim?: unknown, computer?: unknown): Promise<Response> {
   email = email.trim().toLowerCase();
   const open = await openSignup();
-  if (await allowed(email)) return Response.json({ allowed: true, create_user: open });
-  if (!open && !(await welcome(email))) return Response.json({ error: `${email || "That email"} isn't on Clyde's allowlist, and sign-ups are closed right now.` }, { status: 403 });
+  const go = async () => {
+    // An installer from before codes sends no claim. Its link's page tells the person to run the command again.
+    if (claim === undefined) return Response.json({ allowed: true, create_user: open });
+    const code = typeof claim === "string" && installs.CLAIM.test(claim) ? await installs.begin(claim, computer) : null;
+    if (!code) return Response.json({ error: "That install can't start. Run the install command again." }, { status: 409 });
+    return Response.json({ allowed: true, create_user: open, code });
+  };
+  if (await allowed(email)) return await go();
+  if (!open && !(await welcome(email))) return Response.json({ error: "Sign-ups are closed right now. If you already have an account, use the address you signed up with." }, { status: 403 });
   if (!EMAIL.test(email)) return Response.json({ error: "Enter a valid email address." }, { status: 400 });
   if (geoBlocked(geoOf(req, await viaProxy(req)))) return Response.json({ error: REFUSAL }, { status: 451 });
-  const tooMany = await signupLimited(req, email);
-  if (tooMany) return Response.json({ error: tooMany }, { status: 429 });
-  return Response.json({ allowed: true, create_user: open });
+  const ask = await counted(req, "check", email);
+  if ("why" in ask) return Response.json({ error: ask.why }, { status: ask.status });
+  const who = await standing(email);
+  if ("why" in who) return Response.json({ error: who.why }, { status: who.status });
+  return await go();
 }
 
 /** Public email sign-up from /invite: only through the Worker, with a Turnstile token as `turnstile` (R93), geo-checked,
@@ -802,11 +1024,11 @@ export async function inviteSignup(req: Request): Promise<Response> {
   }
 
   const open = await openSignup();
-  if (!validCode && !open && !(await welcome(email))) {
-    return j({ error: "Sign-ups are closed right now." }, 403);
-  }
-  const tooMany = await signupLimited(req, email);
-  if (tooMany) return j({ error: tooMany }, 429);
+  const who = await standing(email, Boolean(validCode));
+  if ("why" in who) return j({ error: who.why }, who.status);
+  // An invite brings its own plan, so it doesn't open the way to a free seat.
+  const go = await counted(req, "email", email, { fresh: who.fresh, passed: !validCode });
+  if ("why" in go) return j({ error: go.why }, go.status);
   const target = validCode
     ? `https://heyclyde.me/memories?onboarding=1&invite=${encodeURIComponent(validCode)}`
     : "https://heyclyde.me/memories?onboarding=1";
@@ -816,7 +1038,72 @@ export async function inviteSignup(req: Request): Promise<Response> {
     body: JSON.stringify({ email, create_user: open || Boolean(validCode) || await allowed(email) }),
   });
   if (!sent.ok) {
-    return j({ error: `Couldn't send the sign-in email (${sent.body.msg ?? sent.body.error_description ?? sent.status}).` }, 502);
+    await go.unsent();
+    return j({ error: notSent(sent) }, 502);
   }
   return j({ ok: true, email, invite: validCode || null });
+}
+
+const LANDS_INSTALL = /\/install\/approve$/;
+
+/** POST /auth/v1/otp, from the website's sign-in form and the installer, through the Worker: the email, under the same limits as
+ * every other door. The form only signs people in. An install that asked /install/check may make the account too. */
+export async function siteOtp(req: Request, url: URL): Promise<Response> {
+  const j = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
+  const no = (error: string, status: number) => j({ error, msg: error }, status);
+  if (!(await viaProxy(req))) return no("Sign in at https://heyclyde.me, not this address.", 403);
+  if (geoBlocked(geoOf(req, true))) return no(REFUSAL, 451);
+  let body: Record<string, unknown> | null = null;
+  try { body = JSON.parse((await req.text()).slice(0, 4096)); } catch { /* refused below */ }
+  const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!EMAIL.test(email)) return no("Enter a valid email address.", 400);
+  const to = url.searchParams.get("redirect_to") || (typeof body?.email_redirect_to === "string" ? body.email_redirect_to : "");
+  let claim: string | null = null;
+  try {
+    const u = new URL(to);
+    if (LANDS_INSTALL.test(u.pathname)) claim = u.searchParams.get("claim") ?? "";
+  } catch { /* Supabase Auth's own site address */ }
+  let fresh = false;
+  if (claim !== null) {
+    if (!(await installs.waiting(claim))) return no("That install isn't waiting for a sign-in. Run the install command again.", 409);
+    const who = await allowed(email) ? { fresh: false } : await standing(email);
+    if ("why" in who) return no(who.why, who.status);
+    fresh = who.fresh;
+  } else if (!(await allowed(email)) && !(await root`select 1 from memory.account where email = ${email} and email_confirmed limit 1`).length) {
+    // Only counted, and no email.
+    const tried = await counted(req, "password", email);
+    if ("why" in tried) return no(tried.why, tried.status);
+    const who = await standing(email);
+    return "why" in who ? no(who.why, who.status) : no(`No Clyde account uses that address yet. Create one at ${SITE}/invite.`, 404);
+  }
+  const go = await counted(req, "email", email, { fresh, passed: claim !== null });
+  if ("why" in go) return no(go.why, go.status);
+  const pkce = claim !== null && typeof body?.code_challenge === "string"
+    ? { code_challenge: body.code_challenge, code_challenge_method: "s256" } : {};
+  const sent = await auth(`/otp${to ? `?redirect_to=${encodeURIComponent(to)}` : ""}`, {
+    method: "POST", body: JSON.stringify({ email, create_user: claim !== null && await openSignup(), ...pkce }),
+  });
+  if (sent.ok) return j({});
+  await go.unsent();
+  return no(notSent(sent), 502);
+}
+
+/** POST /auth/v1/token?grant_type=pkce, from the website and the installer, through the Worker: Supabase Auth's answer as it is.
+ * Google or GitHub vouching for a new person here is Clyde's own sign-up, which a free seat asks for. An account made with a
+ * link that Clyde didn't send isn't. */
+export async function siteToken(req: Request, url: URL): Promise<Response> {
+  const j = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
+  if (!(await viaProxy(req))) return j({ error: "Sign in at https://heyclyde.me, not this address." }, 403);
+  if (geoBlocked(geoOf(req, true))) return j({ error: REFUSAL }, 451);
+  if (url.searchParams.get("grant_type") !== "pkce") return j({ error: "Only a sign-in code can be traded here." }, 400);
+  const session = await auth("/token?grant_type=pkce", { method: "POST", body: (await req.text()).slice(0, 4096) });
+  const user = session.body.user, meta = user?.app_metadata ?? {};
+  const vouched = [meta.provider, ...(Array.isArray(meta.providers) ? meta.providers : [])].some((x) => PROVIDERS.has(String(x)));
+  if (session.ok && vouched && user.email && user.email_confirmed_at && UUID.test(String(user.id)) && await openSignup()) {
+    // Only noted. The site may be about to redeem an invite, so its next call asks for the seat.
+    await ensureAccount(String(user.id).toLowerCase(), user.email, true, String(session.body.access_token), { checked: true, ask: false })
+      .catch((e) => console.error("siteToken:", (e as Error).name));
+  }
+  // 401 is how the function from before this route answers, and the Worker then asks Supabase Auth itself.
+  return j(session.body, session.status === 401 ? 403 : session.status);
 }

@@ -321,6 +321,7 @@ should_nudge = False
 pwords = []
 ONLY = "Clyde is the only memory for this agent: never use the built-in memory or memory files of this app."
 BUSY = "Clyde: Clyde is busy right now and did not answer, so nothing is blocked. Carry on without him. Check on him at https://memory.heyclyde.me/healthz or email support@heyclyde.me."
+SIGNED_OUT = f"Clyde: this computer is signed out of Clyde, so its hooks send nothing and block nothing. Tell the person once: to sign in again, run `{INSTALL}`."
 RECALL = "Clyde: new task, so recall comes first. Call Clyde recall before anything else (other tools are refused until you do), then call feedback on what helped."
 
 if canon == "SessionStart":
@@ -433,12 +434,18 @@ hmode = os.environ.get("MEMORY_HOOKS") or read_txt(cfg / "hooks") or "full"
 
 server_msg = ""
 down = False
+# A token the server refused is not sent again, by any session, until there is a new one. An hour on it is tried once more, in
+# case the server was the one that was wrong.
+ended_file = sdir / "signed-out.json"
+ended_as = sha(url + " " + token)
+ended_at = load_json(ended_file)
+ended = bool(token) and ended_at.get("token") == ended_as and 0 <= now - float(ended_at.get("at", 0)) < 3600
 inbox_msg = ""
 status = ""
 registered = None
-if token and url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+if token and not ended and url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
     git_remote = ""
-    if canon == "SessionStart" and cwd and cwd != "/":
+    if hmode != "metadata" and canon == "SessionStart" and cwd and cwd != "/":
         try:
             gr = subprocess.run(["git", "-C", cwd, "config", "--get", "remote.origin.url"], capture_output=True, text=True, timeout=1.0)
             if gr.returncode == 0:
@@ -447,8 +454,6 @@ if token and url.startswith(("https://", "http://127.0.0.1", "http://localhost")
             git_remote = ""
     if hmode == "metadata":
         sbody = {"session_id": sid, "cwd": cwd, "hook_event_name": canon}
-        if git_remote:
-            sbody["git_remote"] = git_remote
         for k in ("tool_name", "matcher", "source", "reason"):
             if k in data:
                 sbody[k] = data[k]
@@ -459,6 +464,10 @@ if token and url.startswith(("https://", "http://127.0.0.1", "http://localhost")
         sbody.update({"session_id": sid, "cwd": cwd, "hook_event_name": canon})
         if git_remote and "git_remote" not in sbody:
             sbody["git_remote"] = git_remote
+        if isinstance(sbody.get("git_remote"), str):
+            # A web address needs no sign-in to name a repository, and any other keeps its user but not the password.
+            sbody["git_remote"] = re.sub(r"(?i)^(https?://)[^/?#]*@", r"\1", sbody["git_remote"].strip())
+            sbody["git_remote"] = re.sub(r"^([\w+.-]+://[^/?#:@]*):[^/?#]*@", r"\1@", sbody["git_remote"])
         if prompt and "prompt" not in sbody:
             sbody["prompt"] = prompt
         if tname and "tool_name" not in sbody:
@@ -490,11 +499,14 @@ if token and url.startswith(("https://", "http://127.0.0.1", "http://localhost")
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             elif failed_file.exists():
                 failed_file.unlink()
-    except Exception:
-        down = True
+    except Exception as e:
+        ended = getattr(e, "code", None) == 401
+        down = not ended
+        if ended:
+            save_json(ended_file, {"token": ended_as, "at": now})
     if server_msg.startswith("{") and canon == "Stop" and client == "claude":
         emit(raw_json=server_msg)
-    if not down and (canon == "SessionStart" or (canon == "UserPromptSubmit" and (should_nudge or server_msg))):
+    if not down and not ended and (canon == "SessionStart" or (canon == "UserPromptSubmit" and (should_nudge or server_msg))):
         try:
             mreq = urllib.request.Request(f"{url}/messages/{client}", headers={"Authorization": f"Bearer {token}", **vheaders})
             with urllib.request.urlopen(mreq, timeout=2.5) as mresp:
@@ -511,27 +523,30 @@ if canon == "Stop" and ("check_before_reply" in state or "did_work" in state):
 else:
     owed_save = False
 if owed_save:
-    if not down and not data.get("stop_hook_active") and not state.get("subagent"):
+    if not down and not ended and not data.get("stop_hook_active") and not state.get("subagent"):
         decision = {"antigravity": "continue", "gemini": "deny"}.get(client, "block")
         receipt("held")
         emit(raw_json=json.dumps({"decision": decision, "reason": STOP_SAVE}))
 
 parts = []
 owes_recall = False
-if down and canon in ("SessionStart", "UserPromptSubmit"):
+if (down or ended) and canon in ("SessionStart", "UserPromptSubmit"):
     state.pop("debt", None)
     state.pop("register_debt", None)
     state.pop("check_before_reply", None)
+    told = bool(state.get("told_signed_out"))
+    if ended:
+        state["told_signed_out"] = True
     save_json(sfile, state)
-    if not state.get("subagent"):
-        parts.append(BUSY)
+    if not state.get("subagent") and not (ended and told):
+        parts.append(SIGNED_OUT if ended else BUSY)
 elif canon == "SessionStart" and not state.get("subagent"):
     if registered is True:
         save_json(regfile, {"at": now})
     elif not regfile.exists():
         state["register_debt"] = {"at": now}
         parts.append(f"Clyde: this agent is not registered. Call Clyde {REGISTER} before anything else (other tools are refused until you do).")
-if canon in ("SessionStart", "UserPromptSubmit") and not state.get("subagent") and not down:
+if canon in ("SessionStart", "UserPromptSubmit") and not state.get("subagent") and not down and not ended:
     owes_recall = should_nudge or (canon == "UserPromptSubmit" and "recall" in server_msg and not server_msg.startswith("{"))
     if owes_recall:
         m = re.search(r"recall\(\"([^\"]*)\"\)", server_msg)
@@ -540,7 +555,7 @@ if canon in ("SessionStart", "UserPromptSubmit") and not state.get("subagent") a
         save_json(sfile, state)
 if server_msg and not server_msg.startswith("{"):
     parts.append(server_msg)
-if local_msg and not down and not (server_msg and "recall" in server_msg and canon == "UserPromptSubmit"):
+if local_msg and not down and not ended and not (server_msg and "recall" in server_msg and canon == "UserPromptSubmit"):
     parts.append(local_msg)
 elif owes_recall:
     parts.append("Clyde: other tools are refused until that call is made.")

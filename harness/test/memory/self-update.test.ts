@@ -8,11 +8,11 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import type { AddressInfo } from 'node:net'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { repoRoot } from '../../src/config.ts'
 import { tempDir, waitFor } from '../helpers.ts'
@@ -802,6 +802,36 @@ test('install.sh --update from a checkout stamps the hook with the client versio
   }
 })
 
+test("a self-update writes through links, keeps each file's mode, and leaves another product's memory extension alone", async () => {
+  const fake = await fakeServer(NEW)
+  const c = computer(fake.url, OLD)
+  try {
+    const real = join(c.home, 'dotfiles')
+    mkdirSync(real)
+    for (const [link, name, mode] of [[c.claude, 'settings.json', 0o644], [c.codex, 'hooks.json', 0o640]] as const) {
+      // An older set of hooks, so there is something to write.
+      writeFileSync(join(real, name), readFileSync(link, 'utf8').replaceAll('clyde-hook.sh', 'memory-hook'))
+      chmodSync(join(real, name), mode)
+      rmSync(link)
+      symlinkSync(join(real, name), link)
+    }
+    const ext = join(c.home, '.gemini/extensions/memory/gemini-extension.json')
+    mkdirSync(dirname(ext), { recursive: true })
+    writeFileSync(ext, JSON.stringify({ name: 'memory', mcpServers: { memory: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] } } }))
+    const ran = await runInstall(join(CLIENT, 'install.sh'), ['--update'], c)
+    assert.equal(ran.code, 0, ran.stderr)
+    for (const [link, name, mode] of [[c.claude, 'settings.json', 0o644], [c.codex, 'hooks.json', 0o640]] as const) {
+      assert.ok(lstatSync(link).isSymbolicLink(), `${name} is still a link`)
+      assert.match(readFileSync(join(real, name), 'utf8'), /clyde-hook\.sh/)
+      assert.equal(statSync(join(real, name)).mode & 0o777, mode, name)
+    }
+    assert.ok(existsSync(ext))
+    assert.ok(!existsSync(join(c.home, '.gemini/extensions/clyde')), 'no Gemini setup for a computer that had none')
+  } finally {
+    await cleanup(fake, c)()
+  }
+})
+
 // R31 fix 11.
 test('calls name no computer: there is no x-memory-device header and no device-id file', async () => {
   const fake = await fakeServer(NEW)
@@ -997,6 +1027,7 @@ test('merge() writes through a unique temp file in the target\'s directory, so a
   for (const f of UPDATE_FILES) writeFileSync(join(set, f), f === 'memory-hook' ? read(f).replace('VERSION=@MEMORY_VERSION@', `VERSION=${NEW}`) : read(f))
   writeFileSync(join(set, 'claude-settings.json'), grown('claude-settings.json'))
   chmodSync(join(set, 'memory-hook'), 0o700)
+  chmodSync(c.claude, 0o600)
   // The name the old merge() always used, taken by something else.
   mkdirSync(join(c.home, '.claude', 'settings.json.memory-tmp'))
   const run = () => new Promise<number | null>((resolve) => {
@@ -1011,7 +1042,7 @@ test('merge() writes through a unique temp file in the target\'s directory, so a
     assert.ok(settings.hooks.Notification)
     assert.equal(JSON.stringify(settings).split('clyde-hook.sh claude UserPromptSubmit').length, 2, 'ours is there once')
     assert.deepEqual(readdirSync(join(c.home, '.claude')).filter((n) => n !== 'settings.json' && n !== 'settings.json.memory-tmp'), [], 'no temp file left')
-    assert.equal(statSync(c.claude).mode & 0o077, 0, 'the merged file is private')
+    assert.equal(statSync(c.claude).mode & 0o077, 0, 'the merged file is still private')
   } finally {
     await cleanup(fake, c)()
     rmSync(set, { recursive: true, force: true })
@@ -1413,7 +1444,7 @@ test("a self-update moves a computer with the old memory extension to the clyde 
   const old = join(c.home, '.gemini', 'extensions', 'memory')
   mkdirSync(join(old, 'hooks'), { recursive: true })
   writeFileSync(join(old, 'hooks', 'hooks.json'), '{"hooks":{}}')
-  writeFileSync(join(old, 'gemini-extension.json'), '{"name":"memory","version":"0.0.1"}')
+  writeFileSync(join(old, 'gemini-extension.json'), '{"name":"memory","version":"0.0.1","mcpServers":{"memory":{"httpUrl":"https://memory.heyclyde.me/mcp"}}}')
   try {
     await runHook(c, 'Stop')
     await waitFor(() => versionOf(c) === NEW, 30_000, 'the update to land')
@@ -1446,7 +1477,7 @@ test('MEMORY_CLAUDE=plugin leaves Claude Code\'s MCP server to the plugin and ke
     assert.equal(skipped.code, 0, skipped.stderr)
     // The plugin brings the MCP server, so the installer's goes: no second server. The hooks stay, since they are the gate.
     const calls = readFileSync(join(plugin, 'claude.log'), 'utf8').trim().split('\n')
-    assert.deepEqual(calls, ['mcp remove kb --scope user', 'mcp remove memory --scope user', 'mcp remove clyde --scope user'])
+    assert.deepEqual(calls, ['mcp remove memory --scope user'])
     assert.deepEqual(JSON.parse(readFileSync(join(plugin, '.claude.json'), 'utf8')).mcpServers, {})
     const settings = JSON.parse(readFileSync(join(plugin, '.claude', 'settings.json'), 'utf8'))
     assert.ok(!JSON.stringify(settings).includes('memory-hook'), 'no memory-hook entry is left in settings.json')
