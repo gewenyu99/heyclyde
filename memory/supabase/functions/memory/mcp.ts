@@ -10,6 +10,7 @@ import { sql } from "./db.ts";
 import * as pile from "./pile.ts";
 import * as quests from "./quests.ts";
 import { blameEntry } from "./archive.ts";
+import * as cleanup from "./cleanup.ts";
 import * as access from "./access.ts";
 import * as deep from "./deep.ts";
 import * as service from "./service.ts";
@@ -56,7 +57,10 @@ export const INSTRUCTIONS = "Clyde keeps one set of notes for all of a person's 
   "Notes and quests are open to all of the person's agents by default. One that some agents should not read (evaluator-only " +
   "material, an independent review, anything the person said to keep from a worker) takes readers in remember or post_quest: " +
   "an access group, or @author. When unsure who should see it, readers \"ask\" with an audience tag saves it for its writer " +
-  "alone, and the agent asks the person, proposing a grouping with access_group.";
+  "alone, and the agent asks the person, proposing a grouping with access_group. Three tools take things away from agents. " +
+  "amnestics masks exact words in notes, which the person can undo at heyclyde.me/me. forget asks the person to hide notes with " +
+  "every older note they replaced. redact asks the person to erase words, or whole notes, for good. forget and redact change nothing " +
+  "until the person confirms.";
 
 const str = (description: string) => ({ type: "string", description });
 const int = (description: string) => ({ type: "integer", description });
@@ -518,6 +522,69 @@ export const TOOLS = [
       },
     },
   },
+  {
+    name: "amnestics",
+    ...hints("Mask words in notes", false, true),
+    description: "Hides exact words in notes from every agent: they read [redacted] in their place, in the title, body, evidence, project " +
+      "and text files, live or archived. The notes themselves and the person's export don't change, and the person can undo it at " +
+      "heyclyde.me/me. For a password, a name or a stale instruction that agents shouldn't keep reading.\n\n" +
+      "ids: up to 50 notes. The notes they replaced are masked too, unless include_chain is false.\n" +
+      "spans: up to 20 exact strings, letter case included, from 4 characters (2 in Chinese, Japanese or Korean).\n" +
+      "fields: title, body, evidence, project_slug, artifacts. All of them by default.\n" +
+      "An agent can mask up to 10 strings and 35% of a field in one note. Approved notes take the person. Needs the session id " +
+      "given at initialize.",
+    inputSchema: {
+      type: "object", required: ["ids", "spans"],
+      properties: {
+        ids: { type: "array", items: { type: "string" }, description: "Note ids, up to 50" },
+        spans: { type: "array", items: { type: "string" }, description: "Exact strings to hide, up to 20" },
+        fields: { type: "array", items: { type: "string", enum: ["title", "body", "evidence", "project_slug", "artifacts"] }, description: "Where to look, everywhere by default" },
+        include_chain: { type: "boolean", description: "False to leave the notes these replaced as they are" },
+        reason_code: str("Optional short code like stale or secret. It is kept, so it says nothing of the note"),
+      },
+    },
+  },
+  {
+    name: "forget",
+    ...hints("Forget notes", false, true),
+    description: "Asks the person to hide notes from every agent, with every older note they replaced. Nothing is hidden until the person " +
+      "confirms at heyclyde.me/me, within 24 hours. A forgotten note stays in the person's export, and only the person can bring it back.\n\n" +
+      "action: forget (the default) asks and returns a request id with how many notes it covers. status takes that id. restore is the " +
+      "person's to do at heyclyde.me/me.\n" +
+      "ids: up to 50 notes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["forget", "restore", "status"], description: "forget, restore or status" },
+        ids: { type: "array", items: { type: "string" }, description: "Note ids, up to 50" },
+        id: str("For status: the request id"),
+        reason_code: str("Optional short code like stale or duplicate. It is kept, so it says nothing of the note"),
+      },
+    },
+  },
+  {
+    name: "redact",
+    ...hints("Redact for good", false, true),
+    description: "Asks the person to take words, or whole notes, out of Clyde for good: the notes, archived copies, text files, masks, logs " +
+      "and later exports. Nothing changes until the person confirms at heyclyde.me/me, within 24 hours. After that it can't be undone.\n\n" +
+      "mode: spans takes exact strings out of the notes and the notes they replaced. entry erases those notes whole.\n" +
+      "action: preview (the default) asks and returns a request id with counts. status takes that id.\n" +
+      "spans: for mode spans, up to 20 exact strings, letter case included, from 4 characters (2 in Chinese, Japanese or Korean).\n" +
+      "Files that aren't text can't have words taken out. For something the person may want back, forget hides notes and amnestics " +
+      "masks words.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["preview", "status"], description: "preview or status" },
+        mode: { type: "string", enum: ["spans", "entry"], description: "spans for words, entry for whole notes" },
+        ids: { type: "array", items: { type: "string" }, description: "Note ids, up to 50" },
+        spans: { type: "array", items: { type: "string" }, description: "For mode spans: exact strings, up to 20" },
+        fields: { type: "array", items: { type: "string", enum: ["title", "body", "evidence", "project_slug", "artifacts"] }, description: "For mode spans: where to look, everywhere by default" },
+        id: str("For status: the request id"),
+        reason_code: str("Optional short code like secret. It is kept, so it says nothing of the note"),
+      },
+    },
+  },
 ];
 
 /** The note for a computer whose hook is too old to update itself, or "" for everyone else. A claude.ai connector (oauth:)
@@ -547,6 +614,8 @@ type Call = {
   principal: string; physicalDevice:boolean; args: Record<string, any>; note: string; entitlement?: Verdict;
   /** What this caller may read: its R70 scope and its access groups (callerScope). */
   scope: AgentScope;
+  /** Whether the call came in an MCP session of its own credential's, named in the header. */
+  own: boolean;
 };
 const s = (v: unknown, fallback = "") => typeof v === "string" ? v : fallback;
 /** The caller's scope: its registered profile's R70 rules and the access groups it is in. An agent that never registered is
@@ -755,6 +824,9 @@ const questor = (c: Call): quests.Who => ({
   groups: c.scope?.groups ?? [], authored: c.scope?.authored ?? new Set(),
 });
 
+/** Who amnestics, forget and redact act for (cleanup.ts). */
+const asker = (c: Call): cleanup.Caller => ({ args: c.args, principal: c.principal, agent: nameOf(c), scope: c.scope, own: c.own });
+
 function recallFilter(args: Record<string, unknown>): EntryFilter {
   const out: EntryFilter = {};
   for (const key of ["category", "context", "project", "transferability"] as const) {
@@ -860,6 +932,9 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   update_quest: (c) => quests.updateQuest(questor(c), c.args),
   complete_quest: (c) => quests.completeQuest(questor(c), c.args),
   abandon_quest: (c) => quests.abandonQuest(questor(c), c.args),
+  amnestics: (c) => cleanup.amnesticsTool(asker(c)),
+  forget: (c) => cleanup.forgetTool(asker(c)),
+  redact: (c) => cleanup.redactTool(asker(c)),
   access_group: (c) => access.accessGroup({ name: nameOf(c), principal: c.principal }, c.args),
 };
 
@@ -872,8 +947,8 @@ const error = (id: RpcMessage["id"], code: number, message: string) => ({ jsonrp
 async function sessionOf(
   session: string | null,
   principal: string,
-): Promise<{ client: string | null; agent: Profile | null; sessionRepo: string | null; ui: boolean }> {
-  if (!session && !principal.startsWith("oauth:")) return { client: null, agent: null, sessionRepo: null, ui: false };
+): Promise<{ client: string | null; agent: Profile | null; sessionRepo: string | null; ui: boolean; own: boolean }> {
+  if (!session && !principal.startsWith("oauth:")) return { client: null, agent: null, sessionRepo: null, ui: false, own: false };
   const [row] = session
     ? await sql`select c.client, c.principal, c.ui,
         c.session_context, c.session_projects, c.session_computer, c.session_strict_projects,
@@ -912,6 +987,7 @@ async function sessionOf(
     } : null,
     sessionRepo: (row?.principal === principal ? row?.session_repo : null) ?? null,
     ui: row?.principal === principal && row?.ui === true,
+    own: session !== null && row?.principal === principal,
   };
 }
 
@@ -1066,7 +1142,7 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
         const text = await run({
           session: sid, client: known.client, agent: known.agent, sessionRepo: known.sessionRepo,
           principal, physicalDevice:who.role==="device" && !!who.device && !who.device.startsWith("oauth:"), args, note: installNote(who), entitlement: who.entitlement,
-          scope: currentScope,
+          scope: currentScope, own: known.own,
         });
         // R67: the text is what it always was. A card-rendering client also gets the card's data, in _meta, which the
         // model never reads. A registration's card shows the agent it just became.

@@ -3,6 +3,7 @@
 import "jsr:@supabase/functions-js@2/edge-runtime.d.ts";
 import * as admin from "./admin.ts";
 import { sweepAllColdArchives } from "./archive.ts";
+import * as cleanup from "./cleanup.ts";
 import { servingArms } from "./allocation.ts";
 import { allowed, authenticate, baseOf, type Principal, viaProxy } from "./auth.ts";
 import * as billing from "./billing/index.ts";
@@ -17,6 +18,7 @@ import * as service from "./service.ts";
 import * as quests from "./quests.ts";
 import { unregisteredScope } from "./access.ts";
 import * as store from "./blobs.ts";
+import { exportBlob, exportRow, type ExportRules, exportRules, sweep } from "./redact-sweep.ts";
 import { CLIENT_VERSION, clientStatus, fromClydeHook, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
 import type { EntryFilter } from "./permissions.ts";
@@ -32,7 +34,8 @@ const MAX_HOOK_BODY = 2_000_000;
 const MAX_ENTRY_BODY = 12 * 1024 * 1024;
 const WRITE_DEADLINE_MS = 1500;
 // Tables the export carries, parents first, so a restore can load them in order. Embeddings are rebuilt, not kept.
-const EXPORT = ["source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "access_group", "mcp_session",
+// What was erased, forgotten and masked goes first, so a restore knows it before the first note lands.
+const EXPORT = ["redact_tombstone", "forgotten_entry", "amnestic_mask", "source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "access_group", "mcp_session",
   "mcp_client", "retrieval",
   "event", "feedback", "message", "message_delivery", "admin_audit", "link_type_weight", "embed_usage", "param_set", "allocation",
   "openai_usage", "quest", "quest_note", "quest_blob"];
@@ -156,6 +159,7 @@ async function httpRecall(req: Request, who: Principal) {
 
 // A stable order per table, so offset paging never skips or repeats a row.
 const ORDER: Record<string, string> = {
+  redact_tombstone: "owner_id, id_sha256, mode", forgotten_entry: "id", amnestic_mask: "owner_id, created_at, id",
   source: "owner_id, id", entry: "owner_id, id", link: "owner_id, src, dst, type", co_use: "owner_id, src, dst", question: "id",
   qrel: "question_id, entry_id", blob: "owner_id, sha256", entry_blob: "owner_id, entry_id, name", entry_provenance: "owner_id, entry_id",
   agent: "owner_id, name", agent_binding: "owner_id, principal, client", access_group: "owner_id, name", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
@@ -168,6 +172,13 @@ const ORDER: Record<string, string> = {
 const PAGE = (table: string) => table === "blob" ? 500 : 2000;
 const BLOB_PAGE_BYTES = 16 * 1024 * 1024;
 const PAGE_BYTES = Number(Deno.env.get("MEMORY_EXPORT_PAGE_BYTES")) || 8 * 1024 * 1024;
+
+/** What each owner on a page has erased or scrubbed that the page may still hold. */
+async function exportRulesFor(rows: Record<string, any>[]) {
+  const rules = new Map<string, ExportRules | null>();
+  for (const owner of new Set(rows.map((r) => r.owner_id as string | null))) if (owner) rules.set(owner, await exportRules(root, owner));
+  return rules;
+}
 
 /** One page of the blob table. A page holds at most 500 rows and about 16 MiB of blob bytes, so the row count it returns
  * (x-rows) can be less than a full page, and x-truncated says it was cut for size. Postgres blobs go out as base64. A Storage blob
@@ -194,15 +205,16 @@ async function exportBlobs(offset: number) {
   const inDb = new Map((await sql`select owner_id, sha256, content from memory.blob where stored = 'db' and sha256 = any(${page.map((r) => r.sha256)}::text[])`)
     .map((r) => [`${r.owner_id}/${r.sha256}`, r.content as Uint8Array]));
   let missing = 0;
-  const lines: string[] = [];
+  const lines: string[] = [], rules = await exportRulesFor(page);
   for (const r of page) {
-    const { running, ...row } = r;
-    let content: Uint8Array | null = null;
+    const { running, ...raw } = r;
+    let row: Record<string, any> = raw, content: Uint8Array | null = null;
     if (r.stored === "db") content = inDb.get(`${r.owner_id}/${r.sha256}`) ?? null;
     else {
       if (running !== null && running <= store.EXPORT_STORED_TOTAL && store.storageOn()) content = await store.get(r.sha256, r.owner_id);
       if (!content) missing++;
     }
+    [row, content] = await exportBlob(row, content, rules.get(r.owner_id) ?? null);
     lines.push(JSON.stringify({ table: "blob", row: { ...row, content: content ? { base64: encodeBase64(new Uint8Array(content)) } : null } }) + "\n");
   }
   const headers: Record<string, string> = { "content-type": "application/x-ndjson", "x-rows": String(page.length), "x-missing-blobs": String(missing) };
@@ -236,7 +248,10 @@ async function exportPage(url: URL) {
       from (select * from ${sql("memory." + table)} order by ${order} limit ${PAGE(table)} offset ${offset}) t) p
     where page_row = 1 or page_bytes <= ${PAGE_BYTES} order by page_row`;
   const truncated = rows.length > 0 && rows.length < Number(rows[0].page_rows);
-  const body = rows.map(({ page_row: _row, page_rows: _rows, page_bytes: _bytes, ...row }) => {
+  const rules = await exportRulesFor(rows);
+  const body = rows.map(({ page_row: _row, page_rows: _rows, page_bytes: _bytes, ...raw }) => {
+    const row = exportRow(table, raw, rules.get(raw.owner_id) ?? null);
+    if (!row) return "";
     if (row.content instanceof Uint8Array) row.content = { base64: encodeBase64(row.content) };
     return JSON.stringify({ table, row }) + "\n";
   }).join("");
@@ -297,6 +312,8 @@ const CONSOLE_AS_POSTGRES = /^\/api\/v1\/(billing\/|secrets\/|import$)/;
  * The runtime token, and a sign-in whose user id isn't a uuid (only a closed, allowlisted sign-in has one), run as Wen. The
  * console runs as Wen too. Cron, the backup, the open routes and the webhooks stay postgres. */
 async function tenantOf(who: Principal, path: string): Promise<{ owner: string; console: boolean } | null> {
+  // The owner's cleanup routes wait on Storage, so they open their own short transactions instead (cleanup.ts).
+  if (who.role === "owner" && cleanup.isOwnerPath(path)) return null;
   const isConsole = who.role === "admin" || who.role === "research";
   if (isConsole && CONSOLE_AS_POSTGRES.test(path)) return null;
   if (!isConsole && !["device", "owner", "runtime"].includes(who.role)) return null;
@@ -369,6 +386,7 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
   // R55: the signed-in owner's own notes (the reviewer account; R51's site builds on these).
   if (path === "/me" || path.startsWith("/me/")) {
     if (who.role !== "owner" || !who.owner) return json({ error: "Sign in to use /me." }, 403);
+    if (cleanup.isOwnerPath(path)) return cleanup.handle(req, path, who.owner);
     return me.handle(req, path, who.owner);
   }
   if (path.startsWith("/api/v1") || path === "/") {
@@ -399,11 +417,12 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
     const blob = await service.readBlob(match[1], await unregisteredScope(sql, "http", who.device ?? who.role));
     if (!blob) return json({ error: "no such blob" }, 404);
     if (!blob.public) return json({ error: service.PRIVATE_BLOB }, 403);
+    if (!blob.permitted) return json({ error: blob.deniedReason ?? "This file is outside what this agent may read." }, 403);
     if (blob.stored === "storage") {
       // A link that works for 10 minutes. A restored blob whose file wasn't in the backup is a 404.
       if (!store.storageOn()) return json({ error: service.notInBackup(match[1]) }, 404);
       try {
-        const signed = await store.signDownload(match[1].toLowerCase());
+        const signed = await store.signDownload(String(blob.sha256));
         await limits.meterSignedEgress(Number(blob.size ?? 0));
         return new Response(null, { status: 302, headers: { location: signed } });
       } catch (e) {
@@ -426,6 +445,12 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
       EdgeRuntime.waitUntil(sweepAllColdArchives().catch((e) => console.error("cold archive sweep failed:", e)));
     }
     return json({ swept: files, uploads: rows.length, cold_started: store.storageOn() });
+  }
+  if (m === "POST" && path === "/redact/sweep") {
+    // Confirmed redacts, masked copies and files to delete (cleanup.ts). ?sync=1 answers with what it did, for the tests.
+    if (url.searchParams.get("sync") === "1") return json(await sweep());
+    EdgeRuntime.waitUntil(sweep().catch((e) => console.error("redact sweep failed:", e)));
+    return json({ started: true }, 202);
   }
   if (m === "POST" && path === "/recall") return httpRecall(req, who);
   if (m === "GET" && path === "/export") return exportPage(url);

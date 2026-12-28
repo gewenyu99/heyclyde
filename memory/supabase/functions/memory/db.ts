@@ -39,6 +39,8 @@ type Scope = {
   owner: string;
   /** Work the request leaves running after it answers, each started in a tenant transaction of its own. */
   later: (() => Promise<unknown>)[];
+  /** Work that starts once the transaction has committed and holds none of its own, such as a file written to Storage. */
+  after: (() => Promise<unknown>)[];
   /** Server-Timing entries the request's work recorded. */
   timings: string[];
   /** Work the request answered without waiting for (a write past its deadline), which still commits with it. */
@@ -82,7 +84,7 @@ export const currentOwner = () => scope.getStore()?.owner ?? null;
 /** Runs fn as owner, in one transaction: as memory_tenant, or as memory_console for Wen's console. Work fn hands to later()
  * starts after the transaction commits, in a tenant transaction of its own, so a failure there never undoes the answer. */
 export function asTenant<T>(owner: string, fn: () => Promise<T>, opts: { console?: boolean; timings?: string[]; background?: boolean } = {}): Promise<T> {
-  const s = { owner, later: [], held: [], timings: opts.timings ?? [] } as unknown as Scope;
+  const s = { owner, later: [], after: [], held: [], timings: opts.timings ?? [] } as unknown as Scope;
   return new Promise<T>((resolve, reject) => {
     let answered = false;
     const done = (opts.background ? background : tenants).begin(async (tx) => {
@@ -108,6 +110,7 @@ export function asTenant<T>(owner: string, fn: () => Promise<T>, opts: { console
       for (const work of s.later) {
         runLater(asTenant(owner, work, { console: opts.console, background: true }).catch((e) => console.error("background:", e)));
       }
+      for (const work of s.after) runLater(work().catch((e) => console.error("after commit:", e)));
     }, (e) => answered ? console.error("held work:", e) : reject(e));
     if (typeof EdgeRuntime !== "undefined" && EdgeRuntime) EdgeRuntime.waitUntil(done);
   });
@@ -133,6 +136,14 @@ export function later(work: () => Promise<unknown>) {
   const s = scope.getStore();
   if (s) s.later.push(work);
   else runLater(work().catch((e) => console.error("background:", e)));
+}
+
+/** Run work once the request's transaction has committed, in no transaction at all, so it may wait on Storage without holding a
+ * connection. It opens its own asTenant for what it reads and writes. */
+export function afterCommit(work: () => Promise<unknown>) {
+  const s = scope.getStore();
+  if (s) s.after.push(work);
+  else runLater(work().catch((e) => console.error("after commit:", e)));
 }
 
 /** A statement that may fail without failing the request: inside a tenant transaction it runs in a savepoint, so its error

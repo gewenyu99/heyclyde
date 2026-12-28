@@ -3,7 +3,8 @@ import {cardVoteReceipt} from "../feedback.ts";
 // redaction, so a card never shows what the text hides: a private entry is its title only, a private blob is withheld, and
 // a recall card lists only what that recall delivered to this MCP session. The text result itself is never touched.
 import { type Row, sql } from "../db.ts";
-import { type AgentScope, canReadEntry, questReadable } from "../permissions.ts";
+import { type AgentScope, canReadEntry, entryReadable, questReadable } from "../permissions.ts";
+import { agentFiles } from "../masks.ts";
 import { provenanceLines, type Viewer } from "../provenance.ts";
 import { fetchEntries, redact } from "../search.ts";
 import { TRIAL_CHANCES } from "../trial.ts";
@@ -79,14 +80,14 @@ async function entryCard(id: string, viewer: Viewer, agentScope: AgentScope = nu
   const card = memoryCard(rows[id]);
   const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
-      from memory.link l join memory.entry e on e.owner_id = l.owner_id and e.id = l.dst where l.src = ${id}
+      from memory.link l join memory.entry_agent_live e on e.owner_id = l.owner_id and e.id = l.dst where l.src = ${id}
     union all select 'from', l.type, l.src, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
-      from memory.link l join memory.entry e on e.owner_id = l.owner_id and e.id = l.src where l.dst = ${id}
+      from memory.link l join memory.entry_agent_live e on e.owner_id = l.owner_id and e.id = l.src where l.dst = ${id}
     order by 1, 2, 3`;
   const links = linkRows.filter((l) => canReadEntry(agentScope, l)).slice(0, 20);
-  const blobs = card.private ? [] : await sql`select x.name, x.sha256, x.kind, b.media_type, b.size from memory.entry_blob x
-    join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256 where x.entry_id = ${id} order by x.name`;
+  const blobs = card.private ? [] : await sql`select x.name, x.sha256, x.kind, x.media_type, x.size from ${agentFiles(sql)} x
+    where x.entry_id = ${id} order by x.name`;
   return {
     entry: {
       ...card, body: card.private ? card.body : clip(rows[id].body, 4000),
@@ -104,7 +105,7 @@ async function artifactCard(c: CardCall) {
   const link = /^Blob ([0-9a-f]{64}): ([^,]+), (\d+) bytes\. Download it within 10 minutes: (https:\/\/\S+)$/.exec(c.text);
   if (!head && !link) return null;
   const candidates = await sql`select x.name, e.id, e.readers, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
-    from memory.entry_blob x join memory.entry e on e.owner_id = x.owner_id and e.id = x.entry_id
+    from ${agentFiles(sql)} x join memory.entry_agent_live e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = memory.owner_default() and x.sha256 = ${sha} and e.sensitivity <> 'private'
     order by x.name`;
   const named = candidates.find((e) => canReadEntry(c.agentScope ?? null, e));
@@ -122,11 +123,11 @@ async function artifactCard(c: CardCall) {
   };
 }
 
-const questOf = (q: Row) => ({
+const questOf = (q: Row, named: Set<string>) => ({
   id: Number(q.id), title: String(q.title), brief: String(q.brief), done_when: String(q.done_when), state: String(q.state),
   priority: String(q.priority), context: String(q.context), project: q.project ?? null, tags: (q.tags ?? []) as string[], assignee: String(q.assignee),
   posted_by: String(q.posted_by), claimed_by: q.claimed_by ?? null, lease_until: iso(q.lease_until), closed_at: iso(q.closed_at),
-  evidence: q.evidence ? clip(q.evidence, 600) : null, result_entry: q.result_entry ?? null,
+  evidence: q.evidence ? clip(q.evidence, 600) : null, result_entry: named.has(q.result_entry) ? q.result_entry : null,
 });
 
 /** The quest tools: the quests the reply names, in the order it names them. */
@@ -138,9 +139,13 @@ async function questsCard(c: CardCall) {
   // Access groups: a quest this agent can't read gets no card.
   const rows = (await sql`select * from memory.quest where id = any(${ids}::bigint[])`).filter((q) => questReadable(c.agentScope ?? null, q));
   const byId = new Map(rows.map((q) => [Number(q.id), q]));
+  // A result note that is gone, or that this agent can't read, isn't named.
+  const named = new Set((await sql`select id, readers from memory.entry_agent_live
+    where owner_id = memory.owner_default() and id = any(${rows.map((q) => q.result_entry).filter(Boolean)}::text[])`)
+    .filter((e) => entryReadable(c.agentScope ?? null, e)).map((e) => String(e.id)));
   return {
     action: c.tool, head: head ?? c.text.split("\n")[0], show: c.args.show ?? "open",
-    quests: ids.filter((id) => byId.has(id)).map((id) => questOf(byId.get(id)!)),
+    quests: ids.filter((id) => byId.has(id)).map((id) => questOf(byId.get(id)!, named)),
   };
 }
 

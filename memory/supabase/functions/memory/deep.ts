@@ -41,7 +41,7 @@ export function renderDeepItem(n: number, row: Row, p: Params) {
 
 /** Entries recall hides that match the query's words: dormant ones and superseded ones, best keyword match first. */
 async function hidden(db: Sql, request: string, p: Params, agentScope: AgentScope = null, filter?: EntryFilter): Promise<string[]> {
-  const rows = await db`select e.id from memory.entry e
+  const rows = await db`select e.id from memory.entry_agent_live e
     cross join (select nullif(replace(plainto_tsquery('english', ${request})::text, ' & ', ' | '), '')::tsquery as q) t
     where t.q is not null and e.tsv_en @@ t.q and ${searchableProjectSql(db, "e")}
       and (e.confidence < ${p.dormant} or exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes'))
@@ -50,7 +50,7 @@ async function hidden(db: Sql, request: string, p: Params, agentScope: AgentScop
   const out = rows.map((r) => r.id as string);
   const terms = [...new Set(bigrams(request))];
   if (terms.length) {
-    const zh = await db`select e.id from memory.entry e where e.search_text like any(${terms.map((t) => `%${t}%`)}::text[])
+    const zh = await db`select e.id from memory.entry_agent_live e where e.search_text like any(${terms.map((t) => `%${t}%`)}::text[])
         and ${searchableProjectSql(db, "e")}
         and (e.confidence < ${p.dormant} or exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes'))
         ${entryWhereSql(db, "e", agentScope, filter)}
@@ -177,12 +177,12 @@ export async function searchArchive(
       coalesce(ts_rank_cd(case when e.sensitivity = 'private' then to_tsvector('english'::regconfig, coalesce(e.title, '')) else e.tsv_en end, t.q), 0)
         + case when e.id ilike ${likePattern} then 2.0 else 0 end
         + case when e.title ilike ${likePattern} then 1.0 else 0 end as rank_score
-    from memory.entry e
+    from memory.entry_agent_live e
     cross join (select nullif(replace(plainto_tsquery('english', ${query})::text, ' & ', ' | '), '')::tsquery as q) t
     left join memory.entry_embedding x on x.owner_id = e.owner_id and x.entry_id = e.id
     left join lateral (
       select l.src from memory.link l
-      join memory.entry se on se.owner_id = l.owner_id and se.id = l.src
+      join memory.entry_agent_live se on se.owner_id = l.owner_id and se.id = l.src
       where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes' ${andReadersSql(db, "se", agentScope)}
       order by se.created_at desc, l.src desc limit 1
     ) sup on true

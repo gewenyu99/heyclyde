@@ -97,6 +97,34 @@ Notes and quests are open to all of the person's agents by default. One that som
 - **access_group** takes `action`: `list` (each group, its selectors, whether the person confirmed it, its topics and the registered agents it lets in, as `name@device` where the device is known), `propose {name, members, topic_tags?, reason}` (creates or replaces a proposed group, never a confirmed one, and returns the question to put to the person), `accept {name, members?, topic_tags?}` (records the person's answer: `decided_by = 'human'`) and `apply {name, entries?, quests?}` (sets readers to a group, `@author` or `open` on items the agent wrote; anything else is refused with the same text as a missing id).
 - Migration `20261219000000_access_groups.sql` adds the table and the two columns. `/export`, `/me/export` and account deletion carry `access_group`.
 
+## Amnestics, forget and redact
+
+Three ways to take notes, or words in them, away from agents. Each is an MCP tool, and each has the person's side at `/me`. All three need the `mcp-session-id` of the caller's own session, and a note an agent can't read, a private one and one that doesn't exist all answer `Not found: <id>.` The code is `cleanup.ts` (the tools and `/me`), `masks.ts` (the masking rule) and `redact-sweep.ts` (the background work).
+
+- **amnestics** `{ids, spans, fields?, include_chain?, reason_code?}` masks exact strings. Agents read `[redacted]` there, in live and archived notes and in text files, from the next read on. `memory.entry` and `memory.blob` don't change, so `/me/export` and `/export` stay as they were. An agent may give up to 50 notes and 20 strings, each from 4 characters (2 in Chinese, Japanese or Korean), up to 10 strings and 35% of a field per note, and 200 masks an hour. It can't mask an approved note. The replacement is fixed.
+- **forget** `{action?, ids?, id?, reason_code?}` asks the person to hide notes with every older note they replaced. Nothing is hidden until the person confirms. `restore` is refused with one fixed answer: only the person restores.
+- **redact** `{action?, mode, ids, spans?, fields?, reason_code?, id?}` asks the person to take words (`mode: "spans"`) or whole notes (`mode: "entry"`) out for good. The agent hears counts and nothing else.
+- **Everything agents read** goes through the view `memory.entry_agent_live` and, for files, `memory.entry_agent_blob`. The sha256 of a masked file's original answers like a file that isn't there, and can't be cited. A masked file over 262144 bytes is hidden until its masked copy is in Storage.
+- **An id can't change.** When a note's id holds one of the strings, the reply says `id_slug_contains_span: true`. `mode: "entry"` removes the note with its id. A file that isn't text can't be masked or scrubbed, and the reply counts those.
+
+The person's routes take the `/me` sign-in:
+
+| Route | What it does |
+|---|---|
+| `GET /me/amnestics` | The active masks |
+| `POST /me/amnestics` `{ids, spans, fields?, include_chain?}` | Masks, private and approved notes too, without the agent limits |
+| `POST /me/amnestics/{id}/revert` | Undoes one mask |
+| `GET /me/cleanup`, `GET /me/cleanup/{id}` | The requests, and one with its notes, files, counts and `chain_hash` |
+| `POST /me/cleanup` `{kind: "forget" \| "redact", mode?, ids, spans?, fields?}` | Asks directly. The answer is the request, still to be confirmed |
+| `POST /me/cleanup/{id}/confirm` `{expected_chain_hash}` | Confirms what was shown. 409 `stale_job_state` when a note in it changed since |
+| `POST /me/cleanup/{id}/cancel` | Cancels a waiting request. One nobody confirms ends after 24 hours |
+| `POST /me/cleanup/{id}/retry` `{quarantine?}` | Starts a redact that needs attention again. `quarantine` lists unreadable batches to delete for good |
+| `GET /me/forgotten`, `POST /me/forgotten/{group}/restore` | What is hidden, and bringing it back |
+
+- **A redact's work.** Confirming takes the words or notes from live rows, masks and Postgres files at once. `POST /redact/sweep` (cron secret, every 5 minutes) then does Storage files, the logs, the cold batches and the deletes. It waits while a backup runs. States: `running`, `needs_attention` (a batch can't be read, or Storage failed three times: `failed_batches` names it) and `completed`, which drops everything the request named.
+- **Backups.** `redact_tombstone` holds only hashes and loads first in a restore, with `forgotten_entry` and `amnestic_mask`. `/api/v1/import` then leaves out erased notes, notes older than their scrub, their files and links, and the text of logs from before the last redact, and says how many rows it `withheld`. A message or quest that quotes a scrubbed word comes back with it from a backup made before the scrub.
+- **Deleting one note** (`DELETE /me/entries/{id}`, `DELETE /api/v1/entries/{id}`) never brings back what it replaced. When nothing newer replaces those notes, they are hidden like a forget, and `hidden_older` lists them. The audit of an edit or a delete holds no note text.
+
 ## Dashboard
 
 ### `GET /overview`

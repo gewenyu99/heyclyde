@@ -196,7 +196,7 @@ async function learnOwner(limit: number): Promise<Done> {
     }
     let read: { pushback: boolean; p: number; cause: string | null } | null = null;
     if (next?.prompt) {
-      const found = shown.length ? await sql`select id, title, body, sensitivity from memory.entry where id = any(${shown}::text[])` : [];
+      const found = shown.length ? await sql`select id, title, body, sensitivity from memory.entry_agent_live where id = any(${shown}::text[])` : [];
       const rows = shown.flatMap((id) => found.filter((e) => e.id === id));
       try {
         read = await reaction(next.prompt, rows.map((e) => ({ id: e.id, text: itemText(e) })));

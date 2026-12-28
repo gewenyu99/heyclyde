@@ -221,7 +221,7 @@ async function apply(db: Sql, who: Caller, args: Record<string, unknown>) {
   if (!entries.length && !quests.length) throw new Refused("Name entries or quests to apply it to.");
   // Only what this agent wrote. Anything else gets the same answer as an id that doesn't exist.
   const mine = new Set((await db`select p.entry_id from memory.entry_provenance p
-      join memory.entry e on e.owner_id = p.owner_id and e.id = p.entry_id
+      join memory.entry_agent_live e on e.owner_id = p.owner_id and e.id = p.entry_id
       where p.owner_id = memory.owner_default() and p.entry_id = any(${entries.filter((e) => ENTRY_ID.test(e))}::text[])
         and p.agent = ${who.name} and p.device = ${who.principal}`).map((r) => String(r.entry_id)));
   const questIds = quests.filter((q) => /^\d{1,15}$/.test(q)).map(Number);

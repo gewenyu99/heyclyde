@@ -29,14 +29,14 @@ function cosine(a: number[], b: number[]): number {
 
 async function check(db: Sql, id: string, agentScope: AgentScope, signal: AbortSignal): Promise<NearDup | null> {
   const [me] = await db`select e.id, e.title, e.body, e.evidence, e.search_text, e.sensitivity, e.project, e.pattern
-    from memory.entry e where e.owner_id = memory.owner_default() and e.id = ${id}`;
+    from memory.entry_agent_live e where e.owner_id = memory.owner_default() and e.id = ${id}`;
   if (!me || me.pattern === "projects" || !me.project || me.project === me.id) return null;
   const window = () => db`e.owner_id = memory.owner_default() and e.id <> ${id} and e.project = ${me.project}
     and e.pattern <> 'projects' and e.created_at > now() - make_interval(days => ${NEAR_DUP_DAYS})
     and not exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes')
     and not exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.src = ${id} and l.dst = e.id)
     ${entryWhereSql(db, "e", agentScope)}`;
-  const fresh: Row[] = await db`select e.id, e.title, e.body, e.evidence, e.search_text, e.sensitivity from memory.entry e
+  const fresh: Row[] = await db`select e.id, e.title, e.body, e.evidence, e.search_text, e.sensitivity from memory.entry_agent_live e
     where ${window()} and not exists (select 1 from memory.entry_embedding x where x.owner_id = e.owner_id and x.entry_id = e.id)
     order by e.created_at desc limit ${NEAR_DUP_FRESH}`;
   const vecs = await embed([entryText(me), ...fresh.map(entryText)].map((t) => t.slice(0, 8000)), { signal });
@@ -48,8 +48,9 @@ async function check(db: Sql, id: string, agentScope: AgentScope, signal: AbortS
     if (s >= NEAR_DUP_SIMILARITY && (!best || s > best.similarity)) best = { id: String(r.id), title: String(r.title), similarity: s };
   });
   const [near] = await db`select e.id, e.title, 1 - (x.embedding <=> ${toPgvector(mine)}::extensions.halfvec) as s
-    from memory.entry e join memory.entry_embedding x on x.owner_id = e.owner_id and x.entry_id = e.id
-    where ${window()} order by x.embedding <=> ${toPgvector(mine)}::extensions.halfvec limit 1`;
+    from memory.entry_agent_live e join memory.entry_embedding x on x.owner_id = e.owner_id and x.entry_id = e.id
+    left join memory.entry_agent_view v on v.owner_id = e.owner_id and v.entry_id = e.id
+    where x.mask_version = coalesce(v.mask_version, 0) and ${window()} order by x.embedding <=> ${toPgvector(mine)}::extensions.halfvec limit 1`;
   const s = near ? Number(near.s) : 0;
   if (near && s >= NEAR_DUP_SIMILARITY && (!best || s > (best as NearDup).similarity)) {
     best = { id: String(near.id), title: String(near.title), similarity: s };

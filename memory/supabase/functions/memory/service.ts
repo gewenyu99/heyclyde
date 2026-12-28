@@ -11,6 +11,7 @@ import { ARMS, fetchEntries, type Frontier, pack, type Ranked, redact as redactP
 import { closingLine, deepPool, DEPTHS, nextPage, PAGE_HEAD } from "./deep.ts";
 import { getColdEntry } from "./archive.ts";
 import * as store from "./blobs.ts";
+import { agentFiles, maskedCopies } from "./masks.ts";
 import { MEDIA_TYPE_RE, Refused, SCOPE_RE } from "./write.ts";
 import { redact, redactText } from "./redact.ts";
 import { screen } from "./judge.ts";
@@ -378,14 +379,13 @@ export async function getEntry(session: string, id: string, viewer: Viewer = nul
   const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
       from memory.link l
-      join memory.entry e on e.owner_id = l.owner_id and e.id = l.dst where l.src = ${id}
+      join memory.entry_agent_live e on e.owner_id = l.owner_id and e.id = l.dst where l.src = ${id}
     union all select 'from', l.type, l.src, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
-      from memory.link l join memory.entry e on e.owner_id = l.owner_id and e.id = l.src where l.dst = ${id}
+      from memory.link l join memory.entry_agent_live e on e.owner_id = l.owner_id and e.id = l.src where l.dst = ${id}
     order by 1, 2, 3`;
   const links = linkRows.filter((l) => canReadEntry(agentScope, l));
-  const blobs = await sql`select x.name, x.sha256, x.kind, b.media_type, b.size from memory.entry_blob x
-    join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256 where x.entry_id = ${id} order by x.name`;
+  const blobs = await sql`select x.name, x.sha256, x.kind, x.media_type, x.size from ${agentFiles(sql)} x where x.entry_id = ${id} order by x.name`;
   await sql`insert into memory.event (session_id, event, payload) values (${session}, 'get_entry', ${sql.json({ entry_id: id })})`;
   return renderEntry(rows[id], links, blobs);
 }
@@ -394,13 +394,26 @@ export async function getEntry(session: string, id: string, viewer: Viewer = nul
  * one no entry reaches any more. null when memory has no such blob. */
 export async function readBlob(sha: string, agentScope: AgentScope = null): Promise<Row | null> {
   const clean = sha.trim().toLowerCase();
+  // A masked copy, by its own sha256, through the notes and quests whose file it stands in for.
+  const [copy] = await sql`select owner_id, original_sha256, masked_sha256 as sha256, media_type, masked_size as size, content, stored
+    from memory.entry_agent_blob where owner_id = memory.owner_default() and masked_sha256 = ${clean} and stored <> 'pending'
+    order by entry_id, name limit 1`;
+  if (copy) return await reach(copy, copy.original_sha256, agentScope, true);
+  // A file a mask covers has no original for agents, only that copy.
+  if ((await maskedCopies(sql, [clean])).size) return null;
   const [blob] = await sql`select owner_id, sha256, media_type, size, content, stored
     from memory.blob where owner_id = memory.owner_default() and sha256 = ${clean}`;
-  if (!blob) return null;
+  return blob ? await reach(blob, clean, agentScope) : null;
+}
+
+/** Whether this agent may read a file, by the notes and quests that hold it under `clean`. */
+async function reach(blob: Row, clean: string, agentScope: AgentScope, masked = false): Promise<Row | null> {
   const attached = await sql`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
     from memory.entry_blob x
-    join memory.entry e on e.owner_id = x.owner_id and e.id = x.entry_id
-    where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}`;
+    join memory.entry_agent_live e on e.owner_id = x.owner_id and e.id = x.entry_id
+    where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}
+      and (not ${masked}::boolean or exists (select 1 from memory.entry_agent_blob v
+        where v.owner_id = x.owner_id and v.entry_id = x.entry_id and v.name = x.name and v.masked_sha256 = ${blob.sha256}))`;
   const onQuests = await sql`select q.readers, q.posted_by, q.posted_device from memory.quest_blob x
     join memory.quest q on q.owner_id = x.owner_id and q.id = x.quest_id
     where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}`;
@@ -663,8 +676,15 @@ async function syncRepoToAgent(
   }
 }
 
+/** The cleanup tools, whatever the client calls the server. What they are told to take away must not land in the log instead. */
+const CLEANUP_TOOL = /(^|__|[.:/])(amnestics|forget|redact)$/;
+
 export async function hook(event: string, payload: Row, agent: string | null = null, principal: string | null = null) {
   event = noNul(event);
+  if (CLEANUP_TOOL.test(String(payload.tool_name ?? ""))) {
+    const { tool_input: _in, tool_response: _out, tool_output: _also, tool_result: _result, ...rest } = payload;
+    payload = rest;
+  }
   payload = redact(noNul(payload));
   const sessionId = typeof payload.session_id === "string" ? payload.session_id : null;
   await sql`insert into memory.event (session_id, event, payload, agent) values (${sessionId}, ${event}, ${sql.json(payload)}, ${agent})`;
@@ -792,7 +812,7 @@ async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw
     } else {
       const [e] = !a ? [] : await db`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability,
           e.project_slug, e.computer, e.pattern, e.scope, p.agent
-        from memory.entry e left join memory.entry_provenance p on p.owner_id = e.owner_id and p.entry_id = e.id
+        from memory.entry_agent_live e left join memory.entry_provenance p on p.owner_id = e.owner_id and p.entry_id = e.id
         where e.owner_id = memory.owner_default() and e.id = ${a}`;
       if (!e || !canReadEntry(scope, e)) throw new Refused(`about takes an entry id you can read or quest:<n>, and ${a || "it"} is neither.`);
       about = a;
@@ -916,7 +936,16 @@ export async function claimMessages(mine: string | string[], ack: boolean, limit
           order by d2.id limit coalesce(${limit}::int, 20) for update of d2 skip locked)
         returning d.id, d.message_id)
       select m.*, p.message_id from picked p join memory.message m on m.id = p.message_id order by p.id`;
-  });
+  }).then(aboutLive);
+}
+
+/** Messages with what they are about taken off where that is a forgotten note. */
+async function aboutLive<T extends Row>(rows: readonly T[]): Promise<T[]> {
+  const notes = [...new Set(rows.map((r) => r.about).filter((a) => a && !/^quest:/i.test(a)))];
+  if (!notes.length) return [...rows];
+  const hidden = new Set((await sql`select entry_id from memory.forgotten_entry
+    where owner_id = memory.owner_default() and restored_at is null and entry_id = any(${notes}::text[])`).map((r) => r.entry_id));
+  return rows.map((r) => hidden.has(r.about) ? { ...r, about: null } : r);
 }
 
 /** A message that reached two of one agent's mailboxes, its own name and claude, is listed once. */
@@ -954,11 +983,11 @@ const DELIVERY_STATE = `case when d.dropped_at is not null then 'dropped' when d
 export async function checkMessages(me: string | string[], view: "inbox" | "sent" | "needs_human" = "inbox") {
   const mine = Array.isArray(me) ? me : [me];
   if (view === "sent") {
-    const rows = await sql`select m.id, m.recipient, m.body, m.created_at, m.reply_to, m.about,
+    const rows = await aboutLive(await sql`select m.id, m.recipient, m.body, m.created_at, m.reply_to, m.about,
         coalesce((select jsonb_agg(jsonb_build_object('to', d.recipient, 'state', ${sql.unsafe(DELIVERY_STATE)},
           'n', d.delivered_count) order by d.recipient)
           from memory.message_delivery d where d.owner_id = m.owner_id and d.message_id = m.id), '[]'::jsonb) as deliveries
-      from memory.message m where m.sender = ${mine[0]} order by m.id desc limit 20`;
+      from memory.message m where m.sender = ${mine[0]} order by m.id desc limit 20`);
     if (!rows.length) return "You have no sent messages on the board.";
     return `Your ${count(rows.length, "newest message")}, newest first, with each recipient's state (nothing here is marked):\n` +
       rows.map((r) => `- #${r.id} to ${r.recipient} at ${stamp(r.created_at)} UTC${linksOf(r)}: ${oneLine(r.body)} [` +
@@ -966,9 +995,9 @@ export async function checkMessages(me: string | string[], view: "inbox" | "sent
         "]").join("\n") + "\n";
   }
   if (view === "needs_human") {
-    const rows = await sql`select d.message_id, m.sender, d.recipient, m.body, m.created_at, m.reply_to, m.about
+    const rows = await aboutLive(await sql`select d.message_id, m.sender, d.recipient, m.body, m.created_at, m.reply_to, m.about
       from memory.message_delivery d join memory.message m on m.owner_id = d.owner_id and m.id = d.message_id
-      where d.state = 'needs_human' and d.acked_at is null and d.dropped_at is null order by d.id limit 20`;
+      where d.state = 'needs_human' and d.acked_at is null and d.dropped_at is null order by d.id limit 20`);
     if (!rows.length) return "No message is waiting on the person.";
     return "Messages only the person can answer. Ask them, answer the sender with post_message, then ack_messages {ids} " +
       "closes each (nothing here is marked):\n" + rows.map((r) => messageLine({ ...r, body: oneLine(r.body) }, r.message_id)).join("\n") + "\n";

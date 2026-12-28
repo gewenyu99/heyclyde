@@ -2,6 +2,7 @@
 import { config } from "./config.ts";
 import { type Row, type Sql, timing } from "./db.ts";
 import { activeEmbedModel, embed, toPgvector } from "./embed.ts";
+import { agentFiles } from "./masks.ts";
 import { type Params, SPREAD, spreadKnobs } from "./params.ts";
 import { stage } from "./stages.ts";
 import type { Params as CoreParams } from "./core/params.ts";
@@ -91,9 +92,9 @@ export async function indexLines(db: Sql, agentScope: AgentScope = null, filter?
       e.category, e.context, e.transferability, e.project_slug, e.computer,
       p.title as project_title,
       (select string_agg(l.src, ', ' order by l.src)
-        from memory.link l join memory.entry s2 on s2.owner_id = l.owner_id and s2.id = l.src
+        from memory.link l join memory.entry_agent_live s2 on s2.owner_id = l.owner_id and s2.id = l.src
         where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes' ${entryWhereSql(db, "s2", agentScope)}) as superseded_by
-    from memory.entry e left join memory.entry p on p.owner_id = e.owner_id and p.id = e.project
+    from memory.entry_agent_live e left join memory.entry_agent_live p on p.owner_id = e.owner_id and p.id = e.project
     where ${searchableProjectSql(db, "e")} ${entryWhereSql(db, "e", agentScope, filter)}
     order by e.project, e.pattern, e.id`;
   return rows.filter((r) => canReadEntry(agentScope, r, filter)).map((r) => {
@@ -168,11 +169,20 @@ async function chineseRanks(db: Sql, query: string, limit: number, agentScope: A
   if (!terms.length) return [];
   const run = async (tx: Sql) => {
     await tx`set local enable_seqscan = off`;
-    const rows = await tx`select e.id, extensions.pgroonga_score(e.tableoid, e.ctid) as score from memory.entry e
-      where e.search_text operator(extensions.&@~) ${terms.join(" OR ")}
-        and not exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes')
-        ${entryWhereSql(tx, "e", agentScope, filter)}
-      order by score desc, e.id limit ${limit}`;
+    // The score needs the indexed table's own row, which a view has not, so the two halves of entry_agent_live are asked here: notes with no
+    // mask by their own text, and masked ones by what the mask leaves.
+    const words = terms.join(" OR ");
+    const rows = await tx`select id, score from (
+        select e.id, extensions.pgroonga_score(e.tableoid, e.ctid) as score from memory.entry e
+          where e.search_text operator(extensions.&@~) ${words}
+            and not exists (select 1 from memory.entry_agent_view v where v.owner_id = e.owner_id and v.entry_id = e.id)
+            and exists (select 1 from memory.entry_current c where c.owner_id = e.owner_id and c.id = e.id)
+            ${entryWhereSql(tx, "e", agentScope, filter)}
+        union all
+        select e.id, extensions.pgroonga_score(m.tableoid, m.ctid) from memory.entry_agent_view m
+          join memory.entry_current e on e.owner_id = m.owner_id and e.id = m.entry_id
+          where m.masked_search_text operator(extensions.&@~) ${words} ${entryWhereSql(tx, "e", agentScope, filter)}) hits
+      order by score desc, id limit ${limit}`;
     // A request is one transaction (R49), so the setting is put back rather than left for the rest of it.
     await tx`set local enable_seqscan = on`;
     return rows;
@@ -201,12 +211,13 @@ async function queryVector(query: string, sent?: () => void): Promise<QueryVecto
 async function vectorRanks(db: Sql, { vec, model }: QueryVector, limit: number, agentScope: AgentScope = null, filter?: EntryFilter): Promise<string[]> {
   // R49: an exact scan of the owner's own vectors, halfvec(1024) stored inline, found through entry_embedding's
   // (owner_id, entry_id) key; row-level security keeps it to the owner. The nearest 4 x limit are ranked on the vectors
-  // alone, then only those few meet their entries: replaced ones and any the agent's scope excludes leave. Server-Timing's
+  // alone (a vector made before a mask is of words agents no longer have, so it is out), then only those few meet their entries: replaced ones and any the agent's scope excludes leave. Server-Timing's
   // vector entry says how long it took.
   const started = performance.now();
   const rows = await db`with near as (
       select x.owner_id, x.entry_id as id, x.embedding <=> ${toPgvector(vec)}::extensions.halfvec as d from memory.entry_embedding x
-      where x.model = ${model}
+      left join memory.entry_agent_view v on v.owner_id = x.owner_id and v.entry_id = x.entry_id
+      where x.model = ${model} and x.mask_version = coalesce(v.mask_version, 0)
       order by d limit ${limit * 4})
     select n.id from near n join memory.entry_current e on e.owner_id = n.owner_id and e.id = n.id
       ${entryWhereStartSql(db, "e", agentScope, filter)}
@@ -308,11 +319,11 @@ export async function hybridSearch(
   const weights = eligibleTitle.length ? [1, p.vecWeight, 1 + p.vecWeight] : [1, p.vecWeight];
   let fused = rrf(lists, weights, p.rrfK).map(([id, s]): Ranked => [id, s, null]);
   if (scope && fused.length) {
-    const rows = await db`select id from memory.entry where id = any(${fused.map(([id]) => id)}::text[]) and scope = ${scope}`;
+    const rows = await db`select id from memory.entry_agent_live where id = any(${fused.map(([id]) => id)}::text[]) and scope = ${scope}`;
     fused = boost(fused, new Set(rows.map((r) => r.id)), p.scopeBoost);
   }
   if (fused.length && ((p.otherRunFactor ?? 1) !== 1 || (p.globalAgentDraftFactor ?? 1) !== 1)) {
-    const rows = await db`select id, scope, authority from memory.entry where id = any(${fused.map(([id]) => id)}::text[])`;
+    const rows = await db`select id, scope, authority from memory.entry_agent_live where id = any(${fused.map(([id]) => id)}::text[])`;
     fused = discount(fused, new Map(rows.map((r) => [r.id as string, { scope: r.scope as string, authority: r.authority as string }])), scope, p);
   }
   const ranked = fused.slice(0, p.candidates);
@@ -332,6 +343,8 @@ export async function hybridSearch(
 // matches an outdated note reaches what replaced it. Replaced entries keep supersededFactor of what they gather.
 type Graph = {
   links: Row[]; superseded: Set<string>; at: number;
+  /** The owner's cache epoch when the links were read. A mask, a forget or an erase on any instance moves it on. */
+  epoch: number;
   nodes: Map<string, EntryMeta>;
   /** The edges under one set's link type weights, built once per distinct weights. */
   edges: Map<string, Edges>;
@@ -346,15 +359,16 @@ export const forgetGraph = (owner?: string | null) => {
 
 /** The links, cached per owner per isolate for a minute. A co_used link counts only once CO_USE_SESSIONS sessions have co-used the pair. */
 async function graph(db: Sql): Promise<Graph> {
-  const [{ o }] = await db`select coalesce(memory.owner_default()::text, '') as o`;
+  const [{ o, epoch }] = await db`select coalesce(memory.owner_default()::text, '') as o,
+    coalesce((select c.epoch from memory.owner_cache_epoch c where c.owner_id = memory.owner_default()), 0)::int as epoch`;
   const ownerKey = o || "default";
   const hit = graphCaches.get(ownerKey);
-  if (hit && Date.now() - hit.at < 60_000) return hit;
+  if (hit && hit.epoch === epoch && Date.now() - hit.at < 60_000) return hit;
   const links = await db`select l.src, l.dst, l.type, coalesce(l.weight, 1) as weight,
          s.pattern as sp, s.scope as ss, s.category as sc, s.context as sctx, s.transferability as str, s.project_slug as sps, s.computer as scomp,
          d.pattern as dp, d.scope as ds, d.category as dc, d.context as dctx, d.transferability as dtr, d.project_slug as dps, d.computer as dcomp,
          s.readers as sr, d.readers as dr
-       from memory.link l join memory.entry s on s.owner_id = l.owner_id and s.id = l.src join memory.entry d on d.owner_id = l.owner_id and d.id = l.dst
+       from memory.link l join memory.entry_agent_live s on s.owner_id = l.owner_id and s.id = l.src join memory.entry_agent_live d on d.owner_id = l.owner_id and d.id = l.dst
        where l.owner_id = memory.owner_default()
          and (l.type <> 'co_used' or exists (select 1 from memory.co_use c
            where c.owner_id = l.owner_id and c.src = l.src and c.dst = l.dst and cardinality(c.sessions) >= ${CO_USE_SESSIONS}))`;
@@ -368,7 +382,7 @@ async function graph(db: Sql): Promise<Graph> {
     }
   }
   const fresh: Graph = {
-    links: [...links], at: Date.now(), edges: new Map(), nodes,
+    links: [...links], at: Date.now(), epoch, edges: new Map(), nodes,
     superseded: new Set(links.filter((l) => l.type === "supersedes").map((l) => l.dst as string)),
   };
   for (const [k, old] of graphCaches) if (Date.now() - old.at >= 60_000) graphCaches.delete(k);
@@ -516,12 +530,11 @@ export async function fetchEntries(db: Sql, ids: string[], agentScope: AgentScop
   if (!ids.length) return {};
   const rows = await db`select e.*, s.title as source_title, s.uri as source_uri,
       (select string_agg(l.src, ', ' order by l.src)
-        from memory.link l join memory.entry s2 on s2.owner_id = l.owner_id and s2.id = l.src
+        from memory.link l join memory.entry_agent_live s2 on s2.owner_id = l.owner_id and s2.id = l.src
         where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes' ${entryWhereSql(db, "s2", agentScope)}) as superseded_by,
-      (select jsonb_agg(jsonb_build_object('name', x.name, 'kind', x.kind, 'size', b.size) order by x.name)
-        from memory.entry_blob x join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256
-        where x.owner_id = e.owner_id and x.entry_id = e.id) as artifacts
-    from memory.entry e left join memory.source s on s.owner_id = e.owner_id and s.id = e.source_id where e.id = any(${ids}::text[])`;
+      (select jsonb_agg(jsonb_build_object('name', x.name, 'kind', x.kind, 'size', x.size) order by x.name)
+        from ${agentFiles(db)} x where x.owner_id = e.owner_id and x.entry_id = e.id) as artifacts
+    from memory.entry_agent_live e left join memory.source s on s.owner_id = e.owner_id and s.id = e.source_id where e.id = any(${ids}::text[])`;
   return Object.fromEntries(rows.map((r) => [r.id, r]));
 }
 

@@ -40,7 +40,17 @@ export const OWNED_DELETE_ORDER = [
   "judge_cache",
   "upload",
   "event",
+  "pending_storage_delete",
+  "owner_cache_epoch",
+  "cold_redact_overlay",
+  "redact_job",
+  "cleanup_request",
+  "forgotten_entry",
+  "amnestic_mask",
+  "entry_agent_blob",
+  "entry_agent_view",
   "entry",
+  "redact_tombstone",
   "source",
   "blob",
   "agent",
@@ -69,7 +79,7 @@ async function deleteAuthUser(owner: string) {
   }
 }
 
-/** Permanently deletes an owner's Storage objects, all 31 owned tables, Auth user, and logs an anonymized audit row. */
+/** Permanently deletes an owner's Storage objects, every owned table, Auth user, and logs an anonymized audit row. */
 export async function deleteOwnerAccount(owner: string, actor = "owner"): Promise<void> {
   const systemOwner = await wen();
   if (systemOwner && owner.toLowerCase() === systemOwner.toLowerCase()) {

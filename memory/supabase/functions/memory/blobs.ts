@@ -149,12 +149,33 @@ export async function signUpload(sha: string) {
   return url.startsWith("http") ? url : `${BASE()}${url}`;
 }
 
-/** Delete the objects at <sha256> and incoming/<sha256>. */
-export async function remove(sha: string, ...which: ("final" | "incoming")[]) {
-  const prefixes = await Promise.all((which.length ? which : ["final", "incoming"] as const).map((w) => keyOf(sha, w)));
-  await call(`/object/${BUCKET}`, {
+/** Delete one owner's objects at <sha256>, incoming/<sha256> or both. The owner is always named: with none, a key falls back to
+ * Wen's flat one, and a sweep would delete Wen's file for another owner's. Throws when Storage doesn't say it is done. An object that
+ * was already gone is done. */
+export async function remove(sha: string, owner: string, ...which: ("final" | "incoming")[]) {
+  if (!owner) throw new Error("A Storage delete names its owner.");
+  if (!SHA_RE.test(sha)) throw new Error("A Storage delete names one file by its sha256.");
+  const prefixes = await Promise.all((which.length ? which : ["final", "incoming"] as const).map((w) => keyOf(sha, w, owner)));
+  const r = await call(`/object/${BUCKET}`, {
     method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ prefixes }),
   });
+  const body = await r.text();
+  if (r.status === 404) return;
+  if (!r.ok) throw new Error(`Storage refused to delete a file (${r.status}).`);
+  let done: unknown;
+  try {
+    done = JSON.parse(body);
+  } catch {
+    // Not JSON, so not the list of deleted objects.
+  }
+  if (!Array.isArray(done)) throw new Error("Storage didn't confirm a delete.");
+}
+
+/** The owner a write runs for: its request's, or Wen outside one (postgres itself). */
+export async function writerOwner(): Promise<string> {
+  const owner = currentOwner() ?? await wen();
+  if (!owner) throw new Error("No owner to write files for.");
+  return owner;
 }
 
 export type Checked = { sha256: string; media_type: string; size: number; text: string | null };
@@ -168,7 +189,8 @@ export async function inspectUpload(sha: string, declared: { size: number; media
   const found = await size(incoming);
   if (found === null) return null;
   const refuse = async (message: string): Promise<never> => {
-    await remove(sha, "incoming");
+    // The refusal stands whether or not the upload could be deleted: the sweep of incoming/ takes what is left.
+    await remove(sha, await writerOwner(), "incoming").catch((e) => console.error("refused upload:", e));
     throw new BlobError(message);
   };
   if (found > MAX_STORED_BYTES) await refuse(`The upload for ${sha} is ${found} bytes. The limit is ${MAX_STORED_BYTES}.`);

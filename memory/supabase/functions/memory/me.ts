@@ -24,6 +24,8 @@ import {
 import { parseQuestTarget, questMatches } from "./quest.ts";
 import { reopenExpired } from "./quests.ts";
 import { redactText } from "./redact.ts";
+import { dropCopies, exportBlob, exportRow, exportRules, keepReplaced, releaseFiles } from "./redact-sweep.ts";
+import { sha256 } from "./embed.ts";
 import { forgetGraph } from "./search.ts";
 import { agentName } from "./service.ts";
 
@@ -516,6 +518,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
           title = ${title},
           body = ${nextBody},
           evidence = ${evidence},
+          evidence_sha256 = ${evidence === (existing.evidence ?? "") ? existing.evidence_sha256 : await sha256(evidence)},
           pattern = ${pattern},
           kind = ${kind},
           project = ${project},
@@ -529,9 +532,16 @@ export async function handle(req: Request, path: string, owner: string): Promise
       if (textChanged) {
         await tx`delete from memory.entry_embedding where entry_id = ${id}`;
       }
+      // Its members' search text carries a project's title.
+      if (title !== existing.title) {
+        await tx`update memory.entry set title = title where project = ${id} and id <> ${id}`;
+        await tx`delete from memory.entry_embedding where entry_id in (select id from memory.entry where project = ${id} and id <> ${id})`;
+      }
+      // Which fields changed, and never what they said.
+      const changed = ["title", "body", "evidence", "pattern", "kind", "project", "project_slug", "category", "context", "transferability", "sensitivity"]
+        .filter((k) => (existing[k] ?? null) !== (row[k] ?? null));
       await tx`insert into memory.admin_audit (action, target, before, after)
-        values ('entry_edit', ${"entry:" + id}, ${tx.json({ title: existing.title, body: existing.body })},
-          ${tx.json({ entry_id: id, title, body: nextBody })})`;
+        values ('entry_edit', ${"entry:" + id}, null, ${tx.json({ entry_id: id, changed })})`;
       return row;
     });
     forgetGraph(owner);
@@ -543,19 +553,24 @@ export async function handle(req: Request, path: string, owner: string): Promise
     const id = decodeURIComponent(m[1]);
     if (!ID.test(id)) return json({ error: "That isn't an entry id." }, 400);
     const gone = await sql.begin(async (tx) => {
+      const [row] = await tx`select id from memory.entry where id = ${id} for update`;
+      if (!row) return null;
+      // Notes it replaced stay replaced: by the note that replaced it, or hidden, which the owner can undo.
+      const hidden = await keepReplaced(tx, owner, id);
+      const files = await tx`select sha256 from memory.entry_blob where entry_id = ${id}`;
       await tx`delete from memory.co_use where src = ${id} or dst = ${id}`;
       await tx`delete from memory.link where src = ${id} or dst = ${id}`;
       await tx`update memory.entry set project = null where project = ${id} and id <> ${id}`;
-      const del = await tx`delete from memory.entry where id = ${id} returning id`;
-      if (del.length) {
-        await tx`insert into memory.admin_audit (action, target, before, after)
-          values ('entry_delete', ${"entry:" + id}, null, ${tx.json({ entry_id: id })})`;
-      }
-      return del;
+      await tx`delete from memory.entry where id = ${id}`;
+      await dropCopies(tx, owner, id);
+      await releaseFiles(tx, owner, files.map((f) => String(f.sha256)));
+      await tx`insert into memory.admin_audit (action, target, before, after)
+        values ('entry_delete', ${"entry:" + id}, null, ${tx.json({ entry_id: id, hidden: hidden.length })})`;
+      return { hidden };
     });
-    if (!gone.length) return json({ error: `No entry ${id}.` }, 404);
+    if (!gone) return json({ error: `No entry ${id}.` }, 404);
     forgetGraph(owner);
-    return json({ deleted: id });
+    return json({ deleted: id, ...(gone.hidden.length ? { hidden_older: gone.hidden } : {}) });
   }
 
   // ---------------------------------------------------------------- graph (R63 #68)
@@ -985,7 +1000,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
 
   if (path === "/me/export" && req.method === "GET") {
     const tables = [
-      "source", "device", "account", "entitlement", "agent", "agent_binding",
+      "redact_tombstone", "forgotten_entry", "amnestic_mask", "source", "device", "account", "entitlement", "agent", "agent_binding",
       "blob", "entry", "entry_blob", "entry_provenance", "entry_embedding", "link", "co_use",
       "confidence_log", "mcp_session", "mcp_client", "retrieval", "shadow_retrieval", "feedback",
       "message", "message_delivery", "board_seen", "quest", "quest_note", "quest_blob",
@@ -1001,6 +1016,8 @@ export async function handle(req: Request, path: string, owner: string): Promise
         try {
           await asTenant(owner, async () => {
             let storedBytes = 0;
+            // Masks are for agents, so they change nothing here. What was scrubbed or erased is gone from here too.
+            const rules = await exportRules(sql, owner);
             for (const table of tables) {
               if (cancelled) return;
               const batchSize = table === "blob" ? 16 : 250;
@@ -1017,13 +1034,15 @@ export async function handle(req: Request, path: string, owner: string): Promise
                       if (bytes) storedBytes += bytes.byteLength;
                     }
                     if (cancelled) return;
+                    const [row, content] = await exportBlob(r, bytes, rules);
                     controller.enqueue(enc.encode(JSON.stringify({
                       table,
-                      row: { ...r, content: bytes ? { base64: encodeBase64(new Uint8Array(bytes)) } : null },
+                      row: { ...row, content: content ? { base64: encodeBase64(new Uint8Array(content)) } : null },
                     }) + "\n"));
                   } else {
-                    const clean: Record<string, unknown> = {};
-                    for (const [k, v] of Object.entries(r)) {
+                    const clean: Record<string, unknown> = {}, shown = exportRow(table, r, rules);
+                    if (!shown) continue;
+                    for (const [k, v] of Object.entries(shown)) {
                       clean[k] = v instanceof Uint8Array ? { base64: encodeBase64(v) } : v;
                     }
                     controller.enqueue(enc.encode(JSON.stringify({ table, row: clean }) + "\n"));

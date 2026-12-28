@@ -5,6 +5,7 @@ import { OverBudget } from "./budget.ts";
 import { SHA_RE } from "./blobs.ts";
 import { attempt, type Row, type Sql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
+import { maskedCopies } from "./masks.ts";
 import { redactText } from "./redact.ts";
 import { agentName, claimMessages, messageLine } from "./service.ts";
 import { sha256 } from "./embed.ts";
@@ -171,9 +172,11 @@ async function artifacts(errs: string[], raw: unknown, agentScope: AgentScope = 
   }
   // A private entry's blob can't be cited by hash: that would tell anyone who guessed the file that memory has it.
   const rows = await sql`select x.sha256, e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.computer, e.pattern, e.scope
-    from memory.entry_blob x join memory.entry e on e.owner_id = x.owner_id and e.id = x.entry_id
+    from memory.entry_blob x join memory.entry_agent_live e on e.owner_id = x.owner_id and e.id = x.entry_id
     where x.owner_id = memory.owner_default() and x.sha256 = any(${out.map((o) => o.sha256)}::text[]) and e.sensitivity <> 'private'`;
-  const held = new Set(rows.filter((r) => canReadEntry(agentScope, r)).map((r) => r.sha256 as string));
+  // Nor can a file a mask covers: a quest would hand its original to every agent.
+  const covered = await maskedCopies(sql, out.map((o) => o.sha256));
+  const held = new Set(rows.filter((r) => canReadEntry(agentScope, r) && !covered.has(r.sha256)).map((r) => r.sha256 as string));
   for (const o of out) if (!held.has(o.sha256)) errs.push(`memory holds no artifact ${o.sha256}. Attach the file to a note with remember first.`);
   return out;
 }
@@ -354,9 +357,9 @@ export async function listQuests(who: Who, args: Record<string, unknown>) {
   const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 50);
   await reopenExpired();
   const states = show === "open" ? ["open"] : show === "done" ? ["done"] : ["open", "claimed", "done", "abandoned"];
-  const listed = await sql`select q.*, re.readers as result_readers, he.readers as history_readers from memory.quest q
-    left join memory.entry re on re.owner_id = q.owner_id and re.id = q.result_entry
-    left join memory.entry he on he.owner_id = q.owner_id and he.id = q.history_entry
+  const listed = await sql`select q.*, re.id as result_live, re.readers as result_readers, he.id as history_live, he.readers as history_readers from memory.quest q
+    left join memory.entry_agent_live re on re.owner_id = q.owner_id and re.id = q.result_entry
+    left join memory.entry_agent_live he on he.owner_id = q.owner_id and he.id = q.history_entry
     where q.state = any(${states}::text[]) and q.context = any(${contexts}::text[])
       and (${tag}::text = '' or q.tags @> array[${tag}::text])
       and (${show}::text <> 'mine' or q.claimed_by = ${who.name}::text or q.posted_by = ${who.name}::text)
@@ -367,8 +370,8 @@ export async function listQuests(who: Who, args: Record<string, unknown>) {
   const scope = whoToScope(who);
   const rawRows: Row[] = listed.filter((q) => reads(who, q)).map((q) => ({
     ...q,
-    result_entry: q.result_entry && entryReadable(scope, { id: q.result_entry, readers: q.result_readers }) ? q.result_entry : null,
-    history_entry: q.history_entry && entryReadable(scope, { id: q.history_entry, readers: q.history_readers }) ? q.history_entry : null,
+    result_entry: q.result_live && entryReadable(scope, { id: q.result_entry, readers: q.result_readers }) ? q.result_entry : null,
+    history_entry: q.history_live && entryReadable(scope, { id: q.history_entry, readers: q.history_readers }) ? q.history_entry : null,
   }));
   const viewer = whoToQuestAgent(who);
   const elsewhere = rawRows.filter((q) => !inRealm.has(String(q.context))).length;
@@ -386,9 +389,11 @@ export async function listQuests(who: Who, args: Record<string, unknown>) {
 
 /** A claimed quest in full: what to do, how to tell it's done, its artifacts and its last notes. */
 async function briefing(db: Sql, q: Row) {
-  const files = await db`select x.name, x.sha256, x.role, b.size from memory.quest_blob x
+  const held = await db`select x.name, x.sha256, x.role, b.size from memory.quest_blob x
     join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256
     where x.quest_id = ${q.id} order by x.role, x.name`;
+  const masked = await maskedCopies(db, held.map((f) => f.sha256));
+  const files = held.flatMap((f) => !masked.has(f.sha256) ? [f] : masked.get(f.sha256) ? [{ ...f, ...masked.get(f.sha256)! }] : []);
   const notes = await db`select author, kind, body, created_at from memory.quest_note where quest_id = ${q.id} order by id desc limit 5`;
   return [
     `Brief: ${q.brief}`,
@@ -548,7 +553,7 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
   const files = await artifacts(errs, args.artifacts, scope);
   if (entry) {
     const [entryRow] = await sql`select id, readers, sensitivity, category, context, transferability, project_slug, computer, pattern, scope
-      from memory.entry where owner_id = memory.owner_default() and id = ${entry}`;
+      from memory.entry_agent_live where owner_id = memory.owner_default() and id = ${entry}`;
     if (!entryRow || !entryReadable(scope, entryRow)) {
       errs.push(`No entry ${entry}. Remember what the work produced, then pass that entry's id.`);
     } else if (!canReadEntry(scope, entryRow)) {

@@ -147,7 +147,7 @@ export function toPgvector(vec: number[]) {
 const entryTextSql = (db: Sql) => db`case when e.sensitivity in ('private', 'confidential') then coalesce(e.title, '')
   else coalesce(nullif(e.search_text, ''), concat_ws(chr(10), nullif(e.title, ''), nullif(e.body, ''), nullif(e.evidence, ''))) end`;
 
-/** Embed every hot entry whose text or model changed, and evict vectors for cold entries (superseded, dormant, stale run
+/** Embed every hot entry whose text, mask or model changed, and evict vectors for cold entries (superseded, dormant, stale run
  * scratch, or repeatedly-missed weak drafts). Evicted entries remain permanently in memory.entry and searchable via
  * search_archive. Returns the count embedded.
  *
@@ -158,9 +158,10 @@ export async function syncEmbeddings(db: Sql = sql, batch = 64): Promise<number>
   const rows = await db`select e.id, e.origin, e.pattern, e.confidence, e.scope, e.authority, e.miss_streak, e.created_at,
       exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes') as superseded,
       x.entry_id is not null as has_embedding,
-      coalesce(x.model = ${model}::text and x.content_sha256 =
+      coalesce(x.model = ${model}::text and x.mask_version = coalesce(v.mask_version, 0) and x.content_sha256 =
         encode(sha256(convert_to(${model}::text || chr(10) || ${entryTextSql(db)}, 'UTF8')), 'hex'), false) as fresh
-    from memory.entry e
+    from memory.entry_agent_live e
+    left join memory.entry_agent_view v on v.owner_id = e.owner_id and v.entry_id = e.id
     left join memory.entry_embedding x on x.owner_id = e.owner_id and x.entry_id = e.id`;
   const evict: string[] = [], changed: string[] = [];
   const nowMs = Date.now();
@@ -173,16 +174,21 @@ export async function syncEmbeddings(db: Sql = sql, batch = 64): Promise<number>
     await db`delete from memory.entry_embedding where entry_id = any(${evict}::text[])`;
   }
   for (let i = 0; i < changed.length; i += batch) {
-    const chunk = await db`select id, title, body, evidence, search_text, sensitivity from memory.entry
-      where id = any(${changed.slice(i, i + batch)}::text[]) order by id`;
+    const chunk = await db`select e.id, e.title, e.body, e.evidence, e.search_text, e.sensitivity, coalesce(v.mask_version, 0) as mask_version
+      from memory.entry_agent_live e left join memory.entry_agent_view v on v.owner_id = e.owner_id and v.entry_id = e.id
+      where e.id = any(${changed.slice(i, i + batch)}::text[]) order by e.id`;
     if (!chunk.length) continue; // Deleted since.
     const texts = chunk.map(entryText);
     const vecs = await embed(texts.map((t) => t.slice(0, 8000)));
     for (const [j, r] of chunk.entries()) {
-      await db`insert into memory.entry_embedding (entry_id, model, content_sha256, embedding)
-        values (${r.id}, ${model}, ${await contentSha(texts[j], model)}, ${toPgvector(vecs[j])}::extensions.halfvec)
+      // Only while agents still see the text that was embedded: a mask, a forget or an erase since then means this vector is of words they no
+      // longer have. The next sync embeds what they see now.
+      await db`insert into memory.entry_embedding (entry_id, model, content_sha256, embedding, mask_version)
+        select e.id, ${model}, ${await contentSha(texts[j], model)}, ${toPgvector(vecs[j])}::extensions.halfvec, ${r.mask_version}::bigint
+        from memory.entry_agent_live e left join memory.entry_agent_view v on v.owner_id = e.owner_id and v.entry_id = e.id
+        where e.owner_id = memory.owner_default() and e.id = ${r.id} and coalesce(v.mask_version, 0) = ${r.mask_version}::bigint
         on conflict (owner_id, entry_id) do update set model = excluded.model, content_sha256 = excluded.content_sha256,
-          embedding = excluded.embedding, updated_at = now()`;
+          embedding = excluded.embedding, mask_version = excluded.mask_version, updated_at = now()`;
     }
   }
   return changed.length;

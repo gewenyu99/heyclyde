@@ -21,6 +21,7 @@
 import * as store from "./blobs.ts";
 import { asTenant, root, type Row, type Sql, sql } from "./db.ts";
 import { sha256 } from "./embed.ts";
+import { agentRecords, coldRules, contentShaOf, idSha } from "./masks.ts";
 import { accessDeniedReason, type AgentScope, canReadEntry, type EntryFilter, entryReadable } from "./permissions.ts";
 import { provenanceLine, type Viewer } from "./provenance.ts";
 import { clip, forgetGraph, redact, renderEntry } from "./search.ts";
@@ -296,9 +297,25 @@ function keepBatch(key: string, records: ColdRecord[], size: number) {
   }
 }
 
-/** Every cold-archive record of the active DB tenant, newest batch first (R95). An owner's batches are few and small, since a
- * sweep writes at most one an hour, so all of them are read, COLD_READS at a time, and only the first time. */
+/** Every cold note of the active DB tenant as its agents may see it: the owner's scrubbed copies in place of what a batch still holds, masks
+ * on, and no forgotten or erased note. The kept batches stay raw, so a mask reverted shows at the next read. */
 export async function loadColdRecords(db: Sql, backend: ColdBlobBackend = defaultBackend): Promise<ColdRecord[]> {
+  const records = await rawColdRecords(db, backend);
+  return records.length ? agentRecords(records, await coldRules(db)) : records;
+}
+
+/** Drop the batches this instance kept that are no longer in the archive, so an erased note leaves its memory too. */
+export function forgetBatch(owner: string, sha: string) {
+  const key = `${owner}:${sha}`, kept = coldCache.get(key);
+  strictCache.delete(key);
+  if (!kept) return;
+  coldCache.delete(key);
+  coldBytes -= kept.size;
+}
+
+/** Every cold-archive record of the active DB tenant as stored, newest batch first (R95). An owner's batches are few and small, since a
+ * sweep writes at most one an hour, so all of them are read, COLD_READS at a time, and only the first time. */
+export async function rawColdRecords(db: Sql, backend: ColdBlobBackend = defaultBackend): Promise<ColdRecord[]> {
   const blobs = await db`select owner_id::text as owner_id, sha256, stored, size
     from memory.blob
     where owner_id = memory.owner_default() and media_type = ${COLD_ARCHIVE_MEDIA_TYPE}
@@ -473,12 +490,8 @@ export async function sweepOwnerColdArchive(
       const [hasEntries] = await tx`select 1 from memory.entry limit 1`;
       if (!hasEntries) return [] as string[];
 
-      await tx`insert into memory.blob (sha256, media_type, size, content, stored)
-        values (${digest}, ${COLD_ARCHIVE_MEDIA_TYPE}, ${bytes.byteLength}, ${useStorage ? null : bytes}, ${useStorage ? "storage" : "db"})
-        on conflict (owner_id, sha256) do nothing`;
-
       const locked = await tx`select e.id, e.origin, e.pattern, e.authority, e.confidence, e.miss_streak, e.scope,
-          e.created_at, e.payload_sha256, e.title, e.body,
+          e.created_at, e.payload_sha256, e.title, e.body, e.evidence, e.project_slug,
           exists (select 1 from memory.entry_blob xb where xb.owner_id = e.owner_id and xb.entry_id = e.id) as has_blobs,
           exists (select 1 from memory.quest q where q.owner_id = e.owner_id and (q.result_entry = e.id or q.history_entry = e.id)) as in_quest,
           (e.id = any(${protectedIds}::text[])) as in_qrel,
@@ -498,6 +511,21 @@ export async function sweepOwnerColdArchive(
         from memory.entry e
         where e.id = any(${pickedIds}::text[])
         for update of e`;
+
+      // A redact confirmed since the snapshot took words, or the whole note, out of what this batch still holds. Then the batch goes unused, and
+      // its file with it. The next sweep archives what is left.
+      const now = new Map(locked.map((l) => [String(l.id), contentShaOf(l)]));
+      const marked = new Set((await tx`select id_sha256 from memory.redact_tombstone
+        where owner_id = memory.owner_default() and id_sha256 = any(${pickedIds.map(idSha)}::text[])`).map((r) => String(r.id_sha256)));
+      if (qualified.some((q) => marked.has(idSha(String(q.row.id))) && now.get(String(q.row.id)) !== contentShaOf(q.row))) {
+        if (useStorage) {
+          await tx`insert into memory.pending_storage_delete (sha256) values (${digest}) on conflict (owner_id, sha256, bucket_which) do nothing`;
+        }
+        return [] as string[];
+      }
+      await tx`insert into memory.blob (sha256, media_type, size, content, stored)
+        values (${digest}, ${COLD_ARCHIVE_MEDIA_TYPE}, ${bytes.byteLength}, ${useStorage ? null : bytes}, ${useStorage ? "storage" : "db"})
+        on conflict (owner_id, sha256) do nothing`;
 
       const safeIds: string[] = [];
       for (const live of locked) {
@@ -598,10 +626,14 @@ export async function searchColdStorage(
 
 /** Of these ids, the notes this agent can't read (access groups), live or archived, so a cold record names none of them. */
 export async function unreadable(db: Sql, records: ColdRecord[], ids: string[], agentScope: AgentScope): Promise<Set<string>> {
-  if (!agentScope || !ids.length) return new Set();
-  const live = await db`select e.id, e.readers from memory.entry e where e.id = any(${ids}::text[])`;
+  if (!ids.length) return new Set();
+  // A forgotten note is nobody's to name. Links from here to one can be live rows, which the cold rules never saw.
+  const forgotten = (await db`select entry_id from memory.forgotten_entry
+    where owner_id = memory.owner_default() and restored_at is null and entry_id = any(${ids}::text[])`).map((r) => String(r.entry_id));
+  if (!agentScope) return new Set(forgotten);
+  const live = await db`select e.id, e.readers from memory.entry_agent_live e where e.id = any(${ids}::text[])`;
   const hidden = [...live, ...records.filter((r) => ids.includes(r.id))].filter((r) => !entryReadable(agentScope, r as unknown as Row));
-  return new Set(hidden.map((r) => String(r.id)));
+  return new Set([...forgotten, ...hidden.map((r) => String(r.id))]);
 }
 
 /** Open a single cold-archived note by id when get_entry misses live memory.entry, enforcing R70 permissions & redaction. */
@@ -650,7 +682,7 @@ export async function blameEntry(
   const nothing = `No entry or blame history found for ${id}.`;
   const [cur] = await db`select id, readers, title, confidence, created_at, sensitivity, category, context,
       transferability, project_slug, computer, pattern, scope
-    from memory.entry where id = ${id}`;
+    from memory.entry_agent_live where id = ${id}`;
   // A note this agent can't read (access groups) has no history for it either: the answer for an id that doesn't exist.
   if (cur && !entryReadable(agentScope, cur)) return nothing;
   if (cur && !canReadEntry(agentScope, cur)) throw new Refused(accessDeniedReason(agentScope, cur));
@@ -661,7 +693,7 @@ export async function blameEntry(
   const visited = new Set<string>([id]);
   for (let depth = 0; depth < 20 && frontier.length; depth++) {
     const prev = await db`select e.*, l.src as sup_by
-      from memory.link l join memory.entry e on e.owner_id = l.owner_id and e.id = l.dst
+      from memory.link l join memory.entry_agent_live e on e.owner_id = l.owner_id and e.id = l.dst
       where l.src = any(${frontier}::text[]) and l.type = 'supersedes'
       order by e.created_at desc, e.id desc`;
     frontier = [];
@@ -722,3 +754,59 @@ export async function blameEntry(
   });
   return [head, "", ...lines].join("\n");
 }
+
+// ---------------------------------------------------------------- the whole archive, for the redact sweep and the owner
+/** A batch's row, and its bytes when Postgres holds them. */
+export type Batch = { sha256: string; stored: string; size: number; created_at: Date; content: Uint8Array | null };
+/** Why a batch can't be read. "storage" may pass, the rest won't. */
+export type BatchFault = "storage" | "missing" | "corrupt" | "malformed";
+export type ReadBatch = { batch: Batch; records: ColdRecord[] } | { batch: Batch; fault: BatchFault };
+
+/** Every batch of the running owner, by its row alone. */
+export const listBatches = async (db: Sql): Promise<Batch[]> => await db`select sha256, stored, size, created_at, content
+  from memory.blob where owner_id = memory.owner_default() and media_type = ${COLD_ARCHIVE_MEDIA_TYPE} order by created_at desc, sha256 asc` as unknown as Batch[];
+
+/** One batch whole, or why not. Nothing is skipped: a line that doesn't parse makes the batch unreadable. It reads Storage, so call it
+ * outside a transaction. `kept` allows the copy this instance has, which can't differ, since a batch is named by its hash. */
+export async function readBatch(owner: string, batch: Batch, opts: { kept?: boolean } = {}, backend: ColdBlobBackend = defaultBackend): Promise<ReadBatch> {
+  const kept = opts.kept ? strictCache.get(`${owner}:${batch.sha256}`) : undefined;
+  if (kept) return { batch, records: kept.map((r) => ({ ...r })) };
+  let bytes: Uint8Array | null = batch.content;
+  if (batch.stored === "storage") {
+    if (!backend.storageOn()) return { batch, fault: "missing" };
+    try {
+      bytes = await backend.getBlob(batch.sha256, owner);
+    } catch {
+      return { batch, fault: "storage" };
+    }
+  }
+  if (!bytes) return { batch, fault: "missing" };
+  if (await sha256(bytes) !== batch.sha256) return { batch, fault: "corrupt" };
+  const records: ColdRecord[] = [];
+  try {
+    for (const line of new TextDecoder("utf-8", { fatal: true }).decode(bytes).split("\n")) {
+      if (!line.trim()) continue;
+      const r = JSON.parse(line);
+      if (!r || typeof r !== "object" || typeof r.id !== "string") return { batch, fault: "malformed" };
+      records.push(r);
+    }
+  } catch {
+    return { batch, fault: "malformed" };
+  }
+  strictCache.set(`${owner}:${batch.sha256}`, records);
+  if (strictCache.size > 200) strictCache.delete(strictCache.keys().next().value!);
+  return { batch, records: records.map((r) => ({ ...r })) };
+}
+/** Batches read whole, so an owner's confirm right after a preview reads none again. */
+const strictCache = new Map<string, ColdRecord[]>();
+
+/** Every batch, COLD_READS at a time. */
+export async function readBatches(owner: string, batches: Batch[], opts: { kept?: boolean } = {}): Promise<ReadBatch[]> {
+  const out: ReadBatch[] = new Array(batches.length), queue = batches.map((_, i) => i);
+  await Promise.all(Array.from({ length: Math.min(COLD_READS, queue.length) }, async () => {
+    for (let i = queue.shift(); i !== undefined; i = queue.shift()) out[i] = await readBatch(owner, batches[i], opts);
+  }));
+  return out;
+}
+
+export const toNdjson = (records: ColdRecord[]) => new TextEncoder().encode(records.map((r) => JSON.stringify(r)).join("\n") + "\n");

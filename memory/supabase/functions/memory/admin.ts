@@ -5,7 +5,7 @@ import { allocation, serving, servingArms } from "./allocation.ts";
 import * as store from "./blobs.ts";
 import { budget, OverBudget } from "./budget.ts";
 import { config } from "./config.ts";
-import { asTenant, currentOwner, forgetSecret, later, root, type Row, type Sql, sql } from "./db.ts";
+import { afterCommit, asTenant, currentOwner, forgetSecret, later, root, type Row, type Sql, sql } from "./db.ts";
 import { contentSha, entryText, sha256, syncEmbeddings } from "./embed.ts";
 import { forgetParamSet, type Params, ParamError, paramSet, resolveParams } from "./params.ts";
 import { ARMS, forgetGraph, hybridComponents } from "./search.ts";
@@ -21,6 +21,7 @@ import { forget as forgetEntitlements } from "./billing/entitlement.ts";
 import { entitlementOf } from "./auth.ts";
 import * as limits from "./billing/limits.ts";
 import { SECRETS as BILLING_SECRETS } from "./billing/index.ts";
+import { buildPending, dropCopies, heldFiles, keepReplaced, rebuildFiles, releaseFiles, RestoreGuard } from "./redact-sweep.ts";
 import * as guard from "./billing/guard.ts";
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void };
@@ -83,6 +84,10 @@ async function audit(db: Sql, action: string, target: string, before: unknown = 
     returning id`;
   return row.id as number;
 }
+
+/** A note as the audit keeps it: what kind of note it is, and never what it says. */
+const WORDS = new Set(["title", "body", "evidence", "evidence_sha256", "payload_sha256", "search_text", "project_slug"]);
+const wordless = (r: Row) => Object.fromEntries(Object.entries(r).filter(([k]) => !WORDS.has(k)));
 
 // ---------------------------------------------------------------- dashboard
 /** Current entries whose stored embedding matches their text now, by the same hash the sync checks. */
@@ -415,6 +420,7 @@ async function updateEntry(id: string, data: Row) {
     );
     await checkRefs(tx, id, f);
     if (f.authority != null && f.authority !== before.authority) await checkAuthority(tx, id, f.authority);
+    if ("evidence" in f && !f.evidence_sha256) f.evidence_sha256 = f.evidence == null ? null : await sha256(f.evidence);
     await tx`update memory.entry set ${tx(f)} where id = ${id}`;
     if ("project" in f && f.project !== before.project) {
       await tx`delete from memory.link where src = ${id} and dst = ${before.project} and type = 'part_of'`;
@@ -425,19 +431,20 @@ async function updateEntry(id: string, data: Row) {
     if ("title" in f) await tx`update memory.entry set title = title where project = ${id} and id <> ${id}`;
     const after = await row(tx, id);
     const keys = Object.keys(f);
-    await audit(tx, "entry.update", `entry:${id}`, Object.fromEntries(keys.map((k) => [k, before[k]])),
-      Object.fromEntries(keys.map((k) => [k, after[k]])));
+    await audit(tx, "entry.update", `entry:${id}`, wordless(Object.fromEntries(keys.map((k) => [k, before[k]]))),
+      { ...wordless(Object.fromEntries(keys.map((k) => [k, after[k]]))), changed: keys });
     return await entry(tx, id);
   });
   forgetGraph();
   return updated;
 }
 
-/** Only an entry nothing points at goes. One that was ever delivered stays as evidence of what an agent saw. */
+/** Only an entry nothing points at goes. One that was ever delivered stays as evidence of what an agent saw. What it replaced stays replaced
+ * (keepReplaced), so its supersedes links don't hold it. */
 async function deleteEntry(id: string) {
   const res = await sql.begin(async (tx) => {
     const before = await row(tx, id);
-    const [c] = await tx`select (select count(*) from memory.link where src = ${id} or dst = ${id}) as links,
+    const [c] = await tx`select (select count(*) from memory.link where (src = ${id} or dst = ${id}) and type <> 'supersedes') as links,
         (select count(*) from memory.retrieval where delivered ? ${id}) as delivered,
         (select count(*) from memory.entry where project = ${id} and id <> ${id}) as members,
         (select count(*) from memory.qrel where entry_id = ${id}) as qrels`;
@@ -445,14 +452,19 @@ async function deleteEntry(id: string) {
     if (c.delivered) throw new ApiError(409, `${id} was delivered in ${n(c.delivered, "recall")}. Supersede it instead.`);
     if (c.members) throw new ApiError(409, `${id} is still the project of ${n(c.members, "entry", "entries")}.`);
     if (c.qrels) throw new ApiError(409, `${id} is graded in the retrieval eval.`);
-    await audit(tx, "entry.delete", `entry:${id}`, before, null);
+    await audit(tx, "entry.delete", `entry:${id}`, wordless(before), null);
+    const owner = await store.writerOwner(), hidden = await keepReplaced(tx, owner, id);
+    const files = await tx`select sha256 from memory.entry_blob where entry_id = ${id}`;
     try {
+      await tx`delete from memory.link where (src = ${id} or dst = ${id}) and type = 'supersedes'`;
       await tx`delete from memory.entry where id = ${id}`;
     } catch (e) {
       if (pgCode(e) === "23503") throw new ApiError(409, `Something still references ${id}.`);
       throw e;
     }
-    return { deleted: id };
+    await dropCopies(tx, owner, id);
+    await releaseFiles(tx, owner, files.map((f) => String(f.sha256)));
+    return { deleted: id, ...(hidden.length ? { hidden_older: hidden } : {}) };
   });
   forgetGraph();
   return res;
@@ -566,6 +578,9 @@ async function addArtifact(id: string, data: Row) {
         values (${sha}, ${mediaType}, ${bytes.length}, ${stored === "db" ? bytes : null}, ${stored}) on conflict (owner_id, sha256) do nothing`;
     }
     await tx`insert into memory.entry_blob (entry_id, name, sha256, kind) values (${id}, ${name}, ${sha}, ${kind})`;
+    // A mask on the note covers a file added later too.
+    const owner = await store.writerOwner();
+    if ((await rebuildFiles(tx, owner, [id], await heldFiles(tx, owner))).pending) afterCommit(() => buildPending(owner));
     const after = { name, sha256: sha, kind, media_type: mediaType, size: bytes.length, stored: have ? "existing" : stored };
     await audit(tx, "entry.artifact", `entry:${id}`, null, after);
     return { entry_id: id, ...after };
@@ -1021,12 +1036,12 @@ async function usageOf(owner: string) {
 }
 
 // Tables /import fills, the same set /export writes, and the serial columns whose sequences follow the rows in.
-const IMPORTABLE = new Set(["source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "agent", "agent_binding", "mcp_session", "mcp_client",
+const IMPORTABLE = new Set(["redact_tombstone", "forgotten_entry", "amnestic_mask", "source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "agent", "agent_binding", "mcp_session", "mcp_client",
   "retrieval", "event", "feedback", "message", "message_delivery", "admin_audit", "link_type_weight", "device", "embed_usage", "param_set",
   "allocation", "openai_usage", "quest", "quest_note", "quest_blob"]);
-const SERIAL = ["event", "feedback", "message", "message_delivery", "admin_audit", "device", "quest", "quest_note"];
+const SERIAL = ["forgotten_entry", "event", "feedback", "message", "message_delivery", "admin_audit", "device", "quest", "quest_note"];
 // jsonb columns go in through sql.json, or a list of strings would be sent as text[].
-const JSONB = new Set(["payload", "candidates", "delivered", "rejected", "on_trial", "context", "before", "after", "params", "target"]);
+const JSONB = new Set(["payload", "candidates", "delivered", "rejected", "on_trial", "context", "before", "after", "params", "target", "spans"]);
 const MAX_IMPORT = 8 * 1024 * 1024;
 
 /** Parameter sets never change, so a restore can't just overwrite one. A set that's there with the same params is skipped. A set
@@ -1116,8 +1131,16 @@ async function importRows(req: Request) {
     groups.at(-1)![1].push(row);
   }
   const counts: Record<string, number> = {};
+  let withheld = 0, waiting: string[] = [];
   await sql.begin(async (tx) => {
-    for (const [table, rows] of groups) {
+    // What the owner erased or scrubbed since this backup stays out, so its tombstones load first.
+    const guard = new RestoreGuard(tx);
+    for (const [table, all] of groups) {
+      const rows = await guard.filter(table, all);
+      if (!rows.length) {
+        counts[table] ??= 0;
+        continue;
+      }
       if (table === "param_set") {
         counts[table] = (counts[table] ?? 0) + await importParamSets(tx, rows);
         continue;
@@ -1142,10 +1165,13 @@ async function importRows(req: Request) {
     for (const t of SERIAL) {
       await tx`select setval(${`memory.${t}_id_seq`}, greatest(coalesce((select max(id) from ${tx("memory." + t)}), 1), 1))`;
     }
+    waiting = await guard.settle();
+    withheld = guard.withheld;
     // The recall clock carries on from the last imported recall.
     await tx`select setval('memory.retrieval_seq', greatest(coalesce((select max(seq) from memory.retrieval), 1), 1))`;
   });
-  return { imported: counts };
+  for (const owner of waiting) later(() => buildPending(owner));
+  return { imported: counts, ...(withheld ? { withheld } : {}) };
 }
 
 /** The practice queries with their gold and must_not entries, for eval/retrieval_eval.py. */

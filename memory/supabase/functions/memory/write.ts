@@ -7,6 +7,7 @@ import { sha256 } from "./embed.ts";
 import { MIN_QUOTE, squash, verifyEvidence } from "./evidence.ts";
 import { redactText } from "./redact.ts";
 import { screen } from "./judge.ts";
+import { agentFiles, fileSha, idSha, maskedCopies } from "./masks.ts";
 import {
   type AgentScope,
   canReadEntry,
@@ -368,7 +369,7 @@ async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
   // refusal reads the same as for an id that doesn't exist.
   const known: Record<string, Row> = Object.fromEntries(
     (await db`select id, readers, pattern, authority, scope, category, context, transferability, project_slug, computer
-      from memory.entry where owner_id = memory.owner_default() and id = any(${targets}::text[])`)
+      from memory.entry_agent_live where owner_id = memory.owner_default() and id = any(${targets}::text[])`)
       .filter((r) => entryReadable(agentScope, r)).map((r) => [r.id, r]),
   );
   const errs: string[] = [];
@@ -519,12 +520,14 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
       n.id, n.readers, n.sensitivity, n.category, n.context, n.transferability, n.project_slug, n.computer, n.pattern, n.scope
     from memory.blob b
     left join memory.entry_blob x on x.owner_id = b.owner_id and x.sha256 = b.sha256
-    left join memory.entry n on n.owner_id = x.owner_id and n.id = x.entry_id
+    left join memory.entry_agent_live n on n.owner_id = x.owner_id and n.id = x.entry_id
     where b.owner_id = memory.owner_default() and b.sha256 = any(${shas}::text[])`;
+  // A file a mask covers can't be cited: the new note would hand its original to every agent. It reads as one memory doesn't hold.
+  const covered = await maskedCopies(sql, shas);
   const held = new Map<string, Row>();
   for (const r of blobRows) {
     const prev = held.get(r.sha256 as string) ?? { sha256: r.sha256, size: r.size, media_type: r.media_type, stored: r.stored, public: false };
-    if (r.sensitivity && r.sensitivity !== "private" && canReadEntry(agentScope, r)) prev.public = true;
+    if (r.sensitivity && r.sensitivity !== "private" && !covered.has(r.sha256) && canReadEntry(agentScope, r)) prev.public = true;
     held.set(r.sha256 as string, prev);
   }
   // The cap on new bytes counts what upload_blob was told, before any file is read.
@@ -548,7 +551,7 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
     if (checked) {
       const found = checked.text === null ? [] : redactText(checked.text)[1];
       if (found.length) {
-        await store.remove(b.sha256, "incoming");
+        await discard(b.sha256);
         await drop(b.sha256);
         throw new Refused(`Blob ${b.name} has secrets or identifiers in it (${[...new Set(found)].join(", ")}), so memory deleted the ` +
           `upload. Take them out and upload it again.`);
@@ -565,9 +568,36 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
 
 /** The blobs a landed entry already holds, in the shape remember answers with. */
 async function blobsOf(id: string) {
-  return (await sql`select x.name, x.sha256, x.kind, b.size from memory.entry_blob x
-    join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256
-    where x.entry_id = ${id} order by x.name`).map(SHAPE);
+  return (await sql`select x.name, x.sha256, x.kind, x.size from ${agentFiles(sql)} x where x.entry_id = ${id} order by x.name`).map(SHAPE);
+}
+
+/** Take an upload that won't be kept out of incoming/. What can't be deleted now, the sweep of incoming/ takes within two hours. */
+const discard = async (sha: string) => {
+  await store.remove(sha, await store.writerOwner(), "incoming").catch((err) => console.error("discarded upload:", err));
+};
+
+/** A note the owner forgot or erased can't be sent again. The answer is the one any note memory can't keep gets, so a resend tells
+ * nobody that it was ever here. */
+const UNSAVED = "memory can't keep this note. Write it in your own words if it still matters.";
+async function withheld(db: Sql, id: string) {
+  const [r] = await db`select exists (select 1 from memory.forgotten_entry where owner_id = memory.owner_default() and entry_id = ${id} and restored_at is null)
+    or exists (select 1 from memory.redact_tombstone where owner_id = memory.owner_default() and mode = 'entry' and id_sha256 = ${idSha(id)}) as gone`;
+  if (r.gone) throw new Refused(UNSAVED);
+}
+
+/** Files about to be written again, off the list of files to delete. Holds each file's lock to the end of the transaction, so a sweep that is
+ * counting who uses it waits and then sees the new row. One being deleted this moment can't be saved until that is over. */
+async function reclaim(db: Sql, shas: string[]) {
+  for (const sha of [...new Set(shas)].sort()) {
+    await db`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${sha}))`;
+    const [listed] = await db`select id, claimed_until > now() as claimed from memory.pending_storage_delete
+      where owner_id = memory.owner_default() and sha256 = ${sha} and bucket_which = 'final'`;
+    if (listed && !listed.claimed) await db`delete from memory.pending_storage_delete where id = ${listed.id}`;
+    if (listed?.claimed) throw new Refused("memory is still clearing an older copy of one of these files. Send the note again in a few minutes.");
+  }
+  if (shas.length) {
+    await db`delete from memory.redact_tombstone where owner_id = memory.owner_default() and id_sha256 = any(${shas.map(fileSha)}::text[])`;
+  }
 }
 
 /** Write one entry as `caller`, agent or runtime. Returns {id, blobs, embedded}. Throws Refused, having written
@@ -646,6 +676,7 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   // R16: a resend answers as the first send did, near-duplicate line included.
   const similarTo = () => caller === "agent" && !e.supersedes.length && origin?.nearDup !== false
     ? nearDuplicate(e.id, origin?.agentScope ?? null) : Promise.resolve(null);
+  await withheld(sql, e.id);
   if (await landed(sql, e)) {
     return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo(), readers: e.readers as string | null };
   }
@@ -690,7 +721,7 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   if (why) {
     // A refused note takes its uploads with it.
     for (const b of uploads) {
-      await store.remove(b.sha256, "incoming");
+      await discard(b.sha256);
       await sql`delete from memory.upload where principal = ${principal} and sha256 = ${b.sha256}`;
     }
     throw new Refused(why[0].toUpperCase() + why.slice(1));
@@ -713,6 +744,7 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   const put: Row[] = e.blobs.filter((b: Row) => !b.cited && !b.existing && b.stored === "storage");
   const sent: Row[] = [];
   try {
+    await reclaim(sql, e.blobs.filter((b: Row) => !b.existing).map((b: Row) => b.sha256));
     for (const b of put) {
       await store.put(b.sha256, b.media_type, b.content);
       sent.push(b);
@@ -737,14 +769,24 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   } catch (err) {
     // Bytes this write put in Storage that no row holds go again. The uploads it cited stay in incoming/ for a retry.
     for (const b of sent) {
-      if (!(await sql`select 1 from memory.blob where sha256 = ${b.sha256}`).length) await store.remove(b.sha256, "final").catch(() => {});
+      if (!(await sql`select 1 from memory.blob where sha256 = ${b.sha256}`).length) {
+        await store.remove(b.sha256, await store.writerOwner(), "final").catch(() => {});
+      }
+    }
+    if ((err as { code?: string }).code === "P0410") {
+      // Erased while this write ran. Nothing of it stays: not the files it sent, nor the uploads it cited.
+      for (const b of uploads) {
+        await discard(b.sha256);
+        await sql`delete from memory.upload where principal = ${principal} and sha256 = ${b.sha256}`;
+      }
+      throw new Refused(UNSAVED);
     }
     throw err;
   }
   for (const b of uploads) {
     await sql`delete from memory.upload where principal = ${principal} and sha256 = ${b.sha256}`;
     // A file memory already held: the copy in incoming/ is not needed.
-    if (b.existing) await store.remove(b.sha256, "incoming").catch(() => {});
+    if (b.existing) await discard(b.sha256);
   }
   if (e.links.length || e.supersedes.length || e.project) forgetGraph();
   // R16: an agent's note that nearly repeats a recent one is named in the reply. A note that already supersedes skips it.
