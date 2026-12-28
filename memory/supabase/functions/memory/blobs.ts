@@ -38,6 +38,10 @@ export const STORAGE_TIMEOUT_MS = num("MEMORY_STORAGE_TIMEOUT_MS", 120_000);
 export const KIND_LIST = "image, video, audio, document, skill, artifact, data, other";
 export const KINDS = new Set(KIND_LIST.split(", "));
 export const SHA_RE = /^[0-9a-f]{64}$/;
+/** The type of a batch of archived notes (archive.ts). Only the archive writes one: a file under this type would be read as notes. */
+export const COLD_ARCHIVE_MEDIA_TYPE = "application/x-clyde-cold-archive";
+/** Whether a caller's media type is one memory keeps for itself. */
+export const isReserved = (mediaType: unknown) => typeof mediaType === "string" && mediaType.trim().toLowerCase().startsWith(COLD_ARCHIVE_MEDIA_TYPE);
 
 const KEY = () => Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 const BASE = () => `${Deno.env.get("SUPABASE_URL")}/storage/v1`;

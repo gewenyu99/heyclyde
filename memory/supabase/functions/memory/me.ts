@@ -11,6 +11,7 @@ import { PROVIDERS } from "./billing/index.ts";
 import { deleteOwnerAccount, OwnerProtectedError } from "./billing/lapse.ts";
 import { ProviderError } from "./billing/provider.ts";
 import { EXPORT_BLOB_MAX, EXPORT_STORED_TOTAL, get as getBlob, storageOn } from "./blobs.ts";
+import { connectedApps } from "./connected-apps.ts";
 import { asTenant, root as rootSql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
 import {
@@ -945,35 +946,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
 
   // ---------------------------------------------------------------- connected apps, export, account deletion (R65 #70)
   if (path === "/me/apps" && req.method === "GET") {
-    const [acc] = await sql`select to_jsonb(a)->'oauth_apps' as apps from memory.account a where a.owner_id = ${owner}::uuid`;
-    const stored = (acc?.apps ?? {}) as Record<string, { id?: string; name?: string; granted_at?: string; revoked_at?: string | null }>;
-    const byId = new Map<string, { id: string; name: string; granted_at: string | null }>();
-    for (const [k, v] of Object.entries(stored)) {
-      if (v && !v.revoked_at) {
-        const id = String(v.id ?? k);
-        byId.set(id, { id, name: String(v.name ?? id), granted_at: v.granted_at ? String(v.granted_at) : null });
-      }
-    }
-    const [{ hasConsents }] = await rootSql`select to_regclass('auth.oauth_consents') is not null as "hasConsents"`;
-    if (hasConsents) {
-      const rows = await rootSql`select c.client_id::text as id,
-          coalesce(cl.client_name, c.client_id::text) as name,
-          c.granted_at
-        from auth.oauth_consents c
-        left join auth.oauth_clients cl on cl.id = c.client_id
-        where c.user_id = ${owner}::uuid and c.revoked_at is null
-        order by c.granted_at desc nulls last`.catch(() => []);
-      for (const r of rows) {
-        const id = String(r.id);
-        if (stored[id]?.revoked_at) continue;
-        byId.set(id, {
-          id,
-          name: String(r.name ?? id),
-          granted_at: r.granted_at ? new Date(r.granted_at).toISOString() : null,
-        });
-      }
-    }
-    return json({ apps: [...byId.values()] });
+    return json({ apps: await connectedApps(owner) });
   }
 
   if ((m = /^\/me\/apps\/([^/]+)$/.exec(path)) && req.method === "DELETE") {

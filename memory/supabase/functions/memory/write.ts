@@ -19,7 +19,7 @@ import {
 } from "./permissions.ts";
 import { forgetGraph } from "./search.ts";
 import { nearDuplicate } from "./neardup.ts";
-import { ArchiveUnreadable, loadColdRecords } from "./archive.ts";
+import { archivedAlready } from "./archive.ts";
 import {
   AGENT_NAME,
   AUTHORITY,
@@ -310,7 +310,7 @@ async function artifacts(value: unknown, errs: string[]): Promise<Row[]> {
     const typeOk = () => {
       // The first writer's media type is the one GET /blobs sends, so it has to be a valid header value.
       if (mediaType === undefined || mediaType === null) return true;
-      if (typeof mediaType === "string" && MEDIA_TYPE_RE.test(mediaType.toLowerCase())) {
+      if (typeof mediaType === "string" && MEDIA_TYPE_RE.test(mediaType.toLowerCase()) && !store.isReserved(mediaType)) {
         mediaType = mediaType.toLowerCase();
         return true;
       }
@@ -617,6 +617,8 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
   const drop = (sha: string) => sql`delete from memory.upload where principal = ${principal} and sha256 = ${sha}`;
   for (const b of cited) {
     const up = waiting.get(b.sha256), row = held.get(b.sha256);
+    // A batch of the archive, or an upload announced as one: no note can hold it.
+    if (store.isReserved(up?.media_type) || store.isReserved(row?.media_type)) throw new Refused(noBlob(b.sha256));
     let checked: store.Checked | null = null;
     if (up && store.storageOn()) {
       try {
@@ -734,14 +736,9 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   if (await landed(sql, e)) {
     return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo(), readers: e.readers as string | null };
   }
-  // One nobody restricted has no policy, only its record. The records are kept in memory once read, so this is one small query.
+  // One nobody restricted has no policy, only its record. The ids are kept in memory once read, so this is one small query.
   // With a batch missing nobody knows whether the note is in it, restricted, so nothing is written until it can be read again.
-  const cold = await loadColdRecords(sql, undefined, true).catch((err) => {
-    if (!(err instanceof ArchiveUnreadable)) throw err;
-    console.error(err.message);
-    throw new Refused("Nothing was saved: Clyde can't read all of its archive now, so it can't tell whether this note is in it already. Try again later.");
-  });
-  if (cold.some((r) => r.id === e.id)) throw archived(e.id);
+  if (await archivedAlready(sql, e.id)) throw archived(e.id);
   let sessionRepo: string | null = origin?.repo ?? null;
   if (sessionRepo === null && origin?.session) {
     const [sess] = await sql`select repo from memory.mcp_session
@@ -789,8 +786,13 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
     throw new Refused(why[0].toUpperCase() + why.slice(1));
   }
   // Which blobs are new, before anything goes to Storage or takes a lock, so an obvious refusal writes nothing.
-  const present = async (db: Sql) => new Set((await db`select sha256 from memory.blob where sha256 = any(${e.blobs.map((b: Row) => b.sha256)}::text[])`)
-    .map((r) => r.sha256 as string));
+  const present = async (db: Sql) => {
+    const rows = await db`select sha256, media_type from memory.blob where sha256 = any(${e.blobs.map((b: Row) => b.sha256)}::text[])`;
+    // A batch some note held would no longer count as one (archive.ts), and its notes would be gone.
+    const batch = rows.find((r) => store.isReserved(r.media_type));
+    if (batch) throw new Refused(noBlob(String(batch.sha256)));
+    return new Set(rows.map((r) => r.sha256 as string));
+  };
   const settle = async (db: Sql) => {
     if (!e.blobs.length) return;
     const have = await present(db);

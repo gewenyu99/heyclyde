@@ -4,6 +4,7 @@
 import { type Row, type Sql, sql } from "./db.ts";
 import { audit, tags } from "./access.ts";
 import { loadColdRecords } from "./archive.ts";
+import { connectedApps } from "./connected-apps.ts";
 import { AUTHOR_ONLY, GROUP_RE, MAX_MEMBERS, MAX_ROLES, parseMembers, parseSelector, TAG_RE } from "./core/access.ts";
 import { redactText } from "./redact.ts";
 import { forgetGraph } from "./search.ts";
@@ -272,17 +273,47 @@ async function setPrincipal(tx: Sql, body: Body) {
   return { principal, ...short(row) };
 }
 
+/** Every credential the owner let in, a computer or an app, with what they decided about it and the selectors that name it.
+ * `agents` are the names the agents on it gave themselves, there to recognise it by: no selector goes by them. */
+async function principals(owner: string) {
+  // One after the other: they share the request's one connection.
+  const policies = new Map((await sql`select principal, role_tags, quarantined_at, reason, policy_version, updated_at from memory.principal_policy`)
+    .map((r) => [String(r.principal), r]));
+  const agents = new Map((await sql`select principal, array_agg(distinct agent order by agent) as names from memory.agent_binding group by principal`)
+    .map((r) => [String(r.principal), r.names as string[]]));
+  const devices = await sql`select id, name, last_seen, revoked_at from memory.device order by revoked_at nulls first, name`;
+  const apps = await connectedApps(owner);
+  const known = new Map<string, Row>();
+  for (const d of devices) {
+    if (!known.has(d.name)) known.set(String(d.name), { kind: "computer", name: String(d.name), device_id: Number(d.id), last_seen: d.last_seen, revoked: d.revoked_at !== null });
+  }
+  for (const a of apps) known.set(`oauth:${a.id}`, { kind: "app", name: a.name, device_id: null, last_seen: null, revoked: false });
+  // One the owner decided about stays listed after it was disconnected.
+  for (const p of policies.keys()) {
+    if (!known.has(p)) known.set(p, { kind: p.startsWith("oauth:") ? "app" : "computer", name: p.replace(/^oauth:/, ""), device_id: null, last_seen: null, revoked: true });
+  }
+  return [...known].map(([principal, about]) => {
+    const p = policies.get(principal);
+    const selectors = [`principal:${principal}`, ...(about.device_id ? [`device:${about.device_id}`] : [])].filter((x) => !("error" in parseSelector(x)));
+    return {
+      principal, ...about, selectors, agents: agents.get(principal) ?? [], role_tags: (p?.role_tags ?? []) as string[],
+      quarantined_at: p?.quarantined_at ?? null, reason: p?.reason ?? null, policy_version: Number(p?.policy_version ?? 0), updated_at: p?.updated_at ?? null,
+    };
+  });
+}
+
 /** Every /me/access route, or null for a path that isn't one. */
 export async function handle(req: Request, path: string, owner: string, read: () => Promise<Body | null>): Promise<Response | null> {
   if (!path.startsWith("/me/access/")) return null;
   const route = path.slice("/me/access/".length);
   if (req.method === "GET") {
     if (route === "groups") {
-      return Response.json({ groups: (await sql`select * from memory.access_group where deleted_at is null order by name`).map(view) });
+      // ?deleted=1 adds the ones deleted for good, whose names what they closed still carries.
+      const all = new URL(req.url).searchParams.get("deleted") === "1";
+      return Response.json({ groups: (await sql`select * from memory.access_group where deleted_at is null or ${all} order by deleted_at nulls first, name, created_at`).map(view) });
     }
     if (route === "principals") {
-      const rows = await sql`select principal, role_tags, quarantined_at, reason, policy_version, updated_at from memory.principal_policy order by principal`;
-      return Response.json({ principals: rows.map((r) => ({ ...r, policy_version: Number(r.policy_version) })) });
+      return Response.json({ principals: await principals(owner) });
     }
     if (route === "audit") {
       const n = Number(new URL(req.url).searchParams.get("limit") ?? 100);

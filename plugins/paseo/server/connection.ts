@@ -22,6 +22,8 @@ export function inferContext(row: { role?: string; areas?: string[]; cwd?: strin
 }
 const MAX_SESSIONS = 512;
 const sessions = new Map<string, Promise<string>>();
+/** Clyde no longer knows the session a call named (HTTP 404, JSON-RPC -32001), so it did nothing with the call. */
+class SessionGone extends Error {}
 
 function readConfigValue(dir: string, file: string): string {
   const path = join(dir, file);
@@ -83,6 +85,7 @@ async function scopedReply(agent:Identity|null,tool:string,args:Record<string,un
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       });
+      if (response.status === 404 && session) throw new SessionGone("Clyde returned HTTP 404");
       if (!response.ok) throw new Error("Clyde returned HTTP " + response.status);
       const body = await response.json() as {
         error?: { message: string };
@@ -95,38 +98,44 @@ async function scopedReply(agent:Identity|null,tool:string,args:Record<string,un
       clearTimeout(timer);
     }
   }
-  if (!sessions.has(key)) {
+  /** The agent's session, opened and registered on its first call. */
+  function open(): Promise<string> {
+    const kept = sessions.get(key);
+    if (kept) return kept;
     if (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.keys().next().value!);
-    sessions.set(
-      key,
-      (async () => {
-        const { session } = await rpc("initialize", {
-          protocolVersion: "2025-06-18",
-          capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
-          clientInfo: { name, version: "1" },
-        });
-        if (!session) throw new Error("Clyde did not return a session");
-        if(agent) await rpc("tools/call", {
-          name: "register_agent",
-          arguments: {
-            name,
-            surface: "paseo",
-            context: realm,
-            type: "coding",
-            harness: agent.provider,
-            description: agent.role,
-            projects: [agent.project],
-            strict_projects: true,
-          },
-        }, session);
-        return session;
-      })().catch((err) => {
-        sessions.delete(key);
-        throw err;
-      }),
-    );
+    const opening = (async () => {
+      const { session } = await rpc("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
+        clientInfo: { name, version: "1" },
+      });
+      if (!session) throw new Error("Clyde did not return a session");
+      if(agent) await rpc("tools/call", {
+        name: "register_agent",
+        arguments: {
+          name,
+          surface: "paseo",
+          context: realm,
+          type: "coding",
+          harness: agent.provider,
+          description: agent.role,
+          projects: [agent.project],
+          strict_projects: true,
+        },
+      }, session);
+      return session;
+    })();
+    sessions.set(key, opening);
+    opening.catch(() => {
+      if (sessions.get(key) === opening) sessions.delete(key);
+    });
+    return opening;
   }
-  const session = await sessions.get(key)!;
+  /** Forgets a session that is gone, unless another call replaced it already. */
+  async function drop(gone: string) {
+    const kept = sessions.get(key);
+    if (kept && await kept.catch(() => gone) === gone && sessions.get(key) === kept) sessions.delete(key);
+  }
   const dir = join(process.env.CLYDE_HOME || join(homedir(), ".clyde"), "recall-sessions");
   const file = join(dir, hash(base, token, name) + ".json");
   const bindings = (): Record<string, string> => {
@@ -139,7 +148,23 @@ async function scopedReply(agent:Identity|null,tool:string,args:Record<string,un
   const origin = tool === "feedback" && typeof args.retrieval_id === "string"
     ? bindings()[args.retrieval_id]
     : undefined;
-  const reply = await rpc("tools/call", { name: tool, arguments: args }, origin ?? session);
+  const send = async (on: string) => {
+    try {
+      return await rpc("tools/call", { name: tool, arguments: args }, on);
+    } catch (err) {
+      if (err instanceof SessionGone) await drop(on);
+      throw err;
+    }
+  };
+  let session = origin ?? await open(), reply: Awaited<ReturnType<typeof rpc>>;
+  try {
+    reply = await send(session);
+  } catch (err) {
+    if (!(err instanceof SessionGone)) throw err;
+    // Once more, on a session Clyde knows. A second 404 is the answer.
+    session = await open();
+    reply = await send(session);
+  }
   if (tool === "recall" || tool === "recall_more") {
     const rid = (reply.card as { retrieval_id?: string } | undefined)?.retrieval_id ??
       /^retrieval ([0-9a-f-]{36})/.exec(reply.text)?.[1];

@@ -439,7 +439,7 @@ export async function uploadBlob(principal: string, args: Record<string, unknown
     throw new Refused(`size must be 1 to ${store.MAX_STORED_BYTES} bytes.`);
   }
   const type = typeof args.media_type === "string" && args.media_type ? args.media_type.toLowerCase() : "application/octet-stream";
-  if (!MEDIA_TYPE_RE.test(type)) throw new Refused(`media_type must look like image/png, not ${JSON.stringify(args.media_type)}.`);
+  if (!MEDIA_TYPE_RE.test(type) || store.isReserved(type)) throw new Refused(`media_type must look like image/png, not ${JSON.stringify(args.media_type)}.`);
   const { used, cap } = await store.quota();
   if (used + size > cap) {
     throw new Refused(`That needs ${size} bytes, and memory holds ${used} of its ${cap}. Free some space or raise blob_quota_bytes.`);

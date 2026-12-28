@@ -1,10 +1,12 @@
-// Authenticated heyclyde.me app pages (R51-R65): /memories, /entries/<id>, /graph, /quests, /agents, /apps, /usage, /settings, /invite.
-// Read-only workspace by design: every write, edit, quest, and agent configuration happens through MCP tool calls.
+// Authenticated heyclyde.me app pages (R51-R65): /memories, /entries/<id>, /graph, /quests, /agents, /apps, /access, /usage, /settings, /invite.
+// Read-only workspace by design: every write, edit, quest, and agent configuration happens through MCP tool calls. /access is the
+// one exception, since who may read restricted notes is the owner's to decide and no agent's (access-app.js).
 // Self-contained ES module with nonce'd CSS and vanilla client script, zero external scripts, zero inline style attrs,
 // zero slop, and zero matches of /\bmemory\b/i in visible copy.
 import { AUTH_PROVIDERS, OR_RULE, providerButton } from "../design/auth.js";
 import { AUTH_CSS } from "../design/css.js";
 import { appLogo, DESIGN_URL, esc, INSTALL, LEGAL, LOGO, MARK, MCP_URL, SCENE_IMG, shell } from "./pages.js";
+import { accessClient } from "./access-app.js";
 import { socialClient } from "./social.js";
 
 const APP_ROUTES = [
@@ -13,6 +15,7 @@ const APP_ROUTES = [
   ["/quests", "Quests"],
   ["/agents", "Agents"],
   ["/apps", "Apps"],
+  ["/access", "Access"],
   ["/usage", "Usage"],
   ["/settings", "Settings"],
 ];
@@ -212,6 +215,37 @@ const APP_CSS = `
 .app-qcol{display:grid;gap:12px}
 .app-qcol-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:6px;border-bottom:1px dashed var(--cl-rule-strong)}
 .agent-card{display:grid;gap:12px;padding:18px}
+.ac-body{gap:36px}
+#ac-note{position:sticky;top:8px;z-index:10}
+.ac-head{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;min-width:0}
+.ac-head h2,.ac-head h3{margin:0;min-width:0;overflow-wrap:anywhere}
+.ac-group--ask{border-color:var(--cl-warn)}
+.ac-why{margin:0;overflow-wrap:anywhere}
+.ac-chips,.ac-rows{list-style:none;margin:0;padding:0}
+.ac-chips{display:flex;flex-wrap:wrap;gap:6px}
+.ac-chip{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;max-width:100%;padding:4px 9px;border:1px solid var(--cl-rule-strong);border-radius:var(--cl-radius-md);background:var(--cl-paper-0);font:var(--cl-text-small);color:var(--cl-ink);overflow-wrap:anywhere}
+.ac-chip small{color:var(--cl-ink-3)}
+.ac-chip--off{border-style:dashed;color:var(--cl-ink-2)}
+.ac-chip--old{border-color:var(--cl-bad);background:var(--cl-bad-wash);color:var(--cl-bad)}
+.ac-chip--old small{color:inherit}
+.ac-row{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;padding:8px 0;border-top:1px dashed var(--cl-rule);font:var(--cl-text-small)}
+.ac-row:first-child{border-top:0}
+.ac-row>span:first-child{min-width:0;flex:1 1 130px;overflow-wrap:anywhere}
+.ac-edit{display:grid;gap:12px;padding:14px;border:1px dashed var(--cl-rule-strong);border-radius:var(--cl-radius-md);background:var(--cl-paper-0);min-width:0}
+.ac-pick{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}
+.ac-pick .cl-field{flex:1 1 170px}
+.ac-pick .cl-btn{height:40px}
+.ac-sure{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font:var(--cl-text-small)}
+.ac-sure>span{flex:1 1 220px;min-width:0;overflow-wrap:anywhere}
+.ac-who summary{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;cursor:pointer}
+.ac-who__name{display:grid;gap:2px;min-width:0;overflow-wrap:anywhere}
+.ac-who summary::-webkit-details-marker{display:none}
+.ac-who summary{list-style:none}
+.ac-who__more{font:var(--cl-text-small);color:var(--cl-ink-2);text-decoration:underline;text-underline-offset:3px}
+.ac-who[open] .ac-who__more{display:none}
+.ac-body .app-banner{margin:0}
+.ac-who__body{margin-top:14px;padding-top:14px;border-top:1px dashed var(--cl-rule)}
+.ac-more summary{cursor:pointer;font:var(--cl-text-small);color:var(--cl-ink-2)}
 .onb-tab,.gr-chip-btn,.gr-ins-link{touch-action:manipulation}
 .onb-tab:focus-visible,.gr-chip-btn:focus-visible,.gr-ins-link:focus-visible{outline:none;box-shadow:var(--cl-focus)}
 @media (max-width:720px),(pointer:coarse){
@@ -219,7 +253,7 @@ const APP_CSS = `
   .app-bar-user .cl-btn--sm,.app-head-acts .cl-btn--sm,.gr-zoom .cl-btn--sm,.onb-tab,.gr-chip-btn,.gr-res-btn,.gr-ins-link,.gr-list-btn{min-height:44px;height:auto;padding-block:8px}
   .gr-zoom .cl-btn--sm{min-width:44px}
   .app-form .cl-btn,.signin-box .cl-btn[type="submit"],.app-filters .cl-btn[type="submit"]{min-height:44px;height:auto}
-  .cl-pw-wrap .cl-btn{min-height:44px}
+  .cl-pw-wrap .cl-btn,.ac-body .cl-btn{min-height:44px;height:auto}
 }
 `;
 
@@ -230,8 +264,9 @@ const PAGE_SPEC = {
   quests: { title: "Quest board · Clyde", heading: "Quest board", sub: "Track open, claimed, and finished agent tasks. Post or claim quests through MCP." },
   agents: { title: "Agents and devices · Clyde", heading: "Agents and devices", sub: "Connect a new agent or inspect registered agents and devices. Updates happen through register_agent." },
   apps: { title: "Connected apps · Clyde", heading: "Connected apps", sub: "See which client apps hold OAuth access to your Clyde brain." },
+  access: { title: "Access · Clyde", heading: "Access", sub: "Decide which computers and apps read restricted notes and quests. Only you can, signed in here." },
   usage: { title: "Usage and billing · Clyde", heading: "Usage and billing", sub: "Check your plan, monthly usage meters, and billing status." },
-  settings: { title: "Settings · Clyde", heading: "Settings", sub: "Clyde is read-only on the web. Check your endpoint details and copy MCP prompts below." },
+  settings: { title: "Settings · Clyde", heading: "Settings", sub: "Except for Access, Clyde is read-only on the web. Check your endpoint details and copy MCP prompts below." },
   callback: { title: "Signing in · Clyde", heading: "Signing in", sub: "Finishing your Google or GitHub sign-in." },
   invite: { title: "You're invited · Clyde", heading: "Shared notes for Claude, Antigravity, and ChatGPT", sub: "Connect Clyde once so your agents recall past chats and save new decisions automatically." },
 };
@@ -264,6 +299,7 @@ var PROVIDER_BUTTONS = ${JSON.stringify(PROVIDER_BUTTONS).replace(/</g, "\\u003c
 var OR_RULE = ${JSON.stringify(OR_RULE).replace(/</g, "\\u003c")};
 function __name(f) { return f; }
 var social = (${socialClient.toString()})(window);
+var accessClient = ${accessClient.toString()};
 var afterSignIn = view === 'callback' ? '/memories' : (view === 'invite' ? '/memories?onboarding=1' : location.pathname + location.search);
 
 function esc(s) {
@@ -611,7 +647,12 @@ async function api(path, opts) {
   var text = await r.text();
   var data = {};
   try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { error: text }; }
-  if (!r.ok) throw new Error(data.error || ('Request failed (HTTP ' + r.status + '). Try again.'));
+  if (!r.ok) {
+    var failed = new Error(data.error || ('Request failed (HTTP ' + r.status + '). Try again.'));
+    failed.status = r.status;
+    failed.data = data;
+    throw failed;
+  }
   return data;
 }
 
@@ -2768,6 +2809,72 @@ async function renderUsage() {
   }
 }
 
+async function renderAccess() {
+  root.innerHTML = '<div id="ac-note" class="is-hidden"></div><div id="ac-body" class="app-grid ac-body" aria-busy="true">' + skelCards(2, 3) + '</div>';
+  var note = document.getElementById('ac-note'), body = document.getElementById('ac-body');
+  var client = accessClient({ api: api, esc: esc, time: formatTime });
+
+  /** The page again, with the open parts still open and the keyboard where it was. */
+  function paint(from) {
+    var open = {}, at = '';
+    body.querySelectorAll('details[data-keep]').forEach(function(d) { open[d.getAttribute('data-keep')] = d.open; });
+    if (from) at = [].map.call(from.attributes, function(a) { return /^data-/.test(a.name) ? '[' + a.name + '="' + CSS.escape(a.value) + '"]' : ''; }).join('');
+    var home = from && (from.closest('details[data-keep] > summary, .ac-group, .ac-who') || from);
+    var card = home && home.id, keep = home && home.getAttribute && home.getAttribute('data-keep');
+    body.innerHTML = client.html();
+    body.querySelectorAll('details[data-keep]').forEach(function(d) { d.open = Boolean(open[d.getAttribute('data-keep')]); });
+    if (!from) return;
+    // The control that was pressed, else the one its card goes on with (Cancel, when it asks if you are sure), else what was said.
+    var box = card ? document.getElementById(card) : keep ? body.querySelector('[data-keep="' + CSS.escape(keep) + '"]') : null;
+    var next = (at && body.querySelector('button' + at)) || (box && ['.ac-sure [data-act="unask"]', '.ac-edit select', '.ac-edit button', 'summary', '.app-actions button'].map(function(q) { return box.querySelector(q); }).filter(Boolean)[0]) || note;
+    if (next === note) note.setAttribute('tabindex', '-1');
+    next.focus();
+  }
+
+  var busy = false;
+  async function press(btn) {
+    if (busy || btn.disabled) return;
+    var data = {}, wrap = btn.closest('.ac-pick'), field = wrap && wrap.querySelector('[data-pick]');
+    [].forEach.call(btn.attributes, function(a) { if (/^data-/.test(a.name)) data[a.name.slice(5)] = a.value; });
+    busy = true;
+    setBusyAttr(body, true);
+    clearNotice(note);
+    try {
+      var said = await client.act(data.act, data, field ? field.value : '');
+      if (said) notice(note, said.kind, said.text);
+      // A refused role stays in its field, to be put right.
+      if (said && said.kind === 'warn' && field && data.act === 'role') field.focus();
+      else paint(btn);
+    } catch (err) {
+      if (isAuthFlowErr(err)) return;
+      notice(note, 'bad', err.message);
+    } finally {
+      busy = false;
+      setBusyAttr(body, false);
+    }
+    if (note.className !== 'is-hidden' && typeof note.scrollIntoView === 'function') note.scrollIntoView({ block: 'nearest' });
+  }
+
+  try {
+    await client.load();
+    setBusyAttr(body, false);
+    paint(null);
+    body.addEventListener('click', function(ev) {
+      var btn = ev.target.closest ? ev.target.closest('[data-act]') : null;
+      if (btn) press(btn);
+    });
+    // Enter in a field presses the button beside it.
+    body.addEventListener('keydown', function(ev) {
+      if (ev.key !== 'Enter' || !ev.target.matches || !ev.target.matches('input[data-pick]')) return;
+      ev.preventDefault();
+      press(ev.target.closest('.ac-pick').querySelector('[data-act]'));
+    });
+  } catch (err) {
+    if (isAuthFlowErr(err)) return;
+    renderRetryError(root, err.message, renderAccess);
+  }
+}
+
 async function renderSettings() {
   var s = readSession();
   root.innerHTML =
@@ -2834,6 +2941,7 @@ async function start() {
   if (view === 'quests') return renderQuests();
   if (view === 'agents') return renderAgents();
   if (view === 'apps') return renderApps();
+  if (view === 'access') return renderAccess();
   if (view === 'usage') return renderUsage();
   if (view === 'settings') return renderSettings();
 }
@@ -2849,6 +2957,7 @@ export function appPage(path, nonce) {
   else if (path === "/quests") view = "quests";
   else if (path === "/agents") view = "agents";
   else if (path === "/apps") view = "apps";
+  else if (path === "/access") view = "access";
   else if (path === "/usage") view = "usage";
   else if (path === "/settings") view = "settings";
   else if (path === "/entries") view = "entries";

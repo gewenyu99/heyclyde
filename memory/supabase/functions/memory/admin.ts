@@ -523,7 +523,7 @@ async function addArtifact(id: string, data: Row) {
   if (given.length !== 1) throw new ApiError(422, "Send text or base64, not both or neither.");
   let mediaType = data.media_type ?? null;
   if (mediaType !== null) {
-    if (typeof mediaType !== "string" || !MEDIA_TYPE_RE.test(mediaType.toLowerCase())) {
+    if (typeof mediaType !== "string" || !MEDIA_TYPE_RE.test(mediaType.toLowerCase()) || store.isReserved(mediaType)) {
       throw new ApiError(422, "media_type must look like text/markdown.");
     }
     mediaType = mediaType.toLowerCase();
@@ -557,7 +557,8 @@ async function addArtifact(id: string, data: Row) {
     if ((await tx`select 1 from memory.entry_blob where entry_id = ${id} and name = ${name}`).length) {
       throw new ApiError(409, `${id} already has an artifact named ${name}.`);
     }
-    const have = (await tx`select 1 from memory.blob where sha256 = ${sha}`).length > 0;
+    const [held] = await tx`select media_type from memory.blob where sha256 = ${sha}`, have = Boolean(held);
+    if (store.isReserved(held?.media_type)) throw new ApiError(422, "These are the bytes of an archived batch, which no note can hold.");
     if (!have) {
       const { used, cap } = await store.quota(tx);
       if (used + bytes.length > cap) {

@@ -2,7 +2,7 @@
 // nightly export and the embed sync. auth.ts decides who a request is before anything here runs.
 import "jsr:@supabase/functions-js@2/edge-runtime.d.ts";
 import * as admin from "./admin.ts";
-import { sweepAllColdArchives } from "./archive.ts";
+import { ArchiveUnreadable, sweepAllColdArchives, warmArchive } from "./archive.ts";
 import { servingArms } from "./allocation.ts";
 import { allowed, authenticate, baseOf, type Principal, viaProxy } from "./auth.ts";
 import * as billing from "./billing/index.ts";
@@ -31,6 +31,10 @@ const MAX_HOOK_BODY = 2_000_000;
 // 8 MiB of blobs, base64-encoded, plus the rest of the entry.
 const MAX_ENTRY_BODY = 12 * 1024 * 1024;
 const WRITE_DEADLINE_MS = 1500;
+/** How long a write waits for the archive's batches before its transaction opens. POST /entries answers within about 2 seconds. */
+const ARCHIVE_WAIT_MS = { http: 500, mcp: 20_000 };
+/** An MCP body with a call that writes a note. A match in the wrong place only reads the archive early. */
+const WRITES_A_NOTE = /"name"\s*:\s*"(remember|complete_quest)"/;
 // Tables the export carries, parents first, so a restore can load them in order. Embeddings are rebuilt, not kept.
 const EXPORT = ["source", "access_group", "entry_access_policy", "entry_grant", "principal_policy", "grant_audit", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "mcp_session",
   "mcp_client", "retrieval",
@@ -125,6 +129,8 @@ async function httpRemember(req: Request, who: Principal) {
     await limits.countBlobs(who.entitlement, result.blobs ?? []);
     return json({ id: result.id, blobs: result.blobs, embedded: result.embedded });
   } catch (e) {
+    // Nothing is wrong with the note: Storage couldn't be read. The harness sends it again after a 503, and drops it after a 400.
+    if (e instanceof ArchiveUnreadable) return json({ error: e.message }, 503);
     if (e instanceof Refused) return json({ error: e.message }, 400);
     throw e;
   } finally {
@@ -310,6 +316,19 @@ async function tenantOf(who: Principal, path: string): Promise<{ owner: string; 
   return { owner, console: isConsole };
 }
 
+/** Reads what a write asks of the archive before its transaction opens. Returns the request, its body still to be read. */
+async function archiveFirst(req: Request, path: string, who: Principal, owner: string): Promise<Request> {
+  if (req.method !== "POST" || who.denied) return req;
+  if (path === "/entries") {
+    await warmArchive(owner, ARCHIVE_WAIT_MS.http);
+  } else if (path === "/mcp" || path === "/mcp/") {
+    const raw = new Uint8Array(await req.arrayBuffer());
+    if (WRITES_A_NOTE.test(new TextDecoder().decode(raw))) await warmArchive(owner, ARCHIVE_WAIT_MS.mcp);
+    return new Request(req.url, { method: req.method, headers: req.headers, body: raw });
+  }
+  return req;
+}
+
 async function route(req: Request, time: (entry: string) => void): Promise<Response> {
   const url = new URL(req.url), path = routeOf(url);
   const who = await authenticate(req, path);
@@ -320,8 +339,9 @@ async function route(req: Request, time: (entry: string) => void): Promise<Respo
     // Every OpenAI token this request spends counts against its owner's plan (R38).
     return await limits.within(who.entitlement, async () => {
       const tenant = await tenantOf(who, path);
+      const asked = tenant && !tenant.console ? await archiveFirst(req, path, who, tenant.owner) : req;
       const res = tenant
-        ? await asTenant(tenant.owner, () => serve(req, url, path, who), { console: tenant.console, timings })
+        ? await asTenant(tenant.owner, () => serve(asked, url, path, who), { console: tenant.console, timings })
         : await serve(req, url, path, who);
       if (!who.denied && who.entitlement?.plan.open && !(path === "/me" && req.method === "DELETE")) {
         const declared = res.headers.get("content-length");
