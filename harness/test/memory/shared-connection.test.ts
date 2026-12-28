@@ -802,6 +802,51 @@ test('Q129-9: two real Orca bot bridge subprocesses share one Clyde connection i
         await cAlpha.close()
         await cBeta.close()
       }
+
+      // Full-stack hook + bridge check: real clyde-hook.sh talking to real Clyde server for BOTH bots!
+      const hookPath = join(repoRoot(), 'memory', 'supabase', 'functions', 'memory', 'client', 'clyde-hook.sh')
+      const stateDir = join(tmp, 'hook-state')
+      const runHook = (event: string, payload: Record<string, unknown>, now = 1_800_000_000) => new Promise<string>((resolve, reject) => {
+        const child = spawn('sh', [hookPath, 'antigravity', event], {
+          env: {
+            PATH: process.env.PATH ?? '/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin',
+            HOME: join(tmp, 'home'),
+            CLYDE_CONFIG_DIR: cfgDir,
+            CLYDE_HOOK_STATE_DIR: stateDir,
+            CLYDE_HOOK_NOW: String(now),
+          },
+        })
+        let out = '', err = ''
+        child.stdout.on('data', (c) => { out += c })
+        child.stderr.on('data', (c) => { err += c })
+        child.on('error', reject)
+        child.on('close', (code) => {
+          try {
+            assert.equal(code, 0, err)
+            resolve(out.trim())
+          } catch (e) {
+            reject(e)
+          }
+        })
+        child.stdin.end(JSON.stringify(payload))
+      })
+
+      // Both registered bots get x-clyde-registered:1, scope:slot from the real server -> NO register_debt!
+      const hookStartA = await runHook('SessionStart', { conversationId: 'h-alpha-1', workspacePaths: [dirAlpha] }, 1_800_000_000)
+      assert.doesNotMatch(hookStartA, /not registered/, `Alpha hook should be recognized by server: ${hookStartA}`)
+      const hookStartB = await runHook('SessionStart', { conversationId: 'h-beta-1', workspacePaths: [dirBeta] }, 1_800_000_001)
+      assert.doesNotMatch(hookStartB, /not registered/, `Beta hook should be recognized by server: ${hookStartB}`)
+
+      // Brand-new third bot Gamma on the same machine & token -> server returns 0, scope:slot -> hook gates Gamma until it registers!
+      const dirGamma = join(botsRoot, 'bot-gamma')
+      mkdirSync(dirGamma, { recursive: true })
+      writeFileSync(join(dirGamma, 'bot.json'), JSON.stringify({ id: `uuid-gamma-${dev}`, name: 'Bot Gamma', hostMcpServers: false }))
+      const hookStartG = await runHook('SessionStart', { conversationId: 'h-gamma-1', workspacePaths: [dirGamma] }, 1_800_000_010)
+      assert.match(hookStartG, /not registered/, `Gamma hook must require registration: ${hookStartG}`)
+      const preDeny = JSON.parse(await runHook('PreToolUse', { conversationId: 'h-gamma-1', toolCall: { name: 'run_command', args: { CommandLine: 'ls' } } }, 1_800_000_011))
+      assert.equal(preDeny.decision, 'deny', 'Gamma must be gated before register_agent')
+      const preAllowReg = JSON.parse(await runHook('PreToolUse', { conversationId: 'h-gamma-1', toolCall: { name: 'call_mcp_tool', args: { ServerName: 'orca_clyde_ed70bbb2', ToolName: 'register_agent' } } }, 1_800_000_012))
+      assert.equal(preAllowReg.decision, 'allow', 'Gamma register_agent through orca_clyde_* must be allowed')
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

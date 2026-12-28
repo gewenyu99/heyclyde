@@ -125,7 +125,8 @@ def sha(s):
 
 def load_json(p):
     try:
-        return json.loads(p.read_text()) if p.exists() else {}
+        val = json.loads(p.read_text()) if p.exists() else {}
+        return val if isinstance(val, dict) else {}
     except Exception:
         return {}
 
@@ -182,7 +183,7 @@ if tname == "call_mcp_tool":
     mcp_server = str(tinput.get("ServerName") or tinput.get("serverName") or tinput.get("server_name") or tinput.get("server") or "").strip()
     mcp_tool = str(tinput.get("ToolName") or tinput.get("toolName") or tinput.get("tool_name") or tinput.get("name") or "").strip()
     if mcp_tool:
-        if mcp_server and not re.search(r"[_:.]", mcp_tool):
+        if mcp_server and not re.match(r"^mcp[_:.]", mcp_tool, re.I):
             tname = f"mcp_{mcp_server}_{mcp_tool}"
         else:
             tname = mcp_tool
@@ -192,19 +193,63 @@ if tname == "call_mcp_tool":
 
 CLYDE_TOOLS = ("recall", "recall_more", "remember", "feedback", "register_agent", "check_messages", "ack_messages",
     "dismiss_messages", "post_message", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest",
-    "abandon_quest", "get_entry", "get_blob", "upload_blob")
+    "abandon_quest", "get_entry", "get_blob", "upload_blob", "access_group")
 def is_tool(name, *names):
     return any(re.search(r"(^|[_:.])" + n + "$", name, re.I) for n in names)
 def is_clyde_tool(name, *names):
-    return any(re.search(r"(?:^|[_:.])(?:memory|clyde|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[_:.]+" + n + "$", name, re.I) for n in names)
+    return any(re.search(r"^(?:mcp[_:.]+)?(?:(?:claude_ai_|orca[_-])?(?:clyde(?:[_-][0-9a-f]{4,16})?|memory)|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[_:.]+" + n + "$", name, re.I) for n in names)
+
+def detect_bot_slot(paths):
+    bots_dir = Path.home() / ".orca" / "bots"
+    if not bots_dir.exists():
+        return ""
+    try:
+        root = os.path.realpath(str(bots_dir))
+    except Exception:
+        return ""
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    for raw in paths:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            cur = os.path.realpath(raw.strip())
+        except Exception:
+            continue
+        while cur.startswith(prefix):
+            bfile = Path(cur) / "bot.json"
+            if bfile.exists():
+                bdata = load_json(bfile)
+                bid = bdata.get("id") if isinstance(bdata, dict) else None
+                if isinstance(bid, str) and bid.strip():
+                    return "orca-bot-" + sha(bid.strip())[:16]
+                return "orca-bot-" + sha(cur)[:16]
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return ""
 
 sfile = sdir / f"{sha(client + chr(58) + sid)}.json"
 state = load_json(sfile)
-regfile = sdir / f"registered-{client}.json"
+orca_bot_dir = os.environ.get("ORCA_BOT_DIR", "").strip()
+cand_paths = ([orca_bot_dir] if orca_bot_dir else []) + ([cwd] if cwd else []) + ([str(p) for p in wpaths if isinstance(p, str)] if isinstance(wpaths, list) else [])
+detected_slot = detect_bot_slot(cand_paths)
+if detected_slot:
+    bot_slot = detected_slot
+    state["bot_slot"] = bot_slot
+elif cand_paths and (canon == "SessionStart" or sid == "default"):
+    bot_slot = ""
+    state.pop("bot_slot", None)
+else:
+    bot_slot = str(state.get("bot_slot") or "")
+regfile = sdir / (f"registered-{client}-{bot_slot}.json" if bot_slot else f"registered-{client}.json")
 
 def mark_registered():
-    save_json(regfile, {"at": now})
-    if state.pop("register_debt", None) is not None:
+    owed = state.pop("register_debt", None)
+    shared_mode = bool(state.get("shared_connection")) or (isinstance(owed, dict) and bool(owed.get("shared")))
+    if not shared_mode:
+        save_json(regfile, {"at": now, "source": "local"})
+    if owed is not None or bot_slot or shared_mode:
         save_json(sfile, state)
 
 # A receipt is written only by a running native hook. Paseo uses its timestamp to report the last turn.
@@ -258,7 +303,8 @@ if canon == "PreToolUse":
         emit()
     owed = state.get("register_debt")
     if isinstance(owed, dict):
-        if now - float(owed.get("at", 0)) > DEBT_TTL or regfile.exists():
+        shared_mode = bool(owed.get("shared"))
+        if now - float(owed.get("at", 0)) > DEBT_TTL or (not shared_mode and regfile.exists()):
             state.pop("register_debt", None)
             save_json(sfile, state)
         elif tname != "ToolSearch":
@@ -449,6 +495,7 @@ down = False
 inbox_msg = ""
 status = ""
 registered = None
+reg_scope = ""
 if token and url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
     git_remote = ""
     if canon == "SessionStart" and cwd and cwd != "/":
@@ -480,9 +527,10 @@ if token and url.startswith(("https://", "http://127.0.0.1", "http://localhost")
             sbody["tool_input"] = tinput
         if canon == "Stop" and "prompt_response" in data and "last_assistant_message" not in sbody:
             sbody["last_assistant_message"] = data["prompt_response"]
+    slot_q = f"&slot={bot_slot}" if bot_slot else ""
     try:
         req = urllib.request.Request(
-            f"{url}/hooks/{canon}?agent={client}",
+            f"{url}/hooks/{canon}?agent={client}{slot_q}",
             data=json.dumps(sbody).encode("utf-8"),
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", **vheaders},
             method="POST",
@@ -491,6 +539,7 @@ if token and url.startswith(("https://", "http://127.0.0.1", "http://localhost")
             latest = resp.headers.get("x-memory-client-latest") or ""
             status = resp.headers.get("x-memory-client-status") or ""
             reg = resp.headers.get("x-clyde-registered") or ""
+            reg_scope = (resp.headers.get("x-clyde-registered-scope") or "").strip().lower()
             registered = True if reg == "1" else (False if reg == "0" else None)
             if 200 <= resp.status < 300:
                 server_msg = resp.read(8192).decode("utf-8", "ignore").strip()
@@ -509,7 +558,8 @@ if token and url.startswith(("https://", "http://127.0.0.1", "http://localhost")
         emit(raw_json=server_msg)
     if not down and (canon == "SessionStart" or (canon == "UserPromptSubmit" and (should_nudge or server_msg))):
         try:
-            mreq = urllib.request.Request(f"{url}/messages/{client}", headers={"Authorization": f"Bearer {token}", **vheaders})
+            msg_q = f"?slot={bot_slot}" if bot_slot else ""
+            mreq = urllib.request.Request(f"{url}/messages/{client}{msg_q}", headers={"Authorization": f"Bearer {token}", **vheaders})
             with urllib.request.urlopen(mreq, timeout=2.5) as mresp:
                 if 200 <= mresp.status < 300:
                     inbox_msg = mresp.read(8192).decode("utf-8", "ignore").strip()
@@ -539,11 +589,30 @@ if down and canon in ("SessionStart", "UserPromptSubmit"):
     if not state.get("subagent"):
         parts.append(BUSY)
 elif canon == "SessionStart" and not state.get("subagent"):
-    if registered is True:
-        save_json(regfile, {"at": now})
-    elif not regfile.exists():
-        state["register_debt"] = {"at": now}
+    if reg_scope == "shared":
+        try:
+            if regfile.exists():
+                regfile.unlink()
+        except OSError:
+            pass
+        state["shared_connection"] = True
+        state["register_debt"] = {"at": now, "shared": True}
         parts.append(f"Clyde: this agent is not registered. Call Clyde {REGISTER} before anything else (other tools are refused until you do).")
+    elif registered is True and (not bot_slot or reg_scope == "slot"):
+        if state.pop("shared_connection", None):
+            save_json(sfile, state)
+        save_json(regfile, {"at": now, "source": "server"})
+    else:
+        if state.pop("shared_connection", None):
+            save_json(sfile, state)
+        if registered is False and regfile.exists() and load_json(regfile).get("source") == "server":
+            try:
+                regfile.unlink()
+            except OSError:
+                pass
+        if not regfile.exists():
+            state["register_debt"] = {"at": now}
+            parts.append(f"Clyde: this agent is not registered. Call Clyde {REGISTER} before anything else (other tools are refused until you do).")
 if canon in ("SessionStart", "UserPromptSubmit") and not state.get("subagent") and not down:
     owes_recall = should_nudge or (canon == "UserPromptSubmit" and "recall" in server_msg and not server_msg.startswith("{"))
     if owes_recall:

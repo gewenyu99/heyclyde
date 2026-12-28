@@ -5,8 +5,10 @@
  * the gate is local, so it works for OAuth-only setups and through an outage.
  */
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { chmodSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { tempDir } from '../helpers.ts'
@@ -189,4 +191,178 @@ test('Clyde down: nothing is owed or blocked, and the agent hears Clyde is busy'
   assert.match(nudge, /busy right now/)
   assert.doesNotMatch(nudge, /refused/)
   assert.equal(run('PreToolUse', { session_id: 'd1', tool_name: 'Bash', tool_input: { command: 'ls' } }, T0 + 2), '')
+})
+
+// Clyde #129: per-bot registration state via ~/.orca/bots/*/bot.json (persisted across PreToolUse without cwd).
+test('Q129 per-bot registration isolates bots on one app and ignores bot.json outside ~/.orca/bots', () => {
+  const dir = tempDir('clyde-perbot-')
+  dirs.push(dir)
+  const script = join(dir, 'clyde-hook.sh')
+  writeFileSync(script, CLYDE_HOOK_SH)
+  chmodSync(script, 0o700)
+
+  const alphaDir = join(dir, '.orca', 'bots', 'alpha')
+  const betaDir = join(dir, '.orca', 'bots', 'beta')
+  const outsideDir = join(dir, 'outside-repo')
+  mkdirSync(alphaDir, { recursive: true })
+  mkdirSync(betaDir, { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  writeFileSync(join(alphaDir, 'bot.json'), JSON.stringify({ id: 'bot-id-alpha', name: 'Alpha' }))
+  writeFileSync(join(betaDir, 'bot.json'), JSON.stringify({ id: 'bot-id-beta', name: 'Beta' }))
+  writeFileSync(join(outsideDir, 'bot.json'), JSON.stringify({ id: 'spoofed-outside', name: 'Repo' }))
+
+  const run = (client: string, event: string, payload: unknown, now = T0) => {
+    const r = spawnSync(script, [client, event], {
+      input: JSON.stringify(payload), encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, CLYDE_CONFIG_DIR: join(dir, 'cfg'), CLYDE_HOOK_STATE_DIR: join(dir, 'state'), CLYDE_HOOK_NOW: String(now), CLYDE_PASEO_AGENT: '', MEMORY_TOKEN: '', MEMORY_URL: '' },
+    })
+    assert.equal(r.status, 0, r.stderr)
+    return r.stdout.trim()
+  }
+  const decideAgy = (sid: string, tool: string, args: Record<string, unknown>, now: number) => {
+    // Antigravity PreToolUse omits cwd and workspacePaths!
+    const out = run('antigravity', 'PreToolUse', { conversationId: sid, toolCall: { name: tool, args } }, now)
+    return out ? JSON.parse(out).decision : 'allow'
+  }
+
+  // 1. Register host non-bot Antigravity (outside ~/.orca/bots, even though outsideDir has a spoofed bot.json).
+  run('antigravity', 'SessionStart', { conversationId: 'host-1', workspacePaths: [outsideDir] }, T0)
+  assert.equal(decideAgy('host-1', 'run_command', { CommandLine: 'ls' }, T0 + 1), 'deny')
+  assert.equal(decideAgy('host-1', 'call_mcp_tool', { ServerName: 'orca_clyde_ed70bbb2', ToolName: 'register_agent' }, T0 + 2), 'allow')
+  assert.equal(decideAgy('host-1', 'run_command', { CommandLine: 'ls' }, T0 + 3), 'allow')
+
+  // 2. Bot Alpha starts (with bot folder as workspacePaths[1], not [0]!): MUST still be gated even though host registered!
+  const alphaStart = run('antigravity', 'SessionStart', { conversationId: 'alpha-1', workspacePaths: [outsideDir, alphaDir] }, T0 + 10)
+  assert.match(alphaStart, /not registered/)
+  assert.equal(decideAgy('alpha-1', 'run_command', { CommandLine: 'ls' }, T0 + 11), 'deny', 'PreToolUse without cwd must keep Alpha bot_slot debt')
+  assert.equal(decideAgy('alpha-1', 'call_mcp_tool', { ServerName: 'clyde', ToolName: 'register_agent' }, T0 + 12), 'allow')
+  assert.equal(decideAgy('alpha-1', 'run_command', { CommandLine: 'ls' }, T0 + 13), 'allow')
+  // Next chat of Alpha is NOT gated.
+  assert.doesNotMatch(run('antigravity', 'SessionStart', { conversationId: 'alpha-2', workspacePaths: [alphaDir] }, T0 + 20), /not registered/)
+  assert.equal(decideAgy('alpha-2', 'run_command', { CommandLine: 'ls' }, T0 + 21), 'allow')
+
+  // 3. Bot Beta starts: MUST still be gated even though both host and Alpha registered!
+  // Also verify: UserPromptSubmit in a repo worktree preserves bot_slot (does NOT fall back to host regfile),
+  // non-Clyde servers (my_clyde_1234, notes:memory_recall) do NOT pay Clyde gates, hyphenated orca-clyde-* DOES pay,
+  // and a non-object JSON bot.json ([]) fails safe to directory-hash slot without crashing.
+  const betaStart = run('antigravity', 'SessionStart', { conversationId: 'beta-1', workspacePaths: [betaDir] }, T0 + 30)
+  assert.match(betaStart, /not registered/)
+  run('antigravity', 'PreInvocation', { conversationId: 'beta-1', workspacePaths: [outsideDir], lastUserInput: 'check repo status' }, T0 + 31)
+  assert.equal(decideAgy('beta-1', 'run_command', { CommandLine: 'ls' }, T0 + 32), 'deny', 'worktree UserPromptSubmit must keep Beta bot_slot debt')
+  assert.equal(decideAgy('beta-1', 'call_mcp_tool', { ServerName: 'my_clyde_1234', ToolName: 'register_agent' }, T0 + 33), 'deny', 'non-Clyde my_clyde server must not pay register gate')
+  assert.equal(decideAgy('beta-1', 'call_mcp_tool', { ServerName: 'notes', ToolName: 'memory_recall' }, T0 + 34), 'deny', 'non-Clyde notes server with memory_recall must not pay register gate')
+  assert.equal(decideAgy('beta-1', 'call_mcp_tool', { ServerName: 'orca-clyde-ed70bbb2', ToolName: 'register_agent' }, T0 + 35), 'allow', 'hyphenated orca-clyde-* must pay register gate')
+  assert.equal(decideAgy('beta-1', 'call_mcp_tool', { ServerName: 'notes', ToolName: 'memory_recall' }, T0 + 36), 'deny', 'non-Clyde notes server must not pay recall gate either')
+  assert.equal(decideAgy('beta-1', 'call_mcp_tool', { ServerName: 'orca-clyde-ed70bbb2', ToolName: 'recall' }, T0 + 37), 'allow', 'hyphenated orca-clyde-* must pay recall gate')
+  assert.equal(decideAgy('beta-1', 'run_command', { CommandLine: 'ls' }, T0 + 38), 'allow')
+  assert.doesNotMatch(run('antigravity', 'SessionStart', { conversationId: 'beta-2', workspacePaths: [betaDir] }, T0 + 40), /not registered/)
+
+  const badJsonBot = join(dir, '.orca', 'bots', 'corrupt')
+  mkdirSync(badJsonBot, { recursive: true })
+  writeFileSync(join(badJsonBot, 'bot.json'), '[]')
+  assert.match(run('antigravity', 'SessionStart', { conversationId: 'bad-1', workspacePaths: [badJsonBot] }, T0 + 50), /not registered/)
+  assert.equal(decideAgy('bad-1', 'run_command', { CommandLine: 'ls' }, T0 + 51), 'deny')
+})
+
+// Clyde #129: x-clyde-registered-scope handling for shared connections, old servers, deleted server bindings, and OAuth coexistence.
+test('Q129 hook honors shared scope, old-server fail-closed on bot slots, deleted-agent re-gate, and OAuth coexistence', async () => {
+  const dir = tempDir('clyde-scope-')
+  dirs.push(dir)
+  const script = join(dir, 'clyde-hook.sh')
+  writeFileSync(script, CLYDE_HOOK_SH)
+  chmodSync(script, 0o700)
+
+  const botDir = join(dir, '.orca', 'bots', 'eng')
+  mkdirSync(botDir, { recursive: true })
+  writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'uuid-eng-scope', name: 'Eng' }))
+  const wantSlot = `orca-bot-${createHash('sha256').update('uuid-eng-scope').digest('hex').slice(0, 16)}`
+
+  let mode: 'shared' | 'old-server' | 'slotted-ok' | 'slotted-deleted' | 'oauth-local' = 'shared'
+  const seenUrls: string[] = []
+  const server = http.createServer((req, res) => {
+    seenUrls.push(req.url ?? '')
+    req.resume()
+    req.on('end', () => {
+      if ((req.url ?? '').startsWith('/hooks/SessionStart')) {
+        if (mode === 'shared') {
+          res.writeHead(200, { 'x-clyde-registered': '0', 'x-clyde-registered-scope': 'shared' })
+        } else if (mode === 'old-server') {
+          res.writeHead(200, { 'x-clyde-registered': '1' }) // no x-clyde-registered-scope!
+        } else if (mode === 'slotted-ok') {
+          res.writeHead(200, { 'x-clyde-registered': '1', 'x-clyde-registered-scope': 'slot' })
+        } else if (mode === 'slotted-deleted') {
+          res.writeHead(200, { 'x-clyde-registered': '0', 'x-clyde-registered-scope': 'slot' })
+        } else {
+          res.writeHead(200, { 'x-clyde-registered': '0', 'x-clyde-registered-scope': 'client' })
+        }
+        res.end('')
+        return
+      }
+      res.writeHead(200)
+      res.end('')
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const { port } = server.address() as { port: number }
+  const url = `http://127.0.0.1:${port}`
+
+  const run = (event: string, payload: unknown, now: number) => new Promise<string>((resolve, reject) => {
+    const child = spawn(script, ['claude', event], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, CLYDE_CONFIG_DIR: join(dir, 'cfg'), CLYDE_HOOK_STATE_DIR: join(dir, 'state'), CLYDE_HOOK_NOW: String(now), MEMORY_TOKEN: 'dev-tok', MEMORY_URL: url },
+    })
+    let out = '', err = ''
+    child.stdout.on('data', (c) => { out += c })
+    child.stderr.on('data', (c) => { err += c })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      try {
+        assert.equal(code, 0, err)
+        resolve(out.trim())
+      } catch (e) {
+        reject(e)
+      }
+    })
+    child.stdin.end(JSON.stringify(payload))
+  })
+  const decide = async (sid: string, tool: string, now: number) => {
+    const out = await run('PreToolUse', { session_id: sid, tool_name: tool, tool_input: {} }, now)
+    return out ? JSON.parse(out).hookSpecificOutput?.permissionDecision ?? 'allow' : 'allow'
+  }
+
+  try {
+    // 1. Shared un-slotted connection: even after PreToolUse AND PostToolUse for register_agent, Session 2 MUST still be gated (no global regfile written!).
+    mode = 'shared'
+    assert.match(await run('SessionStart', { session_id: 'sh-1' }, T0), /not registered/)
+    assert.equal(await decide('sh-1', 'Bash', T0 + 1), 'deny')
+    assert.equal(await decide('sh-1', 'mcp__clyde__register_agent', T0 + 2), 'allow')
+    await run('PostToolUse', { session_id: 'sh-1', tool_name: 'mcp__clyde__register_agent', tool_input: {} }, T0 + 2)
+    assert.equal(existsSync(join(dir, 'state', 'registered-claude.json')), false, 'PostToolUse on shared connection must NOT write global registered-claude.json')
+    assert.equal(await decide('sh-1', 'Bash', T0 + 3), 'allow')
+    assert.match(await run('SessionStart', { session_id: 'sh-2' }, T0 + 4), /not registered/, 'Session 2 on shared connection must still be gated')
+    assert.equal(await decide('sh-2', 'Bash', T0 + 5), 'deny')
+
+    // 2. Old server ignoring ?slot= (x-clyde-registered: 1 without scope): bot folder MUST fail closed until locally registered.
+    mode = 'old-server'
+    assert.match(await run('SessionStart', { session_id: 'old-1', cwd: botDir }, T0 + 10), /not registered/)
+    assert.equal(await decide('old-1', 'Bash', T0 + 11), 'deny')
+    assert.ok(seenUrls.some((u) => u.includes(`/hooks/SessionStart?agent=claude&slot=${wantSlot}`)), `expected ?slot= on hook: ${seenUrls}`)
+    assert.ok(seenUrls.some((u) => u.includes(`/messages/claude?slot=${wantSlot}`)), `expected ?slot= on messages: ${seenUrls}`)
+
+    // 3. New server confirms slotted registration (1, slot) -> writes source:server regfile -> later deleted (0, slot) re-gates!
+    mode = 'slotted-ok'
+    assert.doesNotMatch(await run('SessionStart', { session_id: 'sl-1', cwd: botDir }, T0 + 20), /not registered/)
+    assert.equal(await decide('sl-1', 'Bash', T0 + 21), 'allow')
+    mode = 'slotted-deleted'
+    assert.match(await run('SessionStart', { session_id: 'sl-2', cwd: botDir }, T0 + 30), /not registered/, 'deleted server-confirmed bot slot must re-gate')
+    assert.equal(await decide('sl-2', 'Bash', T0 + 31), 'deny')
+
+    // 4. OAuth MCP + device-token hook coexistence: locally registered (source:local) stays un-nagged when device token returns (0, client).
+    mode = 'oauth-local'
+    assert.match(await run('SessionStart', { session_id: 'oa-1' }, T0 + 40), /not registered/)
+    assert.equal(await decide('oa-1', 'mcp__clyde__register_agent', T0 + 41), 'allow')
+    assert.doesNotMatch(await run('SessionStart', { session_id: 'oa-2' }, T0 + 50), /not registered/, 'OAuth local registration must not nag forever')
+    assert.equal(await decide('oa-2', 'Bash', T0 + 51), 'allow')
+  } finally {
+    server.close()
+  }
 })
