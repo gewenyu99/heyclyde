@@ -572,7 +572,7 @@ test('R47 tools/list includes Paseo dispatch and the quest tools and the instruc
   }
   for (const [name, req] of Object.entries(before)) assert.deepEqual(required(name), req, name)
   assert.deepEqual(required('dispatch_quest'), ['action'])
-  assert.equal(Object.keys(tools).length, 23, '19, plus blame and search_archive (R85), access_group, and move_quest')
+  assert.equal(Object.keys(tools).length, 26, '19, plus blame and search_archive (R85), access_group, move_quest, amnestics, forget and redact')
 })
 
 test('Paseo dispatchprioritizes urgent work, fences acknowledgements, and recovers the same lease', {skip: SKIP}, async () => {

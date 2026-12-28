@@ -139,7 +139,7 @@ async function syncEmbeddings() {
 test('R70 register_agent stores realm, projects, computer, type and session snapshot', { skip: SKIP }, async () => {
   const s = await open(memory.token, 'claude-code')
   const tools = (await s.rpc('tools/list')).result.tools as any[]
-  assert.equal(tools.length, 23, '19, plus blame and search_archive (R85), access_group and move_quest')
+  assert.equal(tools.length, 26, '19, plus blame and search_archive (R85), access_group, move_quest, amnestics, forget and redact')
   const regTool = tools.find((t) => t.name === 'register_agent')
   assert.deepEqual(regTool.inputSchema.required, ['name', 'context', 'surface', 'description'])
 

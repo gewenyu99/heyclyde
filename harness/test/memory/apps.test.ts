@@ -88,8 +88,8 @@ test('R67 a UI client gets the card links and resources', { skip: SKIP }, async 
     assert.equal(t._meta['openai/outputTemplate'], t._meta.ui.resourceUri, t.name)
   }
   const plain = tools.filter((t) => !(t.name in CARD_TOOLS))
-  // 7 plain tools, plus blame and search_archive (R85), access_group and move_quest, which have no card.
-  assert.equal(plain.length, 11)
+  // 7 plain tools, plus blame and search_archive (R85), access_group, move_quest, amnestics, forget and redact, which have no card.
+  assert.equal(plain.length, 14)
   for (const t of plain) assert.equal(t._meta, undefined, t.name)
   const resources = (await s.rpc('resources/list')).result.resources as any[]
   assert.equal(resources.length, 6)

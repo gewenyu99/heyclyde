@@ -165,6 +165,8 @@ Deno.test('2 & 5. Lossless private/confidential storage, read-time redaction, an
     if (q.includes('from memory.blob')) {
       return Promise.resolve([{ owner_id: 'owner-1', sha256: 'a'.repeat(64), stored: 'db', content: bytes }])
     }
+    // Nothing is masked, forgotten or redacted here (masks.ts). A database that doesn't answer this fails the read.
+    if (q.includes('memory.amnestic_mask')) return Promise.resolve([{ forgotten: [], erased: [], masks: [], overlay: [] }])
     return Promise.resolve([])
   }
 
@@ -188,7 +190,8 @@ Deno.test('2 & 5. Lossless private/confidential storage, read-time redaction, an
   const privHead = makeColdRecord({ id: 'priv-head', title: 'Public head', context: 'general', transferability: 'general' })
   const bytes2 = new TextEncoder().encode(mergeNdjson(null, [privSup, privHead]))
   const fakeDb2: any = (strings: TemplateStringsArray) =>
-    Promise.resolve(strings.join(' ').includes('from memory.blob') ? [{ owner_id: 'owner-1', sha256: 'b'.repeat(64), stored: 'db', content: bytes2 }] : [])
+    Promise.resolve(strings.join(' ').includes('from memory.blob') ? [{ owner_id: 'owner-1', sha256: 'b'.repeat(64), stored: 'db', content: bytes2 }]
+      : strings.join(' ').includes('memory.amnestic_mask') ? [{ forgotten: [], erased: [], masks: [], overlay: [] }] : [])
   const blameOut = await blameEntry(fakeDb2, 'priv-head', null)
   assert.ok(blameOut.includes('priv-old: Private supplier contract'))
   assert.ok(blameOut.includes('(private)'))

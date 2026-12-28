@@ -1,5 +1,5 @@
 /**
- * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 18 global ones and the 32 an owner holds, and
+ * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 18 global ones and the 42 an owner holds, and
  * SQL that writes one row into every owned table for whoever memory.owner names. The SQL never names owner_id except on the
  * four billing tables whose key always was the owner, so it runs both before the tenancy migration (to check its backfill)
  * and after it (where each row's owner comes from memory.owner).
@@ -21,9 +21,16 @@ export const OWNED_TABLES = [
   'entitlement', 'entry', 'entry_blob', 'entry_embedding', 'entry_provenance', 'event', 'feedback', 'judge_cache', 'link',
   'mcp_client', 'mcp_session', 'message', 'message_delivery', 'quest', 'quest_blob', 'quest_note', 'retrieval',
   'shadow_retrieval', 'source', 'upload', 'usage',
+  // Amnestics, forget and redact (20261228120000).
+  'amnestic_mask', 'cleanup_request', 'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'forgotten_entry', 'owner_cache_epoch',
+  'pending_storage_delete', 'redact_job', 'redact_tombstone',
 ]
 
-export const VIEWS = ['entry_current', 'unanswered_recall', 'entries_overview', 'links_readable', 'recalls_recent', 'events_recent']
+/** Owned tables no export carries: what the server works out again from the others, and requests that are still open. */
+export const NOT_EXPORTED = ['cleanup_request', 'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'owner_cache_epoch',
+  'pending_storage_delete', 'redact_job']
+
+export const VIEWS = ['entry_agent_live', 'entry_current', 'unanswered_recall', 'entries_overview', 'links_readable', 'recalls_recent', 'events_recent']
 
 /** One row in every owned table, for the owner memory.owner names when it runs. tag keeps ids that are unique across
  * owners (device tokens) apart. */
@@ -70,11 +77,26 @@ begin
   if to_regclass('memory.access_group') is not null then
     insert into memory.access_group (name, members, created_by) values ('seed-group', '["agent:seed-agent"]', 'seed-agent');
   end if;
+  -- Nor had it these. The tombstone's hash is no seeded note's, so nothing above is refused by it.
+  if to_regclass('memory.amnestic_mask') is not null then
+    insert into memory.amnestic_mask (entry_id, fields, spans, applied_by) values ('seed-a', '{title}', '["Seed"]', 'seed');
+    insert into memory.entry_agent_view (entry_id, masked_title) values ('seed-a', '[redacted] A') on conflict do nothing;
+    insert into memory.entry_agent_blob (entry_id, name, original_sha256, masked_sha256, masked_size, media_type, content)
+      values ('seed-a', 'seed.txt', ${sha(1)}, ${sha(3)}, 4, 'text/plain', 'seed'::bytea);
+    insert into memory.forgotten_entry (forget_group_id, entry_id, actor) values (gen_random_uuid(), 'seed-gone', 'seed');
+    insert into memory.redact_tombstone (id_sha256, mode) values (${sha(4)}, 'entry');
+    insert into memory.cleanup_request (chain_hash, target_ids_temp, requested_by) values ('seed', '{seed-b}', 'seed');
+    insert into memory.redact_job (mode, chain_hash, target_ids_temp, requested_by) values ('entry', 'seed', '{seed-b}', 'seed');
+    insert into memory.cold_redact_overlay (entry_id, scrubbed_record) values ('seed-cold', '{"id": "seed-cold"}');
+    insert into memory.pending_storage_delete (sha256) values (${sha(5)});
+    insert into memory.owner_cache_epoch default values on conflict do nothing;
+  end if;
 end $seed$;`
 }
 
 /** Owned tables made after the tenancy migration, which R48's backfill never saw. */
-export const AFTER_TENANCY = ['access_group']
+export const AFTER_TENANCY = ['access_group', 'amnestic_mask', 'cleanup_request', 'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view',
+  'forgotten_entry', 'owner_cache_epoch', 'pending_storage_delete', 'redact_job', 'redact_tombstone']
 
 /** A statement that counts each owned table's rows: total, null owners, and the rows of owner a and of owner b. */
 export function countsBy(a = '', b = '', withOwner = true, tables = OWNED_TABLES): string {

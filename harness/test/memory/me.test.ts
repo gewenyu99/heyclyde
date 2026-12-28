@@ -9,7 +9,7 @@ import { request } from '../../src/request.ts'
 import { jwt } from './auth.ts'
 import { bearer, idOf, marker, nonce } from './bed.ts'
 import { exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
-import { OWNED_TABLES, seedEveryTable } from './tenants.ts'
+import { NOT_EXPORTED, OWNED_TABLES, seedEveryTable } from './tenants.ts'
 
 let memory: RealMemory
 
@@ -479,7 +479,8 @@ test('export is complete and private', { skip: SKIP }, async () => {
     assert.equal(item.row.owner_id, aId, `unexpected owner in ${item.table}`)
   }
   for (const table of OWNED_TABLES) {
-    assert.ok(seenTables.has(table), `export missing owned table ${table}`)
+    if (NOT_EXPORTED.includes(table)) assert.ok(!seenTables.has(table), `the export carries ${table}`)
+    else assert.ok(seenTables.has(table), `export missing owned table ${table}`)
   }
 })
 
