@@ -1,13 +1,18 @@
 // Which checkout a quest's repo means on this computer: the projects Orca knows, then git checkouts in the usual folders.
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Orca } from "./cli.ts";
-import { bare, namedIn, type Quest } from "./wall.ts";
+import { bare, namedIn, type Quest, repoIn } from "./wall.ts";
 
 export type Checkout = { slug: string; path: string; /** Orca's id for it, once Orca knows it. */ orca?: string };
 
 const FOLDERS = ["work-code", "code", "src", "dev", "projects", "repos", "Developer"];
+
+/** Clyde's own folder for repos it clones, ~/.clyde/projects. */
+export const projectsDir = (home = homedir()) => join(process.env.CLYDE_HOME || join(home, ".clyde"), "projects");
 
 /** owner/repo from the origin remote, or the folder's name without one. */
 export function slugOf(path: string): string {
@@ -34,8 +39,7 @@ export async function checkouts(orca: Orca, home = homedir()): Promise<Checkout[
   const found: Checkout[] = (known.ok ? known.result.repos ?? [] : [])
     .filter((r: any) => r.kind !== "folder" && isCheckout(r.path))
     .map((r: any) => ({ slug: slugOf(r.path), path: r.path, orca: r.id }));
-  for (const folder of FOLDERS) {
-    const root = join(home, folder);
+  for (const root of [...FOLDERS.map((f) => join(home, f)), projectsDir(home)]) {
     if (!existsSync(root)) continue;
     for (const entry of readdirSync(root, { withFileTypes: true })) {
       const path = join(root, entry.name);
@@ -72,3 +76,25 @@ export function reposOf(list: Checkout[], quest: Pick<Quest, "id" | "project" | 
 /** Open quests an agent could take, but not on this computer: their repo has no checkout here, or they name none. */
 export const homeless = (list: Checkout[], quests: Quest[], picked: Picked = {}): number[] =>
   quests.filter((q) => q.state === "open" && !q.only_you && !reposOf(list, q, picked).length).map((q) => q.id);
+
+/** Clones a GitHub repo into Clyde's projects folder, with this computer's own git sign-in. It gives back where it is. */
+export async function cloneRepo(slug: string, dir = projectsDir(), url = `https://github.com/${slug}.git`): Promise<string> {
+  if (repoIn(slug) !== slug.toLowerCase()) throw new Error(`${slug} isn't a GitHub repo's name.`);
+  // Half a clone would look like a checkout, so it's made in a folder nothing looks in and moved when it's whole.
+  const making = join(dir, ".cloning", randomBytes(6).toString("hex"));
+  mkdirSync(join(dir, ".cloning"), { recursive: true });
+  try {
+    await new Promise<void>((done, failed) =>
+      execFile("/usr/bin/git", ["clone", "--quiet", "--", url, making], { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, maxBuffer: 8 << 20 }, (e, _, stderr) => {
+        if (!e) return done();
+        const why = stderr.trim().split("\n").at(-1)?.slice(0, 200) || e.message;
+        failed(new Error(/not found|could not read Username|Authentication failed/i.test(stderr) ? `GitHub has no ${slug}, or this computer's sign-in can't see it.` : `${slug} wasn't cloned. ${why}`));
+      }));
+    const plain = join(dir, bare(slug)), path = existsSync(plain) ? join(dir, slug.replace("/", "-")) : plain;
+    if (existsSync(path)) throw new Error(`${slug} wasn't cloned. ${path} is already there.`);
+    renameSync(making, path);
+    return path;
+  } finally {
+    rmSync(making, { recursive: true, force: true });
+  }
+}

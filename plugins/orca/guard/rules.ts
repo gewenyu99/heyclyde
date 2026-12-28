@@ -73,7 +73,10 @@ const BOT_DESK = /^(offers|brief( daily)?|start \d+)$/, BOT_NOTES = /^bot (list|
 const BOT_MEMORY_MSG = "Clyde is the bot's only memory, so Orca's built-in bot memory is off";
 const BOT_FS = words("cd ls ll cat bat head tail less more find rg grep egrep fgrep ag tree stat file rm rmdir mv cp ln mkdir touch open sed awk gawk tee");
 const expandHome = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? "~");
-const isBotMemoryPath = (full: string, ctx: Context) => {
+/** The one plugin the person lets the bot install, from their own checkout of it. Any other path or option still waits for them. */
+const botInstalls = (args: Word[]) => args.length === 3 && args.every((w) => !w.open) && args[0].text === "plugin" && args[1].text === "install"
+  && Boolean(process.env.HOME) && expandHome(args[2].text) === join(process.env.HOME!, "Developer/heyclyde/plugins/orca");
+const isBotMemoryPath =(full: string, ctx: Context) => {
   const base = ctx.workspace.toLowerCase(), target = full.toLowerCase();
   if (!target.startsWith(base + "/")) return false;
   const rel = target.slice(base.length + 1);
@@ -228,7 +231,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   if (REMOTE.has(name)) return !args.length || helps(args) ? null : `${name} reaches outside this computer`;
   if (AGENTS.has(name)) return helps(args) || /^(mcp list|config|doctor)\b/.test(verb(args)) ? null : `${name} would start another agent, and that one wouldn't have this guard`;
   if (name === "orca" || name === "orca-dev" || name === "orca-ide") {
-    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && BOT_NOTES.test(verb(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
+    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
   }
   if (Object.hasOwn(HOSTS, name)) {
     if (helps(args) || args.some((w) => w.text === "--help" || w.text === "--dry-run")) return null;

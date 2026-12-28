@@ -27,6 +27,20 @@ export const bare = (slug: string) => slug.split("/").at(-1)!;
 export const namedIn = (title: string): string[] =>
   [...title.matchAll(/github\.com\/([\w.-]+\/[\w.-]+)|(?<![\w./-])((?:[\w.-]+\/)?[\w.-]+)#\d/gi)].map((m) => m[1] ?? m[2]);
 
+/** owner/repo out of what the person typed: the name itself or a GitHub link. Null when it's neither. */
+export function repoIn(text: string): string | null {
+  const slug = text.trim().replace(/^(https?:\/\/(www\.)?github\.com\/|git@github\.com:)/i, "").split(/[?#]/)[0].split("/").slice(0, 2).join("/").replace(/\.git$/, "");
+  return /^[a-z\d][a-z\d-]*\/(?!\.{1,2}$)[\w.-]+$/i.test(slug) ? slug.toLowerCase() : null;
+}
+
+/** Repos the board names that aren't on this computer, for a quest that needs one. Its own comes first, then the ones its title points at. */
+export function missingFor(quest: Pick<Quest, "project" | "title">, quests: Quest[], here: string[]): string[] {
+  const known = quests.filter((q) => q.state !== "abandoned").flatMap((q) => [q.project ?? "", ...namedIn(q.title)]);
+  // A title often says only wizard#12. Another quest may know whose it is.
+  const named = namedIn(quest.title).flatMap((n) => (n.includes("/") ? [n] : known.filter((k) => k.includes("/") && bare(k).toLowerCase() === n.toLowerCase())));
+  return [...new Set([quest.project ?? "", ...named, ...known].map(repoIn).filter((r) => r !== null))].filter((r) => !here.includes(r));
+}
+
 /** Orca's chats by session id. Null when Orca couldn't be asked. */
 export type Chats = Record<string, string> | null;
 

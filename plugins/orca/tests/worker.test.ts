@@ -554,3 +554,18 @@ test("only the misnumbered file in the current workspace can ask its chat for a 
   assert.equal((await d["wall.read"]()).waits.abc.kind, "reply");
   assert.equal(d.orca.count("agent send"), 0);
 });
+
+test("the wall reads how a clone goes, and asking twice clones once", async () => {
+  const d = mount(), asked: string[] = [];
+  let end: (e?: Error) => void = () => {};
+  const it = desk(d.host as any, { clyde: d.clyde.clyde, orca: d.orca.orca, home: d.home, clone: (slug) => new Promise<void>((ok, no) => (asked.push(slug), end = (e) => (e ? no(e) : ok()))) } as Parameters<typeof desk>[1]);
+  const clones = async () => onlyJson(await it["wall.read"]()).clones, tick = () => new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(await it["repo.clone"]({ repo: "https://github.com/Clyde-Tests/Nowhere" }), { repo: "clyde-tests/nowhere" });
+  await it["repo.clone"]({ repo: "clyde-tests/nowhere" });
+  assert.deepEqual([await clones(), asked], [{ "clyde-tests/nowhere": null }, ["clyde-tests/nowhere"]]);
+  end(new Error("No network.")), await tick();
+  assert.deepEqual(await clones(), { "clyde-tests/nowhere": "No network." });
+  await it["repo.clone"]({ repo: "clyde-tests/nowhere" }), await tick(), end(), await tick();
+  assert.deepEqual(await clones(), {});
+  await assert.rejects(it["repo.clone"]({ repo: "nowhere" }), /owner\/repo/);
+});

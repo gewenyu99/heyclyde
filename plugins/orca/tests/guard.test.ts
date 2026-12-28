@@ -396,6 +396,13 @@ for (const [command, passes] of [
   ["cat MEMORY.md", false], ["echo note >> MEMORY.md", false], ["cat ./memory/notes.md", false], ["ls memory", false], ["cd memory && ls", false],
   ["echo 'Clyde memory is on'", true], ["ls ~/.config/memory", true],
 ] as const) test(`the bot, ${passes ? "allowed" : "denied"}: ${command}`, () => assert.equal(judgeCommand(command, { ...ctx, bot: true }) === null, passes));
+test("the bot can install Clyde's own plugin from the person's checkout, and nothing else", () => {
+  const at = `${process.env.HOME}/Developer/heyclyde/plugins/orca`, bot = { ...ctx, bot: true };
+  for (const path of [at, "~/Developer/heyclyde/plugins/orca"]) assert.equal(judgeCommand(`orca plugin install ${path}`, bot), null, path);
+  for (const rest of ["install /tmp/other", `install ${at}/../other`, `install ${at} --yes`, "install $P", "install", `approve ${at}`, "remove clyde"]) assert.ok(judgeCommand(`orca plugin ${rest}`, bot), rest);
+  assert.ok(judgeCommand(`orca plugin install ${at} && git push`, bot));
+  assert.ok(judgeCommand(`orca plugin install ${at}`, ctx), "a quest's chat can't");
+});
 test("only the bot gets those, and it can't rewrite its own command or use built-in bot memory", () => {
   assert.ok(judgeCommand("orca bot item list", ctx));
   assert.ok(judge("Write", { file_path: "/w/desk" }, { ...ctx, bot: true }));

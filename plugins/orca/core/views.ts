@@ -8,6 +8,8 @@ export type WallData = {
   pickup: { on: boolean; paused?: string; last?: { at: string; reason: string } };
   /** Repos with a checkout on this computer, for "Which repos?". The ones Orca works in come first. */
   repos: string[];
+  /** Clones the person asked for that aren't done: null while one runs, or why it failed. */
+  clones: Record<string, string | null>;
   /** The repos each open quest will work in, the one its chat starts in first. */
   homes: Record<string, string[]>;
   /** Quests whose repo has no checkout here. */

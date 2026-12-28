@@ -33,6 +33,7 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 - **Each bin** puts the highest priority first, then the quest that changed last. The number on a note is the one agents use, like #96.
 - **The pickup pile** starts from the top. Urgent quests land there by themselves. Drag to reorder, or press P on a note. Press H, N or L to move it to a bin.
 - **NEEDS A REPO** marks a quest in the pile whose repo has no checkout on this computer. Pickup passes it over until you pick one.
+- **Clone** gets a repo that isn't on this computer. The note offers the ones your quests name, and takes any `owner/repo` or GitHub link. They go in `~/.clyde/projects` with this computer's own git sign-in, and the quest gets the repo once it's there.
 - **A note shows its number, its repo and its title.** Click it for the brief, what done looks like, and to start it now.
 - **An empty bin** is only its label. You can still drop a note on it.
 - **The trash** takes any note you drop on it, or press Backspace on the note. No agent can take a quest in the trash. Click the bin to take one back. It holds the last 30.
@@ -101,7 +102,7 @@ Before a chat starts, the plugin puts a guard in the workspace's `.claude/settin
 - any command it can't read, such as `$TOOL push`
 - in Codex, a bare `bash` or `python3`, because Codex can type into it later and no hook sees that
 
-Reading and fetching pass. If the guard itself fails, it refuses the call.
+Reading and fetching pass. If the guard itself fails, it refuses the call. Clyde's bot can also run `orca plugin install ~/Developer/heyclyde/plugins/orca`, so it can update this plugin from your checkout. Any other plugin command waits for you.
 
 An agent that needs one of these puts the exact command on its sheet. **Approve once** lets those exact words through one time, from that workspace, after checking the commit, tracked changes and Git status against what you clicked. If another of your hooks refuses the call first, the approval stays good for the next try.
 
@@ -123,6 +124,7 @@ It adds to your own permission rules and never loosens them, except that an acti
 ## Where things are kept
 
 - `~/.clyde/orca` holds the launches, the pickup switch, the approvals and a copy of the scripts, because the guard and the pickup check run outside Orca.
+- `~/.clyde/projects` holds the repos you had it clone. It never deletes them.
 - The plugin's own storage in Orca holds your answers.
 - Quests are in Clyde. The plugin uses this computer's Clyde sign-in and never registers as an agent.
 

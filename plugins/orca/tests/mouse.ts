@@ -19,12 +19,14 @@ window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: 
 
 /** A computer with these repos and no others. The person's own folders never show up in a test. */
 function computer(repos: string[]) {
-  const home = tempDir();
-  for (const slug of repos) {
-    mkdirSync(join(home, "code", slug.replace("/", "-"), ".git"), { recursive: true });
-    writeFileSync(join(home, "code", slug.replace("/", "-"), ".git/config"), `[remote "origin"]\n\turl = https://github.com/${slug}.git\n`);
-  }
-  process.env.HOME = home;
+  process.env.HOME = tempDir();
+  repos.forEach(checkout);
+}
+
+function checkout(slug: string) {
+  const git = join(process.env.HOME!, "code", slug.replace("/", "-"), ".git");
+  mkdirSync(git, { recursive: true });
+  writeFileSync(join(git, "config"), `[remote "origin"]\n\turl = https://github.com/${slug}.git\n`);
 }
 
 export async function openWall(page = join(dirname(fileURLToPath(import.meta.url)), "../page")) {
@@ -58,6 +60,9 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
     await js(`answer(${n}, ${JSON.stringify(said[0])}, ${JSON.stringify(said[1])})`);
     busy--;
   };
+  /** The clones the page asked for that haven't ended. */
+  const clones = new Map<string, (error?: string) => void>();
+  const clone = (slug: string) => new Promise<void>((ok, no) => void clones.set(slug, (error) => (error ? no(new Error(error)) : (checkout(slug), ok()))));
   const { targetId } = await send("Target.createTarget", { url: "about:blank" });
   sessionId = (await send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
   await send("Page.enable"), await send("Runtime.enable"), await send("Runtime.addBinding", { name: "toWorker" });
@@ -90,7 +95,7 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
     async show(quests: Quest[], { repos = ["acme/kettle", "acme/toaster"], width = 1512, height = 982, orca = fakeOrca(), home = tempHome(), stored = {} as Record<string, any> } = {}) {
       computer(repos);
       const clyde = fakeClyde(quests), host = { storage: { get: async (k: string) => structuredClone(stored[k] ?? null), set: async (k: string, v: unknown) => void (stored[k] = structuredClone(v)), delete: async (k: string) => void delete stored[k] }, host: { call: async () => {} }, panels: { post: () => {} } };
-      worker = desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home }) as typeof worker;
+      worker = desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, clone }) as typeof worker;
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
       await go("wall.html", ".wall [data-bin]");
       return clyde;
@@ -105,6 +110,8 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
     /** Presses whatever this finds with the real mouse, types where the cursor stands, and has the page look again. */
     click: (find: string) => press(find, find),
     type: async (text: string) => (await send("Input.insertText", { text }), await settle()),
+    /** Ends a clone, and has the page look again. */
+    cloned: async (slug: string, error?: string) => (clones.get(slug)!(error), clones.delete(slug), await js("void document.dispatchEvent(new Event('visibilitychange'))"), await settle()),
     look: async () => (await js("void document.dispatchEvent(new Event('visibilitychange'))"), await settle()),
     js,
     /** Opens a note, or presses one of its buttons. */

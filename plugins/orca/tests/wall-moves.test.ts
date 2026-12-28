@@ -76,7 +76,7 @@ test("a quest for an agent the pile can't start has no button for it, and droppi
 test("the repos a quest's title names come first", { skip }, async () => {
   await wall.show([kettle(1, { project: null, title: "Finish the report for toaster and zebra" })], { repos: ["acme/bread", "acme/kettle", "acme/toaster", "acme/zebra"] });
   await wall.key(1, "p");
-  assert.deepEqual(await wall.buttons(1), ["acme/toaster", "acme/zebra", "acme/bread", "acme/kettle"]);
+  assert.deepEqual(await wall.buttons(1), ["acme/toaster", "acme/zebra", "acme/bread", "acme/kettle", "Clone"]);
 });
 
 // Two repos in the title were asked about as if there could only be one.
@@ -108,6 +108,26 @@ test("Start now asks for the repos first, and starts with all of them", { skip }
   assert.ok(!clyde.calls.some(([tool]) => tool === "start_quest"), "nothing starts while they're being picked");
   await wall.press(1, "Start it");
   assert.equal(clyde.calls.find(([tool]) => tool === "start_quest")![1].project, "acme/toaster");
+});
+
+test("a repo that isn't here can be cloned from the note, and the quest gets it", { skip }, async () => {
+  const clyde = await wall.show([kettle(1, { project: "acme/urn" })]);
+  await wall.key(1, "p");
+  assert.match(await wall.words(1), /no checkout of acme\/urn here/);
+  await wall.press(1, "Clone acme/urn");
+  assert.ok((await wall.buttons(1)).includes("Cloning acme/urn"));
+  await wall.cloned("acme/urn");
+  assert.deepEqual([await wall.js(`[...document.querySelectorAll('.repo .list [aria-pressed=true]')].map((b) => b.textContent)`), clyde.by(1).project, await wall.bin("pile")], [["acme/urn"], "acme/urn", [1]]);
+  assert.doesNotMatch(await wall.words(1), /NEEDS A REPO/);
+  assert.deepEqual([await wall.says(), await wall.broke()], ["", []]);
+});
+
+test("a clone that fails says why, and can be tried again", { skip }, async () => {
+  await wall.show([kettle(1, { project: "acme/urn" })]);
+  await wall.press(1), await wall.press(1, "Start now"), await wall.press(1, "Clone acme/urn");
+  await wall.cloned("acme/urn", "GitHub has no acme/urn.");
+  assert.match(await wall.says(), /GitHub has no acme\/urn/);
+  assert.ok((await wall.buttons(1)).includes("Clone acme/urn"));
 });
 
 test("beside a chat, a note sent to the pile is still in view", { skip }, async () => {

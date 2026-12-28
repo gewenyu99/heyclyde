@@ -12,16 +12,16 @@ import { type Home, installScripts, openHome } from "./core/home.ts";
 import { json } from "./core/json.ts";
 import { botOf, showChat, showWall } from "./core/place.ts";
 import { sheetPath } from "./core/prompt.ts";
-import { checkouts, homeless, reposOf } from "./core/repos.ts";
+import { checkouts, cloneRepo, homeless, reposOf } from "./core/repos.ts";
 import { justAnswered, needOf, REPLY, replyMessage, stampNow, stillAsked, type Waits } from "./core/need.ts";
 import { type Answer, type Answers, type File, hides, planVersion, readFile } from "./core/sheet.ts";
 import { readBoard, readChats, start } from "./core/start.ts";
 import type { SheetData, WallData } from "./core/views.ts";
-import { bare, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, stampOf, wallOf } from "./core/wall.ts";
+import { bare, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, repoIn, stampOf, wallOf } from "./core/wall.ts";
 
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
 export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
-type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web };
+type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web; clone?: (slug: string) => Promise<unknown> };
 
 const LOCAL = new Set(["127.0.0.1", "localhost"]);
 const browser: Web = {
@@ -44,7 +44,9 @@ const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handl
   Object.fromEntries(Object.entries(handlers).map(([name, answer]) => [name, async (input: unknown) => json(await answer(input))])) as T;
 
 /** The worker's handlers, apart from Orca, so tests can give them a fake Orca and a fake Clyde. */
-export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser }: Parts) {
+export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser, clone = cloneRepo }: Parts) {
+  /** Clones that run, as null, and the ones that failed, with why. */
+  const clones = new Map<string, string | null>();
   const must = async (args: string[], timeoutMs?: number) => {
     const reply = await cli(args, timeoutMs);
     if (!reply.ok) throw new Error(reply.error);
@@ -218,6 +220,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
         quests, chats, launches, waits, bot: Boolean(botOf(home)),
         pickup: { on: Boolean(pickup.automation), paused: pickup.paused, last: pickup.last },
         repos: [...new Set(repos.toSorted((a, b) => Number(!a.orca) - Number(!b.orca) || a.slug.localeCompare(b.slug)).map((r) => r.slug))],
+        clones: Object.fromEntries(clones),
         homes: Object.fromEntries(quests.filter((q) => q.state === "open").map((q) => [q.id, reposOf(repos, q, picked).map((c) => c.slug)])),
         homeless: homeless(repos, quests, picked),
       };
@@ -228,6 +231,15 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       if (project) home.change((s) => void ((s.repos ??= {})[id] = repos));
       await clyde("move_quest", { id, to, ...(before ? { before } : {}), ...(project ? { project } : {}) });
       return {};
+    },
+    /** Starts a clone into Clyde's projects folder. A big repo takes minutes, so the wall reads how it goes. */
+    async "repo.clone"({ repo }: { repo: string }) {
+      const slug = repoIn(repo);
+      if (!slug) throw new Error("Write it as owner/repo, or paste its GitHub link.");
+      if (clones.get(slug) === null || (await checkouts(cli)).some((c) => c.slug === slug)) return { repo: slug };
+      clones.set(slug, null);
+      void Promise.resolve().then(() => clone(slug)).then(() => clones.delete(slug), (e: Error) => clones.set(slug, e.message));
+      return { repo: slug };
     },
     async "quest.start"({ id, repos }: { id: number; repos?: string[] }) {
       const { state, reason } = await start({ clyde, orca: cli, home }, { from: "desk", id, repos });

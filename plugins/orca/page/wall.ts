@@ -1,5 +1,5 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
-import { agentFor, bare, claimVersion, type Bin, Board, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
+import { agentFor, bare, claimVersion, type Bin, Board, missingFor, moved, newsOf, type Note, type Quest, repoIn, type Stamp, wallOf } from "../core/wall.ts";
 import { needText } from "../core/need.ts";
 import { type Answer, visible } from "../core/sheet.ts";
 import type { WallData } from "../core/views.ts";
@@ -30,9 +30,12 @@ export function showWall(root: HTMLElement): () => void {
   const pickRepos = (id: number, start: boolean, picked: string[] = []) => ({ id, picked, first: picked, start });
   const homes = (id: number) => board.value?.homes[id] ?? [];
   const starting = new Set<number>();
+  /** What's being written in "another repo", and the clones asked for here, each with the quest it's for. */
+  let another = "";
+  const cloning = new Map<string, number>();
   /** What's being written to each chat that stopped, and the ones it's on its way to. By launch. */
   const drafts = new Map<string, string>(), replying = new Set<string>();
-  const board = new Board<WallData>(() => ask<WallData>("wall.read"), draw);
+  const board = new Board<WallData>(() => ask<WallData>("wall.read"), () => (cloned(), draw()));
 
   const tell = (text = "") => says.replaceChildren(...(text ? [h("p", { class: "says" }, text)] : []));
   const fail = (e: unknown) => tell((e as Error).message);
@@ -102,21 +105,55 @@ export function showWall(root: HTMLElement): () => void {
   };
 
   /** Adds a repo to the ones a quest works in, or takes it away. */
-  function pick(note: Note, repo: string) {
-    if (!asking) return;
-    const { id } = note.quest, picked = asking.picked.includes(repo) ? asking.picked.filter((r) => r !== repo) : [...asking.picked, repo];
+  function pick(id: number, repo: string) {
+    if (asking?.id !== id) return;
+    const picked = asking.picked.includes(repo) ? asking.picked.filter((r) => r !== repo) : [...asking.picked, repo];
     asking = { ...asking, picked };
     if (asking.start || !picked.length) return draw();
     const before = after(id);
     tell(), board.move((quests) => moved(quests, id, "pile", before, picked[0]), () => ask("quest.move", { id, to: "pile", before, repos: picked })).catch(fail);
+  }
+  /** Clones a repo that isn't here, for this quest. */
+  function clone(id: number, text: string) {
+    const repo = repoIn(text);
+    if (!repo) return tell("Write it as owner/repo, or paste its GitHub link.");
+    if (cloning.has(repo)) return;
+    tell(), another = "", cloning.set(repo, id), draw();
+    ask("repo.clone", { repo }).then(() => board.refresh(), (e) => (cloning.delete(repo), draw(), fail(e)));
+  }
+  let soon: ReturnType<typeof setTimeout> | undefined;
+  /** After each read: a clone that's done is picked for its quest, and one that failed says why. */
+  function cloned() {
+    const { value } = board;
+    if (!value || board.error) return;
+    for (const [repo, id] of cloning) {
+      if (value.clones[repo]) cloning.delete(repo), tell(value.clones[repo]!);
+      else if (value.repos.includes(repo)) {
+        cloning.delete(repo);
+        if (asking?.id === id && !asking.picked.includes(repo)) pick(id, repo);
+      }
+    }
+    clearTimeout(soon);
+    if (cloning.size) soon = setTimeout(() => void board.refresh(), 2000);
+  }
+  function cloneEl({ quest }: Note) {
+    const going = [...cloning].filter(([, id]) => id === quest.id).map(([repo]) => repo), offers = [...new Set([...going, ...missingFor(quest, board.value!.quests, board.value!.repos)])], runs = (r: string) => cloning.has(r) || board.value!.clones[r] === null;
+    // Named like a reply, so a redraw leaves the cursor where it is.
+    const input = h("input", { type: "text", placeholder: "owner/repo or a GitHub link", "aria-label": "Another repo to clone", "data-reply": "clone" }) as HTMLInputElement;
+    input.value = another, input.oninput = () => void (another = input.value);
+    return h("div", { class: "get" },
+      h("em", null, "Not on this computer? Clyde can clone it into ~/.clyde/projects."),
+      ...offers.map((r) => h("button", { disabled: runs(r), onclick: (e: Event) => (e.stopPropagation(), clone(quest.id, r)) }, runs(r) ? `Cloning ${r}` : `Clone ${r}`)),
+      h("form", { class: "field", onsubmit: (e: Event) => (e.preventDefault(), input.value.trim() ? clone(quest.id, input.value) : input.focus()) }, input, h("button", null, "Clone")));
   }
   function whichRepos(note: Note) {
     // The ones it has come first, then the ones its title names, since the list is long and its box is short. A press moves nothing.
     const { picked, first, start } = asking!, names = (r: string) => note.quest.title.toLowerCase().includes(bare(r)), all = board.value?.repos ?? [], rest = all.filter((r) => !first.includes(r));
     const repos = [...first, ...rest.filter(names), ...rest.filter((r) => !names(r))], only = !start && picked.length === 1;
     return h("div", { class: "repo" },
-      h("em", null, picked.length ? "It works in these. Press more to add them." : !all.length ? "Orca knows no repos yet. Add a project first." : `${note.quest.project ? `There's no checkout of ${note.quest.project} here. ` : ""}Which repos? Pick every one it needs.`),
-      h("div", { class: "list" }, ...repos.map((r) => h("button", { "aria-pressed": String(picked.includes(r)), disabled: only && r === picked[0], title: only && r === picked[0] ? "Add another before you take this one away" : undefined, onclick: (e: Event) => (e.stopPropagation(), pick(note, r)) }, r))),
+      h("em", null, picked.length ? "It works in these. Press more to add them." : !all.length ? "There are no repos on this computer yet." : `${note.quest.project ? `There's no checkout of ${note.quest.project} here. ` : ""}Which repos? Pick every one it needs.`),
+      h("div", { class: "list" }, ...repos.map((r) => h("button", { "aria-pressed": String(picked.includes(r)), disabled: only && r === picked[0], title: only && r === picked[0] ? "Add another before you take this one away" : undefined, onclick: (e: Event) => (e.stopPropagation(), pick(note.quest.id, r)) }, r))),
+      cloneEl(note),
       picked.length ? h("div", { class: "do" }, start ? button("Start it", () => begin(note, picked)) : button("Done", () => (asking = null, draw()))) : null);
   }
 
@@ -303,5 +340,5 @@ export function showWall(root: HTMLElement): () => void {
   document.addEventListener("visibilitychange", look);
   draw();
   void board.refresh();
-  return () => (clearInterval(timer), document.removeEventListener("visibilitychange", look));
+  return () => (clearInterval(timer), clearTimeout(soon), document.removeEventListener("visibilitychange", look));
 }
