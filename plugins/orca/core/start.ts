@@ -68,13 +68,20 @@ export function findChats(home: Home, at: (workspace: string) => string | undefi
   });
 }
 
+const forget = (home: Home, quest: number) => {
+  if (Object.values(home.read().launches).some((l) => l.quest === quest && l.carrying))
+    home.change((s) => Object.values(s.launches).forEach((l) => void (l.quest === quest && delete l.carrying)));
+};
+
 /** Ties a launch to the start the desk made for it when Clyde's answer to that was lost. A start in the same minute was that one. */
 export function findStarts(home: Home, quests: Quest[]) {
+  const launches = Object.values(home.read().launches);
   const theirs = (l: Launch) => {
     const at = l.carrying && !l.cleared ? quests.find((q) => q.id === l.quest)?.started_at : undefined;
-    return at && Date.parse(at) > Date.parse(l.startedAt) && Math.abs(Date.parse(at) - Date.parse(l.carrying!)) < 60_000 ? at : undefined;
+    return at && Date.parse(at) > Date.parse(l.startedAt) && Math.abs(Date.parse(at) - Date.parse(l.carrying!)) < 60_000 &&
+      !launches.some((other) => other.quest === l.quest && Date.parse(other.startedAt) === Date.parse(at)) ? at : undefined;
   };
-  if (!Object.values(home.read().launches).some(theirs)) return;
+  if (!launches.some(theirs)) return;
   home.change((s) => Object.values(s.launches).forEach((l) => (l.startedAt = theirs(l) ?? l.startedAt)));
 }
 
@@ -149,7 +156,10 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
     taken = await clyde("start_quest", { from: "pile", waiting, skip: [...new Set([...homeless(repos, board, picked), ...cant])] });
   } else {
     // Asked before the quest is taken, so it keeps its place in the pile.
-    const it = (await readBoard(clyde)).find((q) => q.id === ask.id);
+    const board = await readBoard(clyde), it = board.find((q) => q.id === ask.id);
+    findStarts(home, board);
+    // What starts next is a new chat's, so an earlier Carry on that never got through must not take it for its own.
+    if (it && (ask.restart || (it.state === "open" && (!it.started_at || it.stopped_at)))) forget(home, it.id);
     const not = (why: string): Outcome => ({ state: "nothing", reason: `#${it!.id} ${it!.title} didn't start. ${why}.` });
     if (it?.only_you) return not("Only the person can do this quest");
     if (it && !agentFor(it)) return not(`It's for ${it.assignee}, and the desk can only start Claude and Codex, because its guard doesn't work in other agents yet`);
@@ -188,6 +198,7 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
     Object.assign(launch, more);
     home.change((s) => void (s.launches[id] = { ...launch }));
   };
+  forget(home, quest.id);
   save({});
 
   /** Nothing runs for this quest, and that's certain. Clyde puts it back where it was. */

@@ -230,7 +230,7 @@ export function showWall(root: HTMLElement): () => void {
         h("small", { class: you ? "you" : stamp === "STARTED" ? "dim" : undefined }, stamp!, launch || !quest.claimed_by ? "" : ` · ${quest.claimed_by}`, launch?.unguarded ? " · NO GUARD" : "")),
       stuck && need.said ? h("blockquote", { tabindex: 0, "data-said": launch!.id }, visible(need.said)) : null,
       isOpen || you || carry ? h("div", { class: "do" },
-        carry ? go("Carry on", () => reply(launch!.id, "")) : null,
+        carry && !stuck ? go("Carry on", () => reply(launch!.id, "")) : null,
         need && !stuck ? go(needText(need), sheet) : null,
         stuck ? go("Carry on", () => reply(launch!.id, "")) : null,
         need?.lost ? go("Start it again", () => restart(quest, launch!.id)) : null,

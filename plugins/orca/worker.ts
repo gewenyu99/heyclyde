@@ -113,6 +113,8 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       try {
         let q = await readQuest(launch.quest);
         if (q) findStarts(home, [q]);
+        // Its last Carry on may not have reached it, so it may not know that it lost the quest.
+        lost = Boolean(launchBy(launch.id).carrying);
         // Only a reply can say "claim it again first", so nothing else wakes a chat that lost its quest.
         if (key === REPLY && action === undefined && q?.state === "open" && launchOf(q, [launchBy(launch.id)])) {
           lost = true;
@@ -120,7 +122,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
           q = await readQuest(launch.quest);
         }
         if (!q || !canReply(q, launchBy(launch.id)) || launchBy(launch.id).chat !== chat) throw new Error(MOVED_ON);
-        if ((key !== REPLY || action !== undefined) && q.state !== "claimed") throw new Error("Its chat hasn't claimed the quest yet. Try again in a minute.");
+        if ((key !== REPLY || action !== undefined) && (q.state !== "claimed" || lost)) throw new Error("Its chat hasn't claimed the quest yet. Try again in a minute.");
         // Carry on can ask the chat to repair a missing or broken sheet. Other clicks need a current request.
         if (key !== REPLY || action !== undefined) {
           const file = sheetOf(launch);
@@ -342,7 +344,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
         ...(repair ? { repair } : {}),
         ...(quest && !wrong && canCarryOn(quest, launch, chats, Date.now()) ? { carry: true } : {}),
         ...(launch.unguarded ? { unguarded: true } : {}),
-        linked: Boolean((!wrong || repair) && launch.chat && quest?.state === "claimed" && canReply(quest, launch)), answers, stamp, ...(quest && current ? { claim: claimVersion(quest) } : {}),
+        linked: Boolean((!wrong || repair) && launch.chat && quest?.state === "claimed" && !launch.carrying && canReply(quest, launch)), answers, stamp, ...(quest && current ? { claim: claimVersion(quest) } : {}),
         said: stopped && needOf(file, id, answers).kind === "reply" ? await lastWords(stopped, said[stopped]) : "",
         lost: Boolean(stopped) && (!(stopped as string in chats!) || answers[REPLY]?.phase === "refused"),
       };

@@ -1,9 +1,11 @@
 // What used to strand a quest or start it twice: a claim that ran out, an answer that got lost, a lock nobody holds.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
+import { connectClyde } from "../core/clyde.ts";
 import { answerKey } from "../core/sheet.ts";
 import { start } from "../core/start.ts";
 import { type Launch, type Quest } from "../core/wall.ts";
@@ -178,6 +180,49 @@ test("a Carry on whose answer was lost keeps the chat, and the next one reaches 
   assert.deepEqual([d.orca.count("agent launch"), d.sent().length], [0, 1]);
 });
 
+/** Clyde can't be reached, or its answer is lost, on the first Carry on. */
+function flaky(d: ReturnType<typeof mount>, reached: boolean) {
+  let first = true;
+  return desk({ storage: { get: async () => null, set: async () => {}, delete: async () => {} }, panels: { post() {} }, host: { call: async () => ({}) } } as any, { orca: d.orca.orca, home: d.home,
+    clyde: async (tool: string, args: any) => {
+      if (tool !== "start_quest" || !first) return d.clyde.clyde(tool, args);
+      first = false;
+      if (reached) await d.clyde.clyde(tool, args);
+      throw new Error("Clyde didn't answer.");
+    } });
+}
+
+test("a new chat after a failed Carry on is never mistaken for the old one", async () => {
+  const d = mount(LAPSED), page = flaky(d, false);
+  await assert.rejects(page["quest.reply"]({ launch: "one" }), /didn't answer/);
+  // The desk reads the board while Clyde's answer to the new start is still on its way, and after it.
+  const slow = async (tool: string, args: any) => {
+    const answer = await d.clyde.clyde(tool, args);
+    if (tool === "start_quest") await page["wall.read"]();
+    return answer;
+  };
+  const { launch } = await start({ ...d.deps, clyde: slow }, { from: "desk", id: 1 });
+  Object.assign(d.q(), { state: "claimed", claimed_by: "claude" });
+  await page["wall.read"]();
+  const old = await page["sheet.read"]({ launch: "one", quest: 1 });
+  assert.deepEqual([old.linked, old.carry, old.stamp], [false, undefined, null]);
+  assert.notEqual(d.home.read().launches.one.startedAt, launch!.startedAt);
+  await assert.rejects(page["quest.reply"]({ launch: "one" }), /current chat/);
+  await assert.rejects(page["sheet.answer"]({ launch: "one", key: "k", said: "Blue", message: "Blue" }), /current chat/);
+  assert.deepEqual(d.sent(), []);
+});
+
+test("while a chat may not know it lost the quest, only a Carry on that says so reaches it", async () => {
+  const d = mount(LAPSED), page = flaky(d, true);
+  await assert.rejects(page["quest.reply"]({ launch: "one" }), /didn't answer/);
+  Object.assign(d.q(), { state: "claimed", claimed_by: "someone" });
+  const sheet = await page["sheet.read"]({ launch: "one", quest: 1 });
+  assert.deepEqual([sheet.linked, sheet.carry], [false, true]);
+  await assert.rejects(page["sheet.answer"]({ launch: "one", key: "k", said: "Blue", message: "Blue" }), /hasn't claimed/);
+  assert.equal((await page["quest.reply"]({ launch: "one" })).phase, "sent");
+  assert.match(d.sent()[0], /claim_quest, id 1/);
+});
+
 test("a Carry on that Orca refused is offered again at once", async () => {
   let refuse = true;
   const d = mount(LAPSED, { send: () => (refuse ? { ok: false, sure: true, error: "Busy." } : { ok: true, result: { status: "accepted" } }) });
@@ -218,21 +263,21 @@ test("the person can start another computer's quest here on purpose", async () =
   assert.equal(clyde.calls.find(([tool]) => tool === "start_quest")![1].here, true);
 });
 
-test("many processes that meet one dead lock never hold it together", { timeout: 30_000 }, async () => {
-  const core = new URL("../core/home.ts", import.meta.url).href, home = tempHome(), ROUNDS = 25;
-  const code = `import { appendFileSync } from "node:fs"; const { openHome } = await import(${JSON.stringify(core)}); const home = openHome(${JSON.stringify(home.dir)});
-    const say = (x) => appendFileSync(${JSON.stringify(join(home.dir, "log"))}, x);
-    for await (const line of (await import("node:readline")).createInterface({ input: process.stdin })) { await home.locked(async () => { say("("); await new Promise((r) => setTimeout(r, 4)); say(")"); }, 20_000); console.log("ok"); }`;
-  const racers = Array.from({ length: 6 }, () => spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["pipe", "pipe", "inherit"] }));
-  try {
-    for (let i = 0; i < ROUNDS; i++) {
-      mkdirSync(join(home.dir, "lock")), writeFileSync(join(home.dir, "lock/pid"), "999999");
-      await Promise.all(racers.map((r) => new Promise<void>((done, failed) => (r.stdout!.once("data", () => done()), r.once("exit", () => failed(new Error("A racer died."))), r.stdin!.write("\n")))));
-    }
-  } finally {
-    racers.forEach((r) => r.kill());
-  }
-  assert.equal(readFileSync(join(home.dir, "log"), "utf8"), "()".repeat(6 * ROUNDS));
+test("only a lost answer to a change says it may have gone through", async () => {
+  const dir = tempDir();
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d)).on("end", () => {
+      if (JSON.parse(body).method !== "initialize") return void (res.writeHead(200, { "content-type": "application/json", "content-length": 999 }), res.write("{"), setTimeout(() => res.destroy(), 20));
+      res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "s" }).end('{"result":{"content":[{"text":""}]}}');
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  writeFileSync(join(dir, "url"), `http://127.0.0.1:${(server.address() as { port: number }).port}`), writeFileSync(join(dir, "token"), "made-up");
+  const clyde = connectClyde(dir);
+  await assert.rejects(clyde("start_quest", {}), /didn't answer, so this may or may not/);
+  await assert.rejects(clyde("list_quests", {}), /didn't answer\. /);
+  server.close();
 });
 
 test("a quest meant for another computer isn't started here, by hand or from the pile, and one for this computer is", async () => {

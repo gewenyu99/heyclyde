@@ -61,7 +61,7 @@ export function stampOf(q: Quest, launch: Launch | undefined, chats: Chats, now:
 /** Whether this start's own chat can take the quest back: the board has it open again, and nobody started or claimed it since.
  * One whose message never arrived may be told again right away. */
 export const canCarryOn = (q: Quest, launch: Launch, chats: Chats, now: number): boolean =>
-  Boolean(q.state === "open" && launchOf(q, [launch]) && launch.chat && chats && launch.chat in chats && ["STOPPED EARLY", "DIDN'T START", ...(launch.carrying ? ["STARTED"] : [])].includes(stampOf(q, launch, chats, now)!));
+  Boolean(launchOf(q, [launch]) && launch.chat && chats && launch.chat in chats && (q.state === "claimed" ? launch.carrying : q.state === "open" && ["STOPPED EARLY", "DIDN'T START", ...(launch.carrying ? ["STARTED"] : [])].includes(stampOf(q, launch, chats, now)!)));
 
 /** Claimed quests from the pile whose chat has ended its turn. Each frees its place until the person answers. */
 export function waitingIds(quests: Quest[], launches: Launch[], chats: Chats, now: number): number[] {

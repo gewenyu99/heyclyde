@@ -25,17 +25,20 @@ export function connectClyde(dir = process.env.CLYDE_CONFIG_DIR || join(homedir(
   async function rpc(method: string, params: object, id?: string) {
     const url = new URL(setting(dir, "url").replace(/\/$/, "") + "/mcp");
     if (url.protocol !== "https:" && !["127.0.0.1", "localhost"].includes(url.hostname)) throw new Error("Clyde needs an https address.");
+    // A read changes nothing. Anything else may have been done, with only its answer lost.
+    const lost = (e: Error): never => {
+      const reads = method !== "tools/call" || (params as { name?: string }).name === "list_quests";
+      throw new Error(`Clyde didn't answer${reads ? "" : ", so this may or may not have gone through. Look at the wall before you try again"}. (${e.message})`);
+    };
     const response = await fetch(url, {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${setting(dir, "token")}`, "content-type": "application/json", ...(id ? { "mcp-session-id": id } : {}) },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    }).catch((e: Error) => {
-      throw new Error(`Clyde didn't answer, so this may or may not have gone through. Look at the wall before you try again. (${e.message})`);
-    });
+    }).catch(lost);
     if (!response.ok) throw new Error(`Clyde answered with HTTP ${response.status}.`);
-    const body = await response.json() as { error?: { message: string }; result?: { isError?: boolean; content?: { text?: string }[] } };
+    const body = await response.json().catch(lost) as { error?: { message: string }; result?: { isError?: boolean; content?: { text?: string }[] } };
     const text = body.result?.content?.[0]?.text ?? "";
     if (body.error || body.result?.isError) throw new Error(body.error?.message || text || "Clyde refused the call.");
     return { text, session: response.headers.get("mcp-session-id") };
