@@ -38,11 +38,11 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 - **The trash** takes any note you drop on it, or press Backspace on the note. No agent can take a quest in the trash. Click the bin to take one back. It holds the last 30.
 - **Pickup is off** until you flip the switch on the pile. Turning it on makes one Orca automation, "Clyde pickup", that checks the pile every 10 minutes. Turning it off removes it. The pile shows the last check and why nothing started.
 
-A quest for Codex opens Codex on GPT-6.3-Astra. Other quests open Claude on Opus 5.6 with medium effort, except one for an agent the guard below doesn't work in. That one says so on its note, and the pile passes it over.
+A quest for Codex opens Codex on GPT-6.3-Astra. Other quests open Claude on Opus 5.6 with medium effort, except one for an agent the guard below doesn't work in. That one says so on its note, and the pile passes it over. The same goes for a quest meant for another computer.
 
 ### Codex, once per computer
 
-Codex only runs hooks you trust, and skips the rest without a word. A Codex quest starts either way. Until you've done this once, its start says the chat runs without Clyde's guard, and the chat is told not to push, post, publish or deploy without your yes:
+Codex only runs hooks you trust, and skips the rest without a word. A Codex quest starts either way. Until you've done this once, its start, its row on the wall (NO GUARD) and its sheet say the chat runs without Clyde's guard, and the chat is told not to push, post, publish or deploy without your yes:
 
 1. Start a Codex quest from the wall, or run the `doctor` above. Either one adds the guard to `~/.codex/hooks.json`.
 2. In a terminal, run `codex`. It says hooks need review.
@@ -59,7 +59,7 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 | STARTED | Orca took the launch. The chat hasn't claimed the quest yet. |
 | WORKING | The chat claimed it. |
 | WAITING FOR YOU | The chat claimed it and its turn has ended, or its chat is closed. There's always something to press: its questions, **Start**, or **Carry on** and a reply when it asked nothing. |
-| STOPPED EARLY | The chat let go before it was done, or you put it back. |
+| STOPPED EARLY | The chat let go before it was done, its claim ran out, or you put it back. While its chat is still open, **Carry on** on the note or the sheet gives the quest back to that chat, with its workspace and your comments. Other answers wait until the chat has claimed it again. |
 | DIDN'T START | Ten minutes went by without a claim. |
 | COULDN'T CONFIRM | Orca's answer was lost and no chat was found. Look in Orca before you start another. |
 

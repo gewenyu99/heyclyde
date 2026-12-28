@@ -153,10 +153,10 @@ test("every reason nothing started is one plain line", async () => {
   assert.equal(await pickup(d.deps), "The pile is empty.");
   const e = desk([quest(1, { pile_rank: 1, project: null })]);
   e.home.change((s) => void (s.pickup.automation = "auto-1"));
-  assert.equal(await pickup(e.deps), "Nothing in the pile can start here: each quest needs a repo on this computer, or is for another agent.");
+  assert.equal(await pickup(e.deps), "Nothing in the pile can start here: each quest needs a repo on this computer, or is for another agent or computer.");
   const f = desk([quest(1, { pile_rank: 1, project: "a/other" })]);
   f.home.change((s) => void (s.pickup.automation = "auto-1"));
-  assert.equal(await pickup(f.deps), "Nothing in the pile can start here: each quest needs a repo on this computer, or is for another agent.");
+  assert.equal(await pickup(f.deps), "Nothing in the pile can start here: each quest needs a repo on this computer, or is for another agent or computer.");
   const g = pickup({ ...e.deps, clyde: async () => { throw new Error("Clyde answered\nwith HTTP 500."); } });
   assert.equal(await g, "The check failed. Clyde answered with HTTP 500.");
 });

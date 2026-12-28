@@ -1,5 +1,6 @@
 // The desk's own folder. The pickup check and the guard run outside Orca, where plugin storage can't be read, so what they
 // share with the plugin is kept here: launches, the pickup switch, approvals, and a copy of the scripts at a fixed path.
+import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -32,6 +33,18 @@ function alive(pid: number): boolean {
   }
 }
 
+/** When a process began, or "" when that can't be told. The system hands a dead process's number to the next one, so the number alone doesn't say whose a lock is. */
+function bornAt(pid: number): string {
+  try {
+    return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { TZ: "UTC", LC_ALL: "C" }, stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).trim();
+  } catch {
+    return "";
+  }
+}
+let mine: string | undefined;
+/** Every wait in a start has a limit, and together they stay well under this. */
+const LONGEST_START_MS = 30 * 60_000;
+
 export function writeWhole(file: string, text: string, mode = 0o600) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}`;
@@ -57,6 +70,11 @@ export function openHome(dir = homeDir()) {
   /** One process starts or settles launches at a time: the plugin and the pickup check both take this. */
   async function locked<T>(work: () => Promise<T>, waitMs = 90_000): Promise<T> {
     const until = Date.now() + waitMs;
+    const owned = () => {
+      const said = (name: string) => { try { return readFileSync(join(lock, name), "utf8"); } catch { return ""; } };
+      return { pid: Number(said("pid")), born: said("born") };
+    };
+    let running = "";
     for (;;) {
       try {
         mkdirSync(lock);
@@ -64,17 +82,27 @@ export function openHome(dir = homeDir()) {
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       }
-      let owner = 0, age = 0;
+      let age = 0;
       try {
         age = Date.now() - statSync(lock).mtimeMs;
-        owner = Number(readFileSync(join(lock, "pid"), "utf8"));
-      } catch { /* Its owner is between the two writes, or just let go. */ }
-      if ((owner && !alive(owner)) || (!owner && age > 5_000)) {
+      } catch { /* Its owner just let go. */ }
+      const owner = owned(), id = `${owner.pid} ${owner.born}`;
+      let dead = owner.pid ? !alive(owner.pid) : age > 5_000;
+      if (!dead && owner.pid && age > 5_000 && running !== id) {
+        const born = bornAt(owner.pid);
+        // A lock an older desk left has no birth date, so only its age can tell.
+        dead = owner.born ? Boolean(born) && born !== owner.born : age > LONGEST_START_MS;
+        if (!dead && owner.born) running = id;
+        // Asking took a moment. The lock may be another start's by now.
+        const now = owned();
+        if (`${now.pid} ${now.born}` !== id) continue;
+      }
+      if (dead) {
         // Renaming first means only one waiter can clear a dead lock.
-        const dead = `${lock}.${process.pid}.${Date.now()}`;
+        const aside = `${lock}.${process.pid}.${Date.now()}`;
         try {
-          renameSync(lock, dead);
-          rmSync(dead, { recursive: true, force: true });
+          renameSync(lock, aside);
+          rmSync(aside, { recursive: true, force: true });
         } catch { /* Another waiter cleared it. */ }
         continue;
       }
@@ -82,10 +110,12 @@ export function openHome(dir = homeDir()) {
       await sleep(150);
     }
     try {
+      // The birth date goes first, so a lock with a number and no date is always an older desk's.
+      writeFileSync(join(lock, "born"), mine ||= bornAt(process.pid));
       writeFileSync(join(lock, "pid"), String(process.pid));
       return await work();
     } finally {
-      rmSync(lock, { recursive: true, force: true });
+      if (owned().pid === process.pid) rmSync(lock, { recursive: true, force: true });
     }
   }
   return { dir, app: join(dir, "app"), approvals: join(dir, "approvals"), read, change, locked };

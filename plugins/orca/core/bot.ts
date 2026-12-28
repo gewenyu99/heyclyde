@@ -11,7 +11,7 @@ import { codexNeeds } from "./codex.ts";
 import { type Home, installScripts, openHome, writeWhole } from "./home.ts";
 import { type Checkout, checkouts, homeless, reposOf } from "./repos.ts";
 import { CLAUDE_EFFORT, CLAUDE_MODEL, readBoard, readChats, start } from "./start.ts";
-import { agentFor, type Chats, latest, launchOf, type Quest, stampOf, wallOf } from "./wall.ts";
+import { agentFor, startsHere, type Chats, latest, launchOf, type Quest, stampOf, wallOf } from "./wall.ts";
 import { botOf, wallFile } from "./place.ts";
 import { guardFolder } from "./workspace.ts";
 
@@ -35,7 +35,7 @@ async function look({ clyde, orca, home, repos, now }: Deps): Promise<Seen> {
 function urgent({ quests, chats, away, state, now }: Seen): Quest[] {
   if (state.pickup.automation && !state.pickup.paused) return [];
   const launches = Object.values(state.launches);
-  return quests.filter((q) => q.priority === "urgent" && q.state === "open" && !q.only_you && agentFor(q) && !away.includes(q.id)
+  return quests.filter((q) => q.priority === "urgent" && q.state === "open" && !q.only_you && startsHere(q) && !away.includes(q.id)
     && !stampOf(q, launchOf(q, launches), chats, now.getTime())).sort(latest);
 }
 
@@ -95,7 +95,7 @@ function describe({ quests, chats, away, state, now }: Seen, since: number, thro
     return q.state === "done" && at > since && at <= through;
   });
   const show = (q: Quest, more = "") => `#${q.id} ${line(q.title, 120)}${more && ` (${more})`}`;
-  const cant = (q: Quest) => (away.includes(q.id) ? (q.project ? "no checkout here" : "names no repo") : agentFor(q) ? "" : `for ${q.assignee}`);
+  const cant = (q: Quest) => (away.includes(q.id) ? (q.project ? "no checkout here" : "names no repo") : q.elsewhere ? `for ${q.elsewhere}` : agentFor(q) ? "" : `for ${q.assignee}`);
   const parts: [string, string[]][] = [
     ["Waiting for the person", waits.map((n) => show(n.quest))],
     ["Stopped or didn't start", open.filter((n) => n.stamp).map((n) => show(n.quest, n.stamp!.toLowerCase()))],

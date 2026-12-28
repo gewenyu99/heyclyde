@@ -31,6 +31,8 @@ export function connectClyde(dir = process.env.CLYDE_CONFIG_DIR || join(homedir(
       signal: AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${setting(dir, "token")}`, "content-type": "application/json", ...(id ? { "mcp-session-id": id } : {}) },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    }).catch((e: Error) => {
+      throw new Error(`Clyde didn't answer, so this may or may not have gone through. Look at the wall before you try again. (${e.message})`);
     });
     if (!response.ok) throw new Error(`Clyde answered with HTTP ${response.status}.`);
     const body = await response.json() as { error?: { message: string }; result?: { isError?: boolean; content?: { text?: string }[] } };

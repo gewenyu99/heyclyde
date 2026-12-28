@@ -5,7 +5,7 @@
 export type Quest = {
   id: number; title: string; brief: string; done_when: string; priority: string; state: string; claimed_by: string | null; claim_revision?: string;
   project: string | null; assignee: string; tags: string[]; pile_rank: number | null; started_at: string | null;
-  started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean; created_at: string; updated_at: string;
+  started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean; /** The computer it's meant for, when that isn't this one. */ elsewhere?: string | null; created_at: string; updated_at: string;
 };
 
 /** The claim as displayed when a restart was offered. A direct reclaim can keep started_at. */
@@ -17,6 +17,8 @@ export type Launch = {
   /** launching: nobody has heard back yet. started: Orca took it. unconfirmed: Orca's answer was lost and no chat was found. */
   phase: "launching" | "started" | "unconfirmed";
   name: string; workspace?: string; chat?: string; cleared?: boolean;
+  /** Its chat started without Clyde's guard, because Codex didn't trust it then. */
+  unguarded?: boolean;
   /** The workspaces in the quest's other repos. Its chat runs in `workspace` and works in all of them. */
   more?: { repo: string; path: string }[];
 };
@@ -54,6 +56,10 @@ export function stampOf(q: Quest, launch: Launch | undefined, chats: Chats, now:
   return now - Date.parse(q.started_at) < START_MINUTES * 60_000 ? "STARTED" : "DIDN'T START";
 }
 
+/** Whether this start's own chat can take the quest back: the board has it open again, and nobody started or claimed it since. */
+export const canCarryOn = (q: Quest, launch: Launch, chats: Chats, now: number): boolean =>
+  Boolean(q.state === "open" && launchOf(q, [launch]) && launch.chat && chats && launch.chat in chats && ["STOPPED EARLY", "DIDN'T START"].includes(stampOf(q, launch, chats, now)!));
+
 /** Claimed quests from the pile whose chat has ended its turn. Each frees its place until the person answers. */
 export function waitingIds(quests: Quest[], launches: Launch[], chats: Chats, now: number): number[] {
   return quests.filter((q) => stampOf(q, launchOf(q, launches), chats, now) === "WAITING FOR YOU").map((q) => q.id);
@@ -67,6 +73,9 @@ export const binOf = (q: Quest): Bin =>
 
 /** The agent a quest's chat runs on. The guard works in these two, so a quest for any other agent isn't the desk's to start. */
 export const agentFor = (q: Quest): "claude" | "codex" | null => (/^(any|claude(-.*)?)$/.test(q.assignee) ? "claude" : /^codex(-.*)?$/.test(q.assignee) ? "codex" : null);
+
+/** Whether the desk on this computer may start it. */
+export const startsHere = (q: Quest): boolean => Boolean(agentFor(q)) && !q.elsewhere;
 
 export const latest = (a: Quest, b: Quest) => Date.parse(b.updated_at) - Date.parse(a.updated_at) || b.id - a.id;
 const PRIORITIES = ["urgent", "high", "normal", "low"];

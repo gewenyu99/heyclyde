@@ -86,5 +86,5 @@ export const stampNow = <S extends Stamp | "DONE" | null>(stamp: S, need: Need, 
 /** Where the last reply to a chat that asked nothing is kept. */
 export const REPLY = answerKey("chat", "reply");
 /** What the chat is told. Empty words are "Carry on". It's also told to ask on the sheet, so the next stop has its own button. */
-export const replyMessage = (said: string, trouble: string): string =>
-  [said || "carry on from where you stopped.", trouble, "When you need me, put a decision or an action block on your sheet before you end your turn, so I can answer it there. When done_when holds, close the quest."].filter(Boolean).join("\n\n");
+export const replyMessage = (said: string, trouble: string, reclaim = 0): string =>
+  [reclaim ? `Your claim on this quest ended. Before anything else, claim it again with claim_quest, id ${reclaim}. If that's refused, another chat has it: say so in one line and stop. Once it's yours, do this:` : "", said || "carry on from where you stopped.", trouble, "When you need me, put a decision or an action block on your sheet before you end your turn, so I can answer it there. When done_when holds, close the quest."].filter(Boolean).join("\n\n");
