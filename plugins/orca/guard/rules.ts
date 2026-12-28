@@ -175,6 +175,25 @@ function botUsesComputer(args: Word[]): boolean {
   const apps = args.flatMap((w, i) => (w.text === "--app" ? [args[i + 1]?.text ?? ""] : []));
   return apps.length ? apps.length === 1 && apps[0] !== "" && !CLOSED_APPS.test(apps[0]) : /^(capabilities|list-apps)$/.test(args[1].text);
 }
+/** The person lets the bot use one Rex session, "agents", which they can watch. It may make it, read it, stop what runs there, and submit
+ * whole commands. The guard reads those like any other command, and refuses ones that open a prompt, since it can't see what is typed there.
+ * It can't follow a `cd` made earlier in that terminal. Only Rex's own command counts, and never one that reaches another session or computer. */
+const REX = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex", REX_SESSION = "agents";
+const REX_NO = 'the bot can only use Rex\'s "agents" session: new, ls, capture, send --submit with the whole command, and send-key ctrl+c';
+function judgeRex(head: Word, args: Word[], stdin: boolean, submit: (text: string) => Verdict): Verdict {
+  if (head.text !== REX || stdin || args.some((w) => w.open)) return REX_NO;
+  const [what, ...rest] = args.map((w) => w.text);
+  if (what === "ls") return rest.every((t) => t === "--json") ? null : REX_NO;
+  if (what === "new") return rest.filter((t) => t !== "--json").join("\n") === REX_SESSION ? null : REX_NO;
+  const at = rest.findIndex((t) => t === "-s" || t === "--session");
+  if (at < 0 || rest[at + 1] !== REX_SESSION) return REX_NO;
+  const left = [...rest.slice(0, at), ...rest.slice(at + 2)];
+  if (what === "capture") return left.every((t) => t === "--trim" || t === "--unwrap") ? null : REX_NO;
+  if (what === "send-key") return left.length === 1 && left[0] === "ctrl+c" ? null : REX_NO;
+  const text = left.filter((t) => t !== "--submit");
+  if (what !== "send" || left.length !== 2 || text.length !== 1 || text[0].startsWith("-") || /[\x00-\x08\x0b-\x1f\x7f]/.test(text[0])) return REX_NO;
+  return submit(text[0]);
+}
 /** The one push the person lets the bot make: this plugin's main to its own GitHub repo, as a whole command by itself, so never forced and
  * never another branch. It only counts while the checkout still points at that repo. */
 function botPushes(script: string, ctx: Context): boolean {
@@ -448,6 +467,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
     return args.some((w) => /^rsync:\/\//.test(w.text) || /^[^/\s]+:/.test(w.text)) ? "rsync would reach another computer" : args.some((w) => w.open) ? unclear("where rsync copies to") : null;
   }
   if (REMOTE.has(name)) return !args.length || helps(args) ? null : `${name} reaches outside this computer`;
+  if (name === "rex" && run.ctx.bot && !helps(args)) return judgeRex(head, args, c.stdin !== undefined, (text) => deep(text, { ctx: { ...run.ctx, codex: true }, file: false }));
   if (AGENTS.has(name)) return helps(args) || /^(mcp list|config|doctor)\b/.test(verb(args)) ? null : `${name} would start another agent, and that one wouldn't have this guard`;
   if (name === "orca" || name === "orca-dev" || name === "orca-ide") {
     return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args) || botOffers(args) || botSets(args) || botUsesComputer(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
