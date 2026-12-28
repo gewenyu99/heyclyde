@@ -124,7 +124,7 @@ Deno.test('a code Supabase Auth refuses ends as a failure, not a session', async
 
 Deno.test('the page after sign-in is a workspace path on this origin, never another site', async () => {
   const t = fakeWindow()
-  for (const ok of ['/memories', '/graph', '/quests?state=open', '/agents', '/apps', '/usage', '/settings', '/entries/e_12-ab']) {
+  for (const ok of ['/memories', '/graph', '/quests?state=open', '/agents', '/apps', '/access', '/cleanup', '/usage', '/settings', '/entries/e_12-ab']) {
     assert.equal(t.client.next(ok), ok)
   }
   for (const bad of ['//evil.example', '/\\evil.example', 'https://evil.example/memories', 'javascript:alert(1)', '/memories@evil.example',

@@ -872,7 +872,7 @@ async function rewriteBatches(job: Row, until: number): Promise<"done" | "wait">
       job.batch_cursor = { ...(job.batch_cursor ?? {}), clean: [...clean] };
       await save(root, job, { batch_cursor: root.json(job.batch_cursor) });
     }
-    if (faults.length) throw new Faults(faults, `${faults.length} archived batches couldn't be read or rewritten.`);
+    if (faults.length) throw new Faults(faults, `${faults.length} archived ${faults.length === 1 ? "batch" : "batches"} couldn't be read or rewritten.`);
     // Batches the archive wrote before this pass took its lease are all in the list, and it can't write one while the lease is held.
     const ids: string[] = job.target_ids_temp ?? [];
     await inOwner(owner, async () => {
@@ -953,7 +953,7 @@ async function runJob(job: Row, until: number): Promise<string> {
       batches = e;
     }
     const faults = [...files.faults, ...(batches instanceof Faults ? batches.faults : [])];
-    if (faults.length) throw new Faults(faults, `${faults.length} files or archived batches couldn't be read or rewritten.`);
+    if (faults.length) throw new Faults(faults, `${faults.length} ${faults.length === 1 ? "file or archived batch" : "files or archived batches"} couldn't be read or rewritten.`);
     if (!files.done || batches === "wait") return await settle({ last_error: null, attempts: 0 });
     if (await drain(owner, until)) throw new Faults([], "Storage didn't delete every file.");
     const [{ n }] = await root`select count(*)::int as n from memory.pending_storage_delete

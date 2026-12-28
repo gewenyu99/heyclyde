@@ -1,12 +1,14 @@
-// Authenticated heyclyde.me app pages (R51-R65): /memories, /entries/<id>, /graph, /quests, /agents, /apps, /access, /usage, /settings, /invite.
-// Read-only workspace by design: every write, edit, quest, and agent configuration happens through MCP tool calls. /access is the
-// one exception, since who may read restricted notes is the owner's to decide and no agent's (access-app.js).
+// Authenticated heyclyde.me app pages (R51-R65): /memories, /entries/<id>, /graph, /quests, /agents, /apps, /access, /cleanup, /usage, /settings, /invite.
+// Read-only workspace by design: every write, edit, quest, and agent configuration happens through MCP tool calls. /access and
+// /cleanup are the two exceptions: who may read restricted notes (access-app.js), and what is forgotten or erased (cleanup-app.js), are
+// the owner's to decide and no agent's.
 // Self-contained ES module with nonce'd CSS and vanilla client script, zero external scripts, zero inline style attrs,
 // zero slop, and zero matches of /\bmemory\b/i in visible copy.
 import { AUTH_PROVIDERS, OR_RULE, providerButton } from "../design/auth.js";
 import { AUTH_CSS } from "../design/css.js";
 import { appLogo, DESIGN_URL, esc, INSTALL, LEGAL, LOGO, MARK, MCP_URL, SCENE_IMG, shell } from "./pages.js";
 import { accessClient } from "./access-app.js";
+import { cleanupClient } from "./cleanup-app.js";
 import { socialClient } from "./social.js";
 
 const APP_ROUTES = [
@@ -16,13 +18,14 @@ const APP_ROUTES = [
   ["/agents", "Agents"],
   ["/apps", "Apps"],
   ["/access", "Access"],
+  ["/cleanup", "Cleanup"],
   ["/usage", "Usage"],
   ["/settings", "Settings"],
 ];
 
 const APP_CSS = `
 .app-wrap{flex:1;padding-block:12px 64px;display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-content:start}
-.app-nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.app-nav{display:flex;align-items:center;gap:2px;flex-wrap:wrap}
 .app-nav .cl-nav__item{width:auto;flex:none}
 .app-bar-user{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font:var(--cl-text-small);color:var(--cl-ink-2)}
 .app-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;padding-bottom:14px;border-bottom:1.5px dashed var(--cl-rule-strong)}
@@ -244,7 +247,9 @@ const APP_CSS = `
 .ac-who__more{font:var(--cl-text-small);color:var(--cl-ink-2);text-decoration:underline;text-underline-offset:3px}
 .ac-who[open] .ac-who__more{display:none}
 .ac-body .app-banner{margin:0}
+#ac-note,.ac-body .app-banner{overflow-wrap:anywhere}
 .ac-who__body{margin-top:14px;padding-top:14px;border-top:1px dashed var(--cl-rule)}
+.cu-code{font-family:var(--cl-font-mono);overflow-wrap:anywhere}
 .ac-more summary{cursor:pointer;font:var(--cl-text-small);color:var(--cl-ink-2)}
 .onb-tab,.gr-chip-btn,.gr-ins-link{touch-action:manipulation}
 .onb-tab:focus-visible,.gr-chip-btn:focus-visible,.gr-ins-link:focus-visible{outline:none;box-shadow:var(--cl-focus)}
@@ -265,8 +270,9 @@ const PAGE_SPEC = {
   agents: { title: "Agents and devices · Clyde", heading: "Agents and devices", sub: "Connect a new agent or inspect registered agents and devices. Updates happen through register_agent." },
   apps: { title: "Connected apps · Clyde", heading: "Connected apps", sub: "See which client apps hold OAuth access to your Clyde brain." },
   access: { title: "Access · Clyde", heading: "Access", sub: "Decide which computers and apps read restricted notes and quests. Only you can, signed in here." },
+  cleanup: { title: "Cleanup · Clyde", heading: "Cleanup", sub: "Confirm what your agents ask to forget or erase, and bring back what is hidden. Only you can, signed in here." },
   usage: { title: "Usage and billing · Clyde", heading: "Usage and billing", sub: "Check your plan, monthly usage meters, and billing status." },
-  settings: { title: "Settings · Clyde", heading: "Settings", sub: "Except for Access, Clyde is read-only on the web. Check your endpoint details and copy MCP prompts below." },
+  settings: { title: "Settings · Clyde", heading: "Settings", sub: "Except for Access and Cleanup, Clyde is read-only on the web. Check your endpoint details and copy MCP prompts below." },
   callback: { title: "Signing in · Clyde", heading: "Signing in", sub: "Finishing your Google or GitHub sign-in." },
   invite: { title: "You're invited · Clyde", heading: "Shared notes for Claude, Antigravity, and ChatGPT", sub: "Connect Clyde once so your agents recall past chats and save new decisions automatically." },
 };
@@ -300,6 +306,7 @@ var OR_RULE = ${JSON.stringify(OR_RULE).replace(/</g, "\\u003c")};
 function __name(f) { return f; }
 var social = (${socialClient.toString()})(window);
 var accessClient = ${accessClient.toString()};
+var cleanupClient = ${cleanupClient.toString()};
 var afterSignIn = view === 'callback' ? '/memories' : (view === 'invite' ? '/memories?onboarding=1' : location.pathname + location.search);
 
 function esc(s) {
@@ -2809,10 +2816,11 @@ async function renderUsage() {
   }
 }
 
-async function renderAccess() {
+/** A page where the owner decides: Access and Cleanup. make is its client, and again draws the page from the start. */
+async function renderDesk(make, again) {
   root.innerHTML = '<div id="ac-note" class="is-hidden"></div><div id="ac-body" class="app-grid ac-body" aria-busy="true">' + skelCards(2, 3) + '</div>';
   var note = document.getElementById('ac-note'), body = document.getElementById('ac-body');
-  var client = accessClient({ api: api, esc: esc, time: formatTime });
+  var client = make({ api: api, esc: esc, time: formatTime });
 
   /** The page again, with the open parts still open and the keyboard where it was. */
   function paint(from) {
@@ -2876,9 +2884,11 @@ async function renderAccess() {
     });
   } catch (err) {
     if (isAuthFlowErr(err)) return;
-    renderRetryError(root, err.message, renderAccess);
+    renderRetryError(root, err.message, again);
   }
 }
+function renderAccess() { return renderDesk(accessClient, renderAccess); }
+function renderCleanup() { return renderDesk(cleanupClient, renderCleanup); }
 
 async function renderSettings() {
   var s = readSession();
@@ -2947,6 +2957,7 @@ async function start() {
   if (view === 'agents') return renderAgents();
   if (view === 'apps') return renderApps();
   if (view === 'access') return renderAccess();
+  if (view === 'cleanup') return renderCleanup();
   if (view === 'usage') return renderUsage();
   if (view === 'settings') return renderSettings();
 }
@@ -2963,6 +2974,7 @@ export function appPage(path, nonce) {
   else if (path === "/agents") view = "agents";
   else if (path === "/apps") view = "apps";
   else if (path === "/access") view = "access";
+  else if (path === "/cleanup") view = "cleanup";
   else if (path === "/usage") view = "usage";
   else if (path === "/settings") view = "settings";
   else if (path === "/entries") view = "entries";

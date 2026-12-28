@@ -110,7 +110,7 @@ function spansOf(v: unknown): string[] {
 function fieldsOf(v: unknown, known: readonly MaskField[] = MASK_FIELDS): MaskField[] {
   if (v === undefined || v === null) return [...known];
   if (!Array.isArray(v) || !v.length || v.some((f) => !(known as readonly unknown[]).includes(f))) {
-    throw new Refused(`fields must be a list of ${known.join(", ")}.${known.length < MASK_FIELDS.length ? ` Only the person can mask a project's name, at ${OWNER_PAGE}.` : ""}`);
+    throw new Refused(`fields must be a list of ${known.join(", ")}.${known.length < MASK_FIELDS.length ? ` Only the person can mask a project's name, with their own sign-in at POST /me/amnestics.` : ""}`);
   }
   return known.filter((f) => v.includes(f));
 }
@@ -231,7 +231,7 @@ async function mask(ids: string[], spans: string[], fields: MaskField[], raw: Co
   const all = chainOf(c);
   if (all.length > MAX_IDS) throw new Refused(`These notes and the ones they replaced are ${all.length}. One mask covers ${MAX_IDS} at most.`);
   if (limited && [...c.notes.values()].some((n) => n.row.authority === "approved")) {
-    throw new Refused(`One of these notes, or one they replaced, is approved, so only the person can mask it, at ${OWNER_PAGE}.`);
+    throw new Refused(`One of these notes, or one they replaced, is approved, so only the person can mask it, with their own sign-in at POST /me/amnestics. ${OWNER_PAGE} shows what is masked.`);
   }
   await lockNotes(sql, all);
   if (await busy(sql, all)) throw new Refused(BUSY);
@@ -572,6 +572,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
     const m = req.method, part = path.split("/").slice(2).map(decodeURIComponent), id = part[1] ?? "";
     if (part[0] === "entries") return json(await deleteEntry(owner, id));
     if (m === "POST" && part.length === 2 && part[0] === "cleanup" && id === "quarantine") return json(await quarantine(owner, await body(req)));
+    if (m === "GET" && part.length === 2 && part[0] === "cleanup" && id === "archive") return json(await unreadable(owner));
     if (id && !UUID.test(id)) throw new Problem(404, "No such request.");
     if (part[0] === "amnestics") {
       if (m === "GET" && part.length === 1) return json(await listMasks(owner));
@@ -597,7 +598,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
     if (e instanceof Unreadable) {
       const lost = e.batches.filter((b) => b.fault !== "storage");
       return lost.length
-        ? json({ error: `${lost.length} archived ${lost.length === 1 ? "batch" : "batches"} can't be read, so nobody can say what is in them: ${lost.map((b) => b.sha256).join(", ")}.`, failed_batches: e.batches }, 409)
+        ? json({ error: `${lost.length} archived ${lost.length === 1 ? "batch" : "batches"} can't be read, so nobody can say what is in ${lost.length === 1 ? "it" : "them"}: ${lost.map((b) => b.sha256).join(", ")}.`, failed_batches: e.batches }, 409)
         : json({ error: "File storage isn't answering, so the archive can't be read. Try again in a few minutes.", failed_batches: e.batches }, 503);
     }
     throw e;
@@ -854,6 +855,14 @@ const retry = (owner: string, id: string, quarantine: unknown) =>
     return { id, state: "running", batches_deleted: dropped };
   });
 
+/** What is wrong with each of these batches, those that read fine left out. */
+const faultsOf = async (owner: string, batches: Batch[]) =>
+  batches.some((x) => x.stored === "storage") && !store.storageOn()
+    ? batches.map((x) => ({ sha256: x.sha256, fault: "storage" })) : faultsIn(await readBatches(owner, batches));
+
+/** The batches that can't be read, for the owner's page: they stop every forget and redact, whether one is waiting or not. */
+const unreadable = async (owner: string) => ({ failed_batches: await faultsOf(owner, await asTenant(owner, () => listBatches(sql))) });
+
 /** Gives up archived batches nobody can read, which then go for good with whatever they held. Until then they stop every forget and redact, so
  * this needs no request. Each is read once more first: one that reads, or that Storage only won't give right now, stays. */
 async function quarantine(owner: string, b: Row): Promise<Row> {
@@ -861,8 +870,7 @@ async function quarantine(owner: string, b: Row): Promise<Row> {
   if (!Array.isArray(named) || !named.length || named.length > 200 || named.some((s) => typeof s !== "string" || !store.SHA_RE.test(s))) throw new Problem(400, NO);
   const want = new Set(named as string[]), batches = (await asTenant(owner, () => listBatches(sql))).filter((x) => want.has(x.sha256));
   if (batches.length !== want.size) throw new Problem(400, NO);
-  const faults = batches.some((x) => x.stored === "storage") && !store.storageOn()
-    ? batches.map((x) => ({ sha256: x.sha256, fault: "storage" })) : faultsIn(await readBatches(owner, batches));
+  const faults = await faultsOf(owner, batches);
   if (faults.some((f) => f.fault === "storage")) throw new Unreadable(faults.filter((f) => f.fault === "storage"));
   if (faults.length !== want.size) throw new Problem(400, NO);
   return await asTenant(owner, async () => {
