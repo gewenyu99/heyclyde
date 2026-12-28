@@ -36,10 +36,12 @@ import {
   nameSha,
   REPLACEMENT,
   settledRecords,
+  sourceSha,
 } from "./masks.ts";
 import { type AgentScope, canReadEntry } from "./permissions.ts";
 import {
   ACTIVE,
+  type Affected,
   affected,
   agentsChanged,
   buildPending,
@@ -52,9 +54,12 @@ import {
   keepReplaced,
   mark,
   maybeText,
+  type QuestFile,
+  questFiles,
   rebuildFiles,
   releaseFiles,
   rulesOf,
+  saidElsewhere,
   swapFile,
   textOf,
   tombstoneFiles,
@@ -194,10 +199,25 @@ type Masked = { notes: number; archived: number; skipped: number; pending: numbe
 /** Rows one computer or app made, whatever names its agents took: applied_by and requested_by are "principal" or "principal|name". */
 const byPrincipal = (col: string, principal: string) => sql`(${sql(col)} = ${principal} or starts_with(${sql(col)}, ${principal + "|"}))`;
 
+const REFUSED = "amnestics_refused";
+class TooMany extends Refused {
+  constructor(n: number) {
+    super(`Agents here have used ${n} of the ${MASKS_AN_HOUR} notes they may mask in an hour, and a refused call counts too. Try again later.`);
+  }
+}
+/** The notes one sign-in masked in the last hour, and the ones it named in calls that were refused. A new name is no new allowance. */
+async function usedThisHour(principal: string): Promise<number> {
+  const [{ n }] = await sql`select (select count(distinct (entry_id, created_at)) from memory.amnestic_mask where owner_id = memory.owner_default()
+      and ${byPrincipal("applied_by", principal)} and created_at > now() - interval '1 hour')
+    + (select coalesce(sum((after->>'notes')::int), 0) from memory.admin_audit where owner_id = memory.owner_default()
+      and action = ${REFUSED} and target = ${`amnestics:${principal}`} and at > now() - interval '1 hour') as n`;
+  return Number(n);
+}
+
 /** Puts a mask on each note that shows one of these words to agents. Only what agents see is searched and answered on, so a word another mask
  * covers counts as absent and nobody can feel for it. `raw` is the archive, read whole. `agent` is null for the owner, whom the limits
  * don't bind. */
-async function mask(ids: string[], spans: string[], fields: MaskField[], raw: ColdRecord[],
+async function mask(ids: string[], spans: string[], fields: MaskField[], raw: ColdRecord[], key: string,
   opts: { follow: boolean; by: string; reason: string | null; agent: { scope: AgentScope; principal: string } | null }): Promise<Masked> {
   const owner = currentOwner()!, limited = opts.agent !== null;
   const first = await coldRules(sql), c = await chain(sql, ids, settledRecords(raw, first), first, { follow: opts.follow, lock: true });
@@ -210,6 +230,8 @@ async function mask(ids: string[], spans: string[], fields: MaskField[], raw: Co
   }
   await lockNotes(sql, all);
   if (await busy(sql, all)) throw new Refused(BUSY);
+  // A note that went to the archive while its row was waited for is in neither place that was read.
+  await unmoved(key);
 
   // Read again under the locks, so a mask made a moment ago counts.
   const rules = await coldRules(sql), seen = new Map<string, Row>();
@@ -221,6 +243,12 @@ async function mask(ids: string[], spans: string[], fields: MaskField[], raw: Co
         where x.owner_id = memory.owner_default() and x.entry_id = any(${all}::text[])`
     : [];
 
+  // How many strings this sign-in has on each note, and one it gave twice counts twice. Were they held against what others masked, a guess
+  // that makes no new string would be a right one.
+  const given = new Map(opts.agent ? (await sql`select entry_id, sum(n)::int as n from (
+      select m.entry_id, m.created_at, count(distinct s.v) as n from memory.amnestic_mask m cross join lateral jsonb_array_elements_text(m.spans) s(v)
+      where m.owner_id = memory.owner_default() and m.entry_id = any(${all}::text[]) and m.reverted_at is null and ${byPrincipal("m.applied_by", opts.agent.principal)}
+      group by 1, 2) c group by 1`).map((r) => [String(r.entry_id), Number(r.n)] as const) : []);
   const add: { id: string; fields: MaskField[]; spans: string[] }[] = [];
   for (const id of all) {
     const text = seen.get(id);
@@ -233,6 +261,7 @@ async function mask(ids: string[], spans: string[], fields: MaskField[], raw: Co
     for (const f of TEXT_FIELDS) if (fields.includes(f)) look(f, text[f]);
     const had = layersOn(rules, id, "artifacts"), texts: string[] = [];
     for (const f of files.filter((f) => f.entry_id === id)) {
+      texts.push(f.name);
       look("artifacts", maskLayers(f.name, had));
       if (f.stored === "db") {
         const value = textOf(f.content);
@@ -243,14 +272,14 @@ async function mask(ids: string[], spans: string[], fields: MaskField[], raw: Co
       } else if (maybeText(f)) spans.forEach((s) => hit("artifacts", s));
     }
     if (!hits.size) continue;
-    if (limited) {
-      const mine = (rules.masks.get(id) ?? []).filter((m) => !m.all).flatMap((m) => m.spans);
-      if (new Set([...mine, ...[...hits.values()].flatMap((s) => [...s])]).size > MAX_AGENT_SPANS) {
-        throw new Refused(`Agents may mask ${MAX_AGENT_SPANS} different strings in one note, and this would make more. Ask the person: forget and redact take whole notes, once they confirm.`);
+    if (opts.agent) {
+      const by = opts.agent.principal;
+      if ((given.get(id) ?? 0) + new Set([...hits.values()].flatMap((s) => [...s])).size > MAX_AGENT_SPANS) {
+        throw new Refused(`An agent may mask ${MAX_AGENT_SPANS} strings in one note, repeats included, and this would make more. Ask the person: forget and redact take whole notes, once they confirm.`);
       }
       // One answer whatever it is that would lose too much. Which one it was is a thing to learn from.
       const over = (field: MaskField, value: string | null | undefined, on: Layer[]) =>
-        Boolean(value) && hits.has(field) && coverage(value!, [...on, { spans: [...hits.get(field)!], all: false }]) > MAX_COVERED;
+        Boolean(value) && hits.has(field) && coverage(value!, [...on, { spans: [...hits.get(field)!], all: false, by }]) > MAX_COVERED;
       if (TEXT_FIELDS.some((f) => over(f, c.notes.get(id)!.row[f], layersOn(rules, id, f))) || texts.some((t) => over("artifacts", t, had))) {
         throw new Refused(`That would hide more than ${MAX_COVERED * 100}% of what one of these notes says. Ask the person: forget and redact take whole notes, once they confirm.`);
       }
@@ -266,10 +295,8 @@ async function mask(ids: string[], spans: string[], fields: MaskField[], raw: Co
   if (!add.length) throw new Refused("None of these strings is in what agents can read of these notes. Spans match exactly, letter case included.");
   const notes = [...new Set(add.map((m) => m.id))];
   if (opts.agent) {
-    // Counted by who signed in, so a new name is no new allowance.
-    const [{ n }] = await sql`select count(distinct (entry_id, created_at))::int as n from memory.amnestic_mask where owner_id = memory.owner_default()
-      and ${byPrincipal("applied_by", opts.agent.principal)} and created_at > now() - interval '1 hour'`;
-    if (n + notes.length > MASKS_AN_HOUR) throw new Refused(`Agents here have masked ${n} notes in the last hour, and ${MASKS_AN_HOUR} is the most. Try again later.`);
+    const n = await usedThisHour(opts.agent.principal);
+    if (n + notes.length > MASKS_AN_HOUR) throw new TooMany(n);
   }
   for (const m of add) {
     await sql`insert into memory.amnestic_mask (entry_id, fields, spans, applied_by, reason_code)
@@ -320,7 +347,20 @@ export async function amnesticsTool(c: Caller): Promise<string> {
   const { args } = c, follow = args.include_chain ?? true;
   if (typeof follow !== "boolean") throw new Refused("include_chain must be true or false.");
   const ids = idsOf(args.ids), spans = spansOf(args.spans), fields = fieldsOf(args.fields, AGENT_FIELDS), reason = reasonOf(args.reason_code);
-  const r = await mask(ids, spans, fields, await archived(c), { follow, by: callerName(c), reason, agent: { scope: c.scope, principal: c.principal } });
+  const used = await usedThisHour(c.principal);
+  if (used >= MASKS_AN_HOUR) throw new TooMany(used);
+  const raw = await archived(c);
+  let r: Masked;
+  try {
+    r = await mask(ids, spans, fields, raw, c.archive!.key, { follow, by: callerName(c), reason, agent: { scope: c.scope, principal: c.principal } });
+  } catch (e) {
+    if (e instanceof Moved) throw new Refused(MOVING);
+    // What a refusal says is worth guesses, so each costs what a mask does. A refusal is an answer, and the call's transaction still commits.
+    if (e instanceof Refused && !(e instanceof TooMany) && e.message !== BUSY) {
+      await sql`insert into memory.admin_audit (action, target, before, after, actor) values (${REFUSED}, ${`amnestics:${c.principal}`}, null, ${sql.json({ notes: ids.length })}, 'agent')`;
+    }
+    throw e;
+  }
   return [
     `Masked ${entries(r.notes)}${r.archived ? ` (${r.archived} archived)` : ""}. Every agent now reads [redacted] there. The notes themselves are unchanged.`,
     r.skipped ? `${entries(r.skipped)} in the chain had none of these strings.` : "",
@@ -349,19 +389,28 @@ class NeedFiles extends Error {
   }
 }
 const keyOf = (batches: Batch[]) => batches.map((b) => b.sha256).join();
+/** A batch was written after the archive was read. */
+class Moved extends Error {}
+const MOVING = "Notes are moving to the archive this moment. Try again.";
+/** Fails unless the archive is still what was read. Asked again once the notes' rows are held, since the archive may have moved one of them
+ * while they were waited for. */
+async function unmoved(key: string) {
+  if (keyOf(await listBatches(sql)) !== key) throw new Moved();
+}
 
-/** Runs fn in a transaction for the owner with every archived note, read in none. If the archive changed while it was read, it is read again.
- * When fn throws NeedFiles, those files are read the same way, and fn runs again with them. */
-async function withArchive<T>(owner: string, fn: (cold: ColdRecord[], files: Files) => Promise<T>): Promise<T> {
+/** Runs fn in a transaction for the owner with every archived note, read in none. If the archive changed while it was read, or fn finds it
+ * moved since (unmoved), it is read again. When fn throws NeedFiles, those files are read the same way, and fn runs again with them. */
+async function withArchive<T>(owner: string, fn: (cold: ColdRecord[], files: Files, key: string) => Promise<T>): Promise<T> {
   const files: Files = new Map();
   for (let tries = 0; tries < 6; tries++) {
     const batches = await asTenant(owner, () => listBatches(sql));
     const read = await readBatches(owner, batches, { kept: true }), faults = faultsIn(read);
     if (faults.length) throw new Unreadable(faults);
     try {
-      const done = await asTenant(owner, async () => keyOf(await listBatches(sql)) === keyOf(batches) ? { value: await fn(recordsIn(read), files) } : null);
+      const done = await asTenant(owner, async () => keyOf(await listBatches(sql)) === keyOf(batches) ? { value: await fn(recordsIn(read), files, keyOf(batches)) } : null);
       if (done) return done.value;
     } catch (e) {
+      if (e instanceof Moved) continue;
       if (!(e instanceof NeedFiles)) throw e;
       for (const sha of e.shas) {
         try {
@@ -400,7 +449,7 @@ async function archived(c: Caller): Promise<ColdRecord[]> {
   if (c.archive.unreadable) {
     throw new Refused(`Some archived notes can't be read right now, so nobody can say what this note replaced. Try again later, or ask the person to look at ${OWNER_PAGE}.`);
   }
-  if (keyOf(await listBatches(sql)) !== c.archive.key) throw new Refused("Notes are moving to the archive this moment. Try again.");
+  if (keyOf(await listBatches(sql)) !== c.archive.key) throw new Refused(MOVING);
   return c.archive.records;
 }
 
@@ -569,8 +618,8 @@ const listMasks = (owner: string) =>
   }));
 
 const ownMask = (owner: string, b: Row) =>
-  withArchive(owner, async (cold) => {
-    const r = await mask(idsOf(b.ids), spansOf(b.spans), fieldsOf(b.fields), cold, { follow: b.include_chain !== false, by: "owner", reason: reasonOf(b.reason_code), agent: null });
+  withArchive(owner, async (cold, _files, key) => {
+    const r = await mask(idsOf(b.ids), spansOf(b.spans), fieldsOf(b.fields), cold, key, { follow: b.include_chain !== false, by: "owner", reason: reasonOf(b.reason_code), agent: null });
     return { masked: r.notes, archived: r.archived, files_pending: r.pending, files_unmasked: r.binary, id_slug_contains_span: r.idHolds };
   });
 
@@ -674,15 +723,64 @@ async function wordsOf(c: Chain, cold: ColdRecord[], known: Files): Promise<{ te
   return { texts: [...texts], unsearched, unread };
 }
 
+/** Files Clyde names itself, which every quest may have. */
+const PLAIN_NAME = /^(brief(-full)?|history|result|readme|notes)(-\d+)?\.[a-z0-9]+$/i;
+type NameOf = (f: Row) => string;
+/** What a redact does outside its notes: to messages, quests and the files quests hold. The owner is shown it, and confirms it with the notes. */
+type Plan = Affected & { rules: JobRules; files: QuestFile[]; names: Row[]; nameOf: NameOf; kept: Row; unread: string[]; unsearched: number };
+async function planOf(a: ReturnType<typeof askOf>, c: Chain, cold: ColdRecord[], known: Files): Promise<Plan> {
+  const owner = currentOwner()!, ids = chainOf(c);
+  let rules: JobRules, files: QuestFile[], nameOf: NameOf, kept: Row = {}, unread: string[] = [], unsearched = 0;
+  if (a.mode === "entry") {
+    // Before anything is written, since this may ask for files that have to be read first.
+    const said = await wordsOf(c, cold, known), held = await filesOf(ids), own = new Set(held.map((f) => String(f.sha256)));
+    const others = await sql`select name, sha256 from memory.entry_blob where owner_id = memory.owner_default() and not (entry_id = any(${ids}::text[]))`;
+    const theirs = new Set(others.map((f) => String(f.name).toLowerCase()));
+    const names = [...new Set(held.map((f) => String(f.name)))].filter((n) => n.replace(/\.[^.]*$/, "").length >= 8 && !PLAIN_NAME.test(n) && !theirs.has(n.toLowerCase()));
+    const spans_temp = { texts: said.texts, names }, job = { mode: "entry", target_ids_temp: ids, spans_temp };
+    ({ unread, unsearched } = said);
+    kept = { ...spans_temp, unread, common: await saidElsewhere(sql, owner, job, cold) };
+    rules = rulesOf({ ...job, spans_temp: kept });
+    const mine = new Set(names.map((n) => n.toLowerCase()));
+    nameOf = (f) => (own.has(f.sha256) && !PLAIN_NAME.test(f.name)) || mine.has(String(f.name).toLowerCase())
+      ? REPLACEMENT + (/\.[A-Za-z0-9]{1,8}$/.exec(f.name)?.[0] ?? "") : cleaned(rules, f.name);
+    files = await questFiles(sql, owner, (text) => cleaned(rules, text), { own, kept: new Set(others.map((f) => String(f.sha256))), later: unread.length > 0 });
+  } else {
+    rules = rulesOf({ mode: a.mode, target_ids_temp: ids, spans_temp: { spans: a.spans } });
+    nameOf = (f) => a.fields.includes("artifacts") ? maskText(f.name, a.spans) : f.name;
+    files = await questFiles(sql, owner, (text) => maskText(text, a.spans));
+  }
+  const names = (await sql`select quest_id::text as quest_id, name, sha256 from memory.quest_blob where owner_id = memory.owner_default() order by quest_blob.quest_id, name`)
+    .filter((f) => nameOf(f) !== f.name);
+  return { ...await affected(sql, owner, rules), rules, files, names, nameOf, kept, unread, unsearched };
+}
+/** The hash the owner confirms: the notes as they are, and what a redact changes beside them. */
+const boundHash = async (a: ReturnType<typeof askOf>, c: Chain, plan: Plan | null) =>
+  !plan ? await askHash(a, c) : await sha256(JSON.stringify([
+    await askHash(a, c), plan.messages.map((m) => m.id), plan.quests.map((q) => q.id), plan.files.map((f) => [f.sha256, f.how, f.on]),
+    plan.names.map((f) => [f.quest_id, f.name]), plan.all, plan.unread.length + plan.unsearched,
+  ]));
+const MAX_SHOWN = 100;
+const QUOTES = "Only a sentence or line that quotes these notes word for word goes, from 16 characters. A shorter or reworded quote stays, and so does a password " +
+  "that is an ordinary word. To take one of those out everywhere, first redact the words themselves (mode spans).";
+
 async function shownTo(r: Row, c: Chain, cold: ColdRecord[], known: Files): Promise<Row> {
   const a = askOf(r), ids = chainOf(c);
-  const files = a.kind === "redact" ? await filesOf(ids) : [];
-  let more: Row = {};
-  if (a.kind === "redact") {
-    const { texts, unsearched, unread } = a.mode === "entry" ? await wordsOf(c, cold, known) : { texts: [], unsearched: 0, unread: [] };
+  const files = a.kind === "redact" ? await filesOf(ids) : [], plan = a.kind === "redact" ? await planOf(a, c, cold, known) : null;
+  let more: Row = {}, beside: Row = {};
+  if (plan) {
+    const renamed = new Set(plan.names.map((f) => `${f.quest_id}:${f.name}`)), how = new Map(plan.files.flatMap((f) => f.on.map((q) => [`${q.quest_id}:${q.name}`, f.how])));
+    const questFilesShown = [...new Set([...how.keys(), ...renamed])].map((key) => {
+      const at = key.indexOf(":");
+      return { quest_id: key.slice(0, at), name: key.slice(at + 1), change: how.get(key) ?? "name_only", name_changes: renamed.has(key) };
+    });
     more = {
-      ...await affected(sql, currentOwner()!, rulesOf({ mode: a.mode, target_ids_temp: ids, spans_temp: a.mode === "entry" ? { texts } : { spans: a.spans } })),
-      ...(unsearched + unread.length ? { files_not_searched: unsearched + unread.length } : {}),
+      messages: plan.messages.length, quests: plan.quests.length, quest_files: questFilesShown.length,
+      ...(plan.unsearched + plan.unread.length ? { files_not_searched: plan.unsearched + plan.unread.length } : {}),
+    };
+    beside = {
+      also_changes: { messages: plan.messages.slice(0, MAX_SHOWN), quests: plan.quests.slice(0, MAX_SHOWN), quest_files: questFilesShown, ...(plan.all ? {} : { not_all_searched: true }) },
+      ...(a.mode === "entry" ? { quotes: QUOTES } : {}),
     };
   }
   const text = (n: Note) => TEXT_FIELDS.filter((f) => a.fields.includes(f)).map((f) => n.row[f] ?? "").join("\n");
@@ -693,7 +791,8 @@ async function shownTo(r: Row, c: Chain, cold: ColdRecord[], known: Files): Prom
   }
   return {
     ...base(r),
-    chain_hash: await askHash(a, c),
+    chain_hash: await boundHash(a, c, plan),
+    ...beside,
     counts: { ...r.counts, notes: ids.length, archived: archivedIn(c), files: files.length, ...more },
     ...(a.mode === "spans" && a.kind === "redact"
       ? { spans: a.spans, fields: a.fields, other_notes_with_these_words: elsewhere, id_slug_contains_span: ids.some((id) => inId(id, a.spans)) }
@@ -731,12 +830,12 @@ const end = (r: Row) =>
     : sql`update memory.redact_job set state = 'canceled', target_ids_temp = null, spans_temp = null, candidate_blob_shas_temp = null, finished_at = now()
         where job_id = ${r.id} and owner_id = memory.owner_default()`;
 
-/** Starts a job that needs attention again. quarantine names batches nobody can read, which then go for good: that is the only way past
- * them, and the owner's to choose. */
+/** Starts a job that needs attention again, or one that waits for Storage before its time. quarantine names batches nobody can read, which then
+ * go for good: that is the only way past them, and the owner's to choose. */
 const retry = (owner: string, id: string, quarantine: unknown) =>
   asTenant(owner, async () => {
     const r = await find(id, true);
-    if (r.kind !== "redact" || r.state !== "needs_attention") throw new Problem(409, `stale_job_state: this is ${r.state}, so there is nothing to retry.`);
+    if (r.kind !== "redact" || r.state !== "needs_attention" && !(r.state === "running" && r.last_error)) throw new Problem(409, `stale_job_state: this is ${r.state}, so there is nothing to retry.`);
     const drop = quarantine === undefined || quarantine === null ? [] : quarantine;
     const failed = new Set((r.failed_batches as Row[]).filter((f) => f.fault !== "storage").map((f) => f.sha256));
     if (!Array.isArray(drop) || drop.some((s) => !failed.has(s))) throw new Problem(400, "quarantine is a list of batches from failed_batches that can't be read.");
@@ -774,22 +873,14 @@ async function quarantine(owner: string, b: Row): Promise<Row> {
 /** Deletes one note, its archived copy too. The copy is out of sight at once, and the sweep rewrites its batch. */
 async function deleteEntry(owner: string, id: string): Promise<Row> {
   if (!ENTRY_ID.test(id)) throw new Problem(400, "That isn't an entry id.");
-  let gone: Row | null;
-  try {
-    gone = await withArchive(owner, (cold) => deleteNow(owner, id, cold));
-  } catch (e) {
-    if (!(e instanceof Unreadable)) throw e;
-    // The archive may hold a copy that nobody can look for. The note itself can still go, and the answer says what wasn't checked.
-    gone = await asTenant(owner, () => deleteNow(owner, id, null));
-    if (!gone) throw e;
-    gone.archive_unchecked = true;
-  }
+  // With an archive that can't be read, nothing is deleted: a copy in there would be read in the note's place.
+  const gone = await withArchive(owner, (cold) => deleteNow(owner, id, cold));
   if (!gone) throw new Problem(404, `No entry ${id}.`);
   return gone;
 }
-async function deleteNow(owner: string, id: string, raw: ColdRecord[] | null): Promise<Row | null> {
+async function deleteNow(owner: string, id: string, raw: ColdRecord[]): Promise<Row | null> {
   const [row] = await sql`select id from memory.entry where owner_id = memory.owner_default() and id = ${id} for update`;
-  const rules = await coldRules(sql), cold = settledRecords(raw ?? [], rules), copies = cold.filter((r) => r.id === id);
+  const rules = await coldRules(sql), cold = settledRecords(raw, rules), copies = cold.filter((r) => r.id === id);
   if (!row && !copies.length) return null;
   await lockNotes(sql, [id]);
   if (copies.length && await busy(sql, [id])) throw new Refused(BUSY);
@@ -833,21 +924,24 @@ async function deleteNow(owner: string, id: string, raw: ColdRecord[] | null): P
 async function confirm(owner: string, id: string, expected: unknown): Promise<Row> {
   if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw new Problem(400, "expected_chain_hash must be the chain_hash you were shown.");
   try {
-    return await withArchive(owner, async (raw, files) => {
+    return await withArchive(owner, async (raw, files, key) => {
       // One confirm at a time for an owner. Each ends the requests that overlap it, so two at once would wait for each other's rows.
       await sql`select pg_advisory_xact_lock(hashtextextended('cleanup:' || memory.owner_default()::text, 0))`;
       const r = await find(id, true);
       if (r.state !== "pending_confirmation" || expired(r)) throw stale();
       const rules = await coldRules(sql), cold = settledRecords(raw, rules);
       const c = await chain(sql, r.target_ids_temp, cold, rules, { lock: true }), a = askOf(r);
-      if (!c.notes.size || await askHash(a, c) !== expected) throw stale();
+      await unmoved(key);
+      if (!c.notes.size) throw stale();
+      const plan = a.kind === "redact" ? await planOf(a, c, cold, files) : null;
+      if (await boundHash(a, c, plan) !== expected) throw stale();
       const ids = chainOf(c);
       // Rows before the notes' own locks, the order every write of a note takes them in. The members of a project change with it.
       await sql`select 1 from memory.entry where owner_id = memory.owner_default() and project = any(${ids}::text[]) order by id for update`;
       await lockNotes(sql, ids);
       if (await busy(sql, ids, id)) throw new Refused(BUSY);
       if (a.kind === "forget") return await forgetNow(owner, r, c);
-      return a.mode === "entry" ? await eraseNow(owner, r, c, cold, files, expected) : await scrubNow(owner, r, c, cold, a.spans, a.fields, expected);
+      return a.mode === "entry" ? await eraseNow(owner, r, c, cold, plan!, expected) : await scrubNow(owner, r, c, cold, key ? key.split(",") : [], a.spans, a.fields, expected);
     });
   } catch (e) {
     if ((e as { code?: string }).code === "23505") throw new Refused(BUSY);
@@ -879,12 +973,12 @@ const start = (r: Row, hash: string, set: Row) =>
     where owner_id = memory.owner_default() and job_id = ${r.id}`;
 
 /** Takes the words out of the names of these notes' files, and of every quest's. Two names that come out the same get a number. */
-async function scrubNames(owner: string, ids: string[], clean: (name: string) => string) {
-  const rows = await sql`select 'entry' as kind, entry_id as holder, name from memory.entry_blob where owner_id = memory.owner_default() and entry_id = any(${ids}::text[])
-    union all select 'quest', quest_id::text, name from memory.quest_blob where owner_id = memory.owner_default() order by 1, 2, 3`;
+async function scrubNames(owner: string, ids: string[], nameOf: NameOf) {
+  const rows = await sql`select 'entry' as kind, entry_id as holder, name, sha256 from memory.entry_blob where owner_id = memory.owner_default() and entry_id = any(${ids}::text[])
+    union all select 'quest', quest_id::text, name, sha256 from memory.quest_blob where owner_id = memory.owner_default() order by 1, 2, 3`;
   const taken = new Set(rows.map((f) => `${f.kind}:${f.holder}:${f.name}`)), was: string[] = [];
   for (const f of rows) {
-    const base = clean(f.name);
+    const base = nameOf(f);
     if (base === f.name) continue;
     let name = base;
     for (let i = 2; taken.has(`${f.kind}:${f.holder}:${name}`); i++) name = base.replace(/(\.[A-Za-z0-9]{1,8})?$/, `-${i}$1`);
@@ -896,19 +990,16 @@ async function scrubNames(owner: string, ids: string[], clean: (name: string) =>
   await mark(sql, owner, was);
 }
 
-/** Takes what the rules say out of the files quests hold, for a whole note's erase. Another note's own copy of such a file stays. Text in
- * Postgres is done here. A file in Storage is returned, for the sweep, and so is every one with `later`. `own` are the erased notes' files. */
-async function scrubQuestFiles(owner: string, rules: JobRules, own: Set<string>, later: boolean): Promise<{ held: string[]; changed: number; gone: string[] }> {
+/** Puts the files quests hold as the plan has them, for a whole note's erase. Another note's own copy of such a file stays. The ones still to
+ * be read are returned, for the sweep. */
+async function scrubQuestFiles(owner: string, files: QuestFile[]): Promise<{ held: string[]; changed: number; gone: string[] }> {
   const out = { held: [] as string[], changed: 0, gone: [] as string[] };
-  for (const f of await sql`select b.sha256, b.media_type, b.size, b.stored, b.content from memory.blob b where b.owner_id = memory.owner_default()
-      and exists (select 1 from memory.quest_blob q where q.owner_id = b.owner_id and q.sha256 = b.sha256) order by b.sha256`) {
-    if (f.stored === "storage" || later) {
-      if (maybeText(f)) out.held.push(f.sha256);
+  for (const f of files) {
+    if (f.text === undefined) {
+      out.held.push(f.sha256);
       continue;
     }
-    const text = textOf(f.content), clean = text === null ? null : own.has(f.sha256) ? REPLACEMENT : cleaned(rules, text);
-    if (clean === null || clean === text) continue;
-    const bytes = new TextEncoder().encode(clean);
+    const bytes = new TextEncoder().encode(f.text);
     if (await swapFile(sql, owner, f.sha256, { sha: await sha256(bytes), bytes, stored: "db" }, true)) out.gone.push(f.sha256);
     out.changed++;
   }
@@ -917,11 +1008,9 @@ async function scrubQuestFiles(owner: string, rules: JobRules, own: Set<string>,
 
 /** mode entry, the part agents see at once: the notes, their files, masks and vectors go now. The sweep takes them out of cold batches, logs and
  * Storage. */
-async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], known: Files, hash: string): Promise<Row> {
-  const ids = chainOf(c), live = [...c.notes.values()].filter((n) => n.live), erased = new Set(ids);
-  // Before anything is written, since this may ask for files that have to be read first.
-  const { texts, unsearched, unread } = await wordsOf(c, cold, known), shas = [...new Set((await filesOf(ids)).map((f) => String(f.sha256)))];
-  const words = rulesOf({ mode: "entry", target_ids_temp: ids, spans_temp: { texts } });
+async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], plan: Plan, hash: string): Promise<Row> {
+  const ids = chainOf(c), live = [...c.notes.values()].filter((n) => n.live), erased = new Set(ids), { unread, unsearched } = plan;
+  const shas = [...new Set((await filesOf(ids)).map((f) => String(f.sha256)))];
 
   await sql`insert into memory.redact_tombstone (id_sha256, mode) select h, 'entry' from unnest(${ids.map(idSha)}::text[]) h on conflict do nothing`;
   await sql`delete from memory.redact_tombstone where owner_id = memory.owner_default() and mode = 'spans' and id_sha256 = any(${ids.map(idSha)}::text[])`;
@@ -947,10 +1036,11 @@ async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], kno
   await sql`delete from memory.entry where owner_id = memory.owner_default() and id = any(${ids}::text[])`;
   const kept = new Set(cold.filter((x) => !erased.has(x.id)).map((x) => x.source_id));
   const sources = [...new Set([...c.notes.values()].map((n) => n.row.source_id))].filter((s) => s && !kept.has(s));
-  await sql`delete from memory.source s where s.owner_id = memory.owner_default() and s.id = any(${sources}::text[])
-    and not exists (select 1 from memory.entry e where e.owner_id = s.owner_id and e.source_id = s.id)`;
-  await scrubNames(owner, [], (name) => cleaned(words, name));
-  const quests = await scrubQuestFiles(owner, words, new Set(shas), unread.length > 0), freed = await releaseFiles(sql, owner, shas);
+  const lost = await sql`delete from memory.source s where s.owner_id = memory.owner_default() and s.id = any(${sources}::text[])
+    and not exists (select 1 from memory.entry e where e.owner_id = s.owner_id and e.source_id = s.id) returning id, title, uri`;
+  await mark(sql, owner, lost.map(sourceSha));
+  await scrubNames(owner, [], plan.nameOf);
+  const quests = await scrubQuestFiles(owner, plan.files), freed = await releaseFiles(sql, owner, shas);
   await tombstoneFiles(sql, owner, freed);
   // The sweep still has to read these to know what quotes them, so no drain may delete them first.
   await sql`update memory.pending_storage_delete set claimed_until = 'infinity' where owner_id = memory.owner_default() and sha256 = any(${unread}::text[])`;
@@ -961,7 +1051,7 @@ async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], kno
     files_waiting: quests.held.length, ...(unsearched ? { files_not_searched: unsearched } : {}),
   };
   await start(r, hash, {
-    target_ids_temp: ids, spans_temp: sql.json({ texts, unread, files: quests.held.filter((s) => shas.includes(s)) }), candidate_blob_shas_temp: quests.held, counts: sql.json(counts),
+    target_ids_temp: ids, spans_temp: sql.json({ ...plan.kept, files: quests.held.filter((s) => shas.includes(s)) }), candidate_blob_shas_temp: quests.held, counts: sql.json(counts),
   });
   await agentsChanged(sql, owner);
   await audit("redact", `redact:${r.id}`, { mode: "entry", notes: ids.length, reason_code: r.reason_code });
@@ -990,7 +1080,7 @@ export function residue(span: string, words: string[]): string[] {
 
 /** mode spans, the part agents see at once: the words go from live rows, text files in Postgres, masks and what cold notes read as. The sweep
  * does Storage files, cold batches and logs. */
-async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], spans: string[], fields: MaskField[], hash: string): Promise<Row> {
+async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], batches: string[], spans: string[], fields: MaskField[], hash: string): Promise<Row> {
   const ids = chainOf(c), touched = new Set(ids);
   const scrubEntry = (row: Row, on: readonly string[]) => {
     const out: Row = {};
@@ -1033,16 +1123,20 @@ async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], spa
     if (c.notes.has(id)) scrubbed.add(id);
     touched.add(id);
     const next = { ...rec, ...set, payload_sha256: null, ...("evidence" in set && rec.evidence_sha256 ? { evidence_sha256: await sha256(set.evidence) } : {}) };
-    await sql`insert into memory.cold_redact_overlay (entry_id, scrubbed_record) values (${rec.id}, ${sql.json(next as Row)})
-      on conflict (owner_id, entry_id) do update set scrubbed_record = excluded.scrubbed_record, updated_at = now()`;
+    // It stands in for the copies there are now. A live note archived before the sweep gets here is newer, and was scrubbed above.
+    await sql`insert into memory.cold_redact_overlay (entry_id, scrubbed_record, batches) values (${rec.id}, ${sql.json(next as Row)}, ${batches}::text[])
+      on conflict (owner_id, entry_id) do update set scrubbed_record = excluded.scrubbed_record, batches = excluded.batches, updated_at = now()`;
   }
   const sources = [...new Set([...c.notes.values()].map((n) => n.row.source_id).filter(Boolean))];
   for (const s of await sql`select id, title, uri from memory.source where owner_id = memory.owner_default() and id = any(${sources}::text[])`) {
     const title = s.title && maskText(s.title, spans), uri = s.uri && maskText(s.uri, spans);
-    if (title !== s.title || uri !== s.uri) await sql`update memory.source set title = ${title}, uri = ${uri} where owner_id = memory.owner_default() and id = ${s.id}`;
+    if (title === s.title && uri === s.uri) continue;
+    // Another note may name this source, and then an old backup would bring the words back with it.
+    await mark(sql, owner, [sourceSha(s)]);
+    await sql`update memory.source set title = ${title}, uri = ${uri} where owner_id = memory.owner_default() and id = ${s.id}`;
   }
 
-  if (fields.includes("artifacts")) await scrubNames(owner, ids, (name) => maskText(name, spans));
+  if (fields.includes("artifacts")) await scrubNames(owner, ids, (f) => maskText(f.name, spans));
   // Files: the notes' own, and any quest's that quotes the words. Text in Postgres is swapped here. A file in Storage waits for the sweep, hidden.
   const wanted = fields.includes("artifacts") ? [...new Set((await filesOf(ids)).map((f) => String(f.sha256)))] : [];
   const held: string[] = [];

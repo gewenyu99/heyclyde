@@ -19,10 +19,14 @@ export const fileSha = (sha: string) => hex(`blob:${sha}`);
 export const questFileSha = (sha: string) => hex(`quest_file:${sha}`);
 /** A file's name on one note or quest that a redact changed. */
 export const nameSha = (kind: "entry" | "quest", holder: string, name: string) => hex(`name:${kind}:${holder}:${name}`);
+/** A source as it read before a redact took words out of it, or the note it was of. */
+export const sourceSha = (s: Row) => hex(JSON.stringify(["source", s.id, s.title ?? null, s.uri ?? null]));
+/** One owner's tombstones as one hash, so a restore can tell whether a backup had every one of them. */
+export const ledgerSha = (rows: Row[]) => hex(rows.map((r) => `${r.mode}:${r.id_sha256}:${new Date(r.created_at).getTime()}`).sort().join());
 /** memory.entry_content_sha256 in the migration. The two must agree. */
 export const contentShaOf = (r: Row) => hex([r.title, r.body, r.evidence, r.project_slug].map((v) => v ?? "").join("\x1f"));
 
-type Range = [number, number];
+export type Range = [number, number];
 /** Where any of these literal strings occur in the text, as merged [start, end) ranges. A match that runs into `hidden` counts for nothing.
  * memory.mask_hits in the migration is the same rule, its end for a text cut short included. */
 export function maskHits(text: string, spans: readonly string[], hidden: readonly Range[] = []): Range[] {
@@ -45,7 +49,7 @@ export function maskHits(text: string, spans: readonly string[], hidden: readonl
   return joined(clear(found, hidden));
 }
 
-const joined = (found: readonly Range[]): Range[] => {
+export const joined = (found: readonly Range[]): Range[] => {
   const out: Range[] = [];
   for (const [from, to] of [...found].sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
     const last = out[out.length - 1];
@@ -68,7 +72,7 @@ const clear = (found: Range[], hidden: readonly Range[]) => {
   });
 };
 
-const put = (text: string, hits: readonly Range[]) => {
+export const put = (text: string, hits: readonly Range[]) => {
   if (!hits.length) return text;
   let out = "", at = 0;
   for (const [from, to] of hits) {
@@ -81,28 +85,36 @@ export const maskText = (text: string, spans: readonly string[]): string => put(
 
 /** The most of one field, or of one file, that agents' masks may take it to. */
 export const MAX_COVERED = 0.35;
-/** What one call masked. `all` is the owner's. memory.active_masks gives a note's, oldest first. */
-export type Layer = { spans: string[]; all: boolean };
-const share = (text: string, hits: readonly Range[]) => text.length ? hits.reduce((n, [from, to]) => n + to - from, 0) / text.length : 0;
+/** What one call masked. `all` is the owner's, `by` the sign-in it came from. memory.active_masks gives a note's, oldest first. */
+export type Layer = { spans: string[]; all: boolean; by?: string };
+const size = (hits: readonly Range[]) => hits.reduce((n, [from, to]) => n + to - from, 0);
 
 /** What these masks hide, oldest first. An agent's mask only takes what the ones before it left to see: matched against the raw text, a
  * string that runs into a hidden word would move that word's edge, and agents could spell the word out guess by guess. The owner's take
- * every match. With `capped`, an agent's mask that would hide too much of the text is passed over. memory.mask_layers is the same rule. */
-function hiddenBy(text: string, layers: readonly Layer[], capped = false): Range[] {
-  let hits: Range[] = [];
+ * every match. With `capped`, an agent's mask that would hide too much of the text is passed over. memory.mask_layers is the same rule.
+ *
+ * `part` is how much the last layer takes: of what its sign-in could read, the share it hides now and hid before. What anyone else hid counts
+ * for nothing in it, since a limit that moved with the length of a hidden word would give that length away. */
+function hiddenBy(text: string, layers: readonly Layer[], capped = false): { hits: Range[]; part: number } {
+  let hits: Range[] = [], part = 0;
+  const hid = new Map<string, number>();
   for (const l of layers) {
+    part = 0;
     const more = maskHits(text, l.spans, l.all ? [] : hits);
     if (!more.length) continue;
-    const next = joined([...hits, ...more]);
-    if (!capped || l.all || share(text, next) <= MAX_COVERED) hits = next;
+    const next = joined([...hits, ...more]), by = l.all ? "owner" : `agent:${l.by ?? ""}`, before = hid.get(by) ?? 0, mine = before + size(next) - size(hits);
+    part = mine / (text.length - size(hits) + before);
+    if (capped && !l.all && part > MAX_COVERED) continue;
+    hits = next;
+    hid.set(by, mine);
   }
-  return hits;
+  return { hits, part };
 }
-export const maskLayers = (text: string, layers: readonly Layer[], capped = false): string => put(text, hiddenBy(text, layers, capped));
+export const maskLayers = (text: string, layers: readonly Layer[], capped = false): string => put(text, hiddenBy(text, layers, capped).hits);
 const layersOr = <T>(v: T, layers: readonly Layer[]): T => typeof v === "string" && layers.length ? maskLayers(v, layers) as T : v;
 
-/** The share of a text these masks hide, 0 to 1. */
-export const coverage = (text: string, layers: readonly Layer[]): number => share(text, hiddenBy(text, layers));
+/** The share of what its sign-in could read of a text that the last of these masks takes it to, 0 to 1. */
+export const coverage = (text: string, layers: readonly Layer[]): number => hiddenBy(text, layers).part;
 
 /** Every string in a JSON value, keys included, through `f`. */
 export function deepMap(v: unknown, f: (s: string) => string): unknown {
@@ -126,8 +138,17 @@ export type ColdRules = {
   /** Hashes of erased ids. */
   erased: Set<string>;
   /** Active masks by note, oldest first. */
-  masks: Map<string, { fields: string[]; spans: string[]; all: boolean; at: string }[]>;
+  masks: Map<string, { fields: string[]; spans: string[]; all: boolean; by?: string; at: string }[]>;
   overlay: Map<string, Cold>;
+  /** The batches each scrubbed copy stands in for: the ones there were at its confirm. A note archived since is newer, and has no words left. */
+  overlayIn?: Map<string, Set<string>>;
+};
+
+const batchOf = new WeakMap<object, string>();
+/** Notes which batch a cold record was read from. */
+export const inBatch = <T extends object>(r: T, sha: string | undefined): T => {
+  if (sha) batchOf.set(r, sha);
+  return r;
 };
 
 /** The running owner's rules for notes in cold batches, or the named one's. One query. */
@@ -136,13 +157,17 @@ export async function coldRules(db: Sql = sql, owner: string | null = null): Pro
   const [r] = await db`select
     (select coalesce(jsonb_agg(entry_id), '[]') from memory.forgotten_entry where owner_id = ${o} and restored_at is null) as forgotten,
     (select coalesce(jsonb_agg(id_sha256), '[]') from memory.redact_tombstone where owner_id = ${o} and mode = 'entry') as erased,
-    (select coalesce(jsonb_agg(jsonb_build_object('id', entry_id, 'fields', fields, 'spans', spans, 'all', applied_by = 'owner', 'at', created_at)
+    (select coalesce(jsonb_agg(jsonb_build_object('id', entry_id, 'fields', fields, 'spans', spans, 'all', applied_by = 'owner',
+        'by', split_part(applied_by, '|', 1), 'at', created_at)
         order by created_at, applied_by = 'owner', id), '[]')
       from memory.amnestic_mask where owner_id = ${o} and reverted_at is null) as masks,
-    (select coalesce(jsonb_agg(scrubbed_record), '[]') from memory.cold_redact_overlay where owner_id = ${o}) as overlay`;
+    (select coalesce(jsonb_agg(jsonb_build_object('record', scrubbed_record, 'batches', batches)), '[]') from memory.cold_redact_overlay where owner_id = ${o}) as overlay`;
   const masks: ColdRules["masks"] = new Map();
-  for (const m of r.masks) masks.set(m.id, [...(masks.get(m.id) ?? []), { fields: m.fields, spans: m.spans, all: m.all, at: m.at }]);
-  return { forgotten: new Set(r.forgotten), erased: new Set(r.erased), masks, overlay: new Map(r.overlay.map((o: Cold) => [o.id, o])) };
+  for (const m of r.masks) masks.set(m.id, [...(masks.get(m.id) ?? []), { fields: m.fields, spans: m.spans, all: m.all, by: m.by, at: m.at }]);
+  return {
+    forgotten: new Set(r.forgotten), erased: new Set(r.erased), masks, overlay: new Map(r.overlay.map((o: Row) => [o.record.id, o.record])),
+    overlayIn: new Map(r.overlay.filter((o: Row) => o.batches.length).map((o: Row) => [o.record.id, new Set(o.batches)])),
+  };
 }
 
 /** A note's active masks on one field, as memory.active_masks gives them. */
@@ -151,8 +176,8 @@ export function layersOn(rules: ColdRules, id: string | null | undefined, field:
   for (const m of id ? rules.masks.get(id) ?? [] : []) {
     if (!m.fields.includes(field)) continue;
     const last = out[out.length - 1];
-    if (last && last.at === m.at && last.all === m.all) last.spans.push(...m.spans);
-    else out.push({ spans: [...m.spans], all: m.all, at: m.at });
+    if (last && last.at === m.at && last.all === m.all && last.by === m.by) last.spans.push(...m.spans);
+    else out.push({ spans: [...m.spans], all: m.all, by: m.by, at: m.at });
   }
   return out;
 }
@@ -162,7 +187,11 @@ export function layersOn(rules: ColdRules, id: string | null | undefined, field:
 export function settledRecords<T extends Cold>(records: T[], rules: ColdRules): T[] {
   if (!rules.overlay.size && !rules.erased.size) return records;
   const gone = (id: string | null | undefined) => Boolean(id) && rules.erased.size > 0 && rules.erased.has(idSha(id!));
-  return records.filter((r) => !gone(r.id)).map((r) => without({ ...(rules.overlay.get(r.id) ?? r) } as T, gone));
+  const now = (r: T) => {
+    const from = batchOf.get(r), on = rules.overlayIn?.get(r.id);
+    return from && on && !on.has(from) ? r : rules.overlay.get(r.id) ?? r;
+  };
+  return records.filter((r) => !gone(r.id)).map((r) => inBatch(without({ ...now(r) } as T, gone), batchOf.get(r)));
 }
 
 /** A cold record that names none of the notes `gone` says are gone. */

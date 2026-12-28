@@ -18,7 +18,7 @@ import * as service from "./service.ts";
 import * as quests from "./quests.ts";
 import { unregisteredScope } from "./access.ts";
 import * as store from "./blobs.ts";
-import { exportBlob, exportRow, type ExportRules, exportRules, sweep } from "./redact-sweep.ts";
+import { ACTIVE, exportBlob, exportLine, exportRow, type ExportRules, exportRules, sweep } from "./redact-sweep.ts";
 import { CLIENT_VERSION, clientStatus, fromClydeHook, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
 import type { EntryFilter } from "./permissions.ts";
@@ -233,7 +233,9 @@ async function exportPage(url: URL) {
   if (!table) {
     const tables = [];
     for (const t of EXPORT) tables.push({ table: t, page: PAGE(t), rows: (await sql`select count(*) as n from ${sql("memory." + t)}`)[0].n });
-    return json({ tables });
+    const [{ now, active }] = await root`select clock_timestamp() as now,
+      (select count(*)::int from memory.redact_job where state = any(${ACTIVE}::text[]) and not coalesce(spans_temp ? 'archive_only', false)) as active`;
+    return json({ tables, exported_at: now, active_redact_jobs: active });
   }
   if (!EXPORT.includes(table)) return json({ error: `Can't export ${table}.` }, 400);
   const offset = Number(url.searchParams.get("offset") ?? 0);
@@ -253,7 +255,7 @@ async function exportPage(url: URL) {
     const row = exportRow(table, raw, rules.get(raw.owner_id) ?? null);
     if (!row) return "";
     if (row.content instanceof Uint8Array) row.content = { base64: encodeBase64(row.content) };
-    return JSON.stringify({ table, row }) + "\n";
+    return exportLine(table, row, rules.get(raw.owner_id) ?? null);
   }).join("");
   const headers: Record<string, string> = { "content-type": "application/x-ndjson", "x-rows": String(rows.length) };
   if (truncated) headers["x-truncated"] = "1";

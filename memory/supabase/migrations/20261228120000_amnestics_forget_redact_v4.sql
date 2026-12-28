@@ -146,6 +146,8 @@ create table if not exists memory.cold_redact_overlay (
   owner_id uuid not null default memory.owner_default(),
   entry_id text not null,
   scrubbed_record jsonb not null,
+  -- The batches it stands in for, the ones there were at the confirm. A note archived after that is newer than this copy.
+  batches text[] not null default '{}',
   updated_at timestamptz not null default now(),
   primary key (owner_id, entry_id));
 
@@ -258,11 +260,11 @@ $$;
 
 /* The active masks on one field of a note, oldest first, for mask_layers. What one call masked is one layer. */
 create or replace function memory.active_masks(o uuid, e text, field text) returns jsonb language sql stable as $$
-  select coalesce(jsonb_agg(jsonb_build_object('spans', l.spans, 'all', l.own) order by l.created_at, l.own), '[]') from (
-    select m.created_at, m.applied_by = 'owner' as own, jsonb_agg(distinct s.v order by s.v) as spans
+  select coalesce(jsonb_agg(jsonb_build_object('spans', l.spans, 'all', l.own, 'by', l.by) order by l.created_at, l.own, l.by), '[]') from (
+    select m.created_at, m.applied_by = 'owner' as own, split_part(m.applied_by, '|', 1) as by, jsonb_agg(distinct s.v order by s.v) as spans
     from memory.amnestic_mask m cross join lateral jsonb_array_elements_text(m.spans) s(v)
     where m.owner_id = o and m.entry_id = e and m.reverted_at is null and field = any(m.fields)
-    group by 1, 2) l
+    group by 1, 2, 3) l
 $$;
 
 /* Makes one live note's agent view again from its raw row and the active masks on it and on its project. No mask, no view. */

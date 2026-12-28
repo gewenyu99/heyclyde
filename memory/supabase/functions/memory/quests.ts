@@ -5,7 +5,7 @@ import { OverBudget } from "./budget.ts";
 import { SHA_RE } from "./blobs.ts";
 import { attempt, type Row, type Sql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
-import { maskedCopies } from "./masks.ts";
+import { maskedCopies, maskLayers } from "./masks.ts";
 import { redactText } from "./redact.ts";
 import { agentName, claimMessages, messageLine } from "./service.ts";
 import { sha256 } from "./embed.ts";
@@ -393,7 +393,13 @@ async function briefing(db: Sql, q: Row) {
     join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256
     where x.quest_id = ${q.id} order by x.role, x.name`;
   const masked = await maskedCopies(db, held.map((f) => f.sha256));
-  const files = held.flatMap((f) => !masked.has(f.sha256) ? [f] : masked.get(f.sha256) ? [{ ...f, ...masked.get(f.sha256)! }] : []);
+  // A quest's name for a file often is the note's, so the masks on the files of every note that holds it are on that name too.
+  const on = await db`select x.sha256, memory.active_masks(x.owner_id, x.entry_id, 'artifacts') as layers from memory.entry_blob x
+    where x.owner_id = memory.owner_default() and x.sha256 = any(${held.map((f) => f.sha256)}::text[]) order by x.entry_id, x.name`;
+  const files = held.flatMap((f): Row[] => {
+    const name = on.filter((x) => x.sha256 === f.sha256).reduce((n, x) => maskLayers(n, x.layers), String(f.name));
+    return !masked.has(f.sha256) ? [{ ...f, name }] : masked.get(f.sha256) ? [{ ...f, ...masked.get(f.sha256)!, name }] : [];
+  });
   const notes = await db`select author, kind, body, created_at from memory.quest_note where quest_id = ${q.id} order by id desc limit 5`;
   return [
     `Brief: ${q.brief}`,

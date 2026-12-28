@@ -21,7 +21,7 @@ import { forget as forgetEntitlements } from "./billing/entitlement.ts";
 import { entitlementOf } from "./auth.ts";
 import * as limits from "./billing/limits.ts";
 import { SECRETS as BILLING_SECRETS } from "./billing/index.ts";
-import { buildPending, dropCopies, heldFiles, keepReplaced, rebuildFiles, releaseFiles, RestoreGuard } from "./redact-sweep.ts";
+import { buildPending, dropCopies, type ExportMark, heldFiles, keepReplaced, rebuildFiles, releaseFiles, RestoreGuard } from "./redact-sweep.ts";
 import * as guard from "./billing/guard.ts";
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void };
@@ -1115,7 +1115,7 @@ async function importRows(req: Request) {
   const raw = await req.text();
   if (raw.length > MAX_IMPORT) throw new ApiError(413, "The body is too large.");
   const groups: [string, Row[]][] = [];
-  const legacy: Row[] = [];
+  const legacy: Row[] = [], from = new WeakMap<Row, ExportMark>();
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     let rec: Row;
@@ -1139,12 +1139,13 @@ async function importRows(req: Request) {
     }
     if (groups.at(-1)?.[0] !== rec.table) groups.push([rec.table, []]);
     groups.at(-1)![1].push(row);
+    if (rec.export && typeof rec.export === "object") from.set(row, rec.export);
   }
   const counts: Record<string, number> = {};
   let withheld = 0, waiting: string[] = [];
   await sql.begin(async (tx) => {
     // What the owner erased or scrubbed since this backup stays out, so its tombstones load first.
-    const guard = new RestoreGuard(tx);
+    const guard = new RestoreGuard(tx, from);
     for (const [table, all] of groups) {
       const rows = await guard.filter(table, all);
       if (!rows.length) {

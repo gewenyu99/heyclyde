@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { residue } from '../../../memory/supabase/functions/memory/cleanup.ts'
 import { agentRecords, type ColdRules, coverage, idSha, maskLayers, maskText, settledRecords } from '../../../memory/supabase/functions/memory/masks.ts'
-import { piecesOf, quotes, rulesOf, scrubRow } from '../../../memory/supabase/functions/memory/redact-sweep.ts'
+import { cleaned, piecesOf, quotes, rulesOf, scrubRow } from '../../../memory/supabase/functions/memory/redact-sweep.ts'
 
 Deno.test('maskText matches the original text once: overlaps and neighbours become one mark, and order changes nothing', () => {
   assert.equal(maskText('the blue door code', ['blue door', 'door code']), 'the [redacted]')
@@ -86,6 +86,56 @@ Deno.test('a quote of an erased note is found from anywhere in it, and what any 
   ]) assert.ok(quotes(r, s), s)
   for (const s of ['The kiln takes a while.', '# Kiln notes', 'The glaze was blue.', '钥匙在这里', 'https://heyclyde.me/kiln/notes/2026']) assert.ok(!quotes(r, s), s)
   assert.deepEqual(scrubRow('message', { body: 'See kiln-notes for it.' }, r), { body: 'See [redacted] for it.' }, 'an id alone goes alone')
-  assert.deepEqual(scrubRow('message', { body: 'Hello. After that the "blue" kiln takes nine hours to cool, so nobody opens it before noon. Bye.' }, r), { body: '[redacted]' }, 'a quote takes the whole text')
+  assert.deepEqual(scrubRow('message', { body: 'Hello. After that the "blue" kiln takes nine hours to cool, so nobody opens it before noon. Bye.' }, r), { body: 'Hello. [redacted] Bye.' }, 'a quote takes its sentence, and the rest stays')
   assert.deepEqual(piecesOf(['----------------------------------------', 'https://github.com/heyclyde/heyclyde/pull/128 and more']).pieces.filter((p) => p.startsWith('---- ')), [])
+})
+
+const erase = (texts: string[], common: string[] = []) => rulesOf({ mode: 'entry', target_ids_temp: ['pump-notes'], spans_temp: { texts, common } })
+
+Deno.test('an erase takes the sentence or line a quote is in, and nothing beside it', () => {
+  const r = erase([`${'The pump runs from six to ten. '.repeat(6)}After that the spare key hangs behind the blue door, and "Otter" opens the lock.\n\nTests pass and the build is green.`])
+  for (const [text, want] of [
+    ['Hi. After that the spare key hangs behind the blue door, and so on! Bye.', 'Hi. [redacted] Bye.'],
+    ['one\nTests pass and the build is green.\nthree', 'one\n[redacted]\nthree'],
+    ['- Tests pass and the build is green\n- The tide is high', '[redacted]\n- The tide is high'],
+    ['A. Tests pass and the build is green. After that the spare key hangs behind the blue door, and "Otter" opens the lock. Z.', 'A. [redacted] Z.'],
+    [JSON.stringify({ a: 'Fine.\nthe blue door, and "Otter" opens the lock.\nFine.' }), '{"a":"Fine.\\n[redacted]\\nFine."}'],
+    ['The green build passes tests. The door is blue.', 'The green build passes tests. The door is blue.'],
+  ]) assert.equal(cleaned(r, text), want)
+  const filler = Array.from({ length: 400 }, (_, i) => `w${i}`).join(' '), long = cleaned(r, `${filler} After that the spare key hangs behind the blue door, and ${filler}`)
+  assert.ok(long.startsWith('w0 w1 ') && long.endsWith(' w398 w399') && !long.includes('spare') && long.length > 2 * filler.length - 700, 'in a text with no sentences only the words around it go')
+})
+
+Deno.test('an erase leaves what other notes say too, and a title that any text may have', () => {
+  const common = 'Tests pass and the build is green', text = `${common}. The Otter door opens at nine sharp.`
+  const r = erase(['Deployment checklist', text], piecesOf([text]).pieces.filter((p) => `${common}. Lunch.`.includes(p)))
+  assert.equal(cleaned(r, `${common}. Lunch.`), `${common}. Lunch.`)
+  assert.equal(cleaned(r, 'See the Deployment checklist before Friday; owner is Kim.'), 'See the Deployment checklist before Friday; owner is Kim.')
+  assert.equal(cleaned(r, 'Deployment checklist'), '[redacted]', 'all a text says, it is')
+  assert.equal(cleaned(r, 'Hm. The Otter door opens at nine sharp.'), 'Hm. [redacted]')
+})
+
+Deno.test('an erase looks for the secrets a note names, and for no ordinary word', () => {
+  const r = erase(['The wifi password: Tr0ub4dor&3x.\nDB_PASSWORD=hunter2x\ntoken: "zbcdfghjklm"\nsecret: k9-Wq!\nThe code is 471108.\n密码：青花瓷88号x'])
+  for (const w of ['Tr0ub4dor&3x', 'hunter2x', 'zbcdfghjklm', '471108', '青花瓷88号x']) assert.equal(cleaned(r, `use ${w} to get in`), 'use [redacted] to get in', w)
+  const plain = erase(['password: required\ntoken: string;\nsecret: process.env.SECRET\nThe password is stored in the safe.\npassword: https://example.com/reset1\ncode: sha256\ntoken: getToken()'])
+  for (const w of ['required', 'string', 'process.env.SECRET', 'stored', 'https://example.com/reset1', 'sha256', 'getToken()']) assert.equal(cleaned(plain, `use ${w} here`), `use ${w} here`, w)
+})
+
+Deno.test('thousands of lines that start alike are looked for in one go over a text', () => {
+  const line = (i: number) => `2026-12-28 GET request ${i} took ${i * 7} ms in the ${i % 2 ? 'north' : 'south'} hall${'!'.repeat(i % 60)}`
+  const r = erase([Array.from({ length: 40_000 }, (_, i) => line(i)).join('\n')]), log = Array.from({ length: 3000 }, (_, i) => `2026-12-28 PUT ${i}`).join('\n')
+  const from = performance.now()
+  assert.ok(!quotes(r, log))
+  const took = performance.now() - from
+  assert.ok(took < 500, `${Math.round(took)} ms`)
+  assert.ok(quotes(r, `x\n${line(31_234)}\ny`))
+})
+
+Deno.test("the 35% counts what the agent could read, and its own masks before it, never the length of another's", () => {
+  const seen = 'x'.repeat(30) + 'y'.repeat(70)
+  const part = (hidden: string, by: string) => coverage(`${hidden}${seen}`, [{ spans: [hidden], all: false, by }, { spans: ['x'.repeat(30)], all: false, by: 'me' }] as Parameters<typeof coverage>[1])
+  assert.equal(part('q'.repeat(4), 'other'), 0.3)
+  assert.equal(part('q'.repeat(40), 'other'), 0.3)
+  assert.equal(part('q'.repeat(40), 'me'), 0.5, 'bit by bit it adds up')
 })

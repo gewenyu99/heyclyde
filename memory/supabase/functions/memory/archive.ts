@@ -21,7 +21,7 @@
 import * as store from "./blobs.ts";
 import { asTenant, root, type Row, type Sql, sql } from "./db.ts";
 import { sha256 } from "./embed.ts";
-import { agentRecords, coldRules, contentShaOf, idSha } from "./masks.ts";
+import { agentRecords, coldRules, contentShaOf, idSha, inBatch } from "./masks.ts";
 import { accessDeniedReason, type AgentScope, canReadEntry, type EntryFilter, entryReadable } from "./permissions.ts";
 import { provenanceLine, type Viewer } from "./provenance.ts";
 import { clip, forgetGraph, redact, renderEntry } from "./search.ts";
@@ -355,7 +355,7 @@ export async function rawColdRecords(db: Sql, backend: ColdBlobBackend = default
     }));
   }
   // Copies, so no caller can change a kept record.
-  return batches.flat().map((r) => ({ ...r, readers: r.readers ?? null }));
+  return batches.flatMap((b, i) => b.map((r) => inBatch({ ...r, readers: r.readers ?? null }, String(blobs[i].sha256))));
 }
 
 /** Sweep one owner's qualified cold entries into an immutable content-addressed memory.blob (in Supabase Storage when on,
@@ -774,7 +774,7 @@ export const listBatches = async (db: Sql): Promise<Batch[]> => await db`select 
  * outside a transaction. `kept` allows the copy this instance has, which can't differ, since a batch is named by its hash. */
 export async function readBatch(owner: string, batch: Batch, opts: { kept?: boolean } = {}, backend: ColdBlobBackend = defaultBackend): Promise<ReadBatch> {
   const kept = opts.kept ? strictCache.get(`${owner}:${batch.sha256}`) : undefined;
-  if (kept) return { batch, records: kept.records.map((r) => ({ ...r })) };
+  if (kept) return { batch, records: kept.records.map((r) => inBatch({ ...r }, batch.sha256)) };
   let bytes: Uint8Array | null = batch.content;
   if (batch.stored === "storage") {
     if (!backend.storageOn()) return { batch, fault: "missing" };
@@ -798,7 +798,7 @@ export async function readBatch(owner: string, batch: Batch, opts: { kept?: bool
     return { batch, fault: "malformed" };
   }
   keepStrict(`${owner}:${batch.sha256}`, records, bytes.byteLength);
-  return { batch, records: records.map((r) => ({ ...r })) };
+  return { batch, records: records.map((r) => inBatch({ ...r }, batch.sha256)) };
 }
 /** Batches read whole, oldest first, so an owner's confirm right after a preview reads none again. Held to both limits. */
 const strictCache = new Map<string, { records: ColdRecord[]; size: number }>();

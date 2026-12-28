@@ -47,11 +47,13 @@ const blobRow = (owner: string, bytes: Buffer, mediaType: string, inStorage = tr
 const idle = () => sql(`select state, left(query, 80) as q from pg_stat_activity where application_name = 'memory' and state like 'idle in transaction%'`)
 const uuidIn = (text: string) => /([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/.exec(text)![1]
 
+// Long enough that a word in it is under the 35% an agent may hide of a name too.
+const NAME = 'drawings-of-the-new-crane'
 test('P0-B: a word in a file name is masked for agents, shown to the owner, and gone after a redact', { skip: SKIP }, async () => {
   const o = newOwner('nm'), s = await bed.open(o, { name: `nm-${nonce()}` }), a = secretWord(), b = secretWord()
   const id = await save(s, { title: 'Harbor drawings for the new crane and its winch', body: 'The drawings are attached.', artifacts: [
-    { name: `crane-${a}.md`, kind: 'document', text: LONG }, { name: `crane-${b}.md`, kind: 'document', text: `${LONG}Second.` }] })
-  const [file] = sql(`select sha256 from memory.entry_blob where owner_id = '${o.id}' and name = 'crane-${a}.md'`)
+    { name: `${NAME}-${a}.md`, kind: 'document', text: LONG }, { name: `${NAME}-${b}.md`, kind: 'document', text: `${LONG}Second.` }] })
+  const [file] = sql(`select sha256 from memory.entry_blob where owner_id = '${o.id}' and name = '${NAME}-${a}.md'`)
   const quest = await s.send('post_quest', { title: 'Check the drawings', brief: 'Look at them.', done_when: 'Checked.', artifacts: [{ name: `quest-${a}.md`, sha256: file.sha256 }] })
   assert.ok(!quest.error, quest.text)
 
@@ -60,14 +62,14 @@ test('P0-B: a word in a file name is masked for agents, shown to the owner, and 
   for (const [name, text] of await bed.surfaces(o, [id], 'harbor drawings crane winch')) {
     if (name !== 'list_quests') assert.ok(!text.includes(a) && !text.includes(b), `${name} shows the file name`)
   }
-  assert.ok((await bed.exported(o)).rows.entry_blob.some((r) => r.name === `crane-${a}.md`), 'the export keeps the name')
+  assert.ok((await bed.exported(o)).rows.entry_blob.some((r) => r.name === `${NAME}-${a}.md`), 'the export keeps the name')
 
   const { asked } = await settle(o, { mode: 'spans', ids: [id], spans: [a, b] })
   assert.equal(asked.files.filter((f: any) => f.name_matches).length, 2, 'the preview says which names hold a word')
   await finish(o, asked.id)
   for (const w of [a, b]) assert.deepEqual(bed.hits(o.id, w), [], `${w} is nowhere`)
   assert.deepEqual(sql(`select name from memory.entry_blob where owner_id = '${o.id}' and entry_id = '${id}' order by name`).map((r) => r.name),
-    ['crane-[redacted]-2.md', 'crane-[redacted].md'], 'two names that become one stay two files')
+    [`${NAME}-[redacted]-2.md`, `${NAME}-[redacted].md`], 'two names that become one stay two files')
   assert.equal(sql(`select name from memory.quest_blob where owner_id = '${o.id}'`)[0].name, 'quest-[redacted].md')
 })
 
@@ -76,13 +78,13 @@ test('P0-C: an erase finds a quote from anywhere in the note, in messages, quest
   const late = `The spare key hangs behind the blue door of the pump house, and ${word} opens the lock on it`
   const id = await save(s, { title: 'Pump house routine for the night shift at the harbor', body: `${LONG.repeat(3)}${late}.`,
     artifacts: [{ name: 'routine.md', kind: 'document', text: `${LONG.repeat(20)}\nThe alarm code for the pump house is ${word} until the spring comes.\n` }] })
-  const other = await save(s, { title: 'Weather notes for the harbor in the first week', body: 'It rained.', artifacts: [{ name: 'quote.md', kind: 'document', text: `From the routine: ${late}. ${word}` }] })
+  const other = await save(s, { title: 'Weather notes for the harbor in the first week', body: 'It rained.', artifacts: [{ name: 'quote.md', kind: 'document', text: `From the routine: ${late}, so ${word}` }] })
   const [quote] = sql(`select sha256 from memory.entry_blob where owner_id = '${o.id}' and entry_id = '${other}'`)
   const tail = `I read that "${late}" and ${word} still works`
   assert.ok(!(await s.send('post_message', { to: 'claude', body: tail })).error)
   assert.ok(!(await s.send('post_message', { to: 'claude', body: `The file says the alarm code for the pump house is ${word} until the spring comes.` })).error)
   assert.ok(!(await s.send('post_message', { to: 'claude', body: 'The tide was high this morning.' })).error)
-  assert.ok(!(await s.send('post_quest', { title: 'Oil the lock', brief: `${LONG.repeat(12)}${late}. ${word}`, done_when: `${late}.`, artifacts: [{ name: 'quote.md', sha256: quote.sha256 }] })).error)
+  assert.ok(!(await s.send('post_quest', { title: 'Oil the lock', brief: `${LONG.repeat(12)}${late}, so ${word}`, done_when: `${late}.`, artifacts: [{ name: 'quote.md', sha256: quote.sha256 }] })).error)
   exec(`delete from memory.link where owner_id = '${o.id}' and '${other}' in (src, dst); delete from memory.entry where owner_id = '${o.id}' and id = '${other}'`)
   exec(`insert into memory.quest_note (owner_id, quest_id, author, kind, body) select '${o.id}', id, 'x', 'post', ${lit(tail)} from memory.quest where owner_id = '${o.id}';
     insert into memory.confidence_log (owner_id, target, reason) values ('${o.id}', 'entry:other', ${lit(tail)})`)
@@ -94,7 +96,7 @@ test('P0-C: an erase finds a quote from anywhere in the note, in messages, quest
   assert.equal(asked.counts.messages, 2, 'the owner saw how many messages quote it')
   assert.equal(asked.counts.quests, 1, 'and how many quests')
   const bodies = sql(`select body from memory.message where owner_id = '${o.id}' order by id`).map((r) => r.body)
-  assert.deepEqual(bodies, ['[redacted]', '[redacted]', 'The tide was high this morning.'], 'a quoting message goes whole, and another stays')
+  assert.deepEqual(bodies, ['[redacted]', '[redacted]', 'The tide was high this morning.'], 'a quoting sentence goes whole, and another message stays')
 })
 
 test('P1-1: guesses at masked words answer the same, right or wrong, on a note with a file in Storage', { skip: SKIP }, async () => {
@@ -275,12 +277,14 @@ test("G5: deleting a note at /me takes its archived copy too", { skip: SKIP }, a
   assert.ok(!memory.storage!.objects.has(`${o.id}/${batch}`), 'the batch is rewritten without them')
   assert.deepEqual(bed.hits(o.id, word), [])
   assert.ok((await s.send('get_entry', { id: kept })).text.includes('Kept rope'))
-  // With an archive nobody can read, a live note can still be deleted, and the answer says what wasn't checked.
-  const last = await save(s, { title: 'Last lantern of the season', body: 'Dim.' })
-  bed.coldBatch(o.id, [], '{"id": "half\n')
-  const partly = await bed.me(o, 'DELETE', `/me/entries/${last}`)
-  assert.equal(partly.status, 200, partly.text)
-  assert.equal(partly.data.archive_unchecked, true)
+  // With a batch nobody can read, a live note stays until the owner gives the batch up, since a copy in there would be read in its place.
+  const last = await save(s, { title: 'Last lantern of the season', body: 'Dim.' }), broken = bed.coldBatch(o.id, [], '{"id": "half\n')
+  const stuck = await bed.me(o, 'DELETE', `/me/entries/${last}`)
+  assert.equal(stuck.status, 409, stuck.text)
+  assert.deepEqual(stuck.data.failed_batches.map((b: any) => b.sha256), [broken])
+  assert.ok((await s.send('get_entry', { id: last })).text.includes('Dim.'), 'nothing was deleted')
+  assert.equal((await bed.me(o, 'POST', '/me/cleanup/quarantine', { batches: [broken] })).status, 200)
+  assert.equal((await bed.me(o, 'DELETE', `/me/entries/${last}`)).status, 200)
 })
 
 test('P2: the hourly limit follows the computer, and waiting requests are reused and capped', { skip: SKIP }, async () => {

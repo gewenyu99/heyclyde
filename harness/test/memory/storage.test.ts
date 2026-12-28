@@ -14,7 +14,6 @@ import { SKIP, sql, startStorageBed, type RealMemory } from './server.ts'
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
 let tool: (name: string, args: Record<string, unknown>) => Promise<Answer>
-const PRIVATE_BLOB = '[private blob: ask the owner]'
 
 before(async () => {
   if (SKIP) return
@@ -110,7 +109,7 @@ test('R20 storage: a private blob\'s sha256 can\'t be probed or cited', { skip: 
     assert.ok(r.text.includes(`memory has no blob ${sha}`), r.text)
   }
   assert.equal(countOf('entry_blob', `sha256 = '${p}'`), 1)
-  assert.equal((await tool('get_blob', { sha256: p })).text, PRIVATE_BLOB)
+  assert.equal((await tool('get_blob', { sha256: p })).text, `No blob ${p}.`, 'as for a file that never was')
 })
 
 test('R20 storage: nothing over 524288000 bytes is accepted or left in Storage', { skip: SKIP }, async () => {
@@ -385,7 +384,7 @@ test('R20 storage: a private entry\'s Storage blob gets no signed link', { skip:
   const p = sha256(pBytes), q = sha256(qBytes)
   const before = signs()
   const g = await tool('get_blob', { sha256: p })
-  assert.equal(g.text, PRIVATE_BLOB)
+  assert.equal(g.text, `No blob ${p}.`)
   assert.ok(!g.text.includes('/object/sign/'))
   assert.equal(signs(), before)
   assert.equal((await bed.call('GET', `/blobs/${p}`, bearer(memory.token))).status, 404, 'as for a file that never was')

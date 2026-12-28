@@ -40,7 +40,6 @@ import {
 
 const RID = /retrieval ([0-9a-f-]{36})/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const PRIVATE_BLOB = "[private blob: ask the owner]";
 const PAGE_MAX = 100_000;
 
 /** The arm's ranking with dormant entries dropped and every candidate given its final score under the set's score form
@@ -475,8 +474,8 @@ export const notInBackup = (sha: string) => `Blob ${sha} wasn't in the backup.`;
 export async function getBlob(sha: string, offset = 0, limit = 20000, agentScope: AgentScope = null) {
   sha = sha.trim().toLowerCase();
   const row = await readBlob(sha, agentScope);
-  if (!row) return `No blob ${sha}.`;
-  if (!row.public) return PRIVATE_BLOB;
+  // One that only private notes hold answers the same, so nobody learns from a hash that the file is here.
+  if (!row?.public) return `No blob ${sha}.`;
   if (!row.permitted) throw new Refused(row.deniedReason ?? `Access denied: blob ${sha} is outside ${agentScope?.name ?? "this agent"}'s permissions.`);
   let bytes: Uint8Array | null;
   if (row.stored === "storage") {

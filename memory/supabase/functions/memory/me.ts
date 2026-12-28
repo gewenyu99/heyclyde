@@ -24,7 +24,7 @@ import {
 import { parseQuestTarget, questMatches } from "./quest.ts";
 import { reopenExpired } from "./quests.ts";
 import { redactText } from "./redact.ts";
-import { exportBlob, exportRow, exportRules } from "./redact-sweep.ts";
+import { exportBlob, exportLine, exportRow, exportRules } from "./redact-sweep.ts";
 import { sha256 } from "./embed.ts";
 import { forgetGraph } from "./search.ts";
 import { agentName } from "./service.ts";
@@ -1021,7 +1021,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
                     for (const [k, v] of Object.entries(shown)) {
                       clean[k] = v instanceof Uint8Array ? { base64: encodeBase64(v) } : v;
                     }
-                    controller.enqueue(enc.encode(JSON.stringify({ table, row: clean }) + "\n"));
+                    controller.enqueue(enc.encode(exportLine(table, clean, rules)));
                   }
                 }
                 if (rows.length < batchSize) break;

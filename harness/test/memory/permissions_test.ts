@@ -419,3 +419,13 @@ Deno.test('annotateQuestsForViewer keeps all owner quests visible, sorts matches
   const filtered = annotateQuestsForViewer([qOther, qMine], viewer, { show: 'open', projectFilter: 'med-dispute' })
   assert.deepEqual(filtered.map((x) => x.row.id), [73])
 })
+
+Deno.test('a project filter goes by the name a masked note shows, and access by the one it has', () => {
+  const entry = { id: 'a', context: 'work', transferability: 'project', project_slug: '[redacted]', access_project: 'harborworks/pier' }
+  const strict = agent({ projects: ['harborworks/pier'], strictProjects: true })
+  assert.ok(canReadEntry(strict, entry))
+  assert.ok(!canReadEntry(strict, entry, { project: 'harborworks/pier' }))
+  assert.ok(!canReadEntry(null, entry, { project: 'pier' }))
+  assert.ok(!canReadEntry(agent({ projects: ['harborworks/quay'], strictProjects: true }), { ...entry, project_slug: 'harborworks/quay' }))
+  assert.ok(canReadEntry(null, { ...entry, project_slug: 'harborworks/pier' }, { project: 'pier' }))
+})

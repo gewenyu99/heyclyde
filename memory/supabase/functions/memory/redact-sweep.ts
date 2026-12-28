@@ -26,12 +26,18 @@ import {
   deepMap,
   fileSha,
   idSha,
+  inBatch,
+  joined,
+  ledgerSha,
   maskLayers,
   maskText,
   nameSha,
+  put,
   questFileSha,
+  type Range,
   REPLACEMENT,
   settledRecords,
+  sourceSha,
   without,
 } from "./masks.ts";
 import { forgetGraph } from "./search.ts";
@@ -39,6 +45,9 @@ import { forgetGraph } from "./search.ts";
 /** Job states that still work on something. */
 export const ACTIVE = ["confirmed", "running", "needs_attention"];
 const JOB_LEASE_MINUTES = 10, PASS_MS = 100_000, MAX_ATTEMPTS = 3, LOG_PAGE = 500;
+const UNEXPECTED = "An unexpected error stopped the sweep.";
+/** Minutes a job waits after this many passes in a row that Storage failed: until the next sweep at first, then longer, an hour at most. */
+export const waitAfter = (failed: number) => failed <= 5 ? 0 : Math.min(60, 5 * 2 ** (failed - 5));
 /** An id this long is looked for inside other text. A shorter one only counts when it is all the text there is. */
 const ID_CONTAINED = 8;
 
@@ -194,20 +203,30 @@ export async function buildPending(owner: string, until = Date.now() + PASS_MS):
   return made;
 }
 
+/** Another pass has the file this one wrote, and may be deleting it. */
+class LostFile extends Error {}
 /** Says a file is about to be written to Storage: it goes on the list of files to delete, held for as long as the write may take, so what a
- * crash leaves behind is found there. The transaction that starts to use it takes it off (settled). False while a delete of the same bytes
- * is under way. */
-const announce = (owner: string, sha: string): Promise<boolean> =>
+ * crash leaves behind is found there. The transaction that starts to use it takes it off (settled). Returns the claim, the exact time it
+ * ends as Postgres writes it, since a Date would drop its microseconds, or null while a delete of the same bytes is under way. */
+const announce = (owner: string, sha: string): Promise<string | null> =>
   inOwner(owner, async () => {
     await lockFile(sql, owner, sha);
-    return (await sql`insert into memory.pending_storage_delete (sha256, claimed_until) values (${sha}, now() + interval '10 minutes')
+    const [row] = await sql`insert into memory.pending_storage_delete (sha256, claimed_until) values (${sha}, clock_timestamp() + interval '10 minutes')
       on conflict (owner_id, sha256, bucket_which) do update set claimed_until = excluded.claimed_until
-        where memory.pending_storage_delete.claimed_until is null or memory.pending_storage_delete.claimed_until < now() returning 1`).length > 0;
+        where memory.pending_storage_delete.claimed_until is null or memory.pending_storage_delete.claimed_until < now() returning claimed_until::text as claim`;
+    return row ? String(row.claim) : null;
   });
-const settled = (db: Sql, sha: string) => db`delete from memory.pending_storage_delete where owner_id = memory.owner_default() and sha256 = ${sha} and bucket_which = 'final'`;
+/** Takes a written file off the list, in the transaction that starts to use it. If the claim isn't this pass's any more, a drain may have
+ * deleted the file, so nothing may point at it. */
+async function settled(db: Sql, sha: string, claim: string) {
+  const mine = await db`delete from memory.pending_storage_delete where owner_id = memory.owner_default() and sha256 = ${sha} and bucket_which = 'final'
+    and claimed_until = ${claim}::text::timestamptz returning 1`;
+  if (!mine.length) throw new LostFile("Another pass took over a file this one wrote.");
+}
 /** Nothing came of the write, so the next drain may delete what it left. */
-const abandon = (owner: string, sha: string) =>
-  inOwner(owner, () => sql`update memory.pending_storage_delete set claimed_until = null where owner_id = memory.owner_default() and sha256 = ${sha}`).catch(() => {});
+const abandon = (owner: string, sha: string, claim: string) =>
+  inOwner(owner, () => sql`update memory.pending_storage_delete set claimed_until = null
+    where owner_id = memory.owner_default() and sha256 = ${sha} and claimed_until = ${claim}::text::timestamptz`).catch(() => {});
 
 /** Puts a scrubbed file in the place of the original everywhere the owner has it, in the caller's transaction, or on quests alone.
  * Returns whether the original is gone. */
@@ -251,7 +270,9 @@ export async function drain(owner: string, until = Date.now() + PASS_MS): Promis
         await sql`delete from memory.pending_storage_delete where id = ${item.id}`;
         return { ...item, used: true };
       }
-      const claimed = await sql`update memory.pending_storage_delete set claimed_until = now() + interval '3 minutes' where id = ${item.id} returning id`;
+      // The row was read before the lock, and another pass may have claimed it for a file it is writing meanwhile.
+      const claimed = await sql`update memory.pending_storage_delete set claimed_until = now() + interval '3 minutes'
+        where id = ${item.id} and (claimed_until is null or claimed_until < now()) returning id`;
       return { ...item, used: !claimed.length };
     }) as Row | null;
     if (!next) break;
@@ -274,9 +295,12 @@ export async function drain(owner: string, until = Date.now() + PASS_MS): Promis
 }
 
 // ---------------------------------------------------------------- logs
-/** What a job takes out of the logs. words go wherever they stand in a text. A text that has one of the pieces quotes an erased note, and goes
- * whole. whole are too short to look for inside a text, and only count as all of it. */
-export type JobRules = { mode: "spans" | "entry"; ids: ReadonlySet<string>; words: string[]; whole: ReadonlySet<string>; pieces: string[]; index: ReadonlyMap<string, string[]> };
+/** What a job takes out of the logs. words go wherever they stand in a text. A sentence or line with one of the pieces in it quotes an erased
+ * note, and goes. whole are too short to look for inside a text, and only count as all of it. names are the erased notes' files', which only
+ * the logs of tool calls are searched for. */
+export type JobRules = { mode: "spans" | "entry"; ids: ReadonlySet<string>; words: string[]; whole: ReadonlySet<string>; names: string[]; pieces: string[]; index: Index };
+/** Pieces by how many of their first characters are the key, then by those. Most keys have one piece. */
+type Index = Map<number, Map<string, string | { lengths: number[]; all: Set<string> }>>;
 
 const escaped = (s: string) => JSON.stringify(s).slice(1, -1);
 /** A string as it stands, and as it reads inside JSON text and inside JSON in JSON text. */
@@ -292,23 +316,38 @@ const wordy = (s: string) => (s.match(/\p{L}{2,}/gu)?.length ?? 0) >= 3;
 const keyLike = (s: string) => s.length >= 20 && /\d/.test(s) && /[a-z]/i.test(s) && !/[/\\]/.test(s) && !/^[0-9a-f-]+$/i.test(s);
 /** Whether a line says something of its own, and isn't a heading or a rule that any text may have. */
 const tells = (s: string) => cjk(s) >= CJK_QUOTE || s.length >= QUOTE && (wordy(s) || /[:=]\s*\S*\d/.test(s) && !/:\/\//.test(s));
-/** Every piece starts with this many characters, which the index finds it by. */
-const KEY = 8;
+/** The index finds a piece by its first 16 characters, or 8 for the short ones Chinese has. A line longer than LINE is looked for by its start. */
+const KEY = 16, SHORT_KEY = 8, LINE = 400;
 
-/** The pieces of an erased note's texts that give a quote of it away, whole of each: its sentences and lines, and windows over all of it. */
-export function piecesOf(texts: (string | null | undefined)[]): { pieces: string[]; whole: string[] } {
-  const pieces = new Set<string>(), whole = new Set<string>();
+/** What a text calls a password, a token or a code. */
+const NAMED = /(?<![a-z])(?:pass(?:word|phrase|code)?|pwd?|pin|secret|token|(?:api|access|private|secret)[ _-]?key|code|密码|口令)["'`]?\s*(?:[:=：]+|\bis\b|是|为)\s*["'`]?([^\s"'`,;，。；]+)/giu;
+/** Whether it looks like a secret. An ordinary word after "password:" isn't one: it would be taken out of every text that has it. */
+function secretLike(s: string) {
+  if (s.length < 6 || s.length > 200 || /:\/\/|^[\/~$<{[]|[(){}]|@.+\./.test(s) || /^(sha-?\d+|md5|base64|utf-?\d+|u?int\d+|oauth2?|http\d?)$/i.test(s)) return false;
+  if (/^\d{1,4}([-./:]\d{1,4})+$/.test(s)) return false;
+  return /\d|[!@#$%^&*+~?]/.test(s) || /[b-df-hj-np-tv-xz]{6}/i.test(s);
+}
+
+/** The pieces of an erased note's texts that give a quote of it away, whole of each: its sentences and lines, and windows over all of it. And
+ * the secrets it names, which are looked for by themselves. */
+export function piecesOf(texts: (string | null | undefined)[]): { pieces: string[]; whole: string[]; secrets: string[] } {
+  const pieces = new Set<string>(), whole = new Set<string>(), secrets = new Set<string>();
   for (const raw of texts) {
     const t = (raw ?? "").trim();
     if (t.length < 2) continue;
+    for (const [, said] of t.matchAll(NAMED)) {
+      const s = said.replace(/[.!?:)\]}>]+$/, "");
+      if (secretLike(s)) secrets.add(s);
+    }
     if (t.length < (CJK.test(t) ? CJK_QUOTE : QUOTE)) {
       whole.add(t);
       continue;
     }
-    if (t.length <= 80) pieces.add(t);
+    // A title like "Deployment checklist" says too little to be a quote.
+    if (t.length <= 80) (tells(t) ? pieces : whole).add(t);
     for (const line of t.split(/\n+|(?<=[.!?;])\s+|(?<=[。！？；])/)) {
       const s = line.replace(/^[\s\-*#>|]+/, "").replace(/[\s.!?;。！？；]+$/, "");
-      if (s.length >= KEY && tells(s)) pieces.add(s);
+      if (tells(s)) pieces.add(s.slice(0, LINE));
       for (const w of s.split(/[\s"'`<>()]+/)) if (keyLike(w)) pieces.add(w);
     }
     for (let i = 0; i + WINDOW <= t.length; i += WINDOW / 2) {
@@ -322,39 +361,157 @@ export function piecesOf(texts: (string | null | undefined)[]): { pieces: string
       }
     }
   }
-  return { pieces: [...pieces], whole: [...whole] };
+  return { pieces: [...pieces], whole: [...whole], secrets: [...secrets] };
+}
+
+function indexOf(pieces: string[]): Index {
+  const index: Index = new Map();
+  for (const p of pieces.flatMap((p) => /["\\\u0000-\u001f]/.test(p) ? variants(p) : [p])) {
+    const key = p.length < KEY ? SHORT_KEY : KEY, at = p.slice(0, key);
+    if (!index.has(key)) index.set(key, new Map());
+    const had = index.get(key)!.get(at);
+    if (had === undefined) index.get(key)!.set(at, p);
+    else if (typeof had !== "string") had.all.add(p);
+    else if (had !== p) index.get(key)!.set(at, { lengths: [], all: new Set([had, p]) });
+  }
+  for (const starts of index.values()) {
+    for (const b of starts.values()) if (typeof b !== "string") b.lengths = [...new Set([...b.all].map((p) => p.length))].sort((x, y) => y - x);
+  }
+  return index;
 }
 
 export function rulesOf(job: Row): JobRules {
-  const ids = new Set<string>(job.target_ids_temp ?? []), none = { pieces: [], index: new Map<string, string[]>() };
+  const ids = new Set<string>(job.target_ids_temp ?? []), none = { pieces: [], names: [], index: new Map() as Index };
   // A note deleted at /me leaves the archive the same way, and the logs keep what they said of it.
   if (job.spans_temp?.archive_only) return { mode: "spans", ids: new Set(), words: [], whole: new Set(), ...none };
   if (job.mode === "spans") return { mode: "spans", ids, words: (job.spans_temp?.spans ?? []).flatMap(variants), whole: new Set(), ...none };
-  const { pieces, whole } = piecesOf(job.spans_temp?.texts ?? []), index = new Map<string, string[]>();
-  for (const p of pieces) {
-    const at = index.get(p.slice(0, KEY));
-    if (at) at.push(p);
-    else index.set(p.slice(0, KEY), [p]);
-  }
-  return { mode: "entry", ids, words: [...ids].filter((i) => i.length >= ID_CONTAINED), whole: new Set([...ids, ...whole]), pieces, index };
+  // What the notes that stay say too (saidElsewhere) is no sign of a quote of this one.
+  const said = piecesOf(job.spans_temp?.texts ?? []), common = new Set<string>(job.spans_temp?.common ?? []), own = (s: string) => !common.has(s);
+  const pieces = said.pieces.filter(own);
+  return {
+    mode: "entry", ids, words: [...[...ids].filter((i) => i.length >= ID_CONTAINED), ...said.secrets.filter(own).flatMap(variants)],
+    whole: new Set([...ids, ...said.whole.filter(own)]), names: job.spans_temp?.names ?? [], pieces, index: indexOf(pieces),
+  };
 }
 
-/** A string, and what it reads as when it is JSON text, or JSON in JSON text. */
-function readings(s: string): string[] {
-  const out = [s];
-  for (let k = 0; k < 2 && out[k].includes("\\"); k++) {
-    out.push(out[k].replace(/\\(["\\/nrt])/g, (_, c) => ({ n: "\n", r: "\r", t: "\t" } as Record<string, string>)[c] ?? c));
+/** Gives every piece that stands in a text, as it is or as JSON text has it, until `found` says it has enough. The text is gone over once,
+ * whatever number of pieces share a start. */
+function eachPiece(r: JobRules, s: string, found: (at: number, piece: string) => boolean | void) {
+  for (const [key, starts] of r.index) {
+    for (let i = 0; i + key <= s.length; i++) {
+      const hit = starts.get(s.slice(i, i + key));
+      if (hit === undefined) continue;
+      if (typeof hit === "string") {
+        if (s.startsWith(hit, i) && found(i, hit)) return;
+        continue;
+      }
+      for (const n of hit.lengths) {
+        const p = s.slice(i, i + n);
+        if (p.length === n && hit.all.has(p) && found(i, p)) return;
+      }
+    }
+  }
+}
+/** Whether a text quotes the erased notes. */
+export function quotes(r: JobRules, s: string): boolean {
+  let any = r.whole.has(s.trim());
+  if (!any) eachPiece(r, s, () => any = true);
+  return any;
+}
+
+/** How far a sentence or line is followed from a quote in it, and how much of a neighbour a quote may touch by chance. */
+const REACH = 300, TOUCH = 4;
+/** Whether a sentence or a line starts at i. A line may end in the two characters JSON text has for it. */
+const startsAt = (s: string, i: number) =>
+  i <= 0 || i >= s.length || s[i - 1] === "\n" || /[。！？；]/.test(s[i - 1]) || s[i - 1] === "n" && s[i - 2] === "\\" ||
+  /\s/.test(s[i - 1]) && /[.!?;]/.test(s[i - 2] ?? "");
+/** A quote with the rest of the sentence or line it is in. In one with no end near, only the words around it. */
+function around(s: string, [from, to]: Range): Range {
+  let a = from, b = to;
+  for (let i = Math.min(from + TOUCH, to - 1); i > from && !startsAt(s, a); i--) if (startsAt(s, i)) a = i;
+  for (let i = Math.max(to - TOUCH, a + 1); i < to && !startsAt(s, b); i++) if (startsAt(s, i)) b = i;
+  while (!startsAt(s, a) && a > from - REACH) a--;
+  while (!startsAt(s, b) && b < to + REACH) b++;
+  if (!startsAt(s, a)) a = from - (/\s(.*)$/s.exec(s.slice(a, from))?.[1].length ?? 0);
+  if (!startsAt(s, b)) b = to + (/^(.*)\s/s.exec(s.slice(to, b))?.[1].length ?? 0);
+  const said = s.slice(a, b), end = said.replace(/(\s|\\n)+$/, "").length;
+  return [a + said.search(/\S/), a + end];
+}
+/** A text without the sentences and lines that quote the erased notes. */
+function withoutQuotes(r: JobRules, s: string): string {
+  const hits: Range[] = [];
+  eachPiece(r, s, (at, p) => {
+    hits.push([at, at + p.length]);
+  });
+  if (!hits.length) return s;
+  const out: Range[] = [];
+  for (const next of joined(joined(hits).map((h) => around(s, h)))) {
+    const last = out[out.length - 1];
+    // Sentences next to each other leave one mark. Lines stay lines.
+    if (last && /^[ \t]*$/.test(s.slice(last[1], next[0]))) last[1] = next[1];
+    else out.push(next);
+  }
+  return put(s, out);
+}
+/** A text as the job leaves it: without its words, and without what quotes an erased note. The rest of it stays. */
+export const cleaned = (r: JobRules, s: string): string =>
+  r.mode === "spans" ? maskText(s, r.words) : r.whole.has(s.trim()) ? REPLACEMENT : maskText(withoutQuotes(r, s), r.words);
+
+/** How much of the files of the notes that stay is gone over, smallest first. */
+const COMMON_FILES = 8_000_000;
+/** Which of an erase's pieces the notes that stay say too, archived ones included. A licence's lines, or how every report starts, are in many
+ * notes, and a message that has them quotes none. Files in Storage aren't read for this. */
+export async function saidElsewhere(db: Sql, owner: string, job: Row, cold: Row[]): Promise<string[]> {
+  const r = rulesOf(job), ids: string[] = job.target_ids_temp ?? [], common = new Set<string>(), secrets = r.words.filter((w) => !r.ids.has(w));
+  if (!r.pieces.length && !secrets.length && r.whole.size === r.ids.size) return [];
+  const see = (s: string | null | undefined) => {
+    if (!s) return;
+    if (r.whole.has(s.trim())) common.add(s.trim());
+    for (const w of secrets) if (s.includes(w)) common.add(w);
+    eachPiece(r, s, (_, p) => {
+      common.add(p);
+    });
+  };
+  for (const c of cold) if (!r.ids.has(c.id)) [c.title, c.body, c.evidence].forEach(see);
+  for (let after = "";;) {
+    const rows = await db`select id, title, body, evidence from memory.entry where owner_id = ${owner}::uuid and id > ${after} and not (id = any(${ids}::text[])) order by id limit 1000`;
+    for (const e of rows) [e.title, e.body, e.evidence].forEach(see);
+    if (rows.length < 1000) break;
+    after = rows[rows.length - 1].id;
+  }
+  const files = await db`select b.sha256, b.size from memory.blob b where b.owner_id = ${owner}::uuid and b.stored = 'db'
+    and exists (select 1 from memory.entry_blob x where x.owner_id = b.owner_id and x.sha256 = b.sha256 and not (x.entry_id = any(${ids}::text[]))) order by b.size, b.sha256`;
+  let left = COMMON_FILES;
+  for (let i = 0; i < files.length && left > 0; i += 50) {
+    const page = files.slice(i, i + 50).filter((f) => (left -= Number(f.size)) >= 0).map((f) => String(f.sha256));
+    for (const b of await db`select content from memory.blob where owner_id = ${owner}::uuid and sha256 = any(${page}::text[])`) see(textOf(b.content));
+  }
+  return [...common];
+}
+
+/** What a job does to one file that quests hold. */
+export type QuestFile = { sha256: string; on: { quest_id: string; name: string }[]; how: "replaced" | "lines_removed" | "read_later"; text?: string };
+/** What a job does to the files quests hold. Only a file in `own`, the erased notes' own, goes whole. One a note that stays holds too is that
+ * note's, and stays. A file in Storage, every one with `later`, and what is over the size gone through at once are left to the sweep. */
+export async function questFiles(db: Sql, owner: string, clean: (text: string) => string,
+  opts: { own?: ReadonlySet<string>; kept?: ReadonlySet<string>; later?: boolean } = {}): Promise<QuestFile[]> {
+  const out: QuestFile[] = [];
+  let left = MAX_SCAN;
+  for (const f of await db`select b.sha256, b.media_type, b.size, b.stored, b.content, q.held from memory.blob b
+      join (select owner_id, sha256, jsonb_agg(jsonb_build_object('quest_id', quest_id::text, 'name', name) order by quest_id, name) as held
+        from memory.quest_blob where owner_id = ${owner}::uuid group by 1, 2) q on q.owner_id = b.owner_id and q.sha256 = b.sha256 order by b.sha256`) {
+    const own = opts.own?.has(f.sha256), at = { sha256: String(f.sha256), on: f.held };
+    if (!own && opts.kept?.has(f.sha256)) continue;
+    if (f.stored === "storage" || opts.later || f.size > left) {
+      if (maybeText(f)) out.push({ ...at, how: "read_later" });
+      continue;
+    }
+    left -= f.size;
+    const text = textOf(f.content), next = text === null ? null : own ? REPLACEMENT : clean(text);
+    if (next !== null && next !== text) out.push({ ...at, how: own ? "replaced" : "lines_removed", text: next });
   }
   return out;
 }
-/** Whether a text quotes the erased notes. */
-export const quotes = (r: JobRules, s: string): boolean =>
-  r.whole.has(s.trim()) || r.index.size > 0 && readings(s).some((t) => {
-    for (let i = 0; i + KEY <= t.length; i++) if (r.index.get(t.slice(i, i + KEY))?.some((p) => t.startsWith(p, i))) return true;
-    return false;
-  });
-/** A text as the job leaves it: without its words, or gone whole when it quotes an erased note. */
-export const cleaned = (r: JobRules, s: string): string => r.mode === "entry" && quotes(r, s) ? REPLACEMENT : maskText(s, r.words);
 
 type LogTable = { text?: Record<string, number>; json?: string[]; whole?: boolean };
 /** Every table that logs what agents and the owner did, its text columns with their length limits (0 for none) and its JSON ones. `whole`
@@ -371,7 +528,7 @@ const LOGS: Record<string, LogTable> = {
   confidence_log: { text: { reason: 0 } },
 };
 
-const holds = (r: JobRules, s: string) => r.words.some((w) => s.includes(w)) || quotes(r, s);
+const holds = (r: JobRules, s: string) => r.words.some((w) => s.includes(w)) || r.names.some((n) => s.includes(n)) || quotes(r, s);
 
 /** A JSON value without what the job erases. An erased note's own entries in a list go with it. */
 function scrubJson(v: unknown, r: JobRules): unknown {
@@ -435,7 +592,7 @@ async function save(db: Sql, job: Row, set: Row) {
 const MAX_FIND = 400;
 export const findIn = (r: JobRules): string[] | null =>
   r.pieces.length > MAX_FIND ? null : [...new Set([
-    ...r.words.flatMap(variants), ...r.pieces.flatMap(variants).flatMap(variants), ...[...r.whole].map((w) => JSON.stringify(w)), ...[...r.ids].map((i) => escaped(`entry:${i}`)),
+    ...[...r.words, ...r.names].flatMap(variants), ...r.pieces.flatMap(variants).flatMap(variants), ...[...r.whole].map((w) => JSON.stringify(w)), ...[...r.ids].map((i) => escaped(`entry:${i}`)),
   ])];
 async function logPage(db: Sql, name: string, owner: string, find: string[] | null, after: string | number | null): Promise<{ rows: Row[]; last: boolean }> {
   const limit = find ? LOG_PAGE : LOG_PAGE / 5;
@@ -446,18 +603,29 @@ async function logPage(db: Sql, name: string, owner: string, find: string[] | nu
   return { rows, last: rows.length < limit };
 }
 
-/** How many messages and quests a redact would change, for the owner to see before the yes. */
-export async function affected(db: Sql, owner: string, r: JobRules): Promise<{ messages: number; quests: number }> {
-  const find = findIn(r), hit = { message: new Set<string>(), quest: new Set<string>(), quest_note: new Set<string>() };
+/** How much text a preview goes through, and a confirm in its transaction. The same rows stop at the same place, so both see the same. */
+const MAX_SCAN = 30_000_000;
+export type Affected = { messages: Row[]; quests: Row[]; all: boolean };
+/** The messages and quests a redact would change, for the owner to see before the yes. `all` is false when there was too much to go through. */
+export async function affected(db: Sql, owner: string, r: JobRules): Promise<Affected> {
+  const find = findIn(r), out: Affected = { messages: [], quests: [], all: true }, quests = new Set<string>();
+  let left = MAX_SCAN;
   for (const name of ["message", "quest", "quest_note"] as const) {
-    for (let id: string | number | null = null;;) {
+    for (let id: string | number | null = null; out.all;) {
       const { rows, last }: { rows: Row[]; last: boolean } = await logPage(db, name, owner, find, id);
-      for (const row of rows) if (Object.keys(scrubRow(name, row, r) ?? { gone: 1 }).length) hit[name].add(String(name === "quest_note" ? row.quest_id : row.id));
+      for (const row of rows) {
+        left -= Object.keys(LOGS[name].text!).reduce((n, col) => n + String(row[col] ?? "").length, 0);
+        if (!Object.keys(scrubRow(name, row, r) ?? { gone: 1 }).length) continue;
+        if (name === "message") out.messages.push({ id: String(row.id), from: row.sender, to: row.recipient, created_at: row.created_at, body: [...String(row.body)].slice(0, 160).join("") });
+        else quests.add(String(name === "quest" ? row.id : row.quest_id));
+      }
       if (last) break;
+      if (left < 0) out.all = false;
       id = rows[rows.length - 1].id;
     }
   }
-  return { messages: hit.message.size, quests: new Set([...hit.quest, ...hit.quest_note]).size };
+  if (quests.size) out.quests = [...await db`select id::text as id, title from memory.quest where owner_id = ${owner}::uuid and id = any(${[...quests]}::bigint[]) order by quest.id`];
+  return out;
 }
 
 /** Takes the job's words out of every log, a page at a time, as postgres, since no request may rewrite the audit. Returns false when it
@@ -518,7 +686,15 @@ async function readErased(job: Row): Promise<Fault[]> {
       faults.push({ sha256: sha, fault: "storage" });
       continue;
     }
-    const next = { ...job.spans_temp, unread: job.spans_temp.unread.filter((s: string) => s !== sha), texts: [...job.spans_temp.texts, ...(text ? [text] : [])] };
+    let common: string[] = [];
+    if (text) {
+      const cold = await readBatches(owner, await inOwner(owner, () => listBatches(sql)), { kept: true });
+      common = await inOwner(owner, () => saidElsewhere(sql, owner, { ...job, spans_temp: { texts: [text] } }, cold.flatMap((b) => "records" in b ? b.records : [])));
+    }
+    const next = {
+      ...job.spans_temp, unread: job.spans_temp.unread.filter((s: string) => s !== sha), texts: [...job.spans_temp.texts, ...(text ? [text] : [])],
+      common: [...new Set([...(job.spans_temp.common ?? []), ...common])],
+    };
     const cursor = { ...(job.batch_cursor ?? {}), logs: undefined };
     await root.begin(async (tx) => {
       await save(tx, job, { spans_temp: tx.json(next), batch_cursor: tx.json(cursor) });
@@ -552,19 +728,20 @@ async function scrubFiles(job: Row, until: number): Promise<{ done: boolean; fau
     }
     // A file that isn't there any more, or isn't text, holds nothing to scrub.
     const text = textOf(bytes), next = text === null ? null : clean(text, sha);
-    let file: Parameters<typeof swapFile>[3] | null = null;
+    let file: Parameters<typeof swapFile>[3] | null = null, claim: string | null = null;
     if (next !== null && next !== text) {
       const out = new TextEncoder().encode(next);
       file = { sha: await sha256(out), bytes: out, stored: out.byteLength > store.INLINE_MAX && row.stored === "storage" ? "storage" : "db" };
       if (file.stored === "storage") {
-        if (!await announce(owner, file.sha)) {
+        claim = await announce(owner, file.sha);
+        if (!claim) {
           done = false;
           continue;
         }
         try {
           await store.put(file.sha, row.media_type, out, owner);
         } catch (e) {
-          await abandon(owner, file.sha);
+          await abandon(owner, file.sha, claim);
           console.error("redact file:", (e as Error).message);
           faults.push({ sha256: sha, fault: "storage" });
           continue;
@@ -572,18 +749,24 @@ async function scrubFiles(job: Row, until: number): Promise<{ done: boolean; fau
       }
     }
     const left = (job.candidate_blob_shas_temp as string[]).filter((s) => s !== sha);
-    await inOwner(owner, async () => {
+    const lost = await inOwner(owner, async () => {
+      if (file && claim) await settled(sql, file.sha, claim);
       if (file) await swapFile(sql, owner, sha, file, entry);
-      if (file?.stored === "storage") await settled(sql, file.sha);
       const changed = await sql`update memory.redact_job set candidate_blob_shas_temp = ${left}::text[]
         where job_id = ${job.job_id} and step_version = ${job.step_version} and state = 'running' returning 1`;
       if (!changed.length) throw new LostLease();
       const holding = await sql`select distinct entry_id from memory.entry_blob where owner_id = memory.owner_default() and sha256 = ${file?.sha ?? sha}`;
       await rebuildFiles(sql, owner, [...new Set([...ids, ...holding.map((h) => String(h.entry_id))])], await heldFiles(sql, owner));
+      return false;
     }).catch(async (e) => {
-      if (file?.stored === "storage") await abandon(owner, file.sha);
+      if (file && claim) await abandon(owner, file.sha, claim);
+      if (e instanceof LostFile) return true;
       throw e;
     });
+    if (lost) {
+      done = false;
+      continue;
+    }
     job.candidate_blob_shas_temp = left;
   }
   await buildPending(owner, until);
@@ -650,9 +833,8 @@ async function rewriteBatches(job: Row, until: number): Promise<"done" | "wait">
 /** Puts new bytes in a batch's place, or nothing when no note is left in it. The new one is read back before the old one goes. */
 async function replaceBatch(owner: string, batch: Batch, bytes: Uint8Array | null): Promise<string | null> {
   const sha = bytes ? await sha256(bytes) : null, inStorage = batch.stored === "storage";
-  if (bytes && sha && inStorage) {
-    if (!await announce(owner, sha)) throw new Error("An older copy of this batch is still being deleted.");
-  }
+  const claim = sha && inStorage ? await announce(owner, sha) : null;
+  if (sha && inStorage && !claim) throw new Error("An older copy of this batch is still being deleted.");
   try {
     if (bytes && sha && inStorage) {
       await store.put(sha, COLD_ARCHIVE_MEDIA_TYPE, bytes, owner);
@@ -661,15 +843,15 @@ async function replaceBatch(owner: string, batch: Batch, bytes: Uint8Array | nul
     }
     await inOwner(owner, async () => {
       if (bytes && sha) {
+        if (claim) await settled(sql, sha, claim);
         await sql`insert into memory.blob (sha256, media_type, size, content, stored, created_at)
           values (${sha}, ${COLD_ARCHIVE_MEDIA_TYPE}, ${bytes.byteLength}, ${inStorage ? null : bytes}, ${batch.stored}, ${batch.created_at})
           on conflict (owner_id, sha256) do nothing`;
-        if (inStorage) await settled(sql, sha);
       }
       await dropBatch(sql, owner, batch.sha256);
     });
   } catch (e) {
-    if (sha && inStorage) await abandon(owner, sha);
+    if (sha && claim) await abandon(owner, sha, claim);
     throw e;
   }
   forgetBatch(owner, batch.sha256);
@@ -687,14 +869,14 @@ export async function dropBatch(db: Sql, owner: string, sha: string) {
 /** One pass over one job. Returns the state it leaves it in. */
 async function runJob(job: Row, until: number): Promise<string> {
   const owner: string = job.owner_id;
-  const settle = async (set: Row) => {
-    await root`update memory.redact_job set ${root(set)}, lease_until = null where job_id = ${job.job_id} and step_version = ${job.step_version} and state = 'running'`;
+  const settle = async (set: Row, wait = 0) => {
+    await root`update memory.redact_job set ${root(set)}, lease_until = case when ${wait}::int > 0 then now() + make_interval(mins => ${wait}::int) end where job_id = ${job.job_id} and step_version = ${job.step_version} and state = 'running'`;
     return String(set.state ?? "running");
   };
   try {
     // The logs need no Storage, so they come before the files. A file Storage won't give stops neither the other files nor the archive.
     const unread = await readErased(job);
-    if (!await scrubLogs(job, until)) return await settle({ last_error: null });
+    if (!await scrubLogs(job, until)) return await settle({ last_error: null, attempts: 0 });
     // Which quest files quote the notes is only known once every one of the notes' own is read.
     const files = unread.length ? { done: false, faults: unread } : await scrubFiles(job, until);
     let batches: "done" | "wait" | Faults;
@@ -706,11 +888,11 @@ async function runJob(job: Row, until: number): Promise<string> {
     }
     const faults = [...files.faults, ...(batches instanceof Faults ? batches.faults : [])];
     if (faults.length) throw new Faults(faults, `${faults.length} files or archived batches couldn't be read or rewritten.`);
-    if (!files.done || batches === "wait") return await settle({ last_error: null });
+    if (!files.done || batches === "wait") return await settle({ last_error: null, attempts: 0 });
     if (await drain(owner, until)) throw new Faults([], "Storage didn't delete every file.");
     const [{ n }] = await root`select count(*)::int as n from memory.pending_storage_delete
       where owner_id = ${owner}::uuid and claimed_until is distinct from 'infinity'`;
-    if (n) return await settle({ last_error: null });
+    if (n) return await settle({ last_error: null, attempts: 0 });
     return await root.begin(async (tx) => {
       const done = await tx`update memory.redact_job set state = 'completed', finished_at = now(), lease_until = null, target_ids_temp = null, spans_temp = null,
           candidate_blob_shas_temp = null, batch_cursor = null, failed_batches = '[]', last_error = null
@@ -722,14 +904,13 @@ async function runJob(job: Row, until: number): Promise<string> {
     });
   } catch (e) {
     if (e instanceof LostLease) return "running";
-    const faults = e instanceof Faults ? e.faults : [], lasting = faults.some((f) => f.fault !== "storage");
-    const attempts = Number(job.attempts) + 1;
     // The words of an unexpected error may quote a row, so only what is known to be safe is kept.
-    const why = e instanceof Faults ? e.message : "An unexpected error stopped the sweep.";
+    const faults = e instanceof Faults ? e.faults : [], why = e instanceof Faults ? e.message : UNEXPECTED;
     if (!(e instanceof Faults)) console.error("redact sweep:", e);
-    return await settle({
-      attempts, last_error: why, failed_batches: root.json(faults), ...(lasting || attempts >= MAX_ATTEMPTS ? { state: "needs_attention" } : {}),
-    });
+    // Storage comes back by itself, so a job waits for it however long that takes. What won't mend needs the owner.
+    const attempts = (job.last_error === UNEXPECTED) === (why === UNEXPECTED) ? Number(job.attempts) + 1 : 1;
+    const stuck = faults.some((f) => f.fault !== "storage") || why === UNEXPECTED && attempts >= MAX_ATTEMPTS;
+    return await settle({ attempts, last_error: why, failed_batches: root.json(faults), ...(stuck ? { state: "needs_attention" } : {}) }, stuck ? 0 : waitAfter(attempts));
   }
 }
 
@@ -778,15 +959,28 @@ export async function sweep(): Promise<Row> {
 // ---------------------------------------------------------------- exports
 /** What an export of one owner leaves out: erased and scrubbed notes in cold batches, and what a redact under way has yet to reach. Masks are
  * for agents and never change it. null when there is nothing. */
-export type ExportRules = { cold: ColdRules | null; jobs: JobRules[]; held: Set<string> };
+export type ExportRules = { cold: ColdRules | null; jobs: JobRules[]; held: Set<string>; mark: ExportMark };
+/** What a restore has to know of the export a line is from, to tell whether the line may quote what a redact took out: when it was made, how
+ * many redacts were at work, and which tombstones the owner had, as one hash. */
+export type ExportMark = { exported_at: string; active_redact_jobs: number; tombstones: string };
 export async function exportRules(db: Sql, owner: string): Promise<ExportRules | null> {
   const [has] = await db`select exists (select 1 from memory.redact_tombstone where owner_id = ${owner}::uuid) as marks,
     exists (select 1 from memory.cold_redact_overlay where owner_id = ${owner}::uuid) as overlay`;
   const jobs = await db`select * from memory.redact_job where owner_id = ${owner}::uuid and state = any(${ACTIVE}::text[])`;
   if (!has.marks && !has.overlay && !jobs.length) return null;
   const rules = await coldRules(db, owner);
-  return { cold: rules.erased.size || rules.overlay.size ? rules : null, jobs: jobs.map(rulesOf), held: await heldFiles(db, owner) };
+  const ledger = await db`select id_sha256, mode, created_at from memory.redact_tombstone where owner_id = ${owner}::uuid`, [{ now }] = await db`select clock_timestamp() as now`;
+  return {
+    cold: rules.erased.size || rules.overlay.size ? rules : null, jobs: jobs.map(rulesOf), held: await heldFiles(db, owner),
+    mark: { exported_at: new Date(now).toISOString(), active_redact_jobs: jobs.filter((j) => !j.spans_temp?.archive_only).length, tombstones: ledgerSha(ledger) },
+  };
 }
+
+/** The tables whose rows may quote a note, which a restore blanks unless the export was made after the last redact. */
+const MAY_QUOTE = new Set(["message", "quest", "quest_note", "feedback", "retrieval", "event", "admin_audit"]);
+/** One line of an export. The mark goes on each line that needs it, since a restore may load a backup in pieces and in several calls. */
+export const exportLine = (table: string, row: Row, rules: ExportRules | null) =>
+  JSON.stringify({ table, row, ...(rules && MAY_QUOTE.has(table) ? { export: rules.mark } : {}) }) + "\n";
 
 /** A log row as the export shows it, or null when it is left out. */
 export function exportRow(table: string, row: Row, rules: ExportRules | null): Row | null {
@@ -805,7 +999,7 @@ export async function exportBlob(row: Row, bytes: Uint8Array | null, rules: Expo
   if (!rules || !bytes) return [row, bytes];
   if (rules.held.has(row.sha256)) return [row, null];
   if (!rules.cold || row.media_type !== COLD_ARCHIVE_MEDIA_TYPE) return [row, bytes];
-  const records = parseStrict(bytes);
+  const records = parseStrict(bytes)?.map((r) => inBatch(r, row.sha256));
   if (!records) return [row, null];
   const settled = settledRecords(records, rules.cold);
   if (JSON.stringify(settled) === JSON.stringify(records)) return [row, bytes];
@@ -822,7 +1016,7 @@ function parseStrict(bytes: Uint8Array): ColdRecord[] | null {
 }
 
 // ---------------------------------------------------------------- restores
-type Marks = { entry: Set<string>; spans: Map<string, { sha: string | null; at: number }>; since: number };
+type Marks = { entry: Set<string>; spans: Map<string, { sha: string | null; at: number }>; since: number; ledger: string };
 const blank = (r: Row, cols: string[]) => Object.fromEntries(cols.filter((c) => r[c]).map((c) => [c, REPLACEMENT]));
 /** Rows of the tables that hang on a note, which a restore must skip with it, by the columns that name one. */
 const CHILD: Record<string, string[]> = { entry_blob: ["entry_id"], entry_provenance: ["entry_id"], link: ["src", "dst"], co_use: ["src", "dst"], feedback: ["entry_id"] };
@@ -832,10 +1026,13 @@ const CHILD: Record<string, string[]> = { entry_blob: ["entry_id"], entry_proven
 export class RestoreGuard {
   private marks = new Map<string, Marks | null>();
   private sources: { owner: string; id: string }[] = [];
+  /** Sources that archived notes of this chunk still have. */
+  private used = new Set<string>();
   private owners = new Set<string>();
   /** Rows left out. */
   withheld = 0;
-  constructor(private readonly db: Sql) {}
+  /** `from` has the export mark of each row that came with one. */
+  constructor(private readonly db: Sql, private readonly from: WeakMap<Row, ExportMark> = new WeakMap()) {}
 
   private async of(owner: string): Promise<Marks | null> {
     if (!this.marks.has(owner)) {
@@ -844,6 +1041,7 @@ export class RestoreGuard {
         entry: new Set(rows.filter((r) => r.mode === "entry").map((r) => String(r.id_sha256))),
         spans: new Map(rows.filter((r) => r.mode === "spans").map((r) => [String(r.id_sha256), { sha: r.expected_content_sha256, at: new Date(r.created_at).getTime() }])),
         since: Math.max(...rows.map((r) => new Date(r.created_at).getTime())),
+        ledger: ledgerSha(rows),
       } : null);
     }
     return this.marks.get(owner)!;
@@ -865,7 +1063,9 @@ export class RestoreGuard {
 
   private async one(table: string, r: Row, owner: string, marks: Marks): Promise<Row | null> {
     const db = this.db, erased = (id: unknown) => typeof id === "string" && marks.entry.has(idSha(id));
-    const old = (at: unknown) => !at || new Date(at as string).getTime() < marks.since;
+    // A backup made after the last redact, with none at work and with every tombstone there is, was clean when it was written.
+    const mark = this.from.get(r), clean = mark?.active_redact_jobs === 0 && mark.tombstones === marks.ledger && Date.parse(mark.exported_at) >= marks.since;
+    const old = (at: unknown) => !clean && (!at || new Date(at as string).getTime() < marks.since);
     // A note scrubbed since this backup was made. Which words went is known to nobody, so the whole older text stays out.
     const stale = (e: Row) => marks.spans.has(idSha(e.id)) && marks.spans.get(idSha(e.id))!.sha !== contentShaOf(e);
     if (table === "entry") {
@@ -875,13 +1075,21 @@ export class RestoreGuard {
       }
       return erased(r.project) ? { ...r, project: null } : r;
     }
+    // Words of a redact, or the title of what an erased note was from. Another note may name the source, so its row stays, blank.
+    if (table === "source" && marks.entry.has(sourceSha(r))) return { ...r, title: r.title && REPLACEMENT, uri: null };
     if (table === "blob") {
       if (marks.entry.has(fileSha(r.sha256))) return null;
       if (r.media_type !== COLD_ARCHIVE_MEDIA_TYPE || !(r.content instanceof Uint8Array)) return r;
       const records = parseStrict(r.content);
       // It can't be told what an unreadable batch holds.
       if (!records) return null;
-      const kept = records.filter((c) => !erased(c.id) && !stale(c)).map((c) => without(c, (id) => erased(id)));
+      const stays = (c: Row) => !erased(c.id) && !stale(c);
+      for (const c of records as Row[]) {
+        if (!c.source_id) continue;
+        if (stays(c)) this.used.add(`${owner}:${c.source_id}`);
+        else this.sources.push({ owner, id: c.source_id });
+      }
+      const kept = records.filter(stays).map((c) => without(c, (id) => erased(id)));
       if (!kept.length && records.length) return null;
       if (JSON.stringify(kept) === JSON.stringify(records)) return r;
       const bytes = toNdjson(kept);
@@ -939,6 +1147,7 @@ export class RestoreGuard {
   async settle(): Promise<string[]> {
     const db = this.db, waiting: string[] = [];
     for (const { owner, id } of this.sources) {
+      if (this.used.has(`${owner}:${id}`)) continue;
       await db`delete from memory.source s where s.owner_id = ${owner}::uuid and s.id = ${id}
         and not exists (select 1 from memory.entry e where e.owner_id = s.owner_id and e.source_id = s.id)`;
     }

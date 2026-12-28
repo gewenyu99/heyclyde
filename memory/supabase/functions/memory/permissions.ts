@@ -51,9 +51,13 @@ export {
 export type { AgentScope, EntryFilter, EntryMeta, QuestMeta };
 
 /** The core rule, held to the raw project where a row carries it (access_project, from memory.entry_agent_live). A mask on a project's name
- * changes what agents are shown, never what they may read. A row without it is held to the project it shows. */
+ * changes what agents are shown, never what they may read. A row without it is held to the project it shows. A project the caller asks for
+ * is matched against the name it is shown, or a search could find out a masked one. */
 export function canReadEntry(scope: AgentScope, entry: EntryMeta & { access_project?: string | null }, filter?: EntryFilter): boolean {
-  return coreCanReadEntry(scope, entry.access_project === undefined ? entry : { ...entry, project_slug: entry.access_project }, filter);
+  if (entry.access_project === undefined) return coreCanReadEntry(scope, entry, filter);
+  const asked = filter?.project?.trim();
+  return coreCanReadEntry(scope, { ...entry, project_slug: entry.access_project }, filter && { ...filter, project: undefined }) &&
+    (!asked || projectMatches(entry.project_slug, asked));
 }
 
 function sqlProjectMatch(db: Sql, col: any, target: string) {
@@ -83,8 +87,8 @@ export function andReadersSql(db: Sql, alias: string, agent: AgentScope) {
   return r ? db`and ${r}` : db``;
 }
 
-/** Parameterized SQL filter predicates matching canReadEntry(agent, entry, filter) 1-for-1. `project` is the column with the raw project:
- * access_project on the agents' views, project_slug on memory.entry itself. */
+/** Parameterized SQL filter predicates matching canReadEntry(agent, entry, filter) 1-for-1. `project` is the column the access rules go by, the
+ * raw project: access_project on the agents' views, project_slug on memory.entry itself. The filter goes by the slug agents are shown. */
 export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, filter?: EntryFilter, project: "access_project" | "project_slug" = "project_slug"): any[] {
   if (!/^([a-z][a-z0-9_]*)?$/.test(alias)) throw new Error(`Invalid SQL alias ${alias}`);
   const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
@@ -103,7 +107,7 @@ export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, fil
     }
     const fproj = filter.project?.trim().toLowerCase();
     if (fproj) {
-      clauses.push(db`(${col(project)} is not null and ${sqlProjectMatch(db, col(project), fproj)})`);
+      clauses.push(db`(${col("project_slug")} is not null and ${sqlProjectMatch(db, col("project_slug"), fproj)})`);
     }
     const ftr = filter.transferability?.trim().toLowerCase();
     if (ftr) {

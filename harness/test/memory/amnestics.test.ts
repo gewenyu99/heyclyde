@@ -398,7 +398,7 @@ test('control 5: an erase fails loudly, never resurrects, and never deletes anot
   try {
     await confirm(o, job)
     assert.match((await s.send('get_entry', { id: C })).text, /^No entry/, 'agents lose it at once')
-    assert.equal(await bed.sweepUntil(o, job, ['needs_attention', 'completed'], 8), 'needs_attention', 'Storage down is never "completed"')
+    assert.equal(await bed.sweepUntil(o, job, ['needs_attention', 'completed'], 8), 'running', 'Storage down is never "completed", and never the end of it')
   } finally {
     delete memory.storage!.mode.status
   }
