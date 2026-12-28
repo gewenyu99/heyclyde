@@ -441,7 +441,9 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
     if (who.name.startsWith("paseo-")) {
       await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${who.name}))`;
     }
-    const [q] = await tx`select q.*, memory.same_chat(q.claimed_by, q.claimed_session, ${who.session}) as same_chat
+    const [q] = await tx`select q.*,
+        memory.same_chat(q.claimed_by, q.claimed_session, ${who.session}) as same_chat,
+        memory.same_chat(q.stopped_by, q.stopped_session, ${who.session}) as same_stopped_chat
       from memory.quest q where q.id = ${id} for update of q skip locked`;
     if (!q || !reads(who, q)) {
       const [there] = q ? [] : await tx`select id, readers, posted_by, posted_device from memory.quest where id = ${id}`;
@@ -456,9 +458,24 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
       if (dispatched) throw new Refused(`Finish or release dispatched quest #${dispatched.id} before claiming another.`);
     }
     const match = questMatches(whoToQuestAgent(who), q, { checkAssignee: true });
-    // A direct claim after a stop belongs to a different chat. A fresh desk start already cleared stopped_at.
+    // Keep started_at/started_from for a fresh start (stopped_at is null) or when the same chat reclaims its own stopped quest
+    // (memory.same_chat on concrete non-anonymous sessions of the prior claimer). Any other chat, device, agent, sessionless/anon
+    // caller, or legacy stopped row (stopped_by/stopped_session is null) clears both.
+    const realSession = (sid: unknown): sid is string =>
+      typeof sid === "string" && sid.length > 0 && !sid.startsWith("anon-");
+    const sameStopped = q.state === "open"
+      && q.stopped_at !== null
+      && q.stopped_by !== null
+      && q.stopped_device !== null
+      && realSession(q.stopped_session)
+      && realSession(who.session)
+      && !who.sharedUnregistered
+      && q.stopped_by === who.name
+      && q.stopped_device === who.principal
+      && Boolean(q.same_stopped_chat);
+    const keepStart = q.stopped_at === null || sameStopped;
     const [c] = await tx`update memory.quest set state = 'claimed', claimed_by = ${who.name}, claimed_device = ${who.principal},
-        started_at = case when stopped_at is null then started_at end, started_from = case when stopped_at is null then started_from end,
+        started_at = case when ${keepStart} then started_at end, started_from = case when ${keepStart} then started_from end,
         dispatch_id = case when ${mine} then dispatch_id end, dispatch_run = case when ${mine} then dispatch_run end,
         claimed_session = ${who.session}, claimed_at = coalesce(case when ${mine} then claimed_at end, now()),
         lease_minutes = ${minutes}, lease_until = now() + make_interval(mins => ${minutes}::int), updated_at = now()

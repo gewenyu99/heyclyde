@@ -739,8 +739,10 @@ export async function hook(event: string, payload: Row, agent: string | null = n
   if (event === "PostToolUse" && String(payload.tool_name ?? "").endsWith("recall") && sessionId) {
     const m = RID.exec(JSON.stringify(payload.tool_response ?? ""));
     if (m) {
+      const trimmedSession = sessionId.trim();
+      const tieSession = trimmedSession && trimmedSession.toLowerCase() !== "default" ? trimmedSession : null;
       // The folder the client reports is the MCP session's, so a note it writes records where it was written.
-      const [tied] = await sql`update memory.mcp_session set claude_session_id = ${sessionId},
+      const [tied] = await sql`update memory.mcp_session set claude_session_id = coalesce(${tieSession}::text, claude_session_id),
           cwd = coalesce(${cwd}::text, cwd), repo = coalesce(memory.repo_of(${cwd}::text), repo),
           cwd_from = case when ${cwd}::text is not null then 'hook' else cwd_from end
         where id = (select mcp_session from memory.retrieval where id = ${m[1]}) returning id`;
