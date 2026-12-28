@@ -365,6 +365,45 @@ test('a direct reclaim after expiry loses the old launch and cannot be restarted
 })
 
 // Pause the new holder's transaction until the old holder's renewal is actually waiting for it.
+// The desk's Carry on. Without the start before it, the chat's own claim would drop the time that ties the quest to its sheet.
+test('a chat whose claim ran out keeps its start when the desk starts the quest again first', { skip: SKIP }, async () => {
+  const d = await desk(), worker = await chat('carry-on'), other = await chat('carry-other')
+  const id = await post(await chat('carry-post'))
+  const first = (await start(d, { id, from: 'desk' })).quest.started_at
+  assert.equal((await worker.send('claim_quest', { id, lease_minutes: 15 })).error, false)
+  older(id, 'lease_until', 300)
+  const [lapsed] = json(await d.send('list_quests', { show: 'board', after: id - 1, limit: 1 })).quests
+  assert.deepEqual([lapsed.state, lapsed.started_at, Boolean(lapsed.stopped_at)], ['open', first, true])
+  const second = await start(d, { id, from: 'desk' })
+  assert.deepEqual([second.again, second.quest.stopped_at], [false, null])
+  assert.equal((await start(d, { id, from: 'desk' })).again, true, 'a second click starts nothing')
+  assert.equal((await worker.send('claim_quest', { id })).error, false)
+  assert.equal((await other.send('claim_quest', { id })).error, true)
+  const [q] = json(await d.send('list_quests', { show: 'board', after: id - 1, limit: 1 })).quests
+  assert.deepEqual([q.state, q.claimed_by, q.started_at, q.stopped_at], ['claimed', 'carry-on', second.quest.started_at, null])
+})
+
+test('a quest meant for another computer starts only there', { skip: SKIP }, async () => {
+  const d = await desk(), poster = await chat('where-post')
+  const away = await post(poster, { priority: 'urgent', target: { device: 'some-laptop' } }), free = await post(poster, { priority: 'urgent' })
+  const board = async (id: number) => json(await d.send('list_quests', { show: 'board', after: id - 1, limit: 1 })).quests[0]
+  assert.deepEqual([(await board(away)).elsewhere, (await board(free)).elsewhere], ['some-laptop', null])
+  assert.deepEqual(await start(d, { id: away, from: 'desk' }), { quest: null, reason: 'elsewhere' })
+  assert.equal((await start(d)).quest.id, free, 'the pile passes it over')
+  assert.equal(quest(away).started_at, null)
+  // The person may say so anyway, and a chat that already runs here may carry on. Carrying on keeps where the start came from.
+  assert.equal((await start(d, { id: away, from: 'desk', here: true })).quest.started_from, 'desk')
+  sql(`update memory.quest set stopped_at = now(), started_from = 'pile' where id = ${away} returning id`)
+  assert.deepEqual(await start(d, { id: away, from: 'desk' }), { quest: null, reason: 'elsewhere' })
+  assert.equal((await start(d, { id: away, from: 'desk', carry: true })).quest.started_from, 'pile')
+  sql(`update memory.quest set stopped_at = now() where id = ${away} returning id`)
+  // The agents on a computer may call it something other than its sign-in does.
+  const local = await open('where-local-app')
+  assert.equal((await local.send('register_agent', { name: 'where-local', context: 'work', surface: 'claude-code', description: 'Here.', computer: 'Some-Laptop' })).error, false)
+  assert.equal((await board(away)).elsewhere, null)
+  assert.equal((await start(d, { id: away, from: 'desk' })).again, false)
+})
+
 test('a queued renewal cannot give its four hours to a replacement with a 20 minute lease', { skip: SKIP }, async () => {
   const worker = await chat('renew-old'), id = await post(await chat('renew-post'))
   assert.equal((await worker.send('claim_quest', { id })).error, false)

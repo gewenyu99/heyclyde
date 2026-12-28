@@ -306,9 +306,22 @@ export const boardQuest = (q: Row) => ({
   stopped_at: q.stopped_at, lease_until: q.lease_until, only_you: onlyYou(q.tags), created_at: q.created_at, updated_at: q.updated_at,
 });
 
+/** Tells the computer a quest is meant for when it isn't this one, and null when the quest may start here. A computer goes by its sign-in's
+ * name, and by what the agents on it call it. */
+export async function elsewhereFrom(principal: string, db: Sql = sql): Promise<(q: Row) => string | null> {
+  const [me] = await db`select (select id from memory.device where owner_id = memory.owner_default() and name = ${principal} and revoked_at is null limit 1) as id,
+    array(select distinct lower(computer) from memory.agent where owner_id = memory.owner_default() and registered_by = ${principal} and computer is not null) as names`;
+  const names = [principal.toLowerCase(), ...(me.names as string[])];
+  return (q) => {
+    const device = q.target?.device ?? q.computer ?? null;
+    if (device) return names.includes(String(device).trim().toLowerCase()) ? null : String(device).trim();
+    return q.target?.device_id && Number(q.target.device_id) !== Number(me.id) ? "another computer" : null;
+  };
+}
+
 /** The account owner's board, for a signed-in desk. The paid device endpoint is tenant-scoped by the caller.
  * Project, assignee, harness and responsibility matching still apply when an agent claims work. */
-export async function openDeviceBoard(args: Record<string, unknown>) {
+export async function openDeviceBoard(args: Record<string, unknown>, principal: string) {
   const after = Number(args.after ?? 0);
   if (!Number.isSafeInteger(after) || after < 0) throw new Refused("Invalid quest board cursor.");
   const limit = Number(args.limit ?? 50);
@@ -316,7 +329,8 @@ export async function openDeviceBoard(args: Record<string, unknown>) {
   await reopenExpired();
   const rows = await sql`select *, xmin::text as revision from memory.quest where owner_id = memory.owner_default() and id > ${after} order by id limit ${limit + 1}`;
   // Only the desk sees this optimistic concurrency check. A renewal or replacement invalidates it.
-  const quests = rows.slice(0, limit).map((q) => q.state === "claimed" ? { ...boardQuest(q), claim_revision: q.revision } : boardQuest(q));
+  const elsewhere = await elsewhereFrom(principal);
+  const quests = rows.slice(0, limit).map((q) => ({ ...boardQuest(q), elsewhere: elsewhere(q), ...(q.state === "claimed" ? { claim_revision: q.revision } : {}) }));
   return JSON.stringify({ quests, after: rows.length > limit ? quests.at(-1)!.id : null });
 }
 
