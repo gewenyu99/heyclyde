@@ -474,6 +474,8 @@ test('stopped-chat identity clears on claim, pile move, restart, rejects null/an
   // Migration is idempotent when re-applied.
   apply('20261228010000_quest_reclaim_same_chat.sql')
   apply('20261228010000_quest_reclaim_same_chat.sql')
+  // The later migration defines same_chat again, so what follows has to hold with that one, as it's deployed.
+  apply('20261229000000_harden_access_groups_slice1.sql')
 
   const d = await desk(), poster = await chat('race-reclaim-post')
   const worker = await chat('race-reclaim-same'), twin = await chat('race-reclaim-same')
@@ -531,22 +533,46 @@ test('stopped-chat identity clears on claim, pile move, restart, rejects null/an
   await start(d, { id: idAnon, from: 'desk' })
   assert.equal((await statefulOnAnonDev.send('claim_quest', { id: idAnon })).error, false)
   older(idAnon, 'lease_until', 300)
+  const startOf = async (id: number) => { const q = await boardOne(id); return [q.state, q.started_at, q.started_from] }
+  const lapsed = await startOf(idAnon)
+  assert.equal(lapsed[0], 'open')
+  assert.ok(lapsed[1])
   const anonCall = await bed.call('POST', '/mcp', bearer(anonToken),
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'claim_quest', arguments: { id: idAnon } } })
   assert.equal(anonCall.status, 200, anonCall.text)
   const anonRes = JSON.parse(anonCall.text).result
-  assert.equal(Boolean(anonRes.isError), false, anonCall.text)
-  assert.deepEqual([(await boardOne(idAnon)).started_at, (await boardOne(idAnon)).started_from], [null, null])
+  // A claim needs a session, so the call is refused and the quest stays as its last chat left it.
+  assert.equal(Boolean(anonRes.isError), true, anonCall.text)
+  assert.match(anonRes.content[0].text, /^claim_quest needs a session: .*Mcp-Session-Id/)
+  assert.deepEqual(await startOf(idAnon), lapsed)
+  assert.deepEqual([quest(idAnon).claimed_by, quest(idAnon).stopped_by, quest(idAnon).stopped_session], [null, 'agent', statefulOnAnonDev.id])
 
   const idAnonPrev = await post(poster)
   await start(d, { id: idAnonPrev, from: 'desk' })
   const anonClaim1 = await bed.call('POST', '/mcp', bearer(anonToken),
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'claim_quest', arguments: { id: idAnonPrev } } })
   assert.equal(anonClaim1.status, 200, anonClaim1.text)
-  assert.equal(Boolean(JSON.parse(anonClaim1.text).result.isError), false, anonClaim1.text)
-  older(idAnonPrev, 'lease_until', 300)
-  assert.equal((await statefulOnAnonDev.send('claim_quest', { id: idAnonPrev })).error, false)
-  assert.deepEqual([(await boardOne(idAnonPrev)).started_at, (await boardOne(idAnonPrev)).started_from], [null, null])
+  assert.equal(Boolean(JSON.parse(anonClaim1.text).result.isError), true, anonClaim1.text)
+  assert.match(JSON.parse(anonClaim1.text).result.content[0].text, /^claim_quest needs a session: .*Mcp-Session-Id/)
+  assert.equal(quest(idAnonPrev).claimed_by, null)
+  // Rows from when such a claim went through, or from before sessions were kept: the chat claims, the row gets the old value and the
+  // lease runs out. Then neither that same chat nor a later one under its name keeps the start.
+  const laterOnAnonDev = await open('agent', anonToken)
+  let old = idAnonPrev
+  for (const claimed of [`'anon-${randomUUID()}'`, 'null']) {
+    for (const reclaimer of [statefulOnAnonDev, laterOnAnonDev]) {
+      if (old !== idAnonPrev) await start(d, { id: old, from: 'desk' })
+      assert.equal((await statefulOnAnonDev.send('claim_quest', { id: old })).error, false)
+      assert.ok((await boardOne(old)).started_at)
+      sql(`update memory.quest set claimed_session = ${claimed} where id = ${old} returning id`)
+      older(old, 'lease_until', 300)
+      assert.equal((await boardOne(old)).state, 'open')
+      assert.equal(quest(old).stopped_session, claimed === 'null' ? null : claimed.slice(1, -1))
+      assert.equal((await reclaimer.send('claim_quest', { id: old })).error, false)
+      assert.deepEqual([(await boardOne(old)).started_at, (await boardOne(old)).started_from], [null, null], claimed)
+      old = await post(poster)
+    }
+  }
 
   // P1-2: blank, whitespace, or fallback 'default' claude_session_id must never equate two chats (SQL and hook).
   const recalledW = await worker.send('recall', { query: 'oolong temperature' })

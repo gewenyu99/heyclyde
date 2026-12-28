@@ -284,13 +284,16 @@ revoke all on function memory.bind_unbound_readers() from public;
 select memory.bind_unbound_readers();
 
 -- ---------------------------------------------------------------- one chat per quest
--- As before, without the wildcard: a session made up for a caller that sent none is that one call's, and no other call's.
+-- As 20261228010000 has it (a blank or `default` Claude session names no chat), without the wildcard: a session made up for a
+-- caller that sent none is that one call's, and no other call's.
 create or replace function memory.same_chat(agent text, claimed text, caller text) returns boolean language sql stable as $$
   select agent like 'paseo-%' or claimed is null or caller is null
     or claimed = caller
     or exists (select 1 from memory.mcp_session a join memory.mcp_session b
       on b.owner_id = a.owner_id and b.claude_session_id = a.claude_session_id
-      where a.owner_id = memory.owner_default() and a.id = claimed and b.id = caller) $$;
+      where a.owner_id = memory.owner_default() and a.id = claimed and b.id = caller
+        and nullif(btrim(a.claude_session_id), '') is not null
+        and lower(btrim(a.claude_session_id)) <> 'default') $$;
 
 -- entry_current expands e.* when it's created, so it's rebuilt to carry policy_version. As in R48: it runs as whoever reads it.
 create or replace view memory.entry_current with (security_invoker = true) as select e.* from memory.entry e

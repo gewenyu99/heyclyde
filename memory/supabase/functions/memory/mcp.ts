@@ -1048,14 +1048,14 @@ async function sessionOf(session: string | null, principal: string, reqSlot: { s
   if (!session) {
     const live = await principalLiveProfiles(principal);
     if (principal.startsWith("oauth:")) {
-      const [latest] = await sql`select client, ui from memory.mcp_client
+      // Only whether the app draws cards comes from its newest chat. That chat's name would open its @author notes to this caller.
+      const [latest] = await sql`select ui from memory.mcp_client
         where owner_id = memory.owner_default() and principal = ${principal}
         order by created_at desc limit 1`;
-      const client = latest?.client ?? null;
       const ui = latest?.ui === true;
       if (live.length === 1 && !reqSlot.invalid) {
         // Verify slot compatibility when any binding on this OAuth principal uses explicit slots.
-        const bindings = await sql`select agent, agents, registered_session, slots from memory.agent_binding
+        const bindings = await sql`select client, agent, agents, registered_session, slots from memory.agent_binding
           where owner_id = memory.owner_default() and principal = ${principal}`;
         const liveSet = new Set([live[0].name]);
         const slotMismatch = bindings.some((b) => {
@@ -1063,14 +1063,16 @@ async function sessionOf(session: string | null, principal: string, reqSlot: { s
           return res.allLive.length > 0 && res.agent !== live[0].name;
         });
         if (!slotMismatch) {
-          return { found: false, client, slot: reqSlot.slot, slotInvalid: false, agent: live[0], shared: false, sharedProfiles: [], sessionRepo: null, ui };
+          // The client it registered from, unless it did from more than one.
+          const clients = uniqueStrings(bindings.filter((b) => bindingCandidateAgents(b).includes(live[0].name)).map((b) => b.client));
+          return { found: false, client: clients.length === 1 ? clients[0] : null, slot: reqSlot.slot, slotInvalid: false, agent: live[0], shared: false, sharedProfiles: [], sessionRepo: null, ui };
         }
-        return { found: false, client, slot: reqSlot.slot, slotInvalid: false, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui };
+        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: false, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui };
       }
       if (live.length >= 1) {
-        return { found: false, client, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui };
+        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui };
       }
-      return { found: false, client, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: false, sharedProfiles: [], sessionRepo: null, ui };
+      return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: false, sharedProfiles: [], sessionRepo: null, ui };
     }
     if (live.length >= 1) {
       return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui: false };

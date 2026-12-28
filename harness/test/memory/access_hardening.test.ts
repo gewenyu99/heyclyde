@@ -774,8 +774,46 @@ test('a restricted note names every other version of it that is still open, arch
   assert.equal((await apply(ids[2], 2, 'open')).body.also_open, undefined, 'opening one leaves nothing to warn of')
 })
 
-test('an app that sends no session id is served as no one: its tools work, and nothing of another chat is its own', { skip: SKIP }, async () => {
-  const w = world('oauth'), token = w.app('client-one'), principal = 'oauth:client-one'
+for (const [how, client, registered] of [
+  ['no registered agent', 'claude-ai', []], ['no registered agent and a name of its own', 'lone-app', []], ['two registered agents', 'claude-ai', ['work', 'home']],
+] as const) {
+  test(`an app with ${how} that sends no session id is served as no one: its tools work, and nothing of another chat is its own`, { skip: SKIP }, async () => {
+    const w = world('oauth'), token = w.app('client-one'), principal = 'oauth:client-one'
+    const other = await w.session(token, 'other-app'), chat = await w.session(token, client), chats = [chat, other]
+    for (const [i, context] of registered.entries()) {
+      ok(await chats[i].send('register_agent', { name: ['evaluator', 'helper'][i], context, surface: 'claude.ai', description: 'Grades.' }))
+    }
+    const word = marker()
+    const own = idOf(ok(await chat.send('remember', note(`Own ${word}`, { body: `The ${word} own rule.`, readers: '@author' }))))
+    const work = idOf(ok(await chat.send('remember', note(`Work ${word}`, { body: `The ${word} work rule.`, context: 'work', transferability: 'context' }))))
+    const open = idOf(ok(await chat.send('remember', note(`Open ${word}`, { body: `The ${word} open rule.`, context: 'general', transferability: 'general' }))))
+    w.group('apps', [`principal:${principal}`])
+    const granted = idOf(ok(await chat.send('remember', note(`Group ${word}`, { body: `The ${word} group rule.`, context: 'general', transferability: 'general', readers: 'apps' }))))
+    // The newest chat of the app has a repo and a name of its own, and neither is the caller's.
+    for (const method of ['ping', 'tools/list']) assert.equal((await rpc(token, method)).status, 200, method)
+    const ready = await bed.call('POST', '/mcp', bearer(token), { jsonrpc: '2.0', method: 'notifications/initialized' })
+    assert.equal(ready.status, 202, ready.text)
+    const recalled = ok(await tool(token, 'recall', { query: word, depth: 'deep' }))
+    for (const [id, seen] of [[own, false], [work, false], [open, true], [granted, true]] as const) assert.equal(recalled.includes(id), seen, `${id}\n${recalled}`)
+    assert.match((await tool(token, 'get_entry', { id: own })).text, /^No entry /)
+    assert.equal(w.one(`select count(*)::int as n from memory.retrieval where owner_id = $owner and mcp_session = '${chat.id}'`).n, 0, 'the call is not booked on the other chat')
+    const wrote = idOf(ok(await tool(token, 'remember', note(`Headerless ${nonce()}`))))
+    assert.deepEqual(w.one(`select agent, session = '${chat.id}' as theirs from memory.entry_provenance where owner_id = $owner and entry_id = '${wrote}'`), { agent: registered.length ? '(unregistered)' : 'agent', theirs: false })
+    if (registered.length) {
+      // It could be either agent, so it isn't let keep a note to its author at all.
+      const refused = await tool(token, 'remember', note(`Alone ${nonce()}`, { readers: '@author' }))
+      assert.deepEqual([refused.error, /^Register with register_agent /.test(refused.text)], [true, true], refused.text)
+      return
+    }
+    // Two such calls can be two chats, so neither reads what the other kept to its author.
+    const alone = ok(await tool(token, 'remember', note(`Alone ${nonce()}`, { readers: '@author' })))
+    assert.match(alone, /Visible to: only the person/)
+    assert.match((await tool(token, 'get_entry', { id: idOf(alone) })).text, /^No entry /)
+  })
+}
+
+test('an app with one registered agent that sends no session id is that agent, with nothing of its chats', { skip: SKIP }, async () => {
+  const w = world('sole'), token = w.app('client-one'), principal = 'oauth:client-one'
   const chat = await w.session(token, 'claude-ai')
   ok(await chat.send('register_agent', { name: 'evaluator', context: 'work', surface: 'claude.ai', description: 'Grades.' }))
   const word = marker()
@@ -784,20 +822,40 @@ test('an app that sends no session id is served as no one: its tools work, and n
   const open = idOf(ok(await chat.send('remember', note(`Open ${word}`, { body: `The ${word} open rule.`, context: 'general', transferability: 'general' }))))
   w.group('apps', [`principal:${principal}`])
   const granted = idOf(ok(await chat.send('remember', note(`Group ${word}`, { body: `The ${word} group rule.`, context: 'general', transferability: 'general', readers: 'apps' }))))
-  // The newest chat of the app has a repo and a name of its own, and neither is the caller's.
-  for (const method of ['ping', 'tools/list']) assert.equal((await rpc(token, method)).status, 200, method)
-  const ready = await bed.call('POST', '/mcp', bearer(token), { jsonrpc: '2.0', method: 'notifications/initialized' })
-  assert.equal(ready.status, 202, ready.text)
-  const recalled = ok(await tool(token, 'recall', { query: word, depth: 'deep' }))
-  for (const [id, seen] of [[own, false], [work, false], [open, true], [granted, true]] as const) assert.equal(recalled.includes(id), seen, `${id}\n${recalled}`)
-  assert.match((await tool(token, 'get_entry', { id: own })).text, /^No entry /)
-  assert.equal(w.one(`select count(*)::int as n from memory.retrieval where owner_id = $owner and mcp_session = '${chat.id}'`).n, 0, 'the call is not booked on the other chat')
-  const wrote = idOf(ok(await tool(token, 'remember', note(`Headerless ${nonce()}`))))
-  assert.deepEqual(w.one(`select agent, session = '${chat.id}' as theirs from memory.entry_provenance where owner_id = $owner and entry_id = '${wrote}'`), { agent: 'agent', theirs: false })
-  // Two such calls can be two chats, so neither reads what the other kept to its author.
+  ok(await tool(token, 'recall', { query: word, depth: 'deep' }))
+  for (const id of [own, work, open, granted]) assert.match(ok(await tool(token, 'get_entry', { id })), new RegExp(word))
   const alone = ok(await tool(token, 'remember', note(`Alone ${nonce()}`, { readers: '@author' })))
-  assert.match(alone, /Visible to: only the person/)
-  assert.match((await tool(token, 'get_entry', { id: idOf(alone) })).text, /^No entry /)
+  assert.match(alone, /Visible to: only evaluator on this credential\./)
+  assert.match(ok(await tool(token, 'get_entry', { id: idOf(alone) })), /Alone/)
+  assert.deepEqual(w.one(`select agent, session = '${chat.id}' as theirs from memory.entry_provenance where owner_id = $owner and entry_id = '${idOf(alone)}'`), { agent: 'evaluator', theirs: false })
+
+  // It is the agent, and still none of its chats: no recall is booked on one, and a quest one holds is neither renewed nor finished.
+  assert.equal(w.one(`select count(*)::int as n from memory.retrieval where owner_id = $owner and mcp_session = '${chat.id}'`).n, 0)
+  const quest = questOf(ok(await chat.send('post_quest', { title: `Q ${nonce()}`, brief: 'B.', done_when: 'D.' })))
+  ok(await chat.send('claim_quest', { id: quest }))
+  exec(`update memory.quest set lease_until = now() + interval '10 minutes' where id = ${quest}`)
+  for (const [name, args] of [['complete_quest', { id: quest, evidence: 'Done.', entry_id: open }], ['abandon_quest', { id: quest, reason: 'No.' }], ['claim_quest', { id: quest }]] as const) {
+    const r = await tool(token, name, args)
+    assert.equal(r.error, true, `${name}: ${r.text}`)
+  }
+  assert.deepEqual(w.one(`select state, claimed_session = '${chat.id}' as theirs, lease_until <= now() + interval '10 minutes' as kept from memory.quest where id = ${quest}`), { state: 'claimed', theirs: true, kept: true })
+
+  // Another credential's agent stays out, and naming a chat that isn't the app's own is still a 404.
+  const box = w.computer(), theirs = await w.session(box.token)
+  for (const session of [randomUUID(), theirs.id]) {
+    const r = await rpc(token, 'tools/call', { name: 'get_entry', arguments: { id: own } }, session)
+    assert.equal(r.status, 404, r.text)
+    assert.equal(JSON.parse(r.text).error.code, -32001)
+  }
+  assert.match((await tool(box.token, 'get_entry', { id: own })).text, /^No entry /)
+
+  // Shut out, it reads nothing restricted without a session either: neither the group's note nor its own.
+  const shut = await w.me('POST', '/access/principals', { principal, quarantined: true, reason: 'Lost account.' })
+  assert.equal(shut.status, 200, shut.text)
+  for (const id of [own, granted, idOf(alone)]) assert.match((await tool(token, 'get_entry', { id })).text, /^No entry /)
+  const after = ok(await tool(token, 'recall', { query: word, depth: 'deep' }))
+  for (const id of [own, granted]) assert.ok(!after.includes(id), `${id}\n${after}`)
+  assert.match(ok(await tool(token, 'get_entry', { id: open })), new RegExp(word))
 })
 
 test('a session id nobody opened, or another credential did, is a 404 that asks for a new one', { skip: SKIP }, async () => {
