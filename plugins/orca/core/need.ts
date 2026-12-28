@@ -49,8 +49,10 @@ export function needText({ kind, questions, actions, comments }: Need): string {
  * The person has just answered everything, and the chat gets a minute to pick it up. Until then Orca still calls it stopped,
  * and saying it waits would ask the person for something they've done.
  */
+export const justAnswered = (answers: Answers, now = Date.now()) =>
+  Object.values(answers).some((a) => a.phase === "sending" || (a.phase === "sent" && now - Date.parse(a.at) < START_WAIT_MS));
 export function handedOver(need: Need, answers: Answers, now = Date.now()): boolean {
-  return !need.questions && !need.actions && Object.values(answers).some((a) => a.phase === "sending" || (a.phase === "sent" && now - Date.parse(a.at) < START_WAIT_MS));
+  return !need.questions && !need.actions && justAnswered(answers, now);
 }
 /** The stamp to show, so "Waiting for you" always has something to press beside it. */
 export const stampNow = <S extends Stamp | "DONE" | null>(stamp: S, need: Need, answers: Answers, now = Date.now()): S | "WORKING" =>

@@ -1,6 +1,6 @@
 // A sheet: the work on one quest, drawn from the file its agent writes, and answered by clicking.
 import { type Answer, answerKey, type Answers, type Block, hides, placeOf, readFile, type Sheet, type Stage, type Step, stepsMessage, tally, visible } from "../core/sheet.ts";
-import type { SheetData } from "../worker.ts";
+import type { SheetData } from "../core/views.ts";
 import { ask, face, h, svg } from "./dom.ts";
 import { planEl } from "./plan.ts";
 import { reviewEl, type ReviewView } from "./review.ts";
@@ -38,6 +38,13 @@ const NARROW = matchMedia("(max-width: 860px)");
 export function showSheet(root: HTMLElement, first: string) {
   let sheet: Sheet | null = null, broken = "", raw = "";
   let data: SheetData = { linked: false, stamp: null, answers: {}, said: "", lost: false };
+  // A delayed read must not overwrite an answer, a worker notification or a newer read.
+  let sequence = 0, applied = 0, link: "checking" | "failed" | "checked" = "checking";
+  const replying = new Set<string>();
+  const keep = (answers: Answers) => {
+    applied = ++sequence;
+    data.answers = answers;
+  };
   /** The launch an unreadable file still names, so its chat can be told to fix it. */
   let loose = "";
   const launchId = () => sheet?.launch || loose;
@@ -55,20 +62,31 @@ export function showSheet(root: HTMLElement, first: string) {
   const offering = () => { const { stamp, need } = standing(); return [stamp, need?.kind, sheet && startOf(sheet.plan, data.answers, data.stamp, asking)].join(); };
   const answered = (key: string) => data.answers[key];
 
+  // Allow for the board lookup and Orca's retry by request id, as the wall does.
+  const dispatch = (name: string, input: object) => ask<Answer>(name, input, 180_000);
+
   async function reply(key: string, said: string, send: () => Promise<Answer>) {
     if (!live() || answered(key)?.phase === "sending") return;
-    data.answers = { ...data.answers, [key]: { said, at: "", phase: "sending" } };
+    const launch = launchId();
+    replying.add(key);
+    keep({ ...data.answers, [key]: { said, at: "", phase: "sending" } });
     says = "";
     draw();
+    let receipt: Answer;
     try {
-      data.answers = { ...data.answers, [key]: await send() };
+      receipt = await send();
     } catch (e) {
-      data.answers = { ...data.answers, [key]: { said, at: "", phase: "refused", error: (e as Error).message } };
+      receipt = { said, at: "", phase: "refused", error: (e as Error).message };
     }
-    says = answered(key)?.error ?? "";
+    if (launch !== launchId()) return;
+    replying.delete(key);
+    // Merge into what's on screen now. Another question may have been answered during the wait.
+    keep({ ...data.answers, [key]: receipt });
+    if (key === REPLY && receipt.phase === "refused" && said !== "Carry on" && !writing) writing = { key, draft: said };
+    says = receipt.error ?? "";
     draw();
   }
-  const answer = (key: string, said: string, message: string) => reply(key, said, () => ask<Answer>("sheet.answer", { launch: sheet!.launch, key, said, message }));
+  const answer = (key: string, said: string, message: string) => reply(key, said, () => dispatch("sheet.answer", { launch: sheet!.launch, key, said, message }));
 
   /** Answers to click. The one that was chosen carries the stamp. */
   const choices = (key: string, options: { said: string; label: string; text: string; go?: () => void }[]) => {
@@ -117,9 +135,11 @@ export function showSheet(root: HTMLElement, first: string) {
     }
     try {
       const held = await ask<Answer>("sheet.hold", { launch, key, said });
+      if (launch !== launchId()) return;
       const { [key]: _, ...rest } = data.answers;
-      data.answers = said ? { ...rest, [key]: held } : rest, says = "";
+      keep(said ? { ...rest, [key]: held } : rest), says = "";
     } catch (e) {
+      if (launch !== launchId()) return;
       // Nothing was kept, so the words go back where they were typed.
       writing = { key, draft: said }, says = (e as Error).message;
     }
@@ -133,7 +153,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const key = go ? startKey(sheet!.plan) : answerKey("step", "send", message, ...notes.map((s) => answered(stepKey(s)).at));
     // A Start the chat took and then sat on goes out again under the same key.
     const again = go && answered(key)?.phase === "sent";
-    void reply(key, go ? "start" : "send", () => ask<Answer>("sheet.answer", { launch: sheet!.launch, key, said: go ? "start" : "send", message, held: Object.keys(held), comments: held, again }));
+    void reply(key, go ? "start" : "send", () => dispatch("sheet.answer", { launch: sheet!.launch, key, said: go ? "start" : "send", message, held: Object.keys(held), comments: held, again }));
   }
   const whenEl = () => h("span", { class: "when", role: "radiogroup", "aria-label": "When it's read" }, ...([[false, "Now"], [true, "After this step"]] as const).map(([v, text]) =>
     h("label", null, h("input", { type: "radio", name: "when", checked: later === v, onchange: () => void (later = v) }), text)));
@@ -262,7 +282,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const key = answerKey("action", block.text), odd = hides(block.text);
     return h("div", { class: "s ask" }, h("h2", null, block.tool ? "Approve this?" : "Approve this command?"), h("p", null, odd ? "It has characters that don't show, so it can't be approved." : block.why || "It leaves your computer."), h("pre", { class: "cmd" }, visible(block.text)),
       ...choices(key, [
-        { said: "approve", label: "Approve once", text: "", go: odd ? undefined : () => void reply(key, "approve", () => ask<Answer>("sheet.approve", { launch: sheet!.launch, key, text: block.text })) },
+        { said: "approve", label: "Approve once", text: "", go: odd ? undefined : () => void reply(key, "approve", () => dispatch("sheet.approve", { launch: sheet!.launch, key, text: block.text })) },
         { said: "no", label: "Don't run it", text: "", go: () => void answer(key, "no", `don't run this:\n\n${block.text}`) },
       ]));
   }
@@ -300,13 +320,13 @@ export function showSheet(root: HTMLElement, first: string) {
     if (past && sheet!.plan[base / 1000 - 1]?.state === "now") past = false;
     const main: HTMLElement[] = [], side: HTMLElement[] = [], folded: HTMLElement[] = [], call: HTMLElement[] = [], pairs: HTMLElement[] = [], used = new Set<Block>();
     // Questions and findings about lines of one code block stand beside it. The same number is on the finding and on its line.
-    const about = blocks.flatMap((b, n) => (b.type === "decision" && b.at && !past ? [{ b, n, at: [b.at] }] : b.type === "findings" ? [{ b, n, at: b.items.map((f) => f.at).filter(Boolean) }] : []));
+    const about = blocks.flatMap<{ b: Decision | Findings; n: number; at: string[] }>((b, n) => (b.type === "decision" && b.at && !past ? [{ b, n, at: [b.at] }] : b.type === "findings" ? [{ b, n, at: b.items.map((f) => f.at).filter(Boolean) }] : []));
     const c = blocks.findIndex((x) => x.type === "code" && !x.passed && about.some((a) => a.at.some((p) => x.states.some((_, k) => placeOf(x, p, k) >= 0))));
     if (c >= 0) {
       const code = blocks[c] as Code, tags = new Map<number, number[]>(), left: HTMLElement[] = [], asks = about.some((a) => a.b.type === "decision");
       let num = 1;
       for (const { b, n, at } of about.sort((x, y) => Number(x.b.type === "findings") - Number(y.b.type === "findings"))) {
-        left.push(b.type === "decision" ? decisionEl(b, base + n, num) : findingsEl(b as Findings, asks, num));
+        left.push(b.type === "decision" ? decisionEl(b, base + n, num) : findingsEl(b, asks, num));
         at.forEach((p, k) => {
           const i = placeOf(code, p, shown.get(base + c) ?? 0);
           if (i >= 0) tags.set(i, [...(tags.get(i) ?? []), num + k]);
@@ -370,8 +390,10 @@ export function showSheet(root: HTMLElement, first: string) {
 
   function draw() {
     const focus = document.activeElement?.getAttribute("data-focus"), scrolled = [...root.querySelectorAll<HTMLElement>("[data-log]")].map((e) => [e.dataset.log!, e.scrollTop] as const);
-    const { stamp: stands, need } = standing(), linked = h("p", { class: "aside" }, "This sheet isn't linked to a chat the desk started, so it can't be answered. ", h("button", { class: "link", onclick: () => void ask("wall.show").catch((e: Error) => (says = e.message, draw())) }, "Open the wall"));
-    const stuck = need?.kind === "reply" ? stuckEl({ said: data.said, lost: data.lost, last: answered(REPLY), stamp: (a) => stamp(...STAMPS[a.phase]), field: (go) => field(REPLY, "reply", "Tell it what to do", "Send", go), reply: (said) => void reply(REPLY, said || "Carry on", () => ask<Answer>("quest.reply", { launch: launchId(), said })), restart }) : null;
+    const { stamp: stands, need } = standing();
+    const linked = launchId() && link !== "checked" ? h("p", { class: "aside" }, link === "checking" ? "Checking the chat…" : "Couldn't check the chat. Trying again…")
+      : h("p", { class: "aside" }, "This sheet has no current chat to answer. ", h("button", { class: "link", onclick: () => void ask("wall.show").catch((e: Error) => (says = e.message, draw())) }, "Open the wall"));
+    const stuck = need?.kind === "reply" ? stuckEl({ said: data.said, lost: data.lost, last: answered(REPLY), stamp: (a) => stamp(...STAMPS[a.phase]), field: (go) => field(REPLY, "reply", "Tell it what to do", "Send", go), reply: (said) => void reply(REPLY, said || "Carry on", () => dispatch("quest.reply", { launch: launchId(), said })), restart }) : null;
     if (!sheet) {
       offered = offering();
       root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, broken)), h("div", { class: "side" }, stands ? stamp(stands, stands === "WAITING FOR YOU" ? "" : "dim") : null)),
@@ -383,7 +405,7 @@ export function showSheet(root: HTMLElement, first: string) {
     offered = offering();
     // Before the work begins, Start says what the chat waits for. After that the chat's own stamp stands beside it.
     const state = stands && !(plan.length && !going && startOf(plan, data.answers, data.stamp, waiting)) ? stamp(stands, stands === "DONE" ? "ok" : stands === "WAITING FOR YOU" ? "" : "dim") : null;
-    if (!data.linked && (call.length || pairs.length || plan.length)) call.push(linked);
+    if (!data.linked && stands !== "DONE" && (call.length || pairs.length || plan.length)) call.push(linked);
     // The sheet's own words may name a button that isn't there, so they go when there's nothing on it to press.
     const needs = stuck ? "The chat stopped without asking you anything." : sheet.needs || (waiting ? `${waiting > 1 ? `${waiting} questions need` : "1 question needs"} your answer.` : "");
     const now = plan.find((s) => s.state === "now");
@@ -407,21 +429,30 @@ export function showSheet(root: HTMLElement, first: string) {
   async function look() {
     const launch = launchId();
     if (document.hidden || !launch) return;
+    const reading = ++sequence;
     try {
       const next = await ask<SheetData>("sheet.read", { launch });
-      if (launch !== launchId()) return;
-      if (JSON.stringify(next) === JSON.stringify(data)) return void (live() && offering() !== offered && draw());
-      // A click made while this was being read is newer than what it says.
-      for (const [key, a] of Object.entries(data.answers)) if (a.phase === "sending") next.answers[key] = a;
+      if (launch !== launchId() || reading < applied) return;
+      applied = reading;
+      const checked = link === "checked";
+      link = "checked";
+      if (checked && JSON.stringify(next) === JSON.stringify(data)) return void (live() && offering() !== offered && draw());
+      // Protect only clicks still awaiting this page's reply. A worker restart can turn a saved "sending" into "unsure".
+      for (const key of replying) if (data.answers[key]?.phase === "sending") next.answers[key] = data.answers[key];
       data = next;
       draw();
-    } catch { /* The next look tries again. */ }
+    } catch {
+      if (launch === launchId() && reading > applied && link !== "checked") link = "failed", draw();
+    }
   }
   function update(text: string) {
     const file = readFile(text);
     raw = text;
     if (file.kind === "sheet") {
-      if (file.launch !== sheet?.launch) data = { linked: false, stamp: null, answers: {}, said: "", lost: false };
+      if (file.launch !== sheet?.launch) {
+        data = { linked: false, stamp: null, answers: {}, said: "", lost: false };
+        replying.clear(), link = "checking", applied = ++sequence;
+      }
       sheet = file, broken = "";
     } else if (file.kind === "broken") broken = file.why, loose = /"launch"\s*:\s*"([^"]{1,64})"/.exec(text)?.[1] ?? "";
     draw();
@@ -429,7 +460,7 @@ export function showSheet(root: HTMLElement, first: string) {
   }
   const heard = orca.plugin.on("answers", (p) => {
     const { launch, answers } = p as { launch: string; answers: Answers };
-    if (launch === launchId()) data.answers = answers, draw();
+    if (launch === launchId()) keep(answers), draw();
   });
   NARROW.addEventListener("change", draw);
   const timer = setInterval(look, 15_000);

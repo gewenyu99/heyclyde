@@ -85,7 +85,7 @@ test("setup turns a bot into Clyde once, keeps the person's changes, and its gua
 test("doctor names what's still missing, and passes once setup and the picture are done", async () => {
   const { clyde } = fakeClyde([quest(1), quest(2, { project: "a/elsewhere" })]), { orca, plugins } = fakeOrca(), home = tempHome(), root = tempDir(), d = { clyde, orca, home, repos: REPOS, codex: async () => codex };
   let codex: string | null = "Codex can't be asked about Clyde's guard: no codex here";
-  const left = async (version = "9.9.9") => (await doctor(d, version)).text.match(/^todo.*/gm) ?? [];
+  const left = async (version = "9.9.9"): Promise<string[]> => (await doctor(d, version)).text.match(/^todo.*/gm) ?? [];
   assert.match((await left("10.0.0")).join("\n"), /The plugin is 9\.9\.9, and this checkout is 10\.0\.0.*\n.*Make a bot called Clyde/);
   botFolder(root), installScripts(join(dirname(fileURLToPath(import.meta.url)), ".."), home.app);
   await setup({ orca, home }, "Clyde", root, process.execPath);

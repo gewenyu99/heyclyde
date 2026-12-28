@@ -3,13 +3,13 @@
 
 /** A quest as list_quests {show: "board"} gives it. */
 export type Quest = {
-  id: number; title: string; brief: string; done_when: string; priority: string; state: string; claimed_by: string | null;
+  id: number; title: string; brief: string; done_when: string; priority: string; state: string; claimed_by: string | null; claim_revision?: string;
   project: string | null; assignee: string; tags: string[]; pile_rank: number | null; started_at: string | null;
   started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean; created_at: string; updated_at: string;
 };
 
 /** The claim as displayed when a restart was offered. A direct reclaim can keep started_at. */
-export const claimVersion = (q: Quest) => JSON.stringify([q.claimed_by, q.updated_at, q.lease_until]);
+export const claimVersion = (q: Quest) => JSON.stringify([q.claimed_by, q.updated_at, q.lease_until, q.claim_revision]);
 
 /** One start, saved before Orca is asked for anything. */
 export type Launch = {

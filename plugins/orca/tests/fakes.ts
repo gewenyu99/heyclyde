@@ -35,6 +35,14 @@ export function fakeClyde(quests: Quest[], now = () => Date.now()) {
       pile.forEach((x, i) => void (x.pile_rank = i + 1));
       return structuredClone({ quest: q });
     }
+    if (tool === "restart_quest") {
+      const q = by(args.id);
+      if (q.state !== "claimed" || !q.claim_revision || q.claim_revision !== args.revision || q.started_at !== args.started_at)
+        throw new Error("The quest changed. Refresh the wall before restarting.");
+      delete q.claim_revision;
+      return structuredClone({ quest: Object.assign(q, { state: "open", claimed_by: null, lease_until: null, stopped_at: null,
+        started_at: new Date(now()).toISOString(), started_from: "desk" }), again: false });
+    }
     if (tool !== "start_quest") throw new Error(`Unknown tool ${tool}`);
     if (args.refused) {
       const q = by(args.id);
@@ -58,7 +66,7 @@ export function fakeClyde(quests: Quest[], now = () => Date.now()) {
   return { clyde, calls, by };
 }
 
-export function fakeOrca(answers: { launch?: () => Reply; create?: (args: string[]) => Reply; send?: (args: string[]) => Reply | Promise<Reply> } = {}) {
+export function fakeOrca(answers: { repos?: { id: string; path: string }[]; launch?: () => Reply; create?: (args: string[]) => Reply; send?: (args: string[]) => Reply | Promise<Reply> } = {}) {
   const calls: string[][] = [], agents: { orcaSessionId: string; kind: string; state: string; worktreeId: string; lastAssistantMessage?: string }[] = [], automations: { id: string; name: string }[] = [];
   const plugins = [{ pluginKey: "local.other", version: "1.0.0", status: "running" }, { pluginKey: "someone.clyde", version: "9.9.9", status: "running" }];
   const flag = (args: string[], name: string) => args[args.indexOf(name) + 1];
@@ -67,6 +75,7 @@ export function fakeOrca(answers: { launch?: () => Reply; create?: (args: string
     await new Promise((r) => setTimeout(r, 1));
     const ok = (result: any): Reply => ({ ok: true, result });
     switch (args.slice(0, 2).join(" ")) {
+      case "repo list": return ok({ repos: answers.repos ?? [] });
       case "agent list": return ok({ agents: structuredClone(agents), truncated: false });
       case "worktree create": return answers.create?.(args) ?? ok({ worktree: { id: `r::/ws/${flag(args, "--name")}`, path: `/ws/${flag(args, "--name")}` } });
       case "worktree list": return ok({ worktrees: [{ path: "/home/ws", hostId: "local" }] });

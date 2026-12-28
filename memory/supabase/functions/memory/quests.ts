@@ -314,8 +314,9 @@ export async function openDeviceBoard(args: Record<string, unknown>) {
   const limit = Number(args.limit ?? 50);
   if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Refused("Board page size must be 1 to 50.");
   await reopenExpired();
-  const rows = await sql`select * from memory.quest where owner_id = memory.owner_default() and id > ${after} order by id limit ${limit + 1}`;
-  const quests = rows.slice(0, limit).map(boardQuest);
+  const rows = await sql`select *, xmin::text as revision from memory.quest where owner_id = memory.owner_default() and id > ${after} order by id limit ${limit + 1}`;
+  // Only the desk sees this optimistic concurrency check. A renewal or replacement invalidates it.
+  const quests = rows.slice(0, limit).map((q) => q.state === "claimed" ? { ...boardQuest(q), claim_revision: q.revision } : boardQuest(q));
   return JSON.stringify({ quests, after: rows.length > limit ? quests.at(-1)!.id : null });
 }
 
@@ -410,7 +411,9 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
       if (dispatched) throw new Refused(`Finish or release dispatched quest #${dispatched.id} before claiming another.`);
     }
     const match = questMatches(whoToQuestAgent(who), q, { checkAssignee: true });
+    // A direct claim after a stop belongs to a different chat. A fresh desk start already cleared stopped_at.
     const [c] = await tx`update memory.quest set state = 'claimed', claimed_by = ${who.name}, claimed_device = ${who.principal},
+        started_at = case when stopped_at is null then started_at end, started_from = case when stopped_at is null then started_from end,
         dispatch_id = case when ${mine} then dispatch_id end, dispatch_run = case when ${mine} then dispatch_run end,
         claimed_session = ${who.session}, claimed_at = coalesce(case when ${mine} then claimed_at end, now()),
         lease_minutes = ${minutes}, lease_until = now() + make_interval(mins => ${minutes}::int), updated_at = now()
@@ -443,7 +446,7 @@ export type HeldLease = { id: number; lease_until: Date };
 export async function renewLeases(name: string, principal: string, session: string | null, db: Sql = sql): Promise<HeldLease[]> {
   const rows = await db`
     with held as (
-      select q.id, q.lease_until,
+      select q.id, q.xmin as revision, q.lease_until,
         least(now() + make_interval(mins => coalesce(q.lease_minutes, ${LEASE_MINUTES})::int),
           coalesce((select max(n.created_at) from memory.quest_note n
             where n.owner_id = q.owner_id and n.quest_id = q.id and n.author = q.claimed_by and n.kind in ('claim', 'progress')),
@@ -455,9 +458,12 @@ export async function renewLeases(name: string, principal: string, session: stri
     renewed as (
       update memory.quest q set lease_until = h.target, updated_at = now()
       from held h
-      where q.owner_id = memory.owner_default() and q.id = h.id and h.target > h.lease_until + interval '1 minute'
+      -- A release or a different chat's claim can commit while this update waits for the row.
+      where q.owner_id = memory.owner_default() and q.id = h.id and q.xmin = h.revision
+        and h.target > h.lease_until + interval '1 minute'
       returning q.id, q.lease_until)
-    select h.id, coalesce(r.lease_until, h.lease_until) as lease_until from held h left join renewed r on r.id = h.id`;
+    select h.id, coalesce(r.lease_until, h.lease_until) as lease_until from held h left join renewed r on r.id = h.id
+    where r.id is not null or h.target <= h.lease_until + interval '1 minute'`;
   return rows.map((r) => ({ id: Number(r.id), lease_until: new Date(r.lease_until) }));
 }
 
@@ -748,7 +754,7 @@ export async function dispatchQuest(who: Who, args: Record<string, unknown>) {
     if (!candidate || action === "peek") return candidate ? describe(candidate) : "null";
     if (Number(candidate.id) !== questId(args.id)) throw new Refused("Offer changed. Refresh the board.");
     const [claimed] = await tx`update memory.quest set state = 'claimed', claimed_by = ${who.name}, claimed_device = ${who.principal},
-      claimed_session = ${who.session}, claimed_at = now(), lease_minutes = 120, lease_until = now() + interval '2 hours',
+      started_at = null, started_from = null, claimed_session = ${who.session}, claimed_at = now(), lease_minutes = 120, lease_until = now() + interval '2 hours',
       updated_at = now(), dispatch_id = gen_random_uuid(), dispatch_run = null
       where id = ${candidate.id} and state = 'open' and xmin::text = ${candidate.revision} returning *`;
     if (!claimed) throw new Refused("Quest changed or was already claimed.");

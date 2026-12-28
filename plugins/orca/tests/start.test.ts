@@ -176,11 +176,13 @@ test("starting it by hand says there's no checkout", async () => {
 
 // It once opened Claude on a quest meant for Codex, and the wrong agent did the work.
 for (const from of ["desk", "pile"] as const) {
-  test(`a quest for Codex opens Codex on Astra from the ${from}, behind Codex's guard, and any other opens Claude`, async () => {
-    const d = desk([quest(1, { assignee: "codex", pile_rank: 1 }), quest(2, { pile_rank: 2 }), quest(3, { assignee: "claude-code", pile_rank: 3 })]);
+  test(`a quest for Codex opens Codex on Astra from the ${from}, behind Codex's guard, and other quests open Opus 5.6 medium`, async () => {
+    const d = desk([quest(1, { assignee: "codex", pile_rank: 1 }), quest(2, { assignee: from === "pile" ? "claude-code" : "any", pile_rank: 2 })]);
     for (const id of [1, 2]) assert.equal((await start(d.deps, from === "pile" ? { from } : { from, id })).state, "started");
-    const opened = d.orca.calls.filter((a) => a[1] === "launch").map((a) => [a[a.indexOf("--agent") + 1], a.includes("--model") ? a[a.indexOf("--model") + 1] : null]);
-    assert.deepEqual(opened, [["codex", "gpt-6.3-astra"], ["claude", null]]);
+    const opened = d.orca.calls.filter((a) => a[1] === "launch").map((a) =>
+      ["--agent", "--model", "--effort"].map((flag) => a.includes(flag) ? a[a.indexOf(flag) + 1] : null));
+    const opus = ["claude", "claude-opus-5-6", "medium"];
+    assert.deepEqual(opened, [["codex", "gpt-6.3-astra", null], opus]);
     assert.deepEqual(d.agents, ["codex", "claude"]);
   });
 }
@@ -274,4 +276,53 @@ test("pickup starts a quest that names no repo when its title or the person says
   assert.deepEqual(left, left.toSorted((a, b) => a - b));
   assert.deepEqual([1, 2, 4].map((id) => d.clyde.by(id).project), [null, "a/c", "a/b"]);
   assert.equal((await start(d.deps, { from: "pile" })).launch!.quest, 3);
+});
+
+test("restart keeps the claim on a full disk, missing repo or server without atomic restart", async () => {
+  for (const stop of ["disk", "repo", "server"]) {
+    const restart = { started_at: "2026-12-23T09:00:00.000Z", revision: "41", checkChat: async () => {} };
+    const d = desk([quest(1, { state: "claimed", claimed_by: "holder", claim_revision: "41", started_at: restart.started_at,
+      project: stop === "repo" ? "missing/repo" : "a/b" })], {}, { freeGb: stop === "disk" ? 2 : 100 });
+    const clyde = async (tool: string, args: Record<string, unknown>) => {
+      if (tool === "restart_quest") throw new Error("Unknown tool restart_quest");
+      return d.deps.clyde(tool, args);
+    };
+    const launch = start({ ...d.deps, clyde }, { from: "desk", id: 1, restart });
+    if (stop === "server") await assert.rejects(launch, /Unknown tool/);
+    else assert.equal((await launch).state, "nothing");
+    assert.equal(d.clyde.by(1).claimed_by, "holder");
+    assert.deepEqual(d.clyde.calls.filter(([tool]) => tool !== "list_quests"), []);
+    assert.equal(d.orca.count("agent launch"), 0);
+  }
+});
+
+test("a restart reserves once, keeps the old workspace, and refuses a competing replacement", async () => {
+  const restart = { started_at: "2026-12-23T09:00:00.000Z", revision: "41", checkChat: async () => {} };
+  for (const replace of [true, false]) {
+    const d = desk([quest(1, { state: "claimed", claimed_by: "holder", claim_revision: "41", started_at: restart.started_at })]);
+    const clyde = async (tool: string, args: Record<string, unknown>) => {
+      if (replace && tool === "restart_quest") Object.assign(d.clyde.by(1), { claim_revision: "42", claimed_by: "replacement" });
+      return d.deps.clyde(tool, args);
+    };
+    const attempt = start({ ...d.deps, clyde }, { from: "desk", id: 1, restart });
+    if (replace) {
+      await assert.rejects(attempt, /changed/);
+      assert.equal(d.clyde.by(1).claimed_by, "replacement");
+    } else {
+      assert.equal((await attempt).state, "started");
+      assert.equal((await start(d.deps, { from: "desk", id: 1 })).state, "again");
+    }
+    assert.equal(d.orca.count("agent launch"), replace ? 0 : 1);
+    assert.equal(d.orca.count("worktree rm"), 0);
+    assert.equal(d.clyde.calls.some(([name]) => name === "move_quest"), false);
+  }
+});
+
+test("a direct bot start cannot send an Only you quest to an agent", async () => {
+  const d = desk([quest(1, { only_you: true })]);
+  const result = await start(d.deps, { from: "desk", id: 1 });
+  assert.equal(result.state, "nothing");
+  assert.match(result.reason, /person/);
+  assert.equal(d.orca.count("worktree create"), 0);
+  assert.equal(d.clyde.calls.some(([tool]) => tool === "start_quest"), false);
 });

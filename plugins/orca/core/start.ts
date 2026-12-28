@@ -11,6 +11,7 @@ import { agentFor, type Chats, type Launch, type Quest, waitingIds } from "./wal
 import { guardWorkspace } from "./workspace.ts";
 
 export const MIN_FREE_GB = 10, REFUSALS = 3, CODEX_MODEL = "gpt-6.3-astra";
+export const CLAUDE_MODEL = "claude-opus-5-6", CLAUDE_EFFORT = "medium";
 
 export type Deps = {
   clyde: Clyde; orca: Orca; home: Home;
@@ -69,7 +70,7 @@ async function settle({ orca, home }: Deps) {
 }
 
 /** `repos` are the ones the person picked just now, the one the chat starts in first. */
-type Ask = { from: "pile" } | { from: "desk"; id: number; repos?: string[] };
+type Ask = { from: "pile" } | { from: "desk"; id: number; repos?: string[]; restart?: { started_at: string; revision: string; checkChat: () => Promise<void> } };
 export async function start(deps: Deps, ask: Ask): Promise<Outcome> {
   return await deps.home.locked(() => startLocked(deps, ask));
 }
@@ -99,9 +100,20 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
     // Asked before the quest is taken, so it keeps its place in the pile.
     const it = (await readBoard(clyde)).find((q) => q.id === ask.id);
     const not = (why: string): Outcome => ({ state: "nothing", reason: `#${it!.id} ${it!.title} didn't start. ${why}.` });
+    if (it?.only_you) return not("Only the person can do this quest");
     if (it && !agentFor(it)) return not(`It's for ${it.assignee}, and the desk can only start Claude and Codex, because its guard doesn't work in other agents yet`);
     const main = it && (picked?.[it.id] || !it.project) ? reposOf(repos, it, picked)[0] : undefined;
-    taken = await clyde("start_quest", { from: "desk", id: ask.id, ...(main ? { project: main.slug } : {}) });
+    if (ask.restart) {
+      if (!it || it.state !== "claimed" || it.claim_revision !== ask.restart.revision || it.started_at !== ask.restart.started_at)
+        throw new Error("The quest changed. Refresh the wall before restarting.");
+      // Orca may have resumed this chat while the desk waited for another launch or a checkout.
+      await ask.restart.checkChat();
+      if (!reposOf(repos, it, picked).length) return not("Choose a checkout on this computer first");
+      // No fallback to move_quest: a stale client could release a different chat's claim.
+      taken = await clyde("restart_quest", { id: ask.id, started_at: ask.restart.started_at, revision: ask.restart.revision });
+    } else {
+      taken = await clyde("start_quest", { from: "desk", id: ask.id, ...(main ? { project: main.slug } : {}) });
+    }
   }
   const quest = taken.quest;
   if (!quest) return { state: "nothing", reason: WHY[taken.reason ?? ""] ?? "Clyde had nothing to start." };
@@ -171,7 +183,9 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
 
   // Codex skips a hook the person hasn't trusted. The chat starts anyway, and is told to hold the rule itself.
   const guarded = agent !== "codex" || (await (deps.codex ?? (() => codexNeeds(home)))()) === null;
-  const reply = await orca(["agent", "launch", "--agent", agent, ...(agent === "codex" ? ["--model", CODEX_MODEL] : []), "--surface", "chat", "--worktree", `path:${workspace}`, "--prompt", questPrompt(launch, home.app, guarded)], 60_000);
+  // A quest is a workspace chat, so Orca doesn't inherit the bot's default for it.
+  const model = agent === "codex" ? ["--model", CODEX_MODEL] : ["--model", CLAUDE_MODEL, "--effort", CLAUDE_EFFORT];
+  const reply = await orca(["agent", "launch", "--agent", agent, ...model, "--surface", "chat", "--worktree", `path:${workspace}`, "--prompt", questPrompt(launch, home.app, guarded)], 60_000);
   if (!reply.ok && reply.sure) return refused(`Orca refused the chat: ${reply.error}`);
   const chat = chatOf(reply) ?? (await readChats(orca)).at(workspace);
   if (!chat) {

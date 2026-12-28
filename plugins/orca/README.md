@@ -38,7 +38,7 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 - **The trash** takes any note you drop on it, or press Backspace on the note. No agent can take a quest in the trash. Click the bin to take one back. It holds the last 30.
 - **Pickup is off** until you flip the switch on the pile. Turning it on makes one Orca automation, "Clyde pickup", that checks the pile every 10 minutes. Turning it off removes it. The pile shows the last check and why nothing started.
 
-A quest for Codex opens Codex on GPT-6.3-Astra. Every other quest opens Claude, except one for an agent the guard below doesn't work in. That one says so on its note, and the pile passes it over.
+A quest for Codex opens Codex on GPT-6.3-Astra. Other quests open Claude on Opus 5.6 with medium effort, except one for an agent the guard below doesn't work in. That one says so on its note, and the pile passes it over.
 
 ### Codex, once per computer
 
@@ -67,7 +67,7 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 
 An agent writes its sheet to `.clyde/quest-<number>.clyde` in its workspace. [SHEET.md](SHEET.md) has the format. A sheet starts with the plan: each step, how the agent will do it, when it's done and how many agents run it. Comment on any step, skip the optional ones, then press **Start**. While it runs, the plan stays one list. The running step is open and shows the values at each line, what each agent found, or a question for you beside the code it's about. A review of a pull request shows only the parts of the diff that have a comment. Each comment opens on its own, and you answer it alone: **Post this**, **Drop it**, your own text in place of the agent's, or a note to the agent. A click on a comment's place opens its file at that line. **Take the tour** makes a tour of the pull request only when you ask for one, and it's served from this computer. Finished steps show their result. Click one to see the work it held and its log: each command that ran, with its whole output. The outputs are files in the workspace's `.clyde/logs`. Your answers go to the chat as messages. **SENT** means Orca said the chat took it. If Orca's answer is lost, the desk asks again about the same message and never sends it twice.
 
-You never have to open the chat. When a chat stops without asking anything, its row on the wall and its sheet show the last thing it said, with **Carry on** and a line to write on. That also covers a chat with no sheet or one that can't be read. If the chat is gone, **Start it again** gives the quest a new one. The guard refuses questions asked in the chat itself, so they end up on the sheet.
+You never have to open the chat. When a chat stops without asking anything, its row on the wall and its sheet show the last thing it said, with **Carry on** and a line to write on. That also covers a chat with no sheet or one that can't be read. If the chat is gone, **Start it again** checks the current claim before replacing it. If another chat took the quest or renewed it, refresh the wall. The previous workspace and its comments stay intact. Before an answer or approval goes out, the desk checks that the sheet still belongs to the current start. If the board is unavailable, try again after reconnecting. The guard refuses questions asked in the chat itself, so they end up on the sheet.
 
 ## The bot
 

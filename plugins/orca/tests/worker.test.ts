@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { isApproved, useApproval } from "../core/approvals.ts";
 import type { Reply } from "../core/cli.ts";
 import type { Answers } from "../core/sheet.ts";
 import type { Launch, Quest } from "../core/wall.ts";
@@ -20,11 +22,11 @@ function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {},
     panels: { post: (_: string, p: any) => void posts.push(structuredClone(onlyJson(p))) },
   };
   const started_at = "2026-12-23T10:00:00.000Z", home = tempHome(), orca = fakeOrca(answers);
-  const clyde = fakeClyde([quest(7, { state: "claimed", claimed_by: "claude", started_at, started_from: "pile" }), ...more]);
+  const clyde = fakeClyde([quest(7, { state: "claimed", claimed_by: "claude", claim_revision: "41", started_at, started_from: "pile" }), ...more]);
   const launch: Launch = { id: "abc", quest: 7, title: "Quest 7", startedAt: started_at, from: "pile", phase: "started", name: "n", workspace: mkdtempSync(join(home.dir, "ws-")), chat: "chat-1" };
   home.change((s) => void (s.launches.abc = launch));
   orca.agents.push({ orcaSessionId: "chat-1", kind: "chat", state: "done", worktreeId: "r::/ws/n" });
-  return { ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, ...(web ? { web } : {}) } as Parameters<typeof desk>[1]), stored, posts, bar, orca, home, clyde };
+  return { host, ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, ...(web ? { web } : {}) } as Parameters<typeof desk>[1]), stored, posts, bar, orca, home, clyde };
 }
 const click = { launch: "abc", key: "k", said: "Leave it", message: "\"Who owns it?\" My answer: Leave it." };
 
@@ -85,7 +87,8 @@ test("a click is stored first, and counts as sent once Orca took it", async () =
 test("a double click sends one message, and a changed mind sends another", async () => {
   const d = mount();
   await Promise.all([d["sheet.answer"](click), d["sheet.answer"](click)]);
-  await d["sheet.answer"](click);
+  const repeated = await Promise.all([d["sheet.answer"](click), d["sheet.answer"](click)]);
+  assert.deepEqual(repeated.map((a) => a.phase), ["sent", "sent"]);
   assert.equal(d.orca.count("agent send"), 1);
   await d["sheet.answer"]({ ...click, said: "Fix it" });
   assert.equal(d.orca.count("agent send"), 2);
@@ -276,10 +279,13 @@ test("a sheet opens files in the quest's other repos, and clearing it away takes
 });
 
 test("a stale restart cannot release a newer claim or interrupt a resumed chat", async () => {
-  for (const change of ["replacement", "reclaim", "working", "done"]) {
+  for (const change of ["replacement", "reclaim", "renewal", "working", "done"]) {
     const d = mount();
     const { claim } = await d["sheet.read"]({ launch: "abc" });
-    if (change === "reclaim") {
+    if (change === "renewal") {
+      d.orca.agents.length = 0;
+      d.clyde.by(7).claim_revision = "42";
+    } else if (change === "reclaim") {
       d.orca.agents.length = 0;
       d.clyde.by(7).claimed_by = "codex";
     } else if (change === "replacement") {
@@ -288,17 +294,25 @@ test("a stale restart cannot release a newer claim or interrupt a resumed chat",
     } else if (change === "working") d.orca.agents[0].state = "working";
     else d.clyde.by(7).state = "done";
     await assert.rejects(d["quest.restart"]({ launch: "abc", claim }), /refresh/i);
-    assert.equal(d.clyde.calls.some(([tool]) => tool === "move_quest"), false);
+    assert.deepEqual(d.clyde.calls.filter(([tool]) => tool !== "list_quests"), []);
   }
 });
 
 test("two panels restarting a missing chat release the claim only once", async () => {
-  const d = mount();
+  const checkout = join(tempDir(), "b");
+  mkdirSync(join(checkout, ".git"), { recursive: true });
+  const d = mount([], { repos: [{ id: "r", path: checkout }], create: () => ({ ok: false, sure: true, error: "No workspace" }) });
+  d.clyde.by(7).project = "b";
   d.orca.agents.length = 0;
   const { claim } = await d["sheet.read"]({ launch: "abc" });
   const restart = () => d["quest.restart"]({ launch: "abc", claim });
   const results = await Promise.allSettled([restart(), restart()]);
-  assert.equal(d.clyde.calls.filter(([tool]) => tool === "move_quest").length, 1);
+  const restarts = d.clyde.calls.filter(([tool]) => tool === "restart_quest");
+  assert.equal(restarts.length, 1);
+  assert.equal(restarts[0][1].revision, "41");
+  assert.equal(d.clyde.calls.some(([tool]) => tool === "move_quest"), false);
+  assert.equal(results[0].status === "fulfilled" && results[0].value.state, "refused");
+  assert.equal(d.orca.count("worktree create"), 1);
   assert.equal(results[1].status, "rejected");
   await assert.rejects(restart(), /refresh/i);
 });
@@ -307,4 +321,170 @@ test("a stale sheet without comment text must reload before sending", async () =
   const d = mount();
   await assert.rejects(d["sheet.answer"]({ ...click, held: ["step"] }), /reload/i);
   assert.equal(d.orca.count("agent send"), 0);
+});
+
+test("restart checks for a resumed chat after waiting for the launch lock", async () => {
+  const checkout = join(tempDir(), "b");
+  mkdirSync(join(checkout, ".git"), { recursive: true });
+  const d = mount([], { repos: [{ id: "r", path: checkout }], create: () => ({ ok: false, sure: true, error: "No workspace" }) });
+  d.clyde.by(7).project = "b";
+  const chat = d.orca.agents.pop()!;
+  const { claim } = await d["sheet.read"]({ launch: "abc" });
+  const lock = d.home.locked;
+  d.home.locked = async (work) => {
+    d.orca.agents.push({ ...chat, state: "working" });
+    return lock(work);
+  };
+  await assert.rejects(d["quest.restart"]({ launch: "abc", claim }), /refresh/i);
+  assert.equal(d.clyde.by(7).claimed_by, "claude");
+  assert.equal(d.orca.count("worktree create"), 0);
+  assert.deepEqual(d.clyde.calls.filter(([tool]) => tool !== "list_quests"), []);
+});
+
+test("a restart and a reply cannot both leave the same worker", async () => {
+  for (const first of ["reply", "restart"]) {
+    const accepted = Promise.withResolvers<Reply>(), sending = Promise.withResolvers<void>();
+    const d = mount([], { send: () => (sending.resolve(), accepted.promise) });
+    d.orca.agents.length = 0;
+    const { claim } = await d["sheet.read"]({ launch: "abc" });
+    const restart = () => d["quest.restart"]({ launch: "abc", claim });
+    if (first === "reply") {
+      const sent = d["sheet.answer"](click);
+      await sending.promise;
+      await assert.rejects(restart(), /refresh/i);
+      accepted.resolve({ ok: true, result: { status: "accepted" } });
+      assert.equal((await sent).phase, "sent");
+      await assert.rejects(restart(), /refresh/i);
+    } else {
+      const attempt = restart();
+      await assert.rejects(d["sheet.answer"](click), /restarting/i);
+      assert.equal(d.orca.count("agent send"), 0);
+      await attempt;
+    }
+    assert.equal(d.clyde.by(7).claimed_by, "claude");
+  }
+});
+
+function commitFixture(workspace: string) {
+  execFileSync("git", ["init", "-q", workspace]);
+  writeFileSync(join(workspace, "work"), "seen");
+  execFileSync("git", ["-C", workspace, "add", "work"]);
+  execFileSync("git", ["-C", workspace, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "t"]);
+}
+
+test("a restart cannot leave an approval behind or interrupt one being sent", async () => {
+  let result: Reply = { ok: true, result: { status: "accepted" } };
+  const sending = Promise.withResolvers<void>(), accepted = Promise.withResolvers<Reply>();
+  let first = true;
+  const d = mount([], { send: () => first ? (first = false, sending.resolve(), accepted.promise) : result }), workspace = realpathSync(d.home.read().launches.abc.workspace!);
+  commitFixture(workspace);
+  d.orca.agents.length = 0;
+  const { claim } = await d["sheet.read"]({ launch: "abc" });
+  const restart = () => d["quest.restart"]({ launch: "abc", claim });
+  const approve = (text: string) => d["sheet.approve"]({ launch: "abc", key: text, text });
+  const allowed = (text: string) => isApproved(d.home.approvals, workspace, text);
+  const attempt = restart();
+  await assert.rejects(approve("first"), /restarting/);
+  assert.equal(allowed("first"), false);
+  assert.equal(d.orca.count("agent send"), 0);
+  await attempt;
+
+  const grant = approve("second");
+  await sending.promise;
+  // A guard can consume the grant before Orca acknowledges the message. A concurrent click must not renew it.
+  assert.equal(useApproval(d.home.approvals, workspace, "second", "guard", () => false), "used");
+  const duplicate = approve("second");
+  assert.equal(allowed("second"), false);
+  await assert.rejects(restart(), /reply|refresh/i);
+  accepted.resolve(result);
+  assert.equal((await grant).phase, "sent");
+  assert.equal((await duplicate).phase, "sent");
+  assert.equal(d.orca.count("agent send"), 1);
+  await approve("second"); // A deliberate, later click grants it again.
+  const retry = restart();
+  await assert.rejects(approve("second"), /restarting/);
+  await assert.rejects(retry, /refresh/i);
+  assert.equal(allowed("second"), true);
+  for (const sure of [true, false]) {
+    result = { ok: false, sure, error: "No answer" };
+    const text = sure ? "denied" : "lost";
+    assert.equal((await approve(text)).phase, sure ? "refused" : "unsure");
+    assert.equal(allowed(text), !sure);
+  }
+});
+
+test("a replaced or released sheet keeps its history but cannot wake the old chat or grant permission", async () => {
+  const d = mount();
+  commitFixture(d.home.read().launches.abc.workspace!);
+  await d["sheet.hold"]({ launch: "abc", key: "comment", said: "Keep this" });
+  for (const change of [{ started_at: "2026-12-23T12:00:00.000Z" }, { state: "open", started_at: null }, { state: "done", started_at: "2026-12-23T10:00:00.000Z" }]) {
+    Object.assign(d.clyde.by(7), change);
+    const old = await d["sheet.read"]({ launch: "abc" });
+    assert.equal(old.linked, false);
+    assert.equal(old.answers.comment.said, "Keep this");
+    await assert.rejects(d["sheet.answer"](click), /current/i);
+    await assert.rejects(d["quest.reply"]({ launch: "abc" }), /current/i);
+    await assert.rejects(d["sheet.approve"]({ launch: "abc", key: "action", text: "example" }), /current/i);
+    assert.equal(d.orca.count("agent send"), 0);
+  }
+});
+
+test("Carry on reserves the reply before reading the chat", async () => {
+  const d = mount();
+  d.orca.agents.length = 0;
+  const { claim } = await d["sheet.read"]({ launch: "abc" });
+  const answer = d["quest.reply"]({ launch: "abc" });
+  await assert.rejects(d["quest.restart"]({ launch: "abc", claim }), /reply/i);
+  assert.equal((await answer).phase, "sent");
+  assert.equal(d.orca.count("agent send"), 1);
+});
+
+test("only identical replies can share a receipt, even when the button is the same", async () => {
+  for (const kind of ["reply", "start"]) {
+    const d = mount();
+    const press = (words: string) => kind === "reply" ? d["quest.reply"]({ launch: "abc", said: words })
+      : d["sheet.answer"]({ ...click, said: "start", message: words });
+    const first = press("Blue"), same = press("Blue");
+    await assert.rejects(press("Red"), /not sent/i);
+    assert.deepEqual(await first, await same);
+    assert.equal(d.orca.count("agent send"), 1);
+    assert.match(d.orca.calls.find((a) => a[1] === "send")![3], /Blue/);
+  }
+});
+
+test("a permission stays bound to the files seen at click time", async () => {
+  const d = mount(), workspace = realpathSync(d.home.read().launches.abc.workspace!);
+  commitFixture(workspace);
+  const answer = d["sheet.approve"]({ launch: "abc", key: "k", text: "example" });
+  writeFileSync(join(workspace, "work"), "unseen");
+  assert.equal((await answer).phase, "refused");
+  assert.equal(isApproved(d.home.approvals, workspace, "example"), false);
+  assert.equal(d.orca.count("agent send"), 0);
+});
+
+test("a replacement while saving the click prevents the send", async () => {
+  const d = mount(), save = d.host.storage.set;
+  d.host.storage.set = async (key, value) => {
+    d.clyde.by(7).started_at = "2026-12-24T12:00:00.000Z";
+    await save(key, value);
+  };
+  await assert.rejects(d["sheet.answer"](click), /current/i);
+  assert.equal(d.orca.count("agent send"), 0);
+});
+
+test("failure to save the receipt cannot leave refused permission or misreport an accepted send", async () => {
+  for (const ok of [true, false]) {
+    const d = mount([], { send: () => ok ? { ok: true, result: { status: "accepted" } } : { ok: false, sure: true, error: "No" } });
+    const ws = realpathSync(d.home.read().launches.abc.workspace!), save = d.host.storage.set;
+    commitFixture(ws);
+    d.host.storage.set = async (key, value) => {
+      if ((value as Answers).k.phase !== "sending") throw new Error("Storage failed");
+      await save(key, value);
+    };
+    const answer = await d["sheet.approve"]({ launch: "abc", key: "k", text: "example" });
+    assert.equal(isApproved(d.home.approvals, ws, "example"), ok);
+    assert.equal(answer.phase, ok ? "sent" : "refused");
+    assert.match(answer.error!, /save/i);
+    assert.equal(d.orca.count("agent send"), 1);
+  }
 });

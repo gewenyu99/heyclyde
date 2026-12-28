@@ -854,6 +854,8 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
     if (!atDesk(c)) throw new Refused("Only the signed-in desk starts quests.");
     return pile.startQuest({ desk: true, who: questor(c) }, c.args);
   },
+  // Older servers must refuse a restart instead of interpreting it as an unconditional release.
+  restart_quest: (c) => pile.restartQuest({ desk: atDesk(c), who: questor(c) }, c.args),
   claim_quest: (c) => quests.claimQuest(questor(c), c.args),
   update_quest: (c) => quests.updateQuest(questor(c), c.args),
   complete_quest: (c) => quests.completeQuest(questor(c), c.args),
@@ -952,7 +954,7 @@ async function card(c: Parameters<typeof cardData>[0]): Promise<{ _meta: Record<
   }
 }
 
-const QUEST_TOOLS = new Set(["dispatch_quest", "move_quest", "start_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
+const QUEST_TOOLS = new Set(["dispatch_quest", "move_quest", "start_quest", "restart_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
 
 async function answer(msg: RpcMessage, session: string | null, minted: { id?: string }, who: Principal, userAgent: string | null) {
   const id = msg.id;

@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { after, before, beforeEach, test } from 'node:test'
 import { bearer, bedFor, idOf, nonce, note } from './bed.ts'
-import { SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { background, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -84,6 +84,8 @@ test('only-you quests and quests for other agents stay out of the pile', { skip:
   assert.deepEqual(pile(), [])
   for (const id of [mine, other]) assert.equal((await d.send('move_quest', { id, to: 'pile' })).error, true)
   assert.deepEqual(pile(), [])
+  assert.equal((await d.send('start_quest', { from: 'desk', id: mine })).error, true)
+  assert.equal(quest(mine).started_at, null)
   const forClaude = await post(poster, { priority: 'urgent', for: 'claude' })
   assert.deepEqual(pile(), [forClaude])
 })
@@ -239,7 +241,7 @@ test('only the signed-in desk starts quests, and no agent sees the tool', { skip
   assert.deepEqual([pile(), quest(id).started_at], [[id], null])
   const list = await bed.call('POST', '/mcp', { ...bearer(memory.token), 'mcp-session-id': worker.id }, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
   const names = JSON.parse(list.text).result.tools.map((t: { name: string }) => t.name)
-  assert.deepEqual([names.includes('move_quest'), names.includes('start_quest')], [true, false])
+  assert.deepEqual([names.includes('move_quest'), names.includes('start_quest'), names.includes('restart_quest')], [true, false, false])
   const board = json(await (await desk()).send('list_quests', { show: 'board', after: id - 1 }))
   assert.equal(board.quests[0].id, id)
   for (const key of ['pile_rank', 'started_at', 'started_from', 'stopped_at', 'lease_until', 'only_you', 'created_at', 'updated_at']) assert.ok(key in board.quests[0], key)
@@ -312,4 +314,78 @@ test("another owner's desk can't move or start a quest", { skip: SKIP }, async (
   assert.equal((await other.send('move_quest', { id, to: 'low' })).error, true)
   assert.notEqual((await other.send('start_quest', { from: 'pile' })).text.includes(`"id":${id}`), true)
   assert.deepEqual([pile(), quest(id).priority, quest(id).started_at], [[id], 'urgent', null])
+})
+
+async function restartInput(d: Chat, id: number) {
+  const [q] = json(await d.send('list_quests', { show: 'board', after: id - 1, limit: 1 })).quests
+  assert.equal(q.id, id)
+  assert.ok(q.claim_revision && q.started_at)
+  return { id, started_at: q.started_at, revision: q.claim_revision }
+}
+
+// A restart used to release whatever claim existed when the move arrived, even after another chat took over.
+test('a restart replaces the displayed claim once, under the desk lock', { skip: SKIP }, async () => {
+  const worker = await chat('restart-worker'), d = await desk(), second = await desk()
+  const id = await post(await chat('restart-poster'), { priority: 'urgent' })
+  await start(d)
+  assert.equal((await worker.send('claim_quest', { id })).error, false)
+  const args = await restartInput(d, id)
+  assert.equal((await worker.send('restart_quest', args)).error, true)
+  assert.equal((await d.send('restart_quest', { id, started_at: args.started_at })).error, true)
+  assert.equal((await d.send('restart_quest', { ...args, started_at: '2000-01-01T00:00:00.000Z' })).error, true)
+  assert.equal(quest(id).state, 'claimed')
+
+  // The holder and the displayed times can stay identical across a new row version.
+  sql(`update memory.quest set updated_at = updated_at where id = ${id} returning id`)
+  assert.equal((await d.send('restart_quest', args)).error, true)
+  const fresh = await restartInput(d, id)
+  const replies = await Promise.all([d.send('restart_quest', fresh), second.send('restart_quest', fresh)])
+  assert.equal(replies.filter((r) => !r.error).length, 1)
+  const q = json(replies.find((r) => !r.error)!).quest
+  assert.notEqual(q.started_at, args.started_at)
+  assert.deepEqual([q.state, q.started_from, q.stopped_at, q.lease_until, q.claimed_by], ['open', 'desk', null, null, null])
+  assert.equal((await start(d, { from: 'desk', id })).again, true)
+  assert.equal(sql(`select count(*)::int as n from memory.quest_note where quest_id = ${id} and kind = 'release'`)[0].n, 1)
+  assert.equal((await worker.send('claim_quest', { id })).error, false)
+  assert.equal((await d.send('restart_quest', fresh)).error, true)
+  assert.equal(quest(id).claimed_by, 'restart-worker')
+})
+
+test('a direct reclaim after expiry loses the old launch and cannot be restarted by its sheet', { skip: SKIP }, async () => {
+  const d = await desk(), worker = await chat('restart-expired'), next = await chat('restart-next')
+  const id = await post(await chat('restart-expired-post'))
+  await start(d, { id, from: 'desk' })
+  assert.equal((await worker.send('claim_quest', { id })).error, false)
+  const args = await restartInput(d, id)
+  older(id, 'lease_until', 300)
+  assert.equal((await next.send('claim_quest', { id })).error, false)
+  assert.equal((await d.send('restart_quest', args)).error, true)
+  const after = quest(id)
+  assert.deepEqual([after.claimed_by, after.started_at, after.started_from], ['restart-next', null, null])
+})
+
+// Pause the new holder's transaction until the old holder's renewal is actually waiting for it.
+test('a queued renewal cannot give its four hours to a replacement with a 20 minute lease', { skip: SKIP }, async () => {
+  const worker = await chat('renew-old'), id = await post(await chat('renew-post'))
+  assert.equal((await worker.send('claim_quest', { id })).error, false)
+  sql(`update memory.quest set lease_until = now() + interval '5 minutes' where id = ${id} returning id`)
+  const change = background(`begin;
+    update memory.quest set claimed_by = 'renew-new', claimed_at = now(), lease_until = now() + interval '20 minutes'
+      where id = ${id};
+    select pg_advisory_xact_lock(7417, ${id});
+    do $$ begin
+      for i in 1..400 loop
+        if exists (select from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))) then return; end if;
+        perform pg_sleep(0.025);
+      end loop;
+      raise exception 'No renewal attempted';
+    end $$;
+    commit;`)
+  const ready = () => sql(`select 1 from pg_locks where locktype = 'advisory' and classid = 7417 and objid = ${id} and granted`).length > 0
+  for (let i = 0; i < 30 && !ready(); i++) await new Promise((r) => setTimeout(r, 25))
+  assert.ok(ready())
+  assert.equal((await worker.send('check_messages')).error, false)
+  await change.done
+  const after = sql(`select claimed_by, extract(epoch from lease_until - claimed_at)::int as seconds from memory.quest where id = ${id}`)[0]
+  assert.deepEqual([after.claimed_by, after.seconds], ['renew-new', 1200])
 })

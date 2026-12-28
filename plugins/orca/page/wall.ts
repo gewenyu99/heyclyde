@@ -2,7 +2,7 @@
 import { agentFor, bare, claimVersion, type Bin, Board, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
 import { needText } from "../core/need.ts";
 import { type Answer, visible } from "../core/sheet.ts";
-import type { WallData } from "../worker.ts";
+import type { WallData } from "../core/views.ts";
 import { basket, spikeFoot, spikeTip } from "./doodles.ts";
 import { ask, clock, day, face, h, svg } from "./dom.ts";
 
@@ -76,7 +76,10 @@ export function showWall(root: HTMLElement): () => void {
   function reply(launch: string, said: string) {
     if (replying.has(launch)) return;
     tell(), replying.add(launch), draw();
-    ask<Answer>("quest.reply", { launch, said }, START_MS).then((a) => (a.phase === "sent" ? void drafts.delete(launch) : tell(a.error)), fail).finally(() => (replying.delete(launch), board.refresh()));
+    ask<Answer>("quest.reply", { launch, said }, START_MS).then((a) => {
+      if (a.phase === "sent" && a.said === drafts.get(launch)?.trim()) drafts.delete(launch);
+      tell(a.error);
+    }, fail).finally(() => (replying.delete(launch), board.refresh()));
   }
   /** Gives a quest whose chat is gone a new one. */
   function restart(quest: Quest, launch: string) {

@@ -22,8 +22,9 @@ export function workOf(workspace: string, more: string[] = []): { commit: string
   return { commit, work: hash(commit, git("diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"), git("status", "--porcelain")) };
 }
 
-export function approve(dir: string, workspace: string, text: string, now = new Date(), more: string[] = []): string {
+export function approve(dir: string, workspace: string, text: string, now = new Date(), more: string[] = [], expected?: string): string {
   const { commit, work } = workOf(workspace, more);
+  if (expected !== undefined && work !== expected) throw new Error("The work changed after your click. Review it before approving again.");
   rmSync(`${file(dir, workspace, text)}.used`, { force: true });
   writeWhole(file(dir, workspace, text), JSON.stringify({ workspace, text, work, at: now.toISOString(), ...(more.length ? { more } : {}) } satisfies Approval));
   return commit;

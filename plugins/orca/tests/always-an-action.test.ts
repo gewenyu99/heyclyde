@@ -81,7 +81,7 @@ async function everything(files = Object.keys(FILES), chats = CHATS, answers = O
     stored[`answers:${launch}`] = ANSWERS[when]();
     cases.push({ id, what: `${name}, ${when}, chat ${chat}`, file, chat, fresh: when === "answered just now" });
   }
-  const clyde = await page.show(cases.map((c) => quest(c.id, { state: "claimed", claimed_by: "claude", started_at, started_from: "desk", project: "acme/kettle" })), { orca, home, stored });
+  const clyde = await page.show(cases.map((c) => quest(c.id, { state: "claimed", claimed_by: "claude", claim_revision: "41", started_at, started_from: "desk", project: "acme/kettle" })), { orca, home, stored });
   return { cases, orca, stored, clyde, home };
 }
 
@@ -165,7 +165,8 @@ test("a chat that sat on the reply waits again, and one stuck on its own prompt 
 
 /** The board gave the quest back and started it once more, in a workspace of its own. start.test.ts has the rest of a start. */
 function startedAgain(clyde: Awaited<ReturnType<typeof everything>>["clyde"], orca: ReturnType<typeof fakeOrca>) {
-  assert.deepEqual(clyde.calls.filter(([tool]) => tool !== "list_quests").slice(0, 2).map(([tool, a]) => [tool, a.id, a.to ?? a.from]), [["move_quest", 1, "wall"], ["start_quest", 1, "desk"]]);
+  assert.deepEqual(clyde.calls.filter(([tool]) => tool === "move_quest" || tool === "restart_quest").map(([tool, a]) =>
+    [tool, a.id, a.revision, a.started_at]), [["restart_quest", 1, "41", "2026-12-01T10:00:00.000Z"]]);
   assert.equal(orca.count("worktree create"), 1);
 }
 test("a quest whose chat is gone gets a new one from its row, and from its sheet", { skip }, async () => {
@@ -193,4 +194,85 @@ test("what's being written on the wall stays when the board is read again", { sk
   await everything(["no sheet"], ["done"], ["not answered"]);
   await page.click(row(".field input")), await page.type("Use bl"), await page.look(), await page.type("ue");
   assert.equal(await page.js(`${row(".field input")}.value`), "Use blue");
+});
+
+/** Hold the next real reply until the test says to apply it, without delaying other requests. */
+function delay(name: "sheet.read" | "sheet.answer", trigger: string) {
+  return page.js(`new Promise((ready) => {
+    const request = orca.plugin.request;
+    orca.plugin.request = async (...args) => {
+      const value = await request(...args);
+      if (args[0] !== "${name}") return value;
+      orca.plugin.request = request;
+      return new Promise((finish) => { window.releaseReply = () => finish(value); ready(); });
+    };
+    ${trigger}
+  })`);
+}
+
+test("a sheet read delayed across a click cannot erase its receipt", { skip }, async () => {
+  const { cases, orca } = await everything(["a question"], ["done"], ["not answered"]);
+  await page.sheet(cases[0].file!);
+  await delay("sheet.read", 'document.dispatchEvent(new Event("visibilitychange"))');
+  await page.click(button("Blue", ".paper"));
+  const choice = () => page.js("document.querySelector('.opt[aria-pressed=true]')?.innerText ?? ''");
+  assert.match(await choice(), /SENT/);
+  await page.js("releaseReply()");
+  assert.match(await choice(), /SENT/);
+  assert.equal(orca.count("agent send"), 1);
+});
+
+test("answers to different questions stay sent when their receipts arrive in reverse order", { skip }, async () => {
+  const { orca } = await everything(["a question"], ["done"], ["not answered"]);
+  await page.sheet(sheet({ blocks: [ASK, { ...ASK, question: "Which fruit?", options: [{ label: "Pear", text: "" }] }] })("launch-1", 1));
+  await delay("sheet.answer", 'document.querySelector(".opt").click()');
+  await page.click(button("Pear", ".paper"));
+  await page.js("releaseReply()");
+  assert.equal(await page.js("document.querySelectorAll('.opt[aria-pressed=true] .stamp').length"), 2);
+  assert.equal(orca.count("agent send"), 2);
+  await page.look();
+  assert.equal(await page.js("document.querySelectorAll('.opt[aria-pressed=true] .stamp').length"), 2);
+});
+
+test("a worker restart changes a stale SENDING receipt to unconfirmed", { skip }, async () => {
+  const { cases, stored, orca } = await everything(["a question"], ["done"], ["not answered"]);
+  await page.sheet(cases[0].file!);
+  const key = answerKey("decision", ASK.question, "Blue", "Like the sky", "Red", "");
+  stored["answers:launch-1"] = { [key]: { said: "Blue", at: new Date().toISOString(), phase: "sending" } };
+  // The old worker was still sending when it returned this snapshot. The next read sees persisted state only.
+  await page.js(`{
+    const request = orca.plugin.request;
+    orca.plugin.request = async (...args) => {
+      const value = await request(...args);
+      if (args[0] === "sheet.read") {
+        orca.plugin.request = request;
+        Object.values(value.answers)[0].phase = "sending";
+      }
+      return value;
+    };
+  }`);
+  await page.look();
+  assert.match(await page.js("document.body.innerText"), /SENDING/);
+  await page.look();
+  assert.match(await page.js("document.body.innerText"), /COULDN'T CONFIRM/);
+  assert.equal(orca.count("agent send"), 0);
+});
+
+test("a conflicting reply keeps the words that were not sent", { skip }, async () => {
+  const { cases, orca } = await everything(["a stop inside a step"], ["done"], ["not answered"]);
+  await page.sheet(cases[0].file!);
+  await page.js(`{
+    const request = orca.plugin.request;
+    orca.plugin.request = async (...args) => {
+      if (args[0] === "quest.reply") throw new Error("Another answer is on its way. Yours was not sent.");
+      return request(...args);
+    };
+  }`);
+  await page.click("document.querySelector('.stuck input')");
+  await page.type("Use red");
+  await page.click(button("Send", ".stuck"));
+  await page.look();
+  assert.equal(await page.js("document.querySelector('.stuck input').value"), "Use red");
+  assert.match(await page.says(), /not sent/);
+  assert.equal(orca.count("agent send"), 0);
 });

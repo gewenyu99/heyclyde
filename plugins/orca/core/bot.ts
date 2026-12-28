@@ -10,7 +10,7 @@ import { type Clyde, connectClyde } from "./clyde.ts";
 import { codexNeeds } from "./codex.ts";
 import { type Home, installScripts, openHome, writeWhole } from "./home.ts";
 import { type Checkout, checkouts, homeless, reposOf } from "./repos.ts";
-import { readBoard, readChats, start } from "./start.ts";
+import { CLAUDE_EFFORT, CLAUDE_MODEL, readBoard, readChats, start } from "./start.ts";
 import { agentFor, type Chats, latest, launchOf, type Quest, stampOf, wallOf } from "./wall.ts";
 import { botOf, wallFile } from "./place.ts";
 import { guardFolder } from "./workspace.ts";
@@ -111,7 +111,7 @@ export async function doctor({ clyde, orca, home, repos, codex }: Deps, version:
 }
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
-export const URGENT = "Clyde: urgent quests", BRIEF = "Clyde: morning brief", MODEL = "claude-opus-5-6", EFFORT = "medium";
+export const URGENT = "Clyde: urgent quests", BRIEF = "Clyde: morning brief";
 
 /** Makes a bot the person created into Clyde. Safe to run again: it keeps a SOUL.md that was changed since. */
 export async function setup({ orca, home }: Pick<Deps, "orca" | "home">, name: string, root = join(homedir(), ".orca/bots"), runtime = RUNTIME): Promise<string> {
@@ -132,7 +132,7 @@ export async function setup({ orca, home }: Pick<Deps, "orca" | "home">, name: s
   const soul = readFileSync(join(home.app, "bot/SOUL.md"), "utf8"), file = join(folder, "SOUL.md"), now = existsSync(file) ? readFileSync(file, "utf8") : "";
   // Only the first setup picks a model. After that it's the person's choice.
   const first = !home.read().bot?.folder;
-  if (first) await must(["bot", "set", "--bot", name, "--agent", "claude", "--model", MODEL, "--effort", EFFORT]);
+  if (first) await must(["bot", "set", "--bot", name, "--agent", "claude", "--model", CLAUDE_MODEL, "--effort", CLAUDE_EFFORT]);
   const wrote = home.read().bot?.soul, theirs = Boolean(wrote) && sha(now) !== wrote;
   if (!theirs) {
     if (now && !wrote) writeWhole(join(folder, "SOUL.before-clyde.md"), now);

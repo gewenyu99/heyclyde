@@ -33,7 +33,7 @@ export async function fromPile(who: Who, db: Sql = sql): Promise<boolean> {
 }
 
 async function row(tx: Sql, id: number, { desk, who }: Mover): Promise<Row> {
-  const [q] = await tx`select * from memory.quest where id = ${id} for update`;
+  const [q] = await tx`select *, xmin::text as revision from memory.quest where id = ${id} for update`;
   if (!q || (!desk && !reads(who, q))) throw new Refused(`No quest #${id}.`);
   return q;
 }
@@ -43,6 +43,13 @@ function repo(v: unknown): string | null {
   const slug = normalizeProjectSlug(v);
   if (!slug) throw new Refused("project must be a valid project slug like clyde or owner/repo.");
   return slug;
+}
+
+async function release(tx: Sql, id: number, mover: Mover) {
+  const [open] = await tx`update memory.quest set state = 'open', claimed_by = null, claimed_device = null, claimed_session = null,
+    claimed_at = null, dispatch_id = null, dispatch_run = null, lease_until = null, updated_at = now() where id = ${id} returning *`;
+  await log(tx, id, mover, "release", "The person took it back.");
+  return open;
 }
 
 /** move_quest: into the pile, out of it, or into another bin. On a claimed quest, wall is the person taking it back. The desk can
@@ -66,10 +73,7 @@ export async function moveQuest(mover: Mover, args: Record<string, unknown>) {
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${id} is ${q.state}.`);
     if (q.state === "claimed") {
       if (!mover.desk || to !== "wall") throw new Refused(`Quest #${id} is claimed by ${q.claimed_by}.`);
-      const [open] = await tx`update memory.quest set state = 'open', claimed_by = null, claimed_device = null, claimed_session = null,
-        claimed_at = null, dispatch_id = null, dispatch_run = null, lease_until = null, updated_at = now() where id = ${id} returning *`;
-      await log(tx, id, mover, "release", "The person took it back.");
-      return reply(open);
+      return reply(await release(tx, id, mover));
     }
     if (to === "trash") {
       if (starting(q)) throw new Refused(`Quest #${id} is starting now.`);
@@ -124,12 +128,35 @@ export async function startQuest(mover: Mover, args: Record<string, unknown>) {
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${q.id} is ${q.state}.`);
     if (q.state === "claimed" || starting(q)) return reply(q, { again: true });
     if (!q.project && !project) return reply(null, { reason: "needs_repo" });
-    // Milliseconds, so the desk can name this start exactly in the JSON date it was given.
-    const [started] = await tx`update memory.quest set pile_rank = null, started_at = date_trunc('milliseconds', now()), started_from = ${from}, stopped_at = null,
-      project = coalesce(${project}, project), updated_at = now() where id = ${q.id} returning *`;
-    await log(tx, Number(q.id), mover, "start", from === "pile" ? "From the pickup pile." : "Accepted by the person.");
-    return reply(started, { again: false });
+    return await reserve(tx, mover, q, from, project);
   });
+}
+
+/** Replace just the claim the person saw. The release trigger stamps stopped_at, so reserve in a second
+ * statement under the same locks. Neither the open row nor a partial audit trail can escape on failure. */
+export async function restartQuest(mover: Mover, args: Record<string, unknown>) {
+  if (!mover.desk) throw new Refused("Only the signed-in desk restarts quests.");
+  const id = questId(args.id);
+  await reopenExpired();
+  return await sql.begin(async (tx) => {
+    await lockPile(tx);
+    const q = await row(tx, id, mover);
+    if (q.state !== "claimed" || !q.started_at || q.dispatch_id || q.revision !== args.revision ||
+        new Date(q.started_at).toISOString() !== args.started_at)
+      throw new Refused(`Quest #${id} changed. Refresh the wall before restarting.`);
+    if (!q.project) return reply(null, { reason: "needs_repo" });
+    await release(tx, id, mover);
+    return await reserve(tx, mover, q, "desk", null);
+  });
+}
+
+async function reserve(tx: Sql, mover: Mover, q: Row, from: "desk" | "pile", project: string | null) {
+  if (onlyYou(q.tags)) throw new Refused(`Quest #${q.id} is for the person alone.`);
+  // Even starts in the same millisecond need different stamps, so a late refusal can't undo a later start.
+  const [started] = await tx`update memory.quest set pile_rank = null, started_at = greatest(date_trunc('milliseconds', now()), started_at + interval '1 millisecond'), started_from = ${from}, stopped_at = null,
+    project = coalesce(${project}, project), updated_at = now() where id = ${q.id} returning *`;
+  await log(tx, Number(q.id), mover, "start", from === "pile" ? "From the pickup pile." : "Accepted by the person.");
+  return reply(started, { again: false });
 }
 
 /** The host refused to start the chat, so nothing ran: the quest goes back on top of the pile, or stays on the wall. */
