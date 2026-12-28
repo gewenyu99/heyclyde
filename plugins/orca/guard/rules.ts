@@ -76,6 +76,20 @@ const expandHome = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? "~
 /** The one plugin the person lets the bot install, from their own checkout of it. Any other path or option still waits for them. */
 const botInstalls = (args: Word[]) => args.length === 3 && args.every((w) => !w.open) && args[0].text === "plugin" && args[1].text === "install"
   && Boolean(process.env.HOME) && expandHome(args[2].text) === join(process.env.HOME!, "Developer/heyclyde/plugins/orca");
+/** The bot may propose a new bot as a card. Orca makes nothing until the person presses Create on it. Only these flags, each
+ * with a plain value: none that reaches another computer or hands over a workspace. */
+const OFFER_FLAGS = words("--name --purpose --template --agent --model --effort --watches --does --reports");
+function botOffers(args: Word[]): boolean {
+  if (args.some((w) => w.open) || args[0]?.text !== "bot" || args[1]?.text !== "create") return false;
+  let offer = false;
+  for (let i = 2; i < args.length; i++) {
+    const flag = args[i].text;
+    if (flag === "--offer") offer = true;
+    else if (OFFER_FLAGS.has(flag) && args[i + 1] && !args[i + 1].text.startsWith("-")) i++;
+    else if (flag !== "--json") return false;
+  }
+  return offer;
+}
 /** The one push the person lets the bot make: this plugin's main to its own GitHub repo, as a whole command by itself, so never forced and
  * never another branch. It only counts while the checkout still points at that repo. */
 function botPushes(script: string, ctx: Context): boolean {
@@ -241,7 +255,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   if (REMOTE.has(name)) return !args.length || helps(args) ? null : `${name} reaches outside this computer`;
   if (AGENTS.has(name)) return helps(args) || /^(mcp list|config|doctor)\b/.test(verb(args)) ? null : `${name} would start another agent, and that one wouldn't have this guard`;
   if (name === "orca" || name === "orca-dev" || name === "orca-ide") {
-    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
+    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args) || botOffers(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
   }
   if (Object.hasOwn(HOSTS, name)) {
     if (helps(args) || args.some((w) => w.text === "--help" || w.text === "--dry-run")) return null;

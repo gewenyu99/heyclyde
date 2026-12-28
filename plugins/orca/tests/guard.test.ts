@@ -403,6 +403,13 @@ test("the bot can install Clyde's own plugin from the person's checkout, and not
   assert.ok(judgeCommand(`orca plugin install ${at} && git push`, bot));
   assert.ok(judgeCommand(`orca plugin install ${at}`, ctx), "a quest's chat can't");
 });
+test("the bot can propose a new bot as a card, and nothing more", () => {
+  const bot = { ...ctx, bot: true }, offer = "orca bot create --offer --name 'Site Engineer' --purpose 'Fixes the site'";
+  for (const command of [offer, `${offer} --agent claude --model x --effort high --watches a --does b --reports c --json`]) assert.equal(judgeCommand(command, bot), null, command);
+  for (const command of ["orca bot create --name x --purpose y", "orca bot create --name --offer --purpose y", "orca bot create --name x --purpose --offer", "orca bot create --offer=false --name x",
+    `${offer} --on server`, `${offer} --environment server`, `${offer} --pairing-code orca://pair`, `${offer} --worktree active`, `${offer} --does "$(cat x)"`, `${offer} && git push`]) assert.ok(judgeCommand(command, bot), command);
+  assert.ok(judgeCommand(offer, ctx), "a quest's chat can't");
+});
 test("the bot can push this plugin's main to its own repo, and nothing else", () => {
   const at = `${process.env.HOME}/Developer/heyclyde`, origin = '[remote "origin"]\n\turl = https://github.com/gewenyu99/heyclyde.git\n\tfetch = x\n';
   const bot = (config: string | null = `[core]\n\tbare = false\n${origin}[push]\n\tautoSetupRemote = true\n`) => ({ ...ctx, bot: true, read: (p: string) => (p === `${at}/.git/config` ? config : null) });
