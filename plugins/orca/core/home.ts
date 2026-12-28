@@ -18,7 +18,11 @@ export type Pickup = {
 };
 /** The bot in Orca: its name and folder, urgent quests it already offered, when it last gave the daily brief, and a hash of the SOUL.md it was given. */
 export type Bot = { name?: string; folder?: string; offered: number[]; briefed?: string; soul?: string };
-export type State = { pickup: Pickup; launches: Record<string, Launch>; bot?: Bot; repos?: Picked };
+/** An engineer bot configured through `./desk bots setup`. */
+export type ManagedBot = { id: string; name: string; folder: string; repo?: string; soul?: string; agent?: string; model?: string; effort?: string; updatedAt: string };
+/** A bot handover or move whose Orca reply was not confirmed yet. Keyed by quest id. */
+export type HandoverRecord = { op: "hand" | "move"; quest: number; target: string; targetId?: string; source?: string; sourceId?: string; itemNumber?: number; itemUid?: string; expectedVersion?: number; at: string; error?: string };
+export type State = { pickup: Pickup; launches: Record<string, Launch>; bot?: Bot; repos?: Picked; bots?: Record<string, ManagedBot>; handovers?: Record<string, HandoverRecord> };
 
 export type Home = ReturnType<typeof openHome>;
 export const homeDir = () => join(process.env.CLYDE_HOME || join(homedir(), ".clyde"), "orca");

@@ -14,3 +14,15 @@ Deno.test('R94: a migration never waits long for a lock', () => {
   }
   assert.ok(read >= 1)
 })
+
+Deno.test('no two migrations share a version: Supabase records only the version, so the second one would never be applied', () => {
+  const byVersion = new Map<string, string[]>()
+  for (const { name } of Deno.readDirSync(DIR)) {
+    if (!name.endsWith('.sql')) continue
+    const version = /^(\d{14})_/.exec(name)?.[1]
+    assert.ok(version, `${name} has no 14-digit version`)
+    byVersion.set(version, [...(byVersion.get(version) ?? []), name].sort())
+  }
+  assert.ok(byVersion.size >= 1)
+  assert.deepEqual([...byVersion.values()].filter((names) => names.length > 1), [])
+})

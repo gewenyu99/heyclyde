@@ -54,7 +54,7 @@ export function applyOld(file: string): void {
   exec(`drop trigger if exists message_readers_group on memory.message;
     alter table memory.message drop column if exists readers, drop column if exists readers_group;`)
   apply(file)
-  apply('20261228000000_harden_access_groups_slice1.sql')
+  apply('20261229000000_harden_access_groups_slice1.sql')
 }
 
 /** Schema memory rebuilt from every migration (all of them, or those before `until`), with the tea vault seeded only when

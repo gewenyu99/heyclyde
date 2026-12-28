@@ -625,3 +625,49 @@ test("carry-on ties a sheet to its chat again after the chat reclaimed the quest
   await assert.rejects(answer({ quest: 7, code: "carry-on" }), /current chat/);
   assert.equal(sends().length, 2);
 });
+
+test("bots.read returns plain JSON for bots, and bots.openChat validates inputs before calling Orca", async () => {
+  const baseOrca = fakeOrca();
+  const orca: typeof baseOrca.orca = async (args) => {
+    if (args[0] === "bot" && args[1] === "list") return { ok: true, result: { bots: [{ id: "b1", name: "Web Engineer", agent: "antigravity", paused: false, chats: { count: 2, home: true } }] } };
+    if (args[0] === "bot" && args[1] === "chats" && args[2] !== "open") {
+      return {
+        ok: true,
+        result: {
+          bot: "Web Engineer",
+          chats: [
+            { id: "c1", title: "Home", home: true, closed: false, lastTurn: { state: "settled", at: 1000 } },
+            { id: "c-closed", title: "Closed task", home: false, closed: true, lastTurn: { state: "settled", at: 900 } },
+          ],
+        },
+      };
+    }
+    if (args[0] === "bot" && args[1] === "item" && args[2] === "list") return { ok: true, result: { botId: "b1", botName: "Web Engineer", items: [] } };
+    if (args[0] === "bot" && args[1] === "tools") return { ok: true, result: { agent: "antigravity", own: [], inherited: [{ name: "clyde" }], hostMcpServers: false, problems: {} } };
+    return baseOrca.orca(args);
+  };
+  const d = mount();
+  const it = desk(d.host as any, { clyde: d.clyde.clyde, orca, home: d.home }) as Record<string, (i: any) => Promise<any>>;
+  const data = onlyJson(await it["bots.read"]({}));
+  assert.equal(data.bots.length, 1);
+  assert.equal(data.bots[0].name, "Web Engineer");
+  assert.equal(data.bots[0].clydeAccess.state, "missing");
+
+  await it["bots.openChat"]({ bot: "Web Engineer", chatId: "c1" });
+  assert.deepEqual(baseOrca.calls.at(-1), ["bot", "chats", "open", "c1", "--bot", "Web Engineer", "--focus"]);
+
+  for (const bad of [
+    { bot: "", chatId: "c1" },
+    { bot: 123, chatId: "c1" },
+    { bot: "Web Engineer", chatId: null },
+    { bot: "Web\nEngineer", chatId: "c1" },
+    { bot: "Web Engineer", chatId: "c1\n" },
+    { bot: "--help", chatId: "c1" },
+    { bot: "Web Engineer", chatId: "--focus" },
+    { bot: "Unknown", chatId: "c1" },
+    { bot: "Web Engineer", chatId: "missing" },
+    { bot: "Web Engineer", chatId: "c-closed" },
+  ]) {
+    await assert.rejects(it["bots.openChat"](bad));
+  }
+});

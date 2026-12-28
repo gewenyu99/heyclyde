@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { OrcaWorkerApi } from "orca/worker";
 import { approve, isApproved, withdraw, workOf } from "./core/approvals.ts";
 import { type Orca, orcaCli, RUNTIME } from "./core/cli.ts";
+import { readBots } from "./core/bots.ts";
 import { setup } from "./core/bot.ts";
 import { type Clyde, connectClyde } from "./core/clyde.ts";
 import { type Home, installScripts, openHome } from "./core/home.ts";
@@ -17,7 +18,7 @@ import { type Ask, codeOf, openList, serve } from "./core/relay.ts";
 import { justAnswered, needOf, questionKey, REPLY, replyMessage, stampNow, stillAsked, unanswered, type Waits } from "./core/need.ts";
 import { type Answer, type Answers, type File, hides, planVersion, readFile } from "./core/sheet.ts";
 import { carryOn, findChats, findStarts, MOVED_ON, readBoard, readChats, start } from "./core/start.ts";
-import type { SheetData, WallData } from "./core/views.ts";
+import type { BotsData, SheetData, WallData } from "./core/views.ts";
 import { bare, canCarryOn, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, repoIn, stampOf, wallOf } from "./core/wall.ts";
 
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
@@ -338,6 +339,27 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     },
     async "bot.setup"() {
       return { said: await setup({ orca: cli, home }, "Clyde") };
+    },
+    async "bots.read"(): Promise<BotsData> {
+      return await readBots({ clyde, orca: cli, home });
+    },
+    async "bots.openChat"({ bot, chatId }: { bot?: unknown; chatId?: unknown }) {
+      const clean = (v: unknown, label: string) => {
+        if (typeof v !== "string") throw new Error(`Missing ${label}.`);
+        if (/[\x00-\x1f\x7f]/.test(v)) throw new Error(`Invalid ${label}.`);
+        const s = v.trim();
+        if (!s || s.startsWith("-")) throw new Error(`Invalid ${label}.`);
+        return s;
+      };
+      const botName = clean(bot, "bot name"), id = clean(chatId, "chat id");
+      const listed = (await must(["bot", "list"])).bots as { name: string }[] | undefined;
+      const foundBot = (listed ?? []).find((b) => b.name.toLowerCase() === botName.toLowerCase());
+      if (!foundBot) throw new Error(`Orca has no bot called ${botName}.`);
+      const chats = (await must(["bot", "chats", "--bot", foundBot.name])).chats as { id: string; closed?: boolean }[] | undefined;
+      const foundChat = (chats ?? []).find((c) => !c.closed && c.id === id);
+      if (!foundChat) throw new Error(`Chat ${id} was not found on ${foundBot.name}.`);
+      await must(["bot", "chats", "open", foundChat.id, "--bot", foundBot.name, "--focus"]);
+      return {};
     },
     async "sheet.read"({ launch: id, quest: shown }: { launch: string; quest?: number | null }): Promise<SheetData> {
       let launch = home.read().launches[id];

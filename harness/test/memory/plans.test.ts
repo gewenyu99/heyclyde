@@ -18,8 +18,9 @@ import { WEN_ID } from './tenants.ts'
 
 const PLANS = '20261116030000_plans.sql'
 const ACCESS = '20261219000000_access_groups.sql'
-const HARDEN = '20261228000000_harden_access_groups_slice1.sql'
+const HARDEN = '20261229000000_harden_access_groups_slice1.sql'
 const PILE = '20261223000000_quest_pile.sql'
+const SHARED_BINDINGS = '20261228000000_shared_connection_bindings.sql'
 const TTL = 1500
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -220,9 +221,10 @@ test('R50: allowlisted addresses become comp', { skip: SKIP }, async () => {
   assert.equal(sql(`select free_slot from memory.account where owner_id = '${a.id}'`)[0].free_slot, false)
   const [check] = sql(`select pg_get_constraintdef(oid) as def from pg_constraint where conname = 'entitlement_state_check'`)
   assert.match(check.def, /'comp'/)
-  // Every recall reads the access groups and asks which chat holds a claim, and a deploy applies its migrations before the function: so does this.
+  // Every recall reads the access groups, quest claims, and shared bindings, and a deploy applies its migrations before the function: so does this.
   apply(ACCESS)
   apply(PILE)
+  apply(SHARED_BINDINGS)
   apply(HARDEN)
   for (const o of [a, b]) {
     const s = await bed.mcp(o.token)

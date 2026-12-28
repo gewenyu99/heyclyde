@@ -588,7 +588,7 @@ test('the migration grants what was already restricted before it, and running it
   assert.match((await b.send('get_entry', { id })).text, /^No entry /)
   const bound = () => [w.one(`select json_agg(source order by source) as s from memory.entry_grant where owner_id = $owner`).s, w.one(`select readers_group as g from memory.quest where id = ${quest}`).g]
   for (let i = 0; i < 2; i++) {
-    apply('20261228000000_harden_access_groups_slice1.sql')
+    apply('20261229000000_harden_access_groups_slice1.sql')
     assert.deepEqual(bound(), [['@author', `group:${group}`], group])
   }
   assert.match(ok(await b.send('get_entry', { id })), /Before/)
@@ -609,7 +609,7 @@ test("audit rows never change, a group's epoch only goes up, and its id stays", 
 
 // ------------------------------------------------------------------------------------------------ after the two reviews
 
-const HARDEN = '20261228000000_harden_access_groups_slice1.sql'
+const HARDEN = '20261229000000_harden_access_groups_slice1.sql'
 const runOf = (assignment: string) => `r-${assignment}`
 /** Moves these notes to the cold archive, as the nightly sweep does with old weak ones. */
 async function archive(owner: string, ids: string[]) {

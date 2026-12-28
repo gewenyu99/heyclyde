@@ -5,6 +5,7 @@ import { type Row, type Sql, sql } from "./db.ts";
 import { audit, tags } from "./access.ts";
 import { loadColdRecords } from "./archive.ts";
 import { connectedApps } from "./connected-apps.ts";
+import { bindingCandidateAgents, uniqueStrings } from "./core/binding.ts";
 import { AUTHOR_ONLY, GROUP_RE, MAX_MEMBERS, MAX_ROLES, parseMembers, parseSelector, TAG_RE } from "./core/access.ts";
 import { redactText } from "./redact.ts";
 import { forgetGraph } from "./search.ts";
@@ -279,8 +280,13 @@ async function principals(owner: string) {
   // One after the other: they share the request's one connection.
   const policies = new Map((await sql`select principal, role_tags, quarantined_at, reason, policy_version, updated_at from memory.principal_policy`)
     .map((r) => [String(r.principal), r]));
-  const agents = new Map((await sql`select principal, array_agg(distinct agent order by agent) as names from memory.agent_binding group by principal`)
-    .map((r) => [String(r.principal), r.names as string[]]));
+  // Bots that share a connection share one row, which lists them all.
+  const live = new Set((await sql`select name from memory.agent`).map((r) => String(r.name)));
+  const agents = new Map<string, string[]>();
+  for (const b of await sql`select principal, agent, agents, slots from memory.agent_binding`) {
+    const names = [...agents.get(String(b.principal)) ?? [], ...bindingCandidateAgents(b).filter((n) => live.has(n))];
+    agents.set(String(b.principal), uniqueStrings(names).sort());
+  }
   const devices = await sql`select id, name, last_seen, revoked_at from memory.device order by revoked_at nulls first, name`;
   const apps = await connectedApps(owner);
   const known = new Map<string, Row>();
