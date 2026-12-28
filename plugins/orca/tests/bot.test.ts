@@ -11,6 +11,7 @@ import type { Quest } from "../core/wall.ts";
 import { botFolder, fakeClyde, fakeOrca, quest, REPOS, tempDir, tempHome } from "./fakes.ts";
 
 const NOW = "2026-12-23T09:00:00.000Z", ago = (hours: number) => new Date(Date.parse(NOW) - hours * 3_600_000).toISOString();
+const beforeRead = (at: string) => new Date(Date.parse(at) - 1).toISOString();
 function bot(quests: Quest[]) {
   const { clyde } = fakeClyde(quests), { orca } = fakeOrca(), home = tempHome();
   return { clyde, orca, home, repos: REPOS, now: () => new Date(NOW) };
@@ -118,4 +119,135 @@ test("a rejected Opus selection stays retryable without changing the bot or sche
   await setup({ home, orca: host.orca }, "Clyde", root, process.execPath);
   assert.equal(host.count("bot set"), 1);
   assert.equal(host.automations.length, 2);
+});
+
+test("setup teaches the bot the scheduled command and keeps on-demand briefs separate", async () => {
+  const root = tempDir(), folder = join(root, "clyde"), { orca, calls } = fakeOrca(), home = tempHome();
+  mkdirSync(folder);
+  writeFileSync(join(folder, "bot.json"), JSON.stringify({ name: "Clyde" }));
+  installScripts(join(dirname(fileURLToPath(import.meta.url)), ".."), home.app);
+  await setup({ orca, home }, "Clyde", root, process.execPath);
+  const task = calls.find((c) => c[0] === "automations" && c[1] === "create" && c.includes(BRIEF));
+  assert.ok(task);
+  const scheduled = task[task.indexOf("--prompt") + 1].match(/\.\/desk brief daily/)?.[0];
+  assert.equal(scheduled, "./desk brief daily");
+  const lines = readFileSync(join(folder, "SOUL.md"), "utf8").split("\n");
+  const instructions = lines.filter((line) => line.includes("./desk brief"));
+  assert.equal(instructions.length, 2);
+  assert.ok(instructions.some((line) => /scheduled/i.test(line) && line.includes("`" + scheduled + "`")));
+  assert.ok(instructions.some((line) => /on demand/i.test(line) && line.includes("`./desk brief`")));
+});
+
+test("a brief on demand leaves weekend completions for the next successful scheduled brief", async () => {
+  const d = bot([quest(7, { state: "done", updated_at: "2026-12-26T12:00:00.000Z" })]);
+  const friday = "2026-12-25T09:00:00.000Z", monday = "2026-12-28T09:00:00.000Z";
+  d.home.change((s) => void (s.bot = { offered: [5], briefed: friday }));
+  d.now = () => new Date(monday);
+  assert.match(await brief(d), /#7 Quest 7/);
+  assert.equal(d.home.read().bot?.briefed, friday);
+  await assert.rejects(brief({ ...d, clyde: async () => { throw new Error("Board offline"); } }, true), /Board offline/);
+  assert.equal(d.home.read().bot?.briefed, friday);
+  assert.match(await brief(d, true), /#7 Quest 7/);
+  assert.deepEqual(d.home.read().bot, { offered: [5], briefed: beforeRead(monday) });
+  assert.doesNotMatch(await brief(d), /#7 Quest 7/);
+});
+
+test("a completion during the board read lands in the next daily brief exactly once", async () => {
+  const rows = [quest(1), quest(2), quest(3, { state: "done", updated_at: ago(1) })];
+  const d = bot(rows), read = d.clyde;
+  let clock = Date.parse(NOW);
+  d.now = () => new Date(clock);
+  const first = await brief({ ...d, clyde: async (...args) => {
+    // One completion is visible in this read. The other misses the snapshot, at the clock's exact boundary.
+    Object.assign(rows[0], { state: "done", updated_at: new Date(clock + 1).toISOString() });
+    const page = await read(...args);
+    Object.assign(rows[1], { state: "done", updated_at: NOW });
+    clock += 2;
+    return page;
+  } }, true);
+  assert.match(first, /Finished since the last brief: 1\n  #3 Quest 3/);
+  assert.equal(d.home.read().bot?.briefed, beforeRead(NOW));
+  const next = await brief(d, true);
+  assert.match(next, /Finished since the last brief: 2\n  #1 Quest 1\n  #2 Quest 2/);
+  assert.doesNotMatch(await brief(d, true), /Finished/);
+});
+
+test("a slower daily brief cannot rewind a newer check or count its completions again", async () => {
+  const d = bot([quest(4, { state: "done", updated_at: ago(1) })]);
+  const newer = ago(-1);
+  let clock = NOW;
+  d.now = () => new Date(clock);
+  const slow = await brief({ ...d, clyde: async (...args) => {
+    const page = await d.clyde(...args);
+    clock = newer;
+    assert.match(await brief(d, true), /#4 Quest 4/);
+    clock = NOW; // The clock steps back before the older request returns.
+    return page;
+  } }, true);
+  assert.doesNotMatch(slow, /Finished/);
+  assert.equal(d.home.read().bot?.briefed, beforeRead(newer));
+});
+
+test("simultaneous morning checks share one local checkpoint and preserve unrelated state", async () => {
+  const d = bot([quest(5, { state: "done", updated_at: ago(2) })]);
+  d.home.change((s) => {
+    s.bot = { offered: [8], briefed: ago(24) };
+    s.pickup.refusals = 2;
+  });
+  const reports = await Promise.all([brief(d, true), brief(d, true)]);
+  assert.equal(reports.filter((text) => text.includes("#5 Quest 5")).length, 1);
+  assert.deepEqual(d.home.read().bot, { offered: [8], briefed: beforeRead(NOW) });
+  assert.equal(d.home.read().pickup.refusals, 2);
+});
+
+test("a clock correction recovers a future checkpoint without hiding tomorrow's completions", async () => {
+  const rows = [quest(6, { state: "done", updated_at: ago(1) })], d = bot(rows);
+  const future = ago(-240);
+  d.home.change((s) => void (s.bot = { offered: [4], briefed: future }));
+  assert.match(await brief(d), /#6 Quest 6/);
+  assert.equal(d.home.read().bot?.briefed, future);
+  assert.match(await brief(d, true), /#6 Quest 6/);
+  rows.push(quest(7, { state: "done", updated_at: ago(-1) }));
+  d.now = () => new Date(ago(-24));
+  const tomorrow = await brief(d, true);
+  assert.match(tomorrow, /#7 Quest 7/);
+  assert.doesNotMatch(tomorrow, /#6 Quest 6/);
+  assert.deepEqual(d.home.read().bot?.offered, [4]);
+});
+
+test("the checkpoint remains the last millisecond included, compatible with earlier desks", async () => {
+  const d = bot([
+    quest(8, { state: "done", updated_at: ago(3) }),
+    quest(9, { state: "done", updated_at: NOW }),
+  ]);
+  d.home.change((s) => void (s.bot = { offered: [], briefed: ago(3) }));
+  assert.doesNotMatch(await brief(d, true), /Finished/);
+  const through = Date.parse(d.home.read().bot!.briefed!);
+  assert.ok(Date.parse(NOW) > through, "an earlier desk must still count a completion at the start of the read");
+  assert.match(await brief(d), /#9 Quest 9/);
+});
+
+test("a backward clock jump during a read cannot save another future checkpoint", async () => {
+  const d = bot([quest(10, { state: "done", updated_at: ago(2) })]);
+  let clock = NOW;
+  d.now = () => new Date(clock);
+  const text = await brief({ ...d, clyde: async (...args) => {
+    const page = await d.clyde(...args);
+    clock = ago(1);
+    return page;
+  } }, true);
+  assert.match(text, /#10 Quest 10/);
+  assert.equal(d.home.read().bot?.briefed, beforeRead(ago(1)));
+});
+
+test("urgent offers use the current brief time and offered list when they obtain the desk lock", async () => {
+  const d = bot([urgent(1), urgent(2)]);
+  const locked: typeof d.home.locked = (run) => d.home.locked(async () => {
+    // The daily brief and another offer finished between the board read and this write.
+    d.home.change((s) => void (s.bot = { offered: [1, 3], briefed: NOW }));
+    return run();
+  });
+  const text = await offers({ ...d, home: { ...d.home, locked } });
+  assert.deepEqual(text.match(/^#.*$/gm)?.sort(), ["#1 Quest 1", "#2 (new) Quest 2"]);
+  assert.deepEqual(d.home.read().bot, { offered: [1, 3, 2], briefed: NOW });
 });

@@ -46,8 +46,14 @@ export async function check(deps: Deps): Promise<boolean> {
 }
 
 export async function offers(deps: Deps): Promise<string> {
-  const seen = await look(deps), list = urgent(seen), before = seen.state.bot?.offered ?? [];
-  deps.home.change((s) => void (s.bot = { ...s.bot, offered: [...new Set([...before, ...list.map((q) => q.id)])] }));
+  const seen = await look(deps);
+  // Offers and the daily brief share a state file. Recheck pickup and past offers at the write.
+  const { list, before } = await deps.home.locked(async () => {
+    const state = deps.home.read(), list = urgent({ ...seen, state }), before = state.bot?.offered ?? [];
+    const offered = [...new Set([...before, ...list.map((q) => q.id)])];
+    if (offered.length !== before.length) deps.home.change((s) => void (s.bot = { ...s.bot, offered }));
+    return { list, before };
+  });
   if (!list.length) return "No urgent quest is waiting that this computer can start.";
   return [
     ...list.map((q) => `#${q.id}${before.includes(q.id) ? "" : " (new)"} ${line(q.title)}\n  Repo: ${reposOf(seen.here, q, seen.state.repos).map((c) => c.slug).join(", ")}\n  Brief: ${line(q.brief, 500)}\n  Done when: ${line(q.done_when, 300)}`),
@@ -55,12 +61,39 @@ export async function offers(deps: Deps): Promise<string> {
   ].join("\n");
 }
 
-/** What's still open. `daily` also moves the mark that "finished since the last brief" counts from. */
+// After a clock correction a future mark would hide new completions. Use the last 24 hours as on a first brief.
+function lastBrief(state: Seen["state"], now: number, through = now): number {
+  const last = Date.parse(state.bot?.briefed ?? "");
+  return last <= now ? last : through - 86_400_000;
+}
+
+/** What's still open. Only a scheduled brief advances the last included millisecond. */
 export async function brief(deps: Deps, daily = false): Promise<string> {
-  const seen = await look(deps), { quests, chats, away, state, now } = seen;
+  const previous = daily ? deps.home.read().bot?.briefed : undefined;
+  const started = daily ? (deps.now?.() ?? new Date()).getTime() : undefined;
+  const seen = await look(deps);
+  if (started === undefined) return describe(seen, lastBrief(seen.state, seen.now.getTime()));
+  // Serialize only local work. Another brief can finish while the board is loading.
+  return deps.home.locked(async () => {
+    const state = deps.home.read(), now = (deps.now?.() ?? new Date()).getTime();
+    // Keep the old exclusive lower bound. Even a completion in the first millisecond of the read belongs to the next brief.
+    const through = Math.min(started, now) - 1, last = state.bot?.briefed;
+    // A mark written during this read came from another check, even if our clock just moved back.
+    const since = last && last !== previous ? Date.parse(last) : lastBrief(state, now, through);
+    const text = describe({ ...seen, state }, since, through);
+    if (since < through) deps.home.change((s) => void (s.bot = { offered: [], ...s.bot, briefed: new Date(through).toISOString() }));
+    return text;
+  });
+}
+
+function describe({ quests, chats, away, state, now }: Seen, since: number, through = Infinity): string {
   const wall = wallOf(quests, Object.values(state.launches), chats, now.getTime());
   const open = Object.values(wall.bins).flat(), rest = open.filter((n) => !n.stamp), free = rest.filter((n) => n.bin !== "you");
-  const waits = wall.busy.filter((n) => n.stamp === "WAITING FOR YOU"), since = Date.parse(state.bot?.briefed ?? "") || now.getTime() - 86_400_000;
+  const waits = wall.busy.filter((n) => n.stamp === "WAITING FOR YOU");
+  const finished = quests.filter((q) => {
+    const at = Date.parse(q.updated_at);
+    return q.state === "done" && at > since && at <= through;
+  });
   const show = (q: Quest, more = "") => `#${q.id} ${line(q.title, 120)}${more && ` (${more})`}`;
   const cant = (q: Quest) => (away.includes(q.id) ? (q.project ? "no checkout here" : "names no repo") : agentFor(q) ? "" : `for ${q.assignee}`);
   const parts: [string, string[]][] = [
@@ -70,11 +103,10 @@ export async function brief(deps: Deps, daily = false): Promise<string> {
     ["Urgent", free.filter((n) => n.urgent).map((n) => show(n.quest, cant(n.quest)))],
     ["High", free.filter((n) => n.quest.priority === "high").map((n) => show(n.quest, cant(n.quest)))],
     ["Only the person can do", rest.filter((n) => n.bin === "you").map((n) => show(n.quest))],
-    ["Finished since the last brief", quests.filter((q) => q.state === "done" && Date.parse(q.updated_at) > since).sort(latest).map((q) => show(q))],
+    ["Finished since the last brief", finished.sort(latest).map((q) => show(q))],
   ];
   const count = (priority: string) => free.filter((n) => n.quest.priority === priority).length;
   const { automation, paused } = state.pickup;
-  if (daily) deps.home.change((s) => void (s.bot = { offered: [], ...s.bot, briefed: now.toISOString() }));
   return [
     ...parts.filter(([, list]) => list.length).map(([name, list]) =>
       [`${name}: ${list.length}`, ...list.slice(0, 8).map((l) => `  ${l}`), ...(list.length > 8 ? [`  and ${list.length - 8} more`] : [])].join("\n")),
