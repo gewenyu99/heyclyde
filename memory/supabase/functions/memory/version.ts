@@ -12,7 +12,7 @@
 // Each is pinned to the hash of its surface: version.test.ts fails unless the surface on disk hashes to the entry for the
 // current version, no two versions share a hash, and no entry that main already has changed. After a bump, add an entry
 // with the hash the failing test prints. deploy.sh runs that guard before it deploys.
-export const CLIENT_VERSION = "20261228.3";
+export const CLIENT_VERSION = "20261228.4";
 export const SERVER_VERSION = "20261223.1";
 
 /** Every client version that was released, oldest first, with the day it was. A client is expired only when it is behind
@@ -38,10 +38,12 @@ export const CLIENT_RELEASES: { version: string; released: string }[] = [
   { version: "20261228.1", released: "2026-12-28" },
   { version: "20261228.2", released: "2026-12-28" },
   { version: "20261228.3", released: "2026-12-28" },
+  { version: "20261228.4", released: "2026-12-28" },
 ];
 
 /** SHA-256 of the client files at each client version: `{ "20261102.1": "<hash>" }`. Entries are never edited or removed. */
 export const CLIENT_SURFACE_HASHES: Record<string, string> = {
+  "20261228.4": "8713750d7af31aee4e727121fc188450393328ec4551044c520c12ae87cd2942",
   "20261228.3": "b4cd45af463a66cfc17090eb3230c65919b735c423a224a4551b01f7f14ecb4d",
   "20261228.2": "bc8bd593177aab6cb1d49dbba50d36fd7df53fdd3c70c44298488b3767b52c67",
   "20261228.1": "1c461fd1df5dd93836555339ffc33a3a8b135d7906d2f9f075bc25dbce9c49de",
