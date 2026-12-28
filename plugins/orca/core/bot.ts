@@ -210,7 +210,7 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
       installScripts(dirname(import.meta.dirname), realpathSync(deps.home.dir) + "/app");
       console.log(await setup(deps, arg || "Clyde"));
     }
-    else throw new Error("Use: desk todo, desk answer <number> [<code> <choice>], desk offers, desk brief, or desk start <number>.");
+    else throw new Error("Use: desk todo, desk answer <number> [<code> <choice> | carry-on], desk offers, desk brief, or desk start <number>.");
   } catch (e) {
     console.error((e as Error).message);
     process.exit(1);

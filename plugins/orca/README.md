@@ -82,7 +82,7 @@ First setup selects Opus 5.6 with medium effort. If Orca rejects the model, upda
 
 For Clyde's face, click the bot's picture, press **Upload** and pick [bot/clyde.png](bot/clyde.png). Turn off **Memory upkeep** in **Bot settings → Schedule** so Orca doesn't run `Tidy memory` against its built-in bot memory (Clyde is the bot's only memory, and the guard blocks `MEMORY.md`, `memory/`, and `orca bot memory`). Orca has no command for those two UI steps.
 
-When you tell Clyde's bot to handle a quest for you, `./desk answer 96` lists what that quest's sheet asks and `./desk answer 96 <code> <choice>` answers it, commands included. It goes the same way as your click, and the chat is told the bot answered.
+When you tell Clyde's bot to handle a quest for you, `./desk answer 96` lists what that quest's sheet asks and `./desk answer 96 <code> <choice>` answers it, commands included. `./desk answer 96 carry-on` presses Carry on, which a chat needs when its claim ran out. It goes the same way as your click, and the chat is told the bot answered.
 
 `./desk todo` lists every open job of every bot in this Orca, with what needs you first. A bot whose jobs can't be read is named instead of left out.
 

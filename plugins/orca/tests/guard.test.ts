@@ -390,7 +390,7 @@ for (const [tool, input, passes] of TOOLS) {
 
 // The desk's own folder and most orca commands are closed to agents, which left the bot unable to do its job.
 for (const [command, passes] of [
-  ["./desk todo", true], ["./desk todo --all", false], ["./desk answer 7", true], ["./desk answer 7 a1b2c3 2", true], ["./desk answer 7 a1b2c3 approve", true], ["./desk answer 7 a1b2c3 approve; git push", false], ["./desk answer 7 a1b2c3", false], ["./desk offers", true], ["./desk brief daily", true], ["./desk start 96", true], ["orca bot item list", true], ["orca bot memory forget --fact 'x'", false],
+  ["./desk todo", true], ["./desk todo --all", false], ["./desk answer 7", true], ["./desk answer 7 a1b2c3 2", true], ["./desk answer 7 a1b2c3 approve", true], ["./desk answer 7 a1b2c3 approve; git push", false], ["./desk answer 7 a1b2c3", false], ["./desk answer 7 carry-on", true], ["./desk answer 7 carry-on now", false], ["./desk offers", true], ["./desk brief daily", true], ["./desk start 96", true], ["orca bot item list", true], ["orca bot memory forget --fact 'x'", false],
   ["./desk setup", false], ["./desk start 96 && git push", false], ["./desk offers; ./other", true], ["orca bot tools add https://x.io", false], ["orca bot reply hi", false],
   ["orca orchestration worker-start --spec x", false], ["orca automations create --bot Clyde", false], ["git push", false],
   ["cat MEMORY.md", false], ["echo note >> MEMORY.md", false], ["cat ./memory/notes.md", false], ["ls memory", false], ["cd memory && ls", false],

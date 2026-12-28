@@ -273,13 +273,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     },
     /** Answers a chat that stopped without asking anything. No words means "Carry on". A chat stuck on a prompt of its own is steered. */
     async "quest.reply"({ launch: id, said = "" }: { launch: string; said?: string }) {
-      const launch = launchBy(id);
-      return await send(launch, REPLY, said || "Carry on", async () => {
-        const { chats } = await readChats(cli);
-        const { trouble } = needOf(sheetOf(launch), id, await answersNow(id));
-        return { text: (lost) => `From the desk for quest #${launch.quest}: ${replyMessage(said, trouble, lost ? launch.quest : 0)}`, again: true,
-          steer: ["blocked", "waiting"].includes(chats?.[launch.chat ?? ""] ?? "") };
-      });
+      return await reply(launchBy(id), said);
     },
     /** Gives a quest whose chat is gone a new one. Its workspace stays, with the work in it. */
     async "quest.restart"({ launch: id, claim }: { launch: string; claim?: string }) {
@@ -431,6 +425,12 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     async "bot.answer"({ quest, code, pick }: Ask): Promise<string> {
       const launch = Object.values(home.read().launches).filter((l) => l.quest === quest && !l.cleared).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))[0];
       if (!launch) throw new Error(`The wall never started #${quest}, so it has no sheet here.`);
+      if (code === "carry-on") {
+        // A chat whose claim ran out refuses every answer until it takes its quest back.
+        const told = await reply(launch, `Carry on from where you stopped.${FOR_THEM}`);
+        if (told.phase !== "sent") throw new Error(`That may not have arrived: ${told.error ?? told.phase}`);
+        return `Told #${quest}'s chat to carry on. Answer its questions once it has claimed the quest again.`;
+      }
       const file = sheetOf(launch);
       if (file?.kind !== "sheet" || file.launch !== launch.id) throw new Error(`#${quest}'s sheet can't be read.`);
       const answers = await answersNow(launch.id);
@@ -454,6 +454,16 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       return `Sent to #${quest}: ${said}`;
     },
   });
+
+  async function reply(launch: Launch, said: string): Promise<Answer> {
+    const id = launch.id;
+    return await send(launch, REPLY, said || "Carry on", async () => {
+      const { chats } = await readChats(cli);
+      const { trouble } = needOf(sheetOf(launch), id, await answersNow(id));
+      return { text: (lost) => `From the desk for quest #${launch.quest}: ${replyMessage(said, trouble, lost ? launch.quest : 0)}`, again: true,
+        steer: ["blocked", "waiting"].includes(chats?.[launch.chat ?? ""] ?? "") };
+    });
+  }
 
   async function approveOn(launch: Launch, key: string, text: string, by = "") {
       if (!launch.workspace) throw new Error("This quest has no workspace.");

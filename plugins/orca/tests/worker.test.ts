@@ -589,3 +589,19 @@ test("the bot lists a sheet's questions and answers them for the person", async 
   await assert.rejects(answer({ quest: 7, code: ask, pick: "2" }), /isn't open any more/);
   assert.match(await answer({ quest: 7 }), /Nothing on #7's sheet/);
 });
+
+// A quest whose claim ran out refused every answer the bot gave, and the bot had no way to press Carry on.
+test("the bot tells a chat whose claim ran out to take its quest back, then answers it", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, answer = d["bot.answer"];
+  writeSheet(ws, [{ type: "decision", question: "Which one?", options: [{ label: "Red" }, { label: "Blue" }] }]);
+  const code = (await answer({ quest: 7 })).match(/^([0-9a-f]{6}) /m)![1];
+  Object.assign(d.clyde.by(7), { state: "open", claimed_by: null, stopped_at: "2026-12-23T18:00:00.000Z" });
+  await assert.rejects(answer({ quest: 7, code, pick: "1" }));
+  assert.match(await answer({ quest: 7, code: "carry-on" }), /Told #7's chat/);
+  const sent = d.orca.calls.filter((c: string[]) => c[0] === "agent" && c[1] === "send");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0][3], /claim_quest, id 7/);
+  assert.match(sent[0][3], /Clyde's bot answered this for the person/);
+  Object.assign(d.clyde.by(7), { state: "claimed", claimed_by: "claude" });
+  assert.equal(await answer({ quest: 7, code, pick: "1" }), "Sent to #7: Red");
+});
