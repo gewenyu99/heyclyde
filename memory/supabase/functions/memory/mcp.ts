@@ -1038,30 +1038,6 @@ type SessionInfo = {
   ui: boolean;
 };
 
-/** Whether a candidate client-derived name collides with a registered agent owned by another credential or bound to an app/session. */
-async function collidesWithRegisteredAgent(client: string | null, principal: string): Promise<boolean> {
-  if (!client) return false;
-  const candidate = service.agentName(client);
-  if (!candidate || RESERVED.includes(candidate)) return false;
-  const [hit] = await sql`select 1 from memory.agent a
-    where a.owner_id = memory.owner_default()
-      and a.name = ${candidate}
-      and (
-        a.registered_by is distinct from ${principal}
-        or exists (
-          select 1 from memory.agent_binding b
-          where b.owner_id = a.owner_id
-            and (b.agent = a.name or a.name = any(b.agents))
-        )
-        or exists (
-          select 1 from memory.mcp_client c
-          where c.owner_id = a.owner_id and c.agent = a.name
-        )
-      )
-    limit 1`;
-  return Boolean(hit);
-}
-
 /** The client name a session gave at initialize, and the agent it is. A session opened under another credential is no one:
  * its id is not a bearer token. Shared connections never guess when unregistered or stateless, and unregistered callers
  * never impersonate a registered agent name or escape bound-app/stateless/malformed-slot ceilings. */
@@ -1102,10 +1078,32 @@ async function sessionOf(session: string | null, principal: string, reqSlot: { s
   const [row] = await sql`select c.client, c.principal, c.slot, c.ui,
       c.session_context, c.session_projects, c.session_computer, c.session_strict_projects,
       to_jsonb(a) as aj,
-      s.repo as session_repo
+      s.repo as session_repo,
+      b.agent as b_agent, b.agents as b_agents, b.registered_session as b_registered_session, b.slots as b_slots,
+      (c.agent is null and c.principal = ${principal} and c.client is not null and b.agent is null
+        and lower(c.client) not like '%claude%' and lower(c.client) not like '%codex%'
+        and exists (
+          select 1 from memory.agent ca
+          where ca.owner_id = c.owner_id
+            and ca.name = coalesce(nullif(left(trim(both '-' from regexp_replace(lower(c.client), '[^a-z0-9_-]+', '-', 'g')), 40), ''), 'agent')
+            and ca.name not in ('claude', 'codex', 'all', 'wen', 'memory')
+            and (
+              ca.registered_by is distinct from ${principal}
+              or exists (
+                select 1 from memory.agent_binding cb
+                where cb.owner_id = ca.owner_id
+                  and (cb.agent = ca.name or ca.name = any(cb.agents))
+              )
+              or exists (
+                select 1 from memory.mcp_client cc
+                where cc.owner_id = ca.owner_id and cc.agent = ca.name
+              )
+            )
+        )) as collides
     from memory.mcp_client c
     left join memory.agent a on a.owner_id = c.owner_id and a.name = c.agent
     left join memory.mcp_session s on s.owner_id = c.owner_id and s.id = c.session_id
+    left join memory.agent_binding b on b.owner_id = c.owner_id and b.principal = c.principal and b.client = c.client
     where c.session_id = ${session}`;
   const aj = (row?.aj ?? null) as Record<string, any> | null;
   const mine = row?.principal === principal;
@@ -1130,13 +1128,21 @@ async function sessionOf(session: string | null, principal: string, reqSlot: { s
   const ui = mine && row?.ui === true;
 
   if (client) {
-    const { profiles } = await bindingLiveProfiles(principal, client);
-    if (profiles.size >= 1) {
-      return { client, slot, slotInvalid, agent: null, shared: true, sharedProfiles: [...profiles.values()], sessionRepo: null, ui };
+    if (row?.b_agent) {
+      const bRow: BindingRow = {
+        agent: row.b_agent,
+        agents: row.b_agents,
+        registered_session: row.b_registered_session,
+        slots: row.b_slots,
+      };
+      const profiles = await loadProfilesByNames(bindingCandidateAgents(bRow), client);
+      if (profiles.size >= 1) {
+        return { client, slot, slotInvalid, agent: null, shared: true, sharedProfiles: [...profiles.values()], sessionRepo: null, ui };
+      }
     }
     // If clientInfo.name matches a registered agent (another credential or any bound/session-active agent) or slot was
     // malformed, fail closed as sharedUnregistered to block @author, inbox, and agent:<name> impersonation.
-    if (slotInvalid || await collidesWithRegisteredAgent(client, principal)) {
+    if (slotInvalid || row?.collides === true) {
       const principalLive = await principalLiveProfiles(principal);
       return { client, slot, slotInvalid, agent: null, shared: true, sharedProfiles: principalLive, sessionRepo: null, ui };
     }
