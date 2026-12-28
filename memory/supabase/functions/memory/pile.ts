@@ -128,9 +128,10 @@ export async function startQuest(mover: Mover, args: Record<string, unknown>) {
     if (typeof q === "string") return reply(null, { reason: q });
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${q.id} is ${q.state}.`);
     if (q.state === "claimed" || starting(q)) return reply(q, { again: true });
-    if (elsewhere(q)) return reply(null, { reason: "elsewhere" });
+    // The person may start it here anyway, and a chat that already runs here may carry on. Carrying on isn't a new start by hand.
+    if (elsewhere(q) && args.here !== true && args.carry !== true) return reply(null, { reason: "elsewhere" });
     if (!q.project && !project) return reply(null, { reason: "needs_repo" });
-    return await reserve(tx, mover, q, from, project);
+    return await reserve(tx, mover, q, args.carry === true && q.started_from === "pile" ? "pile" : from, project);
   });
 }
 

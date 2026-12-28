@@ -19,6 +19,8 @@ export type Launch = {
   name: string; workspace?: string; chat?: string; cleared?: boolean;
   /** Its chat started without Clyde's guard, because Codex didn't trust it then. */
   unguarded?: boolean;
+  /** When the desk last asked Clyde to start this again for the same chat. It stays until Orca says the chat took the message. */
+  carrying?: string;
   /** The workspaces in the quest's other repos. Its chat runs in `workspace` and works in all of them. */
   more?: { repo: string; path: string }[];
 };
@@ -56,9 +58,10 @@ export function stampOf(q: Quest, launch: Launch | undefined, chats: Chats, now:
   return now - Date.parse(q.started_at) < START_MINUTES * 60_000 ? "STARTED" : "DIDN'T START";
 }
 
-/** Whether this start's own chat can take the quest back: the board has it open again, and nobody started or claimed it since. */
+/** Whether this start's own chat can take the quest back: the board has it open again, and nobody started or claimed it since.
+ * One whose message never arrived may be told again right away. */
 export const canCarryOn = (q: Quest, launch: Launch, chats: Chats, now: number): boolean =>
-  Boolean(q.state === "open" && launchOf(q, [launch]) && launch.chat && chats && launch.chat in chats && ["STOPPED EARLY", "DIDN'T START"].includes(stampOf(q, launch, chats, now)!));
+  Boolean(q.state === "open" && launchOf(q, [launch]) && launch.chat && chats && launch.chat in chats && ["STOPPED EARLY", "DIDN'T START", ...(launch.carrying ? ["STARTED"] : [])].includes(stampOf(q, launch, chats, now)!));
 
 /** Claimed quests from the pile whose chat has ended its turn. Each frees its place until the person answers. */
 export function waitingIds(quests: Quest[], launches: Launch[], chats: Chats, now: number): number[] {

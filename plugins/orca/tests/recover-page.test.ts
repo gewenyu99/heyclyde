@@ -11,8 +11,8 @@ const page = canDraw ? await openWall() : null!, skip = canDraw ? false : "needs
 after(() => page?.close());
 const SHOTS = process.env.CLYDE_SHOTS;
 
-async function lapsed(more: object = {}, launch: object = {}) {
-  const home = tempHome(), orca = fakeOrca(), workspace = tempDir(), started_at = new Date(Date.now() - 5 * 3_600_000).toISOString();
+async function lapsed(more: object = {}, launch: object = {}, answers: Parameters<typeof fakeOrca>[0] = {}) {
+  const home = tempHome(), orca = fakeOrca(answers), workspace = tempDir(), started_at = new Date(Date.now() - 5 * 3_600_000).toISOString();
   const file = JSON.stringify({ kind: "sheet", quest: 1, launch: "one", title: "The kettle is slow.", status: "The plan is ready.", needs: "Press Start.", plan: [{ id: "a", name: "Boil it", state: "next" }], blocks: [] });
   mkdirSync(join(workspace, ".clyde")), writeFileSync(join(workspace, ".clyde/quest-1.clyde"), file);
   home.change((s) => void (s.launches.one = { id: "one", quest: 1, title: "Quest 1", startedAt: started_at, from: "desk", phase: "started", name: "n", workspace, chat: "chat-1", ...launch }));
@@ -53,8 +53,23 @@ test("the row and the sheet of an unguarded chat say so, and another computer's 
     await page.sheet(file);
     assert.equal((await page.js("document.body.innerText")).includes("without Clyde's guard"), Boolean(unguarded));
   }
-  await lapsed({ started_at: null, stopped_at: null, elsewhere: "the-laptop" });
+  const { clyde } = await lapsed({ started_at: null, stopped_at: null, elsewhere: "the-laptop" });
   await page.press(1);
   assert.match(await page.words(1), /on the-laptop/);
-  assert.deepEqual(await page.buttons(1), ["Throw away"]);
+  assert.deepEqual(await page.buttons(1), ["Start here anyway", "Throw away"]);
+  await page.press(1, "Start here anyway");
+  assert.equal(clyde.calls.find(([tool]) => tool === "start_quest")?.[1].here, true);
+});
+
+test("a Carry on that Orca refused stays on the row, and works the second time", { skip }, async () => {
+  let refuse = true;
+  const { orca } = await lapsed({}, {}, { send: () => (refuse ? { ok: false, sure: true, error: "Busy." } : { ok: true, result: { status: "accepted" } }) });
+  await page.press(1), await page.press(1, "Carry on");
+  assert.match(await page.says(), /Busy/);
+  const again = "[...document.querySelectorAll('.row button')].find((b) => b.innerText === 'Carry on')";
+  if (SHOTS) await page.picture(join(SHOTS, "refused-wall.png"));
+  refuse = false;
+  await page.click(again);
+  assert.equal(orca.count("agent send"), 2);
+  assert.equal(await page.js(`Boolean(${again})`), false, "it's sent, so it isn't offered again");
 });

@@ -1,7 +1,7 @@
 // What used to strand a quest or start it twice: a claim that ran out, an answer that got lost, a lock nobody holds.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { answerKey } from "../core/sheet.ts";
@@ -159,6 +159,80 @@ test("a slow start keeps its lock, however old it looks", async () => {
   // One that hasn't said whose it is, a moment old.
   mkdirSync(lock), writeFileSync(join(lock, "pid"), String(process.ppid));
   await assert.rejects(home.locked(async () => "ran", 500), /still running/);
+});
+
+test("a Carry on whose answer was lost keeps the chat, and the next one reaches it", async () => {
+  const d = mount(LAPSED);
+  let lose = true;
+  const clyde = async (tool: string, args: any) => {
+    const answer = await d.clyde.clyde(tool, args);
+    if (tool === "start_quest" && lose) throw lose = false, new Error("Clyde didn't answer.");
+    return answer;
+  };
+  const page = desk({ storage: { get: async () => null, set: async () => {}, delete: async () => {} }, panels: { post() {} }, host: { call: async () => ({}) } } as any, { clyde, orca: d.orca.orca, home: d.home });
+  await assert.rejects(page["quest.reply"]({ launch: "one" }), /didn't answer/);
+  assert.deepEqual([(await page["sheet.read"]({ launch: "one", quest: 1 })).carry, (await page["wall.read"]()).carry], [true, ["one"]]);
+  assert.equal((await page["quest.reply"]({ launch: "one" })).phase, "sent");
+  assert.match(d.sent()[0], /claim_quest, id 1/);
+  assert.equal((await page["sheet.read"]({ launch: "one", quest: 1 })).carry, undefined, "it has its message now");
+  assert.deepEqual([d.orca.count("agent launch"), d.sent().length], [0, 1]);
+});
+
+test("a Carry on that Orca refused is offered again at once", async () => {
+  let refuse = true;
+  const d = mount(LAPSED, { send: () => (refuse ? { ok: false, sure: true, error: "Busy." } : { ok: true, result: { status: "accepted" } }) });
+  assert.equal((await d["quest.reply"]({ launch: "one" })).phase, "refused");
+  assert.deepEqual([(await read(d)).carry, (await d["wall.read"]()).carry], [true, ["one"]]);
+  refuse = false;
+  assert.equal((await d["quest.reply"]({ launch: "one" })).phase, "sent");
+  assert.equal(d.clyde.calls.filter(([tool]) => tool === "start_quest").length, 1, "the start it has is still good");
+});
+
+test("a chat that lost its quest is always told to claim it first, and a sheet waits for that claim", async () => {
+  const d = mount(LAPSED);
+  // Another agent claims right after the desk's start, before the desk looks again.
+  const clyde = async (tool: string, args: any) => {
+    const answer = await d.clyde.clyde(tool, args);
+    if (tool === "start_quest") Object.assign(d.q(), { state: "claimed", claimed_by: "someone" });
+    return answer;
+  };
+  const page = desk({ storage: { get: async () => null, set: async () => {}, delete: async () => {} }, panels: { post() {} }, host: { call: async () => ({}) } } as any, { clyde, orca: d.orca.orca, home: d.home });
+  await page["quest.reply"]({ launch: "one" });
+  assert.match(d.sent()[0], /claim_quest, id 1/);
+  const open = mount(LAPSED);
+  await open["quest.reply"]({ launch: "one" });
+  assert.equal((await read(open)).linked, false, "no answer would be taken yet, so none is offered");
+});
+
+test("Carry on works on a quest started here that names another computer, and keeps where it came from", async () => {
+  const d = mount({ ...LAPSED, elsewhere: "old-name", started_from: "pile" });
+  assert.equal((await d["quest.reply"]({ launch: "one" })).phase, "sent");
+  assert.deepEqual(d.clyde.calls.find(([tool]) => tool === "start_quest")![1], { from: "desk", id: 1, carry: true });
+});
+
+test("the person can start another computer's quest here on purpose", async () => {
+  const clyde = fakeClyde([quest(1, { elsewhere: "old-name" })]), orca = fakeOrca();
+  const deps = { clyde: clyde.clyde, orca: orca.orca, home: tempHome(), repos: REPOS, freeGb: () => 100, guard: () => {} };
+  assert.equal((await start(deps, { from: "desk", id: 1 })).state, "nothing");
+  assert.equal((await start(deps, { from: "desk", id: 1, here: true })).state, "started");
+  assert.equal(clyde.calls.find(([tool]) => tool === "start_quest")![1].here, true);
+});
+
+test("many processes that meet one dead lock never hold it together", { timeout: 30_000 }, async () => {
+  const core = new URL("../core/home.ts", import.meta.url).href, home = tempHome(), ROUNDS = 25;
+  const code = `import { appendFileSync } from "node:fs"; const { openHome } = await import(${JSON.stringify(core)}); const home = openHome(${JSON.stringify(home.dir)});
+    const say = (x) => appendFileSync(${JSON.stringify(join(home.dir, "log"))}, x);
+    for await (const line of (await import("node:readline")).createInterface({ input: process.stdin })) { await home.locked(async () => { say("("); await new Promise((r) => setTimeout(r, 4)); say(")"); }, 20_000); console.log("ok"); }`;
+  const racers = Array.from({ length: 6 }, () => spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["pipe", "pipe", "inherit"] }));
+  try {
+    for (let i = 0; i < ROUNDS; i++) {
+      mkdirSync(join(home.dir, "lock")), writeFileSync(join(home.dir, "lock/pid"), "999999");
+      await Promise.all(racers.map((r) => new Promise<void>((done, failed) => (r.stdout!.once("data", () => done()), r.once("exit", () => failed(new Error("A racer died."))), r.stdin!.write("\n")))));
+    }
+  } finally {
+    racers.forEach((r) => r.kill());
+  }
+  assert.equal(readFileSync(join(home.dir, "log"), "utf8"), "()".repeat(6 * ROUNDS));
 });
 
 test("a quest meant for another computer isn't started here, by hand or from the pile, and one for this computer is", async () => {

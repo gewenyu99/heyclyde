@@ -391,6 +391,12 @@ test('a quest meant for another computer starts only there', { skip: SKIP }, asy
   assert.deepEqual(await start(d, { id: away, from: 'desk' }), { quest: null, reason: 'elsewhere' })
   assert.equal((await start(d)).quest.id, free, 'the pile passes it over')
   assert.equal(quest(away).started_at, null)
+  // The person may say so anyway, and a chat that already runs here may carry on. Carrying on keeps where the start came from.
+  assert.equal((await start(d, { id: away, from: 'desk', here: true })).quest.started_from, 'desk')
+  sql(`update memory.quest set stopped_at = now(), started_from = 'pile' where id = ${away} returning id`)
+  assert.deepEqual(await start(d, { id: away, from: 'desk' }), { quest: null, reason: 'elsewhere' })
+  assert.equal((await start(d, { id: away, from: 'desk', carry: true })).quest.started_from, 'pile')
+  sql(`update memory.quest set stopped_at = now() where id = ${away} returning id`)
   // The agents on a computer may call it something other than its sign-in does.
   const local = await open('where-local-app')
   assert.equal((await local.send('register_agent', { name: 'where-local', context: 'work', surface: 'claude-code', description: 'Here.', computer: 'Some-Laptop' })).error, false)

@@ -392,7 +392,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const focus = document.activeElement?.getAttribute("data-focus"), scrolled = [...root.querySelectorAll<HTMLElement>("[data-log]")].map((e) => [e.dataset.log!, e.scrollTop] as const);
     const { stamp: stands, need } = standing();
     const linked = launchId() && link !== "checked" ? h("p", { class: "aside" }, link === "checking" ? "Checking the chat…" : "Couldn't check the chat. Trying again…")
-      : h("p", { class: "aside" }, "This sheet has no current chat to answer. ", h("button", { class: "link", onclick: () => void ask("wall.show").catch((e: Error) => (says = e.message, draw())) }, "Open the wall"));
+      : h("p", { class: "aside" }, data.stamp === "STARTED" ? "The chat hasn't claimed the quest yet. " : "This sheet has no current chat to answer. ", h("button", { class: "link", onclick: () => void ask("wall.show").catch((e: Error) => (says = e.message, draw())) }, "Open the wall"));
     const stuck = need?.kind === "reply" ? stuckEl({ lapsed: data.carry, said: data.said, lost: data.lost, last: answered(REPLY), stamp: (a) => stamp(...STAMPS[a.phase]), field: (go) => field(REPLY, "reply", "Tell it what to do", "Send", go), reply: (said) => void reply(REPLY, said || "Carry on", () => dispatch("quest.reply", { launch: launchId(), said })), restart }) : null;
     // Keep the parsed quest number for the worker's link check even when no controls are safe to show.
     const repair = data.repair || (sheet && conflictOf(sheet));

@@ -1,7 +1,7 @@
 // The desk's own folder. The pickup check and the guard run outside Orca, where plugin storage can't be read, so what they
 // share with the plugin is kept here: launches, the pickup switch, approvals, and a copy of the scripts at a fixed path.
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Picked } from "./repos.ts";
@@ -74,6 +74,25 @@ export function openHome(dir = homeDir()) {
       const said = (name: string) => { try { return readFileSync(join(lock, name), "utf8"); } catch { return ""; } };
       return { pid: Number(said("pid")), born: said("born") };
     };
+    /** Clears the dead lock this waiter saw. One waiter at a time, and only that very lock: another may have cleared it and taken a new one since. */
+    const clear = (seen: string): boolean => {
+      const turn = `${lock}.clear`;
+      try {
+        mkdirSync(turn);
+      } catch {
+        // Nothing waits while it has its turn, so an old one belongs to a process that died in it.
+        try { if (Date.now() - statSync(turn).mtimeMs > 10_000) rmdirSync(turn); } catch { /* It's over. */ }
+        return false;
+      }
+      try {
+        const now = owned();
+        if (`${now.pid} ${now.born}` !== seen || (!now.pid && Date.now() - statSync(lock).mtimeMs <= 5_000)) return true;
+        rmSync(lock, { recursive: true, force: true });
+      } catch { /* Its owner let go meanwhile. */ } finally {
+        rmdirSync(turn);
+      }
+      return true;
+    };
     let running = "";
     for (;;) {
       try {
@@ -93,19 +112,8 @@ export function openHome(dir = homeDir()) {
         // A lock an older desk left has no birth date, so only its age can tell.
         dead = owner.born ? Boolean(born) && born !== owner.born : age > LONGEST_START_MS;
         if (!dead && owner.born) running = id;
-        // Asking took a moment. The lock may be another start's by now.
-        const now = owned();
-        if (`${now.pid} ${now.born}` !== id) continue;
       }
-      if (dead) {
-        // Renaming first means only one waiter can clear a dead lock.
-        const aside = `${lock}.${process.pid}.${Date.now()}`;
-        try {
-          renameSync(lock, aside);
-          rmSync(aside, { recursive: true, force: true });
-        } catch { /* Another waiter cleared it. */ }
-        continue;
-      }
+      if (dead && clear(id)) continue;
       if (Date.now() > until) throw new Error("Another start is still running. Try again in a minute.");
       await sleep(150);
     }
