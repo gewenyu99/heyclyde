@@ -446,6 +446,91 @@ test("only the bot gets those, and it can't rewrite its own command or use built
   assert.equal(judgeCommand("cd /other && ls memory", { ...ctx, bot: true }), null);
 });
 
+test("the bot can run ./desk bots wrangling commands with strict flags, while quest chats and desk bypasses are refused", async () => {
+  const { symlinkSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tempDir } = await import("./fakes.ts");
+  const bot = { ...ctx, bot: true };
+  for (const allowed of [
+    "./desk bots",
+    "./desk bots --json",
+    "./desk bots --json setup 'Site Engineer' --repo acme/kettle",
+    "./desk bots setup 'Site Engineer' --repo acme/kettle",
+    "./desk bots setup 'Site Engineer' --repo acme/kettle --role 'Web apps' --agent claude --model claude-opus-5-6 --effort medium --limits 'Only acme/kettle' --ask 'Ask before deploy' --json",
+    "./desk bots hand 42 'Site Engineer'",
+    "./desk bots hand '#42' 'Site Engineer' --note 'Rebalance' --done-means 'Tests pass' --confirm-retry --json",
+    "./desk bots move 42 'Site Engineer' --note 'Move work' --confirm-retry --json",
+  ]) assert.equal(judgeCommand(allowed, bot), null, `bot should allow: ${allowed}`);
+
+  for (const denied of [
+    "./desk bots setup 'Site Engineer'",
+    "./desk bots setup 'Site Engineer' --repo acme/kettle --root /tmp",
+    "./desk bots setup 'Site Engineer' --repo \"$R\"",
+    "./desk bots hand 42 \"$B\"",
+    "./desk bots hand abc 'Site Engineer'",
+    "./desk bots move 42 'Site Engineer' --unknown x",
+    "./desk bots hand 42 'Site Engineer' && git push",
+    "././desk setup",
+    "/w/desk setup",
+    "PATH=.:$PATH desk setup",
+    "env -S './desk setup'",
+    "env -S '' ./desk setup",
+    "env -C /tmp ./desk bots",
+    "env -iS 'git push'",
+    "env -S 'X=1' git push",
+    "env -S 'git' push",
+    "env -iu echo git push",
+    "sh ./desk setup",
+    "sh -o errexit ./desk bots",
+    "bash -co pipefail 'git push'",
+    "bash ./desk bots",
+    "cd /tmp && ./desk bots",
+  ]) assert.ok(judgeCommand(denied, bot), `bot should deny: ${denied}`);
+
+  assert.ok(judge("Bash", { command: "env -S 'X=1' bash -i" }, { ...ctx, codex: true }), "Codex env -S trailing bash -i denied");
+
+  const tmp = tempDir(), fakeDesk = join(tmp, "desk"), link = join(tmp, "run-link");
+  writeFileSync(fakeDesk, "#!/bin/sh\n");
+  symlinkSync(fakeDesk, link);
+
+  for (const questDenied of [
+    "./desk bots",
+    "./desk bots hand 42 'Site Engineer'",
+    "./desk bots move 42 'Site Engineer'",
+    "./desk bots setup 'Site Engineer' --repo acme/kettle",
+    "~/.orca/bots/clyde/desk bots",
+    "/home/me/.orca/bots/clyde/desk bots hand 42 'Site Engineer'",
+    "PATH=/home/me/.orca/bots/clyde:/usr/bin desk bots hand 42 'Site Engineer'",
+    "env -S '~/.orca/bots/clyde/desk bots hand 42 Site'",
+    "env -S 'X=1' ~/.orca/bots/clyde/desk bots hand 42 Web",
+    "env -vS '~/.orca/bots/clyde/desk bots hand 42 Web'",
+    "env -iu echo ~/.orca/bots/clyde/desk bots hand 42 Web",
+    "env -S 'orca bot item add --for bot:Web'",
+    "sh ./desk bots",
+    "sh -o errexit ./desk bots",
+    "sh -co errexit '~/.orca/bots/clyde/desk bots hand 42 Web'",
+    "sh -n +n ~/.orca/bots/clyde/desk bots hand 42 Web",
+    "sh -n +eo noexec ~/.orca/bots/clyde/desk bots hand 42 Web",
+    "bash -o pipefail ~/.orca/bots/clyde/desk bots",
+    `sh ${link} bots hand 42 'Site Engineer'`,
+    "node ~/Developer/heyclyde/plugins/orca/core/bot.ts bots hand 42 'Site Engineer'",
+    "node plugins/orca/core/bot.ts bots setup 'Site Engineer' --repo acme/kettle",
+    "node plugins/orca/core/./bot.ts bots",
+    "bun plugins/orca/core/bot.ts bots hand --note check 42 'Site Engineer'",
+    "deno plugins/orca/core/bot.ts bots move --note update 42 'Site Engineer'",
+    "bash ~/.orca/bots/clyde/desk bots hand 42 'Site Engineer'",
+  ]) assert.ok(judgeCommand(questDenied, ctx), `quest chat should deny: ${questDenied}`);
+
+  // Running from the real ~/.orca/bots/clyde folder must still allow ordinary inline/shell commands while denying desk bypasses
+  const realBot = { ...ctx, cwd: "/home/me/.orca/bots/clyde", workspace: "/home/me/.orca/bots/clyde", bot: true };
+  for (const okCmd of ['node -e "console.log(1)"', 'python3 -c "print(1)"', 'bash -c "git status"', "bun test", "./desk bots"]) {
+    assert.equal(judgeCommand(okCmd, realBot), null, `real bot folder should allow: ${okCmd}`);
+  }
+  for (const badCmd of ["sh ./desk bots", "bash ./desk setup", "sh ~/.orca/bots/clyde/desk bots", "node plugins/orca/core/./bot.ts bots"]) {
+    assert.ok(judgeCommand(badCmd, realBot), `real bot folder should deny: ${badCmd}`);
+  }
+});
+
 // Codex can type into a program that's already running, and no hook sees what it types. One open shell would get round every rule above.
 const TYPED: [string, boolean][] = [
   ["bash", false], ["zsh -l", false], ["env bash -i", false], ["python3", false], ["node -i", false], ["python3 -iu", false],

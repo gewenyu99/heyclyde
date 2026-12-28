@@ -2,7 +2,8 @@
 import { agentFor, startsHere, bare, claimVersion, type Bin, Board, missingFor, moved, newsOf, type Note, type Quest, repoIn, type Stamp, wallOf } from "../core/wall.ts";
 import { needText } from "../core/need.ts";
 import { type Answer, visible } from "../core/sheet.ts";
-import type { WallData } from "../core/views.ts";
+import type { BotsData, WallData } from "../core/views.ts";
+import { botsNews, drawBots } from "./bots.ts";
 import { basket, spikeFoot, spikeTip } from "./doodles.ts";
 import { ask, clock, day, face, h, svg } from "./dom.ts";
 
@@ -17,10 +18,18 @@ const HINTS: Partial<Record<Stamp, string>> = {
 /** A start makes a workspace and a chat, which can take a while in a big repo. */
 const START_MS = 120_000;
 
+/** Reading every bot's chats, items and tools across Orca can take longer than a wall read. */
+const BOTS_MS = 60_000;
+
 export function showWall(root: HTMLElement): () => void {
-  const age = h("span", { class: "age" }), says = h("div", { class: "told", role: "status" }), body = h("div", { class: "wall" });
+  let activeTab: "wall" | "bots" = new URLSearchParams(location.search).get("view") === "bots" ? "bots" : "wall";
+  let viewGen = 0, botsReq = 0, botsData: BotsData | null = null, botsAt = 0, botsError = "";
+  const age = h("span", { class: "age" }), says = h("div", { class: "told", role: "status" }), body = h("div", { class: activeTab === "bots" ? "bots" : "wall" });
   const news = h("div", { class: "news" }), talk = h("button", { class: "lift", hidden: true, onclick: () => (board.value?.bot ? act("bot.chat", {})() : makeBot()) });
-  root.replaceChildren(h("div", { class: "top" }, face(), news, h("div", { class: "side" }, talk, age)), says, body);
+  const wallTab = h("button", { role: "tab", "data-view": "wall", "aria-selected": String(activeTab === "wall"), onclick: () => switchTab("wall") }, "Wall");
+  const botsTab = h("button", { role: "tab", "data-view": "bots", "aria-selected": String(activeTab === "bots"), onclick: () => switchTab("bots") }, "Bots");
+  const tabs = h("nav", { class: "tabs", role: "tablist", "aria-label": "Clyde views" }, wallTab, botsTab);
+  root.replaceChildren(h("div", { class: "top" }, face(), news, tabs, h("div", { class: "side" }, talk, age)), says, body);
 
   let open: number | null = null, dragging = false;
   /** Whether the trash shows what's in it, and the last quest thrown there, until something else moves. */
@@ -35,7 +44,59 @@ export function showWall(root: HTMLElement): () => void {
   const cloning = new Map<string, number>();
   /** What's being written to each chat that stopped, and the ones it's on its way to. By launch. */
   const drafts = new Map<string, string>(), replying = new Set<string>();
-  const board = new Board<WallData>(() => ask<WallData>("wall.read"), () => (cloned(), draw()));
+  const board = new Board<WallData>(() => ask<WallData>("wall.read"), () => {
+    cloned();
+    if (activeTab === "wall") draw();
+    else if (board.value) talk.hidden = false, talk.textContent = board.value.bot ? "Talk to Clyde" : "Make Clyde a bot";
+  });
+
+  function switchTab(next: "wall" | "bots") {
+    if (next === activeTab) return;
+    activeTab = next;
+    viewGen++;
+    dragging = false;
+    tell();
+    wallTab.setAttribute("aria-selected", String(next === "wall"));
+    botsTab.setAttribute("aria-selected", String(next === "bots"));
+    body.className = next === "bots" ? "bots" : "wall";
+    if (next === "bots") {
+      drawBotsView();
+      void refreshBots();
+    } else {
+      draw();
+      void board.refresh();
+    }
+  }
+
+  async function refreshBots() {
+    const gen = viewGen, req = ++botsReq, began = Date.now();
+    try {
+      const value = await ask<BotsData>("bots.read", {}, BOTS_MS);
+      if (gen !== viewGen || req !== botsReq || activeTab !== "bots") return;
+      botsData = value, botsAt = began, botsError = "";
+    } catch (e) {
+      if (gen !== viewGen || req !== botsReq || activeTab !== "bots") return;
+      botsError = (e as Error).message;
+    }
+    if (gen === viewGen && req === botsReq && activeTab === "bots") drawBotsView();
+  }
+
+  function openBotChat(bot: string, chatId: string) {
+    tell();
+    ask("bots.openChat", { bot, chatId }).catch(fail);
+  }
+
+  function drawBotsView() {
+    if (activeTab !== "bots") return;
+    const old = botsAt > 0 && Date.now() - botsAt > 90_000;
+    age.className = `age${botsData && (botsError || old) ? " old" : ""}`;
+    age.textContent = !botsData ? "" : botsError ? `Read at ${clock(botsAt)}. Orca couldn't be reached now.` : `Read at ${clock(botsAt)}`;
+    age.title = botsError;
+    const { lead, rest } = botsNews(botsData, botsError);
+    news.replaceChildren(h("b", null, lead), rest ? h("span", null, rest) : "");
+    if (board.value) talk.hidden = false, talk.textContent = board.value.bot ? "Talk to Clyde" : "Make Clyde a bot";
+    drawBots(body, botsData, botsError, openBotChat);
+  }
 
   const tell = (text = "") => says.replaceChildren(...(text ? [h("p", { class: "says" }, text)] : []));
   const fail = (e: unknown) => tell((e as Error).message);
@@ -95,7 +156,7 @@ export function showWall(root: HTMLElement): () => void {
   /** Turns the bot called Clyde into Clyde. Only the person can make the bot itself, in Orca's Bots. */
   function makeBot() {
     talk.setAttribute("disabled", "");
-    ask<{ said: string }>("bot.setup", {}, START_MS).then(({ said }) => (tell(said), board.refresh()), fail).finally(() => talk.removeAttribute("disabled"));
+    ask<{ said: string }>("bot.setup", {}, START_MS).then(({ said }) => (tell(said), board.refresh(), activeTab === "bots" && void refreshBots()), fail).finally(() => talk.removeAttribute("disabled"));
   }
   const button = (text: string, onclick: () => void) => h("button", { onclick: (e: Event) => (e.stopPropagation(), onclick()) }, text);
 
@@ -302,7 +363,7 @@ export function showWall(root: HTMLElement): () => void {
 
   function draw() {
     // Redrawing under the pointer would drop the note being dragged. The drop draws again.
-    if (dragging) return;
+    if (dragging || activeTab !== "wall") return;
     const { value, at, error } = board;
     const old = Date.now() - at > 90_000;
     age.className = `age${value && (error || old) ? " old" : ""}`;
@@ -342,10 +403,15 @@ export function showWall(root: HTMLElement): () => void {
     if (input) input.focus({ preventScroll: true }), input.setSelectionRange(at0.from, at0.to);
   }
 
-  const look = () => document.hidden || void board.refresh();
+  const look = () => document.hidden || void (activeTab === "bots" ? refreshBots() : board.refresh());
   const timer = setInterval(look, 30_000);
   document.addEventListener("visibilitychange", look);
-  draw();
-  void board.refresh();
-  return () => (clearInterval(timer), clearTimeout(soon), document.removeEventListener("visibilitychange", look));
+  if (activeTab === "bots") {
+    drawBotsView();
+    void refreshBots();
+  } else {
+    draw();
+    void board.refresh();
+  }
+  return () => (viewGen++, clearInterval(timer), clearTimeout(soon), document.removeEventListener("visibilitychange", look));
 }

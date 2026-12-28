@@ -1,4 +1,5 @@
 // Decides whether a tool call would send something off this computer. Reading and fetching pass. Whatever can't be read doesn't.
+import { realpathSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { commands, type Simple, Unreadable, type Word } from "./shell.ts";
 
@@ -69,7 +70,74 @@ const AGENTS = words("claude codex gemini opencode cursor-agent paseo grok amp d
 const PUSH_ALIAS = /^(gp|gpf!?|gpsup|gpsupf|gpd|gpoat|gpod|gpu|gpv|ggp|ggpush|ggf|ggfl|ggpnp|gpush)$/;
 const ORCA_READS = /^(status|search|agent-context|file open|agent (list|show|read|wait|installed|models)|worktree (list|show|current|ps)|repo list|skills (list|get|installed)|automations (list|show|runs))\b/;
 
-const BOT_DESK = /^(todo|offers|brief( daily)?|start \d+|answer \d+( carry-on| [0-9a-f]{6} ([1-9]|approve|no))?)$/, BOT_NOTES = /^bot (list|chats|asks|item|work|look-around|new-chat|connectors)\b/;
+const BOT_NOTES = /^bot (list|chats|asks|item|work|look-around|new-chat|connectors)\b/;
+const BOT_SETUP_FLAGS = words("--repo --role --agent --model --effort --limits --ask");
+const BOT_HAND_FLAGS = words("--note --done-means");
+const BOT_MOVE_FLAGS = words("--note");
+
+/** Structurally validates `./desk` commands allowed exclusively to Clyde's bot, with zero open shell expansions. */
+function botDeskAllowed(args: Word[]): boolean {
+  if (!args.length || args.some((w) => w.open)) return false;
+  const t = args.map((w) => w.text);
+  if (t[0] === "todo") return t.length === 1;
+  if (t[0] === "offers") return t.length === 1;
+  if (t[0] === "brief") return t.length === 1 || (t.length === 2 && t[1] === "daily");
+  if (t[0] === "start") return t.length === 2 && /^\d+$/.test(t[1]);
+  if (t[0] === "answer") {
+    if (t.length < 2 || !/^\d+$/.test(t[1])) return false;
+    if (t.length === 2) return true;
+    if (t.length === 3) return t[2] === "carry-on";
+    return t.length === 4 && /^[0-9a-f]{6}$/.test(t[2]) && /^([1-9]|approve|no)$/.test(t[3]);
+  }
+  if (t[0] !== "bots") return false;
+  const rest = t.slice(1).filter((tok) => tok !== "--json");
+  if (!rest.length) return true;
+
+  const checkFlags = (tokens: string[], valued: Set<string>, bools: Set<string>, expectedPos: number, firstQuest = false, required: string[] = []): boolean => {
+    const pos: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (bools.has(tok)) continue;
+      if (valued.has(tok)) {
+        const val = tokens[++i];
+        if (!val || val.startsWith("-")) return false;
+        seen.add(tok);
+        continue;
+      }
+      if (tok.startsWith("-")) return false;
+      pos.push(tok);
+    }
+    if (pos.length !== expectedPos) return false;
+    if (required.some((f) => !seen.has(f))) return false;
+    if (firstQuest && !/^#?\d+$/.test(pos[0])) return false;
+    return pos.every((p) => p.trim().length > 0);
+  };
+
+  if (rest[0] === "setup") return checkFlags(rest.slice(1), BOT_SETUP_FLAGS, words("--json"), 1, false, ["--repo"]);
+  if (rest[0] === "hand") return checkFlags(rest.slice(1), BOT_HAND_FLAGS, words("--json --confirm-retry"), 2, true);
+  if (rest[0] === "move") return checkFlags(rest.slice(1), BOT_MOVE_FLAGS, words("--json --confirm-retry"), 2, true);
+  return false;
+}
+
+const isDeskPath = (raw: string, cwd: string) => {
+  if (!raw.includes("/")) return false;
+  const full = resolve(cwd, expandHome(raw));
+  return basename(full).toLowerCase() === "desk";
+};
+
+const isDeskScriptTarget = (raw: string, cwd: string) => {
+  if (!raw || raw.startsWith("-")) return false;
+  const expanded = expandHome(raw);
+  const resolved = resolve(cwd, expanded);
+  const matchesFile = (p: string) => basename(p).toLowerCase() === "desk" || /(?:^|\/)core\/bot\.ts$/i.test(p);
+  if (isDeskPath(raw, cwd) || matchesFile(expanded) || matchesFile(resolved) || /(?:^|\/)\.clyde\/orca(?:\/|$)/i.test(expanded)) return true;
+  try {
+    const real = realpathSync(resolved);
+    if (matchesFile(real) || /(?:^|\/)\.clyde\/orca(?:\/|$)/i.test(real)) return true;
+  } catch { /* path does not exist on disk */ }
+  return false;
+};
 const BOT_MEMORY_MSG = "Clyde is the bot's only memory, so Orca's built-in bot memory is off";
 const BOT_FS = words("cd ls ll cat bat head tail less more find rg grep egrep fgrep ag tree stat file rm rmdir mv cp ln mkdir touch open sed awk gawk tee");
 const expandHome = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? "~");
@@ -228,20 +296,130 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   const deep = (script: string, more: Partial<Run> = {}) => judgeScript(script, { ...run, depth: run.depth + 1, ...more });
   const unclear = (what: string) => (run.file ? null : `the guard can't tell ${what}. Write it out in full`), typed = run.ctx.codex && !run.file;
 
-  if (run.ctx.bot && head.text === "./desk" && run.cwd === run.ctx.workspace) {
-    return BOT_DESK.test(args.map((w) => w.text).join(" ")) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief and ./desk start with a number";
+  if (name === "desk" || isDeskPath(head.text, run.cwd)) {
+    const full = head.text.includes("/") ? resolve(run.cwd, expandHome(head.text)) : "";
+    if (!run.ctx.bot) return "only Clyde's bot can use desk commands";
+    if (head.text !== "./desk" || full !== resolve(run.ctx.workspace, "desk") || run.cwd !== run.ctx.workspace) {
+      return "the bot can only run ./desk from its own folder";
+    }
+    return botDeskAllowed(args) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief, ./desk start <number>, or ./desk bots [setup|hand|move] with allowed flags";
+  }
+  if (name === "env") {
+    const judgeEnv = (envArgs: Word[], curRun: Run): Verdict => {
+      if (curRun.depth > 6) return curRun.file ? null : "it runs a script that runs a script, too deep to follow";
+      const envUnclear = (what: string) => (curRun.file ? null : `the guard can't tell ${what}. Write it out in full`);
+      const judgeSplit = (splitText: string, trailing: Word[], splitRun: Run): Verdict => {
+        if (splitRun.depth > 6) return splitRun.file ? null : "it runs a script that runs a script, too deep to follow";
+        let list: Simple[];
+        try {
+          list = commands(splitText);
+        } catch (e) {
+          if (!(e instanceof Unreadable)) throw e;
+          return splitRun.file ? null : `the guard can't read env -S: ${e.message}`;
+        }
+        if (!list.length) return judgeEnv(trailing, splitRun);
+        if (list.length > 1) return judgeScript(splitText, splitRun) ?? judgeEnv(trailing, splitRun);
+        return judgeEnv([...list[0].words, ...trailing], splitRun);
+      };
+      let nextCwd = curRun.cwd;
+      let i = 0;
+      for (; i < envArgs.length; i++) {
+        const w = envArgs[i];
+        if (w.open) return envUnclear("what env runs");
+        if (w.text === "--") { i++; break; }
+        if (w.text === "-") continue;
+        if (w.text === "--split-string") {
+          const next = envArgs[++i];
+          if (!next) return null;
+          if (next.open) return envUnclear("what env -S runs");
+          return judgeSplit(next.text, envArgs.slice(i + 1), { ...curRun, cwd: nextCwd, depth: curRun.depth + 1 });
+        }
+        if (w.text.startsWith("--split-string=")) {
+          return judgeSplit(w.text.slice("--split-string=".length), envArgs.slice(i + 1), { ...curRun, cwd: nextCwd, depth: curRun.depth + 1 });
+        }
+        if (w.text === "--chdir") {
+          const dir = envArgs[++i];
+          if (!dir || dir.open) return envUnclear("where env changes directory");
+          nextCwd = resolve(nextCwd, expandHome(dir.text));
+          continue;
+        }
+        if (w.text.startsWith("--chdir=")) {
+          nextCwd = resolve(nextCwd, expandHome(w.text.slice("--chdir=".length)));
+          continue;
+        }
+        if (w.text === "--unset" || w.text === "--argv0") { i++; continue; }
+        if (/^--(ignore-environment|null|debug|unset=|argv0=|default-signal|ignore-signal|block-signal)/.test(w.text)) continue;
+        if (w.text.startsWith("--")) return envUnclear("what env option runs");
+        if (/^-[a-zA-Z0]+$/.test(w.text)) {
+          for (let k = 1; k < w.text.length; k++) {
+            const ch = w.text[k], tail = w.text.slice(k + 1);
+            if (ch === "S") {
+              if (tail) return judgeSplit(tail, envArgs.slice(i + 1), { ...curRun, cwd: nextCwd, depth: curRun.depth + 1 });
+              const next = envArgs[++i];
+              if (!next) return null;
+              if (next.open) return envUnclear("what env -S runs");
+              return judgeSplit(next.text, envArgs.slice(i + 1), { ...curRun, cwd: nextCwd, depth: curRun.depth + 1 });
+            }
+            if (ch === "C") {
+              if (tail) { nextCwd = resolve(nextCwd, expandHome(tail)); break; }
+              const dir = envArgs[++i];
+              if (!dir || dir.open) return envUnclear("where env changes directory");
+              nextCwd = resolve(nextCwd, expandHome(dir.text));
+              break;
+            }
+            if (ch === "u" || ch === "P" || ch === "a") {
+              if (!tail) i++;
+              break;
+            }
+            if (ch === "i" || ch === "0" || ch === "v") continue;
+            return envUnclear("what env option runs");
+          }
+          continue;
+        }
+        if (w.text.startsWith("-")) return envUnclear("what env option runs");
+        if (/^[A-Za-z_]\w*=/.test(w.text)) continue;
+        break;
+      }
+      const rest = envArgs.slice(i);
+      if (!rest.length) return null;
+      return judgeSimple({ ...c, words: rest }, { ...curRun, cwd: nextCwd, depth: curRun.depth + 1 });
+    };
+    return judgeEnv(args, run);
   }
   if (SHELLS.has(name) || name === "source" || name === "." || name === "eval") {
     if (name === "eval") return args.some((w) => w.open) ? unclear("what eval runs") : deep(args.map((w) => w.text).join(" "));
-    const at = SHELLS.has(name) ? args.findIndex((w) => /^-[a-z]*c[a-z]*$/i.test(w.text)) : -1;
-    if (at >= 0) {
-      const script = args.slice(at + 1).find((w) => !w.text.startsWith("-"));
-      return !script ? null : script.open ? unclear("what the shell runs") : deep(script.text);
+    if (args.some((w) => !w.open && isDeskScriptTarget(w.text, run.cwd))) {
+      return "run ./desk directly from Clyde's bot folder rather than through a shell";
     }
-    // -n only checks the syntax.
-    if (SHELLS.has(name) && args[0]?.text === "-n") return null;
-    const script = args.find((w) => !w.text.startsWith("-"));
-    if (script) return script.open ? unclear("which script it runs") : readScript(script.text, run);
+    // -n only checks the syntax, unless +n / +o re-enables execution.
+    if (SHELLS.has(name) && args[0]?.text === "-n" && !args.some((w) => /^\+[a-z]*[no]/.test(w.text))) return null;
+    let hasC = false, optArgNext = false, script: Word | undefined;
+    for (let i = 0; i < args.length; i++) {
+      const w = args[i];
+      if (optArgNext) { optArgNext = false; continue; }
+      if (w.text === "--") { script = args[i + 1]; break; }
+      if (SHELLS.has(name) && (w.text === "-o" || w.text === "+o")) { optArgNext = true; continue; }
+      if (SHELLS.has(name) && /^-[a-zA-Z]+$/.test(w.text)) {
+        if (w.text.includes("c")) hasC = true;
+        if (w.text.endsWith("o")) optArgNext = true;
+        continue;
+      }
+      if (SHELLS.has(name) && /^\+[a-zA-Z]+$/.test(w.text)) {
+        if (w.text.endsWith("o")) optArgNext = true;
+        continue;
+      }
+      if (w.text.startsWith("-")) continue;
+      script = w;
+      break;
+    }
+    if (hasC) return !script ? null : script.open ? unclear("what the shell runs") : deep(script.text);
+    if (script) {
+      if (script.open) return unclear("which script it runs");
+      if (isDeskScriptTarget(script.text, run.cwd)) {
+        return "run ./desk directly from Clyde's bot folder rather than through a shell";
+      }
+      return readScript(script.text, run);
+    }
     if (helps(args)) return null;
     if (!c.stdin) return typed ? TYPED : null;
     if ("pipe" in c.stdin || c.stdin.open) return unclear("what's piped into the shell");
@@ -290,6 +468,9 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
     const at = host?.text.replace(/^--host=/, "").replace(/^\w+:\/\/([^@/]*@)?/, "");
     return !host || (!host.open && (isLocal(at!) || at!.startsWith("/"))) ? null : host.open ? unclear(`which database ${name} opens`) : `${name} opens a database on another computer`;
   }
+  if (INLINE.has(name) && args.some((w) => !w.open && isDeskScriptTarget(w.text, run.cwd))) {
+    return "only Clyde's bot can use desk commands through ./desk";
+  }
   if (name === "npx" || name === "bunx" || name === "pnpx" || name === "uvx" || name === "pipx") return undefined;
   if (PACKAGES.has(name) || RUNNERS.has(name)) {
     const why = judgePackages(name, args, run, deep, unclear);
@@ -313,6 +494,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
 
 /** A script the agent may have written itself. Installed software, outside the workspace and the temp folders, isn't read. */
 function readScript(path: string, run: Run): Verdict {
+  if (isDeskScriptTarget(path, run.cwd)) return "run ./desk directly from Clyde's bot folder rather than through a shell";
   const full = resolve(run.cwd, path.replace(/^~(?=\/)/, process.env.HOME ?? "~"));
   if (!full.startsWith(run.ctx.workspace + "/") && !/^(\/private)?\/(tmp|var\/folders)\//.test(full)) return null;
   const text = run.ctx.read(full);

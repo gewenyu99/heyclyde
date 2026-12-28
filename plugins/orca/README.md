@@ -23,7 +23,7 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 ## Where Clyde shows up in Orca
 
 - **The status bar** says the one thing that needs you most, like "Clyde: 1 waits for you". Click it for the wall. It reads the board every 5 minutes, and along with the wall while that's open.
-- **The wall** opens as a tab beside the bot's chat, or in a place of its own while Clyde isn't a bot.
+- **The wall** opens as a tab beside the bot's chat, or in a place of its own while Clyde isn't a bot. Switch between **Wall** and **Bots** at the top of the tab.
 - **The command palette** has "Clyde: open the wall" and "Clyde: talk to Clyde".
 - **Themes.** "Clyde paper" and "Clyde night" color Orca and its terminals like the desk. Pick them in Orca's Settings.
 
@@ -72,7 +72,7 @@ You never have to open the chat. When a chat stops without asking anything, its 
 
 ## The bot
 
-Clyde can also be a bot in Orca. It offers the urgent quests this computer can start, starts one when you say yes, and gives you a brief on weekday mornings. Make a bot called Clyde in Orca's Bots, then press **Make Clyde a bot** on the wall, or run this from the checkout:
+Clyde can also be a bot in Orca. It offers the urgent quests this computer can start, starts one when you say yes, gives you a brief on weekday mornings, and wrangles other engineer bots. Make a bot called Clyde in Orca's Bots, then press **Make Clyde a bot** on the wall, or run this from the checkout:
 
 ```sh
 ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/core/bot.ts setup Clyde
@@ -92,6 +92,23 @@ Setup writes the bot's `SOUL.md` ([bot/SOUL.md](bot/SOUL.md)), puts the guard be
 
 The bot starts a quest only after your yes in its chat or on its item. That is its instruction, and the guard can't check it. What it starts still can't send anything out without your click.
 
+## Bot wrangling
+
+Switch to the **Bots** tab beside the wall to see every Orca bot in one view:
+
+- **Per bot:** agent and model (when Orca or setup knows it), live chats and what each is on, open items grouped by state (`needs_you`, `in_progress`, `waiting`, `planned`), what waits on the owner, and the oldest item not started.
+- **Claims vs live chats:** Clyde compares board quest claims against live bot chats (and live desk chats) so a live chat never shows as stopped, even if its lease lapsed.
+- **Partial failures:** if a bot's chats, items, or tools can't be read, that bot shows the exact error instead of rendering as empty.
+- **Overload rule:** `OVERLOAD_RULE` in `core/bots.ts` marks a bot overloaded when it has `3+` items not started (`planned`) or its oldest not-started item has waited `30+` minutes. Change those two numbers in `core/bots.ts` to tune it. It only suggests — it never starts a chat, moves an item, or creates a bot.
+- **Engineer setup & icons:** `bot/ENGINEER-SOUL.md` is the generic engineer `SOUL.md` template (repo, limits, what needs the owner's yes, and `## My checklist`), and `bot/icons/` ships three hard-hat Clyde engineer icons (`engineer-yellow.png`, `engineer-green.png`, `engineer-red.png`) to upload manually in Bot settings.
+
+Clyde's bot (and only Clyde's bot — quest chats are refused by the guard) can run these desk commands:
+
+- `./desk bots [--json]` — print the bot wrangling overview across all Orca bots.
+- `./desk bots setup <bot> --repo <owner/repo> [--role ...] [--agent ...] [--model ...] [--effort ...] [--limits ...] [--ask ...] [--json]` — configure a bot the owner already created. Saves a one-time backup of Orca's starter `SOUL.md`, never overwrites a `SOUL.md` that has been edited or customized, checks whether the bot can reach Clyde MCP (showing the exact `Bot settings → Tools` step if not), and prints the manual icon upload step.
+- `./desk bots hand <quest> <bot> [--note ...] [--done-means ...] [--confirm-retry] [--json]` — hand an open quest to a bot after checking Clyde reachability, held claims, live chats, and every bot's items across all pages (closed items included) to prevent duplicates. An unclear Orca reply stays pending until checked (`./desk bots`) and retried with `--confirm-retry`.
+- `./desk bots move <quest> <bot> [--note ...] [--confirm-retry] [--json]` — move an unstarted (`planned`) item to another bot with `--expected-version`, refusing moves when there is a live chat, a held claim, an active worker, a non-planned status, or a duplicate.
+
 ## Nothing leaves without your click
 
 Before a chat starts, the plugin puts a guard in the workspace's `.claude/settings.local.json`. Claude Code runs it before every tool call, and Codex does through the hook above, for its helper agents too. It refuses:
@@ -106,7 +123,7 @@ Before a chat starts, the plugin puts a guard in the workspace's `.claude/settin
 - any command it can't read, such as `$TOOL push`
 - in Codex, a bare `bash` or `python3`, because Codex can type into it later and no hook sees that
 
-Reading and fetching pass. If the guard itself fails, it refuses the call. Clyde's bot can also run `orca plugin install ~/Developer/heyclyde/plugins/orca`, so it can update this plugin from your checkout, and `git -C ~/Developer/heyclyde push origin main` while that checkout's origin is `gewenyu99/heyclyde`. It can also choose which agent, model and effort a bot runs on with `orca bot set`, propose a new bot as a card with `orca bot create --offer`, and only your press on that card creates it. With `orca computer` it can work this computer's apps for you, but not terminals, password apps or system settings. Any other plugin command or push, a forced one included, is refused.
+Reading and fetching pass. If the guard itself fails, it refuses the call. Clyde's bot can also run `./desk bots` (`setup`, `hand`, `move` with allowlisted flags), `orca plugin install ~/Developer/heyclyde/plugins/orca`, so it can update this plugin from your checkout, and `git -C ~/Developer/heyclyde push origin main` while that checkout's origin is `gewenyu99/heyclyde`. It can also choose which agent, model and effort a bot runs on with `orca bot set`, propose a new bot as a card with `orca bot create --offer`, and only your press on that card creates it. With `orca computer` it can work this computer's apps for you, but not terminals, password apps or system settings. Any other plugin command, desk command from a quest chat, or push, a forced one included, is refused.
 
 An agent that needs one of these puts the exact command on its sheet. **Approve once** lets those exact words through one time, from that workspace, after checking the commit, tracked changes and Git status against what you clicked. If another of your hooks refuses the call first, the approval stays good for the next try.
 
