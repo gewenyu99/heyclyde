@@ -308,7 +308,6 @@ scripts/quiet.sh
 bash scripts/quiet.sh
 bash -c "npm test"
 bash -n scripts/loud.sh.txt || true
-source ~/.nvm/nvm.sh && nvm use 22
 for f in *.ts; do wc -l "$f"; done
 case "$1" in start) npm test;; *) echo no;; esac
 if [[ "$x" =~ ^(a|b)$ ]]; then echo y; fi
@@ -340,6 +339,19 @@ mkdir -p .clyde && cat > .clyde/quest-7.clyde <<'E'⏎{"blocks":[{"type":"action
 
 for (const command of DENIED) test(`denied: ${command}`, () => assert.ok(judgeCommand(command, ctx), "it was let through"));
 for (const command of ALLOWED) test(`allowed: ${command}`, () => assert.equal(judgeCommand(command, ctx), null));
+
+test("source an installed script, but check it when HOME is temporary like Orca's test host", (t) => {
+  const home = process.env.HOME;
+  t.after(() => {
+    if (home === undefined) delete process.env.HOME;
+    else process.env.HOME = home;
+  });
+  const command = "source ~/.nvm/nvm.sh && nvm use 22";
+  process.env.HOME = "/home/me";
+  assert.equal(judgeCommand(command, ctx), null);
+  process.env.HOME = "/tmp/me";
+  assert.match(judgeCommand(command, ctx) ?? "", /can't read/);
+});
 
 const TOOLS: [string, Record<string, unknown>, boolean][] = [
   ["Read", { file_path: "/w/a" }, true],

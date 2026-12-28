@@ -111,7 +111,7 @@ test("held comments reach the chat in one message, and wait again if it was refu
   assert.equal(d.orca.count("agent send"), 0);
   const phases = () => Object.fromEntries(Object.entries(d.stored.get("answers:abc") as Answers).map(([k, a]) => [k, a.phase]));
   assert.deepEqual(phases(), { s1: "held", s2: "held" });
-  const all = { launch: "abc", key: "go", said: "start", message: "start.", held: ["s1", "s2"] };
+  const all = { launch: "abc", key: "go", said: "start", message: "start. Two computers. No nits.", comments: { s1: "Two computers", s2: "No nits" } };
   answer = { ok: false, sure: true, error: "This chat is closed." };
   await d["sheet.answer"](all);
   assert.deepEqual(phases(), { s1: "held", s2: "held", go: "refused" });
@@ -119,6 +119,21 @@ test("held comments reach the chat in one message, and wait again if it was refu
   await d["sheet.answer"](all);
   assert.deepEqual(phases(), { s1: "sent", s2: "sent", go: "sent" });
   assert.equal(d.orca.count("agent send"), 2);
+});
+
+test("a comment edited while Start travels stays held until its own words reach the chat", async () => {
+  const sent = Promise.withResolvers<string>(), accepted = Promise.withResolvers<Reply>();
+  const d = mount([], { send: (args) => { sent.resolve(args[3]); return accepted.promise; } });
+  const hold = (said: string) => d["sheet.hold"]({ launch: "abc", key: "s1", said });
+  await hold("Old");
+  const start = d["sheet.answer"]({ launch: "abc", key: "go", said: "start", message: "start. Old", comments: { s1: "Old" } });
+  assert.match(await sent.promise, /start\. Old$/);
+  const edited = await hold("New");
+  accepted.resolve({ ok: true, result: { status: "accepted" } });
+  assert.equal((await start).phase, "sent");
+  assert.deepEqual(d.stored.get("answers:abc").s1, edited);
+  await d["sheet.answer"]({ launch: "abc", key: "send", said: "send", message: "New", comments: { s1: "New" } });
+  assert.equal(d.stored.get("answers:abc").s1.phase, "sent");
 });
 
 test("two answers at once are both kept", async () => {
@@ -258,4 +273,38 @@ test("a sheet opens files in the quest's other repos, and clearing it away takes
   await assert.rejects(d["sheet.open"]({ launch: "abc", file: "tea-pot/../secret.txt" }), /outside the workspace/);
   await d["quest.clear"]({ launch: "abc" });
   assert.deepEqual(d.orca.calls.filter((a) => a[1] === "rm").map((a) => a.at(-1)), [`path:${other}`, `path:${ws}`]);
+});
+
+test("a stale restart cannot release a newer claim or interrupt a resumed chat", async () => {
+  for (const change of ["replacement", "reclaim", "working", "done"]) {
+    const d = mount();
+    const { claim } = await d["sheet.read"]({ launch: "abc" });
+    if (change === "reclaim") {
+      d.orca.agents.length = 0;
+      d.clyde.by(7).claimed_by = "codex";
+    } else if (change === "replacement") {
+      d.orca.agents.length = 0;
+      d.clyde.by(7).started_at = "2026-12-23T11:00:00.000Z";
+    } else if (change === "working") d.orca.agents[0].state = "working";
+    else d.clyde.by(7).state = "done";
+    await assert.rejects(d["quest.restart"]({ launch: "abc", claim }), /refresh/i);
+    assert.equal(d.clyde.calls.some(([tool]) => tool === "move_quest"), false);
+  }
+});
+
+test("two panels restarting a missing chat release the claim only once", async () => {
+  const d = mount();
+  d.orca.agents.length = 0;
+  const { claim } = await d["sheet.read"]({ launch: "abc" });
+  const restart = () => d["quest.restart"]({ launch: "abc", claim });
+  const results = await Promise.allSettled([restart(), restart()]);
+  assert.equal(d.clyde.calls.filter(([tool]) => tool === "move_quest").length, 1);
+  assert.equal(results[1].status, "rejected");
+  await assert.rejects(restart(), /refresh/i);
+});
+
+test("a stale sheet without comment text must reload before sending", async () => {
+  const d = mount();
+  await assert.rejects(d["sheet.answer"]({ ...click, held: ["step"] }), /reload/i);
+  assert.equal(d.orca.count("agent send"), 0);
 });

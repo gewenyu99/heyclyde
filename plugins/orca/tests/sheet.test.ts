@@ -145,10 +145,11 @@ test("a place is found by file and line number, and only in its own file", () =>
 
 // The agent gets every comment in one message. If one is dropped, the step runs the way the person said not to.
 test("comments go out in one message, each with its step", () => {
-  const { stepsMessage } = sheets as unknown as { stepsMessage?: (plan: unknown, said: Record<string, string>, go: boolean) => string };
+  const { stepsMessage } = sheets as unknown as { stepsMessage?: (plan: unknown, said: Record<string, string>, go: boolean, begun?: boolean) => string };
   assert.equal(typeof stepsMessage, "function", "core/sheet.ts has no stepsMessage");
   const plan = planOf([{ id: "a", name: "Reproduce the bug" }, { id: "b", name: "Review the fix" }]);
   assert.equal(stepsMessage!(plan, { b: "Skip style nits.", a: "Use two computers." }, false), "my comments on the plan. Change the plan on the sheet, and don't start yet.\n\nStep 1, Reproduce the bug: Use two computers.\nStep 2, Review the fix: Skip style nits.");
+  assert.equal(stepsMessage!(plan, { a: "New" }, false, true), "updated comments on the plan.\n\nStep 1, Reproduce the bug: New");
   assert.equal(stepsMessage!(plan, {}, true), "start.");
   assert.equal(stepsMessage!(plan, { b: "Skip style nits." }, true), "start, with these comments.\n\nStep 2, Review the fix: Skip style nits.");
 });

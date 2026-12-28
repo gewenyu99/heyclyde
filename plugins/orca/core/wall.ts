@@ -8,6 +8,9 @@ export type Quest = {
   started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean; created_at: string; updated_at: string;
 };
 
+/** The claim as displayed when a restart was offered. A direct reclaim can keep started_at. */
+export const claimVersion = (q: Quest) => JSON.stringify([q.claimed_by, q.updated_at, q.lease_until]);
+
 /** One start, saved before Orca is asked for anything. */
 export type Launch = {
   id: string; quest: number; title: string; startedAt: string; from: "pile" | "desk";

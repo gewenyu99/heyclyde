@@ -16,7 +16,7 @@ import { checkouts, homeless, reposOf } from "./core/repos.ts";
 import { needOf, REPLY, replyMessage, stampNow, type Waits } from "./core/need.ts";
 import { type Answer, type Answers, type File, hides, readFile } from "./core/sheet.ts";
 import { readBoard, readChats, start } from "./core/start.ts";
-import { bare, latest, type Launch, launchOf, newsOf, type Quest, type Stamp, stampOf, wallOf } from "./core/wall.ts";
+import { bare, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, type Stamp, stampOf, wallOf } from "./core/wall.ts";
 
 export type WallData = {
   quests: Quest[]; launches: Launch[]; chats: Record<string, string> | null;
@@ -33,7 +33,7 @@ export type WallData = {
   bot: boolean;
 };
 /** `said` is what a chat that waits said last. `lost` is true when it may be gone, so a new chat is offered too. */
-export type SheetData = { linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers; said: string; lost: boolean };
+export type SheetData = { claim?: string; linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers; said: string; lost: boolean };
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
 export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
 type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web };
@@ -87,10 +87,11 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     writes = next.catch(() => {});
     return next;
   };
+  const restarting = new Set<number>();
   const sending = new Set<string>();
 
   /** One click, one message. The answer counts as sent once Orca says the chat took it. */
-  async function send(launch: Launch, key: string, said: string, message: string, again = false, held: string[] = [], steer = false): Promise<Answer> {
+  async function send(launch: Launch, key: string, said: string, message: string, again = false, held: Record<string, string> = {}, steer = false): Promise<Answer> {
     const once = `${launch.id} ${key}`;
     const before = (await answersOf(launch.id))[key];
     if (sending.has(once) || (!again && before?.phase === "sent" && before.said === said)) return before ?? { said, at: "", phase: "sending" };
@@ -107,7 +108,10 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const answer: Answer = reply.ok && reply.result?.status === "accepted" ? { said, at, phase: "sent" }
         : { said, at, phase: !reply.ok && reply.sure ? "refused" : "unsure", error: reply.ok ? "Orca didn't say the chat took it." : reply.error };
       // The comments this message carried went where it went. After a refusal they still wait on the sheet.
-      const carried = (now: Answers) => (answer.phase === "refused" ? [] : held.filter((k) => now[k]?.phase === "held").map((k) => [k, { ...now[k], phase: answer.phase }]));
+      // An edit made while Orca was answering wasn't in this message.
+      const carried = (now: Answers) => answer.phase === "refused" ? [] : Object.entries(held)
+        .filter(([k, words]) => now[k]?.phase === "held" && now[k].said === words)
+        .map(([k]) => [k, { ...now[k], phase: answer.phase }]);
       await store(launch.id, (now) => ({ ...now, ...Object.fromEntries(carried(now)), [key]: answer }));
       return answer;
     } finally {
@@ -199,14 +203,25 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     async "quest.reply"({ launch: id, said = "" }: { launch: string; said?: string }) {
       const launch = launchBy(id), { chats } = await readChats(cli);
       const { trouble } = needOf(sheetOf(launch), id, await answersNow(id));
-      return await send(launch, REPLY, said || "Carry on", `From the desk for quest #${launch.quest}: ${replyMessage(said, trouble)}`, true, [], ["blocked", "waiting"].includes(chats?.[launch.chat ?? ""] ?? ""));
+      return await send(launch, REPLY, said || "Carry on", `From the desk for quest #${launch.quest}: ${replyMessage(said, trouble)}`, true, {}, ["blocked", "waiting"].includes(chats?.[launch.chat ?? ""] ?? ""));
     },
     /** Gives a quest whose chat is gone a new one. Its workspace stays, with the work in it. */
-    async "quest.restart"({ launch: id }: { launch: string }) {
-      const { quest } = launchBy(id);
-      await clyde("move_quest", { id: quest, to: "wall" });
-      const { state, reason } = await start({ clyde, orca: cli, home }, { from: "desk", id: quest });
-      return { state, reason };
+    async "quest.restart"({ launch: id, claim }: { launch: string; claim?: string }) {
+      const launch = launchBy(id), { quest, chat } = launch;
+      if (restarting.has(quest)) throw new Error("Already restarting this quest.");
+      restarting.add(quest);
+      try {
+        const [board, { chats }, answers] = await Promise.all([readBoard(clyde), readChats(cli), answersNow(id)]);
+        const current = board.find((q) => q.id === quest);
+        if (!current || current.state !== "claimed" || !launchOf(current, [launch]) || claimVersion(current) !== claim ||
+            !chat || !chats || chats[chat] === "working" || (chat in chats && answers[REPLY]?.phase !== "refused"))
+          throw new Error("The quest or chat may have changed. Refresh the wall before restarting.");
+        await clyde("move_quest", { id: quest, to: "wall" });
+        const { state, reason } = await start({ clyde, orca: cli, home }, { from: "desk", id: quest });
+        return { state, reason };
+      } finally {
+        restarting.delete(quest);
+      }
     },
     /** Orca refuses when the workspace still holds work that isn't committed, and the person sees why. */
     async "quest.clear"({ launch: id }: { launch: string }) {
@@ -256,7 +271,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       const current = quest && launchOf(quest, [launch]);
       const stamp = !quest || !current ? null : quest.state === "done" ? "DONE" : stampOf(quest, launch, chats, Date.now()), stopped = stamp === "WAITING FOR YOU" && launch.chat;
       return {
-        linked: Boolean(launch.chat), answers, stamp,
+        linked: Boolean(launch.chat), answers, stamp, ...(quest && current ? { claim: claimVersion(quest) } : {}),
         said: stopped && needOf(sheetOf(launch), id, answers).kind === "reply" ? await lastWords(stopped, said[stopped]) : "",
         lost: Boolean(stopped) && (!(stopped as string in chats!) || answers[REPLY]?.phase === "refused"),
       };
@@ -314,9 +329,10 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       return answer;
     },
     /** `again` sends words the chat already took once more: a Start it sat on. */
-    async "sheet.answer"({ launch: id, key, said, message, held, again }: { launch: string; key: string; said: string; message: string; held?: string[]; again?: boolean }) {
+    async "sheet.answer"({ launch: id, key, said, message, held, comments, again }: { launch: string; key: string; said: string; message: string; held?: string[]; comments?: Record<string, string>; again?: boolean }) {
       const launch = launchBy(id);
-      return await send(launch, key, said, `From the sheet for quest #${launch.quest}: ${message}`, again === true, held);
+      if (held?.length && !comments) throw new Error("Reload this sheet before sending comments.");
+      return await send(launch, key, said, `From the sheet for quest #${launch.quest}: ${message}`, again === true, comments);
     },
     /** Approves one action for its exact words, then tells the chat. The guard uses the approval up. */
     async "sheet.approve"({ launch: id, key, text }: { launch: string; key: string; text: string }) {

@@ -132,6 +132,7 @@ export async function setup({ orca, home }: Pick<Deps, "orca" | "home">, name: s
   const soul = readFileSync(join(home.app, "bot/SOUL.md"), "utf8"), file = join(folder, "SOUL.md"), now = existsSync(file) ? readFileSync(file, "utf8") : "";
   // Only the first setup picks a model. After that it's the person's choice.
   const first = !home.read().bot?.folder;
+  if (first) await must(["bot", "set", "--bot", name, "--agent", "claude", "--model", MODEL, "--effort", EFFORT]);
   const wrote = home.read().bot?.soul, theirs = Boolean(wrote) && sha(now) !== wrote;
   if (!theirs) {
     if (now && !wrote) writeWhole(join(folder, "SOUL.before-clyde.md"), now);
@@ -144,7 +145,6 @@ export async function setup({ orca, home }: Pick<Deps, "orca" | "home">, name: s
   writeWhole(script, `#!/bin/sh\n# Clyde's bot talks to the desk through this.\nELECTRON_RUN_AS_NODE=1 exec ${quote(runtime)} ${quote(join(home.app, "core/bot.ts"))} "$@"\n`, 0o700);
   guardFolder(home, folder, runtime, true);
 
-  if (first) await must(["bot", "set", "--bot", name, "--agent", "claude", "--model", MODEL, "--effort", EFFORT]);
   const made = ((await must(["automations", "list"])).automations as { name: string }[]).map((a) => a.name);
   const add = async (title: string, ...args: string[]) => {
     if (!made.includes(title)) await must(["automations", "create", "--bot", name, "--name", title, "--runs-in", "chat", ...args]);

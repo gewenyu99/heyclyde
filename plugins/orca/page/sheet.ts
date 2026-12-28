@@ -127,11 +127,13 @@ export function showSheet(root: HTMLElement, first: string) {
   }
   /** Sends every waiting comment, and the start with them when `go` is set. */
   function sendPlan(go: boolean) {
-    const notes = waitingNotes(), said = Object.fromEntries(notes.map((s) => [s.id, answered(stepKey(s)).said])), message = stepsMessage(sheet!.plan, said, go);
-    const key = go ? startKey(sheet!.plan) : answerKey("step", "send", message);
+    const notes = waitingNotes(), said = Object.fromEntries(notes.map((s) => [s.id, answered(stepKey(s)).said]));
+    const message = stepsMessage(sheet!.plan, said, go, started() || answered(startKey(sheet!.plan))?.phase === "sent");
+    const held = Object.fromEntries(notes.map((s) => [stepKey(s), said[s.id]]));
+    const key = go ? startKey(sheet!.plan) : answerKey("step", "send", message, ...notes.map((s) => answered(stepKey(s)).at));
     // A Start the chat took and then sat on goes out again under the same key.
     const again = go && answered(key)?.phase === "sent";
-    void reply(key, go ? "start" : "send", () => ask<Answer>("sheet.answer", { launch: sheet!.launch, key, said: go ? "start" : "send", message, held: notes.map(stepKey), again }));
+    void reply(key, go ? "start" : "send", () => ask<Answer>("sheet.answer", { launch: sheet!.launch, key, said: go ? "start" : "send", message, held: Object.keys(held), comments: held, again }));
   }
   const whenEl = () => h("span", { class: "when", role: "radiogroup", "aria-label": "When it's read" }, ...([[false, "Now"], [true, "After this step"]] as const).map(([v, text]) =>
     h("label", null, h("input", { type: "radio", name: "when", checked: later === v, onchange: () => void (later = v) }), text)));
@@ -285,7 +287,7 @@ export function showSheet(root: HTMLElement, first: string) {
   /** A new chat for a quest whose own is gone. The wall shows it from here on. */
   async function restart() {
     says = "Starting it again.", draw();
-    says = await ask<{ state: string; reason: string }>("quest.restart", { launch: launchId() }, 180_000).then(({ reason }) => reason, (e: Error) => e.message);
+    says = await ask<{ state: string; reason: string }>("quest.restart", { launch: launchId(), claim: data.claim ?? "" }, 180_000).then(({ reason }) => reason, (e: Error) => e.message);
     await look(), draw();
   }
 

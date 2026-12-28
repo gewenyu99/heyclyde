@@ -58,7 +58,7 @@ export function fakeClyde(quests: Quest[], now = () => Date.now()) {
   return { clyde, calls, by };
 }
 
-export function fakeOrca(answers: { launch?: () => Reply; create?: (args: string[]) => Reply; send?: (args: string[]) => Reply } = {}) {
+export function fakeOrca(answers: { launch?: () => Reply; create?: (args: string[]) => Reply; send?: (args: string[]) => Reply | Promise<Reply> } = {}) {
   const calls: string[][] = [], agents: { orcaSessionId: string; kind: string; state: string; worktreeId: string; lastAssistantMessage?: string }[] = [], automations: { id: string; name: string }[] = [];
   const plugins = [{ pluginKey: "local.other", version: "1.0.0", status: "running" }, { pluginKey: "someone.clyde", version: "9.9.9", status: "running" }];
   const flag = (args: string[], name: string) => args[args.indexOf(name) + 1];

@@ -246,10 +246,10 @@ export function tourOf(block: Review, answers: Answers): { state: "none" | "aske
 }
 
 /** The one message that carries every comment on the plan, and the start when `go` is set. `said` is by step id. */
-export function stepsMessage(plan: Stage[], said: Record<string, string>, go: boolean): string {
+export function stepsMessage(plan: Stage[], said: Record<string, string>, go: boolean, begun = false): string {
   const notes = plan.flatMap((s, i) => (said[s.id] ? [`Step ${i + 1}, ${s.name}: ${said[s.id]}`] : []));
   if (!notes.length) return "start.";
-  return `${go ? "start, with these comments." : "my comments on the plan. Change the plan on the sheet, and don't start yet."}\n\n${notes.join("\n")}`;
+  return `${go ? "start, with these comments." : begun ? "updated comments on the plan." : "my comments on the plan. Change the plan on the sheet, and don't start yet."}\n\n${notes.join("\n")}`;
 }
 
 /** The key of a Start click. It changes with the step names and with each step that gets done, so a plan that stops halfway can be started again. */

@@ -104,3 +104,18 @@ test("doctor names what's still missing, and passes once setup and the picture a
   assert.match((await left())[0], /isn't installed/);
   assert.match((await doctor({ ...d, clyde: async () => { throw new Error("Sign in first."); } }, "9.9.9")).text, /todo {2}Clyde's board can't be read\. Sign in first\./);
 });
+
+test("a rejected Opus selection stays retryable without changing the bot or scheduling work", async () => {
+  const root = tempDir(), folder = join(root, "clyde"), home = tempHome(), host = fakeOrca();
+  mkdirSync(folder);
+  writeFileSync(join(folder, "bot.json"), JSON.stringify({ name: "Clyde" }));
+  writeFileSync(join(folder, "SOUL.md"), "Original");
+  installScripts(join(dirname(fileURLToPath(import.meta.url)), ".."), home.app);
+  await assert.rejects(setup({ home, orca: async () => ({ ok: false, sure: true, error: "unknown model" }) },
+    "Clyde", root, process.execPath), /unknown model/);
+  assert.equal(home.read().bot?.folder, undefined);
+  assert.equal(readFileSync(join(folder, "SOUL.md"), "utf8"), "Original");
+  await setup({ home, orca: host.orca }, "Clyde", root, process.execPath);
+  assert.equal(host.count("bot set"), 1);
+  assert.equal(host.automations.length, 2);
+});

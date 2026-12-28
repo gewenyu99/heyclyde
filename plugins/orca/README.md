@@ -77,6 +77,8 @@ Clyde can also be a bot in Orca. It offers the urgent quests this computer can s
 ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/core/bot.ts setup Clyde
 ```
 
+First setup selects Opus 5.6 with medium effort. If Orca rejects the model, update Claude Code and check that `orca agent models --agent claude` lists `claude-opus-5-6` before retrying. If a previous setup already saved the bot, use `orca bot set --bot Clyde --agent claude --model claude-opus-5-6 --effort medium` to change its default.
+
 For Clyde's face, click the bot's picture, press **Upload** and pick [bot/clyde.png](bot/clyde.png). Turn off **Memory upkeep** in **Bot settings → Schedule** so Orca doesn't run `Tidy memory` against its built-in bot memory (Clyde is the bot's only memory, and the guard blocks `MEMORY.md`, `memory/`, and `orca bot memory`). Orca has no command for those two UI steps.
 
 It writes the bot's `SOUL.md` ([bot/SOUL.md](bot/SOUL.md)), puts the guard below in its folder, sets its model, and makes two automations: a check every 10 minutes that wakes the bot only for a new urgent quest, and the brief at 09:00. Change any of them in Orca. While pickup is on, urgent quests start by themselves and the bot offers none. Each offer is also an item on the bot's Home page with **Start it** and **Not now**, and it counts as "needs you" in the sidebar. Quick work and explicitly asked work run directly in Clyde's chat; hefty projects go on the quest board.

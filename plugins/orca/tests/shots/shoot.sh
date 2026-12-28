@@ -26,7 +26,7 @@ window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: 
     if (n === 'sheet.open') return {};
     if (n === 'sheet.log') { if (!(i.file in LOGS)) throw new Error('This log is missing.'); return { text: LOGS[i.file], cut: false }; }
     const a = { said: i.said ?? 'approve', at: '', phase: n === 'sheet.hold' ? 'held' : 'sent' };
-    for (const k of i.held ?? []) kept[k].phase = 'sent';
+    for (const [k, words] of Object.entries(i.comments ?? {})) if (kept[k]?.phase === 'held' && kept[k].said === words) kept[k].phase = 'sent';
     return kept[i.key] = a;
   }, on: () => ({ dispose() {} }) } };
 addEventListener('load', () => setTimeout(async () => {

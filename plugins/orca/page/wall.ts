@@ -1,5 +1,5 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
-import { agentFor, bare, type Bin, Board, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
+import { agentFor, bare, claimVersion, type Bin, Board, moved, newsOf, type Note, type Quest, type Stamp, wallOf } from "../core/wall.ts";
 import { needText } from "../core/need.ts";
 import { type Answer, visible } from "../core/sheet.ts";
 import type { WallData } from "../worker.ts";
@@ -79,10 +79,11 @@ export function showWall(root: HTMLElement): () => void {
     ask<Answer>("quest.reply", { launch, said }, START_MS).then((a) => (a.phase === "sent" ? void drafts.delete(launch) : tell(a.error)), fail).finally(() => (replying.delete(launch), board.refresh()));
   }
   /** Gives a quest whose chat is gone a new one. */
-  function restart(id: number, launch: string) {
+  function restart(quest: Quest, launch: string) {
+    const { id } = quest;
     if (starting.has(id)) return;
     tell(), starting.add(id), draw();
-    ask<{ state: string; reason: string }>("quest.restart", { launch }, START_MS).then(({ state, reason }) => state === "started" || tell(reason), fail).finally(() => (starting.delete(id), board.refresh()));
+    ask<{ state: string; reason: string }>("quest.restart", { launch, claim: claimVersion(quest) }, START_MS).then(({ state, reason }) => state === "started" || tell(reason), fail).finally(() => (starting.delete(id), board.refresh()));
   }
   /** Turns the bot called Clyde into Clyde. Only the person can make the bot itself, in Orca's Bots. */
   function makeBot() {
@@ -222,7 +223,7 @@ export function showWall(root: HTMLElement): () => void {
       isOpen || you ? h("div", { class: "do" },
         need && !stuck ? go(needText(need), sheet) : null,
         stuck ? go("Carry on", () => reply(launch!.id, "")) : null,
-        need?.lost ? go("Start it again", () => restart(quest.id, launch!.id)) : null,
+        need?.lost ? go("Start it again", () => restart(quest, launch!.id)) : null,
         launch && !you ? button("Open", act("quest.open", { launch: launch.id })) : null,
         quest.state === "claimed" ? button("Put back", () => {
           tell(), open = null;
