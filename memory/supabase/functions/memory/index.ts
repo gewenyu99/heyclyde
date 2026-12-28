@@ -63,21 +63,25 @@ async function hooks(req: Request, event: string, url: URL, who: Principal) {
     return json({ error: (e as admin.ApiError).error }, (e as admin.ApiError).status ?? 400);
   }
   const agent = (url.searchParams.get("agent") ?? "").toLowerCase();
+  const rawSlot = url.searchParams.get("slot");
   let body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : { body: payload };
   if (who.hooks === "metadata") body = Object.fromEntries(HOOK_METADATA.filter((k) => k in body).map((k) => [k, body[k]]));
   // Past the plan's monthly hook bytes the event is dropped and the hook still answers, so a full log never breaks an agent (R90).
   if (await limits.takeHookBytes(who.entitlement, body)) {
-    await service.hook(event, body, AGENT.test(agent) ? agent : null, who.device ?? who.role);
+    await service.hook(event, body, AGENT.test(agent) ? agent : null, who.device ?? who.role, rawSlot);
   }
   // memory-hook prints whatever comes back into the agent's context, so an answer is a decision to make. SessionStart's is the
   // board (R47): unread messages and open quests, in at most 5 lines. A board that fails costs the session nothing.
   if (event === "SessionStart" && AGENT.test(agent)) {
-    // Whether this token's app has registered an agent (R78), so clyde-hook.sh knows to make register_agent come first.
-    const registered = await quests.registered(who.device ?? who.role, agent).catch(() => null);
+    // Whether this token's app/slot has registered an unambiguous agent (R78 / #129), so clyde-hook.sh gates per bot.
+    const status = await quests.registrationStatus(who.device ?? who.role, agent, rawSlot).catch(() => null);
     const headers: Record<string, string> = { "content-type": "text/plain; charset=utf-8" };
-    if (registered !== null) headers["x-clyde-registered"] = registered ? "1" : "0";
+    if (status !== null) {
+      headers["x-clyde-registered"] = status.registered ? "1" : "0";
+      headers["x-clyde-registered-scope"] = status.scope;
+    }
     try {
-      return new Response(await quests.board(who.device ?? who.role, agent, "start"), { headers });
+      return new Response(await quests.board(who.device ?? who.role, agent, "start", rawSlot), { headers });
     } catch (e) {
       console.error(e);
       return new Response("", { headers });
@@ -280,7 +284,8 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
   if (m === "POST" && (match = /^\/hooks\/([^/]+)$/.exec(path))) return hooks(req, decodeURIComponent(match[1]), url, who);
   if (m === "GET" && (match = /^\/messages\/([^/]+)$/.exec(path))) {
     // The inbox and the quests posted since this computer's agent last saw the board, in at most 5 lines (R47).
-    const messages = await quests.board(who.device ?? who.role, decodeURIComponent(match[1]).toLowerCase(), "prompt");
+    const rawSlot = url.searchParams.get("slot");
+    const messages = await quests.board(who.device ?? who.role, decodeURIComponent(match[1]).toLowerCase(), "prompt", rawSlot);
     // A hook that sends no version predates self-update and can't fix itself or print its own line, so it hears it here.
     // One that does send a version prints its own, when its update has failed.
     // clyde-hook.sh copied from the docs before 20261117.1 sends no version and has nothing to update, so it hears nothing.
@@ -342,9 +347,9 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
 // runs on another origin.
 const CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type, mcp-session-id, mcp-protocol-version, x-memory-client-version, x-memory-update-failed",
+  "access-control-allow-headers": "authorization, content-type, mcp-session-id, mcp-protocol-version, x-memory-client-version, x-memory-update-failed, x-clyde-slot",
   "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "access-control-expose-headers": "mcp-session-id, retry-after, x-rows, www-authenticate, x-memory-version, x-memory-client-latest, x-memory-client-status, x-clyde-registered, server-timing",
+  "access-control-expose-headers": "mcp-session-id, retry-after, x-rows, www-authenticate, x-memory-version, x-memory-client-latest, x-memory-client-status, x-clyde-registered, x-clyde-registered-scope, server-timing",
 };
 
 Deno.serve(async (req) => {

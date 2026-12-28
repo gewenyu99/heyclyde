@@ -115,7 +115,7 @@ export async function readersNote(db: Sql, r: { readers: string | null; asked: b
 }
 
 /** The agent the tool acts as: its name and credential, which make it the author of what it wrote. */
-export type Caller = { name: string; principal: string };
+export type Caller = { name: string; principal: string; sharedUnregistered?: boolean };
 
 function tags(errs: string[], raw: unknown): string[] {
   if (raw === undefined || raw === null) return [];
@@ -206,6 +206,9 @@ async function accept(db: Sql, args: Record<string, unknown>) {
 const ENTRY_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/;
 
 async function apply(db: Sql, who: Caller, args: Record<string, unknown>) {
+  if (who.sharedUnregistered) {
+    throw new Refused("Register with register_agent before changing access on notes or quests.");
+  }
   const raw = s(args.name).trim().toLowerCase();
   const readers = raw === "open" ? null : raw === AUTHOR_ONLY ? AUTHOR_ONLY : groupName(raw);
   if (readers && readers !== AUTHOR_ONLY && !(await group(db, readers))) {

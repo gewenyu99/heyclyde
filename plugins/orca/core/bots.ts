@@ -5,9 +5,10 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "
 import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Orca, Reply } from "./cli.ts";
+import { type Orca, type Reply, RUNTIME } from "./cli.ts";
 import type { Clyde } from "./clyde.ts";
 import { type HandoverRecord, type Home, type ManagedBot, writeWhole } from "./home.ts";
+import { connectBotClyde, hasLocalClydeConfig } from "./mcp-bridge.ts";
 import { readBoard, readChats } from "./start.ts";
 import { launchOf, type Quest, repoIn, stampOf } from "./wall.ts";
 
@@ -763,8 +764,21 @@ export async function setupEngineerBot(
     });
   });
 
-  const toolsReply = await deps.orca(["bot", "tools", "--bot", bot.name]);
-  const clydeAccess = checkClydeAccess(toolsReply, bot.name, opts.agent ?? bot.agent);
+  let toolsReply = await deps.orca(["bot", "tools", "--bot", bot.name]);
+  let clydeAccess = checkClydeAccess(toolsReply, bot.name, opts.agent ?? bot.agent);
+  // Clyde #129: if the bot has no bot-owned Clyde tool yet (missing or only host-inherited) and this computer already
+  // holds a Clyde connection, attach the shared slotted stdio bridge automatically (no extra sign-in, keeps hostMcpServers off).
+  if ((clydeAccess.state === "missing" || clydeAccess.via === "inherited") && hasLocalClydeConfig()) {
+    try {
+      const wired = await connectBotClyde(deps.orca, deps.home, bot.name, RUNTIME, root);
+      if (wired.attached) {
+        toolsReply = await deps.orca(["bot", "tools", "--bot", bot.name]);
+        clydeAccess = checkClydeAccess(toolsReply, bot.name, opts.agent ?? bot.agent);
+      }
+    } catch {
+      // Fall back gracefully to the existing Clyde access result when Orca refuses or no bridge is available.
+    }
+  }
   const clydeLine = clydeAccess.state === "ready"
     ? `Clyde connection: ready (${clydeAccess.via ?? "connected"}).`
     : `Clyde connection: NOT READY. ${clydeAccess.detail}`;

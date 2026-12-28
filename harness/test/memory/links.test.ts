@@ -480,7 +480,7 @@ test('an app approved before still asks', { skip: SKIP }, async () => {
 })
 
 test('the sign-in columns come twice without harm, and older writes still fit', { skip: SKIP }, () => {
-  const file = '20261228000000_sign_in_codes.sql'
+  const file = '20261228020000_sign_in_codes.sql'
   apply(file); apply(file)
   const id = `older-${nonce()}`
   exec(`insert into memory.oauth_consent (authorization_id, code_verifier) values ('${id}', 'v') on conflict (authorization_id) do update set code_verifier = excluded.code_verifier;
