@@ -59,7 +59,7 @@ export const CLIENT_SURFACE_HASHES: Record<string, string> = {
 
 /** SHA-256 of the MCP tools and server instructions at each server version. Entries are never edited or removed. */
 export const SERVER_SURFACE_HASHES: Record<string, string> = {
-  "20261228.2": "f67e08562fca13541e9fd4e4bb6f116c4f72443fa68ee9497f14f2aafe05afe2",
+  "20261228.2": "01644a69cb3e0dc19bc0a6dfae8e5e4d8c139589f0883ba7f92ba911f9d7bcb5",
   "20261228.1": "c1d67509f30ebbdb8cfb0cc2c419465272d1c09e8b269c715f57df8fdb9c1dff",
   "20261223.1": "d63583e8d6c8b3219fb76f3c2ab49183fae9f6429dadc3296148ee9fd84aca39",
   "20261219.7": "976073574712ba33e3f95833c3dcb0a2e714c500d7a76ad9af16c81f27cd37a9",

@@ -682,11 +682,12 @@ export async function registered(principal: string, agent: string): Promise<bool
   return Boolean(row);
 }
 
-/** What the agent a hook speaks for may read. A hook names its agent itself, so its grants go by the computer's credential. */
+/** What the agent a hook speaks for may read. A hook names its agent itself, so its grants go by the computer's credential, and it
+ * owns no @author item of a registered agent: any program on the computer can ask for that agent's board. */
 const hookScope = async (name: string, principal: string, agent: QuestAgent): Promise<AgentScope> => agent
   ? {
     name, context: agent.context ?? "both", computer: agent.computer ?? null, projects: agent.projects ?? [], agentType: agent.agentType ?? "other",
-    strictProjects: Boolean(agent.strictProjects), sessionRepo: null, principal, ...await accessOf(sql, name, principal),
+    strictProjects: Boolean(agent.strictProjects), sessionRepo: null, principal, ...await accessOf(sql, name, principal, false),
   }
   : await unregisteredScope(sql, name, principal);
 
@@ -770,22 +771,26 @@ export async function dispatchQuest(who: Who, args: Record<string, unknown>) {
   const areas = Array.isArray(args.areas) ? args.areas.map(s).map(a => a.trim().toLowerCase()).filter(Boolean).slice(0, 32) : [];
   const passed = Array.isArray(args.passed) ? args.passed.map(Number).filter(Number.isSafeInteger).slice(-100) : [];
   await reopenExpired();
-  const done = await sql.begin(async tx => {
-    await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${who.name}))`;
-    const claims = await tx`select * from memory.quest where state = 'claimed' and claimed_by = ${who.name}
+  const lock = (tx: Sql) => tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${who.name}))`;
+  const claimsOf = (tx: Sql) => tx`select * from memory.quest where state = 'claimed' and claimed_by = ${who.name}
       and claimed_device = ${who.principal} order by (dispatch_id is not null) desc, id asc for update`;
-    // The person took a quest away from this agent after it was claimed. It's told nothing of it, and the quest goes back on the
-    // board for the agents that may still read it.
-    for (const q of claims.filter((q) => !reads(who, q))) {
+  // The person took a quest away from this agent after it was claimed. It's told nothing of it, and the quest goes back on the
+  // board for the agents that may still read it. Its own transaction, so no refusal below takes that back.
+  await sql.begin(async (tx) => {
+    await lock(tx);
+    for (const q of (await claimsOf(tx)).filter((q) => !reads(who, q))) {
       await tx`update memory.quest set state = 'open', claimed_by = null, claimed_device = null, claimed_session = null, claimed_at = null,
         dispatch_id = null, dispatch_run = null, lease_until = null, updated_at = now() where id = ${q.id}`;
       await tx`insert into memory.quest_note (quest_id, author, kind, body) values (${q.id}, 'memory', 'reopen', 'Its claimer may no longer read it, so the quest is open again.')`;
     }
-    const mine = claims.find((q) => reads(who, q));
+  });
+  return await sql.begin(async tx => {
+    await lock(tx);
+    const mine = (await claimsOf(tx)).find((q) => reads(who, q));
     const describe = (q: Row) => JSON.stringify({ id: Number(q.id), title: q.title, brief: q.brief, done_when: q.done_when,
       priority: q.priority, assignment: q.state === "claimed" ? q.dispatch_id : null, run: q.state === "claimed" ? q.dispatch_run : null });
     if (action === "ack" || action === "renew") {
-      if (!mine || !mine.dispatch_id || mine.dispatch_id !== args.assignment || mine.id.toString() !== String(args.id)) return null;
+      if (!mine || !mine.dispatch_id || mine.dispatch_id !== args.assignment || mine.id.toString() !== String(args.id)) throw new Refused("Assignment lease lost.");
       const run = s(args.run);
       if (!/^r-[a-z0-9-]{8,64}$/.test(run) || (mine.dispatch_run && mine.dispatch_run !== run)) throw new Refused("Run does not match the assignment.");
       await tx`update memory.quest set dispatch_run = ${run}, lease_until = now() + interval '2 hours' where id = ${mine.id}`;
@@ -811,7 +816,4 @@ export async function dispatchQuest(who: Who, args: Record<string, unknown>) {
     await tx`insert into memory.quest_note (quest_id, author, device, kind) values (${claimed.id}, ${who.name}, ${who.principal}, 'claim')`;
     return describe(claimed);
   });
-  // Refused only now, so what was taken away above is kept as given back.
-  if (done === null) throw new Refused("Assignment lease lost.");
-  return done;
 }

@@ -11,11 +11,12 @@ set lock_timeout = '5s';
 -- what the owner says about one credential: its role tags, and whether it is quarantined. memory.grant_audit keeps every decision.
 --
 -- Until now an agent could confirm a group itself, so 'human' on a row from before says nothing about who decided. Those groups go
--- back to proposed, once, and wait for the owner at /me/access. From here on the table takes 'human' from no other route.
+-- back to proposed, once, and wait for the owner at /me/access. From here on the table takes 'human', and any change to a group that
+-- has it, from no other route.
 --
 -- Deploy order: this migration, then the function, straight after. Triggers write the grants from readers, so the function before
 -- this one keeps them right in between. What it can't do is propose a group, since the key it names in on conflict is gone, or
--- confirm one: both calls fail and write nothing. That key is dropped here and not in a later migration, because a deleted
+-- confirm one, or change one the owner confirmed: those calls fail and write nothing. That key is dropped here and not in a later migration, because a deleted
 -- group's name can be used again only without it. Going back to that function is safe only while no group is deleted: it doesn't
 -- read deleted_at, and it matches groups by name.
 --
@@ -41,11 +42,11 @@ create unique index if not exists access_group_active_name on memory.access_grou
 
 create or replace function memory.access_group_guard() returns trigger language plpgsql as $$
 begin
-  -- The function's own role confirms a group only on the owner's route, which says so for that one transaction. A restore runs as
-  -- postgres and brings the answers it has.
-  if new.decided_by = 'human' and current_user = 'memory_tenant' and coalesce(current_setting('memory.decided_by', true), '') <> 'owner'
-      and (tg_op = 'INSERT' or old.decided_by <> 'human') then
-    raise exception 'only the owner confirms access group %', new.name using errcode = '42501';
+  -- The function's own role confirms a group, or changes a confirmed one in any way, only on the owner's route, which says so for
+  -- that one transaction. A restore runs as postgres and brings the answers it has.
+  if current_user = 'memory_tenant' and coalesce(current_setting('memory.decided_by', true), '') <> 'owner'
+      and (new.decided_by = 'human' or (tg_op = 'UPDATE' and old.decided_by = 'human')) then
+    raise exception 'only the owner confirms access group % or changes it once confirmed', new.name using errcode = '42501';
   end if;
   if tg_op = 'INSERT' then
     return new;

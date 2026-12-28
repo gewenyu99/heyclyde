@@ -61,6 +61,10 @@ async function seen(tx: Sql, id: string, body: Body): Promise<Row> {
   return g;
 }
 
+/** The table takes a confirmed group, and any change to one, from nothing but these routes: access_group_guard refuses it in a
+ * transaction that doesn't say so. */
+const asOwner = (tx: Sql) => tx`select set_config('memory.decided_by', 'owner', true)`;
+
 /** accept: the owner confirms a proposal, as it stands or with other members or topics. */
 async function accept(tx: Sql, id: string, body: Body) {
   const g = await seen(tx, id, body);
@@ -71,8 +75,7 @@ async function accept(tx: Sql, id: string, body: Body) {
   const members = membersOf(body.members ?? g.members), errs: string[] = [];
   const topics = body.topic_tags === undefined ? g.topic_tags as string[] : tags(errs, body.topic_tags);
   if (errs.length) throw new Answer(400, errs.join("\n"));
-  // The table takes this word from nothing but this route: access_group_guard refuses it from a function that doesn't say so.
-  await tx`select set_config('memory.decided_by', 'owner', true)`;
+  await asOwner(tx);
   const [after] = await tx`update memory.access_group set decided_by = 'human', members = ${tx.json(members)}, topic_tags = ${topics}::text[], updated_at = now()
     where id = ${g.id} returning *`;
   await audit(tx, OWNER, "group", String(g.id), "accept", state(g), state(after), reasonOf(body));
@@ -84,6 +87,7 @@ async function members(tx: Sql, id: string, body: Body) {
   const g = await seen(tx, id, body);
   if (g.decided_by !== "human") throw conflict("This group is still a proposal. Accept it, with the members you want.");
   const list = membersOf(body.members);
+  await asOwner(tx);
   const [after] = await tx`update memory.access_group set members = ${tx.json(list)}, updated_at = now() where id = ${g.id} returning *`;
   await audit(tx, OWNER, "group", String(g.id), "members", state(g), state(after), reasonOf(body));
   return { group: view(after) };
@@ -92,6 +96,7 @@ async function members(tx: Sql, id: string, body: Body) {
 /** delete: for good. The row stays, so its name can be used again without the new group reading what this one could. */
 async function remove(tx: Sql, id: string, body: Body) {
   const g = await seen(tx, id, body);
+  await asOwner(tx);
   const [after] = await tx`update memory.access_group set deleted_at = now(), updated_at = now() where id = ${g.id} returning *`;
   await audit(tx, OWNER, "group", String(g.id), "delete", state(g), state(after), reasonOf(body));
   return { group: view(after) };
@@ -150,8 +155,9 @@ async function openCopies(tx: Sql, ids: string[]): Promise<{ id: string; policy_
 }
 
 /** apply: sets who reads these notes and quests, archived notes included. All of them, or none. A quest that gets restricted takes
- * the history note of its completion along, which repeats its text. What else repeats one of them and is still open (another
- * version of a note, a quest's result) is named in also_open, for the owner to decide. */
+ * the history note of its completion along, which repeats its text, while that note is open. One the owner restricted already
+ * stays as it is and is named in already_restricted. What else repeats one of them and is still open (another version of a note, a
+ * quest's result) is named in also_open, for the owner to decide. */
 async function apply(tx: Sql, body: Body) {
   const raw = s(body.readers).trim().toLowerCase();
   if (raw !== "open" && raw !== AUTHOR_ONLY && !GROUP_RE.test(raw)) throw new Answer(400, "readers must be open, @author or an access group's name.");
@@ -178,19 +184,29 @@ async function apply(tx: Sql, body: Body) {
   const sources = [...(groupId ? [`group:${groupId}`] : readers ? [AUTHOR_ONLY] : []), ...direct];
 
   // Quests first, as completing one does, then notes, each in id order, so two of these at once can't each hold what the other waits for.
-  const board = new Map((quests.length ? await tx`select id, readers, readers_group, policy_version, history_entry, result_entry from memory.quest
+  const board = new Map((quests.length ? await tx`select id, readers, readers_group, policy_version, posted_by, posted_device,
+        history_entry, result_entry from memory.quest
       where id = any(${quests.map((q) => q.id)}::bigint[]) order by id for update` : []).map((q) => [String(q.id), q]));
-  const along: Item[] = [];
-  for (const q of readers ? board.values() : []) {
-    const id = q.history_entry ? String(q.history_entry) : null;
-    if (id && ![...entries, ...along].some((e) => e.id === id)) along.push({ id, expected: null });
-  }
+  const history = new Map((readers ? [...board.values()] : []).filter((q) => q.history_entry).map((q) => [String(q.history_entry), q]));
+  const along: Item[] = [...history.keys()].filter((id) => !entries.some((e) => e.id === id)).map((id) => ({ id, expected: null }));
+  const already: { id: string; policy_version: number }[] = [];
   const changed: Record<string, unknown>[] = [], done: Record<string, unknown>[] = [];
   for (const { id, expected } of [...entries, ...along].sort((a, b) => a.id < b.id ? -1 : 1)) {
     const now = await entryPolicy(tx, id);
     if (!now && expected === null) continue;
     if (!now) throw new Answer(404, `No entry ${id}.`);
     if (expected !== null && now.version !== expected) throw conflict(`Who can read entry ${id} changed since you looked at it.`, { entry: id, policy_version: now.version });
+    // @author is a quest's poster and a note's writer. When another agent completed the quest, those are two agents: the one that
+    // lost the quest would keep its text, and the one that keeps the quest couldn't read it.
+    const quest = readers === AUTHOR_ONLY ? history.get(id) : undefined;
+    if (quest && !(await tx`select 1 from memory.entry_provenance where entry_id = ${id} and agent = ${quest.posted_by} and device = ${quest.posted_device}`).length) {
+      throw conflict(`Quest #${quest.id} was completed by another agent than the one that posted it, so @author can't cover both it and ` +
+        `its history note ${id}. Apply an access group instead.`, { quest: Number(quest.id), entry: id, policy_version: Number(quest.policy_version) });
+    }
+    if (expected === null && now.state.readers !== null) {
+      already.push({ id, policy_version: now.version });
+      continue;
+    }
     const next = now.version + 1;
     if (now.live) await tx`update memory.entry set readers = ${readers}, policy_version = ${next} where id = ${id}`;
     // The triggers keep up with readers by name. This says which group, and what is granted besides.
@@ -221,7 +237,7 @@ async function apply(tx: Sql, body: Body) {
   const applied = [...changed.filter((c) => !taken.has(String(c.entry))), ...done, ...changed.filter((c) => taken.has(String(c.entry)))];
   if (!readers) return { readers: "open", applied };
   const results = [...board.values()].map((q) => q.result_entry).filter(Boolean).map(String);
-  return { readers, applied, also_open: await openCopies(tx, [...new Set([...entries, ...along].map((e) => e.id).concat(results))]) };
+  return { readers, applied, already_restricted: already, also_open: await openCopies(tx, [...new Set([...entries, ...along].map((e) => e.id).concat(results))]) };
 }
 
 /** principals: the role tags the owner gives one credential, and whether it is shut out of everything restricted. */

@@ -227,8 +227,8 @@ export const TOOLS = [
       "long: true lets a body past 500 characters through.\n" +
       "readers: optional. A note is open to all the person's agents. When some shouldn't read it (evaluator-only material, an " +
       "independent review, anything the person said to keep from a worker), pass an access group's name, or @author for this " +
-      "agent on this credential. Agents on one computer or in one app share its credential, so @author keeps a note from the others, " +
-      "not from one that registers this agent's name there. When unsure, pass \"ask\" with audience, a short topic tag, and ask the person who should see it, " +
+      "agent on this credential. Agents on one computer or in one app share its credential. @author keeps a note from the others there, " +
+      "but not from a new chat of the same app, which starts as this agent by itself, nor from one that registers this agent's name. When unsure, pass \"ask\" with audience, a short topic tag, and ask the person who should see it, " +
       "proposing a grouping (access_group). A replacement keeps the readers of the note it supersedes: only the person changes them.\n" +
       "Returns the entry's id, each artifact's sha256, and who can read it.",
     inputSchema: {

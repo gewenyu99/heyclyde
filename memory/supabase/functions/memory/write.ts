@@ -19,7 +19,7 @@ import {
 } from "./permissions.ts";
 import { forgetGraph } from "./search.ts";
 import { nearDuplicate } from "./neardup.ts";
-import { loadColdRecords } from "./archive.ts";
+import { ArchiveUnreadable, loadColdRecords } from "./archive.ts";
 import {
   AGENT_NAME,
   AUTHORITY,
@@ -735,7 +735,13 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
     return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo(), readers: e.readers as string | null };
   }
   // One nobody restricted has no policy, only its record. The records are kept in memory once read, so this is one small query.
-  if ((await loadColdRecords(sql)).some((r) => r.id === e.id)) throw archived(e.id);
+  // With a batch missing nobody knows whether the note is in it, restricted, so nothing is written until it can be read again.
+  const cold = await loadColdRecords(sql, undefined, true).catch((err) => {
+    if (!(err instanceof ArchiveUnreadable)) throw err;
+    console.error(err.message);
+    throw new Refused("Nothing was saved: Clyde can't read all of its archive now, so it can't tell whether this note is in it already. Try again later.");
+  });
+  if (cold.some((r) => r.id === e.id)) throw archived(e.id);
   let sessionRepo: string | null = origin?.repo ?? null;
   if (sessionRepo === null && origin?.session) {
     const [sess] = await sql`select repo from memory.mcp_session

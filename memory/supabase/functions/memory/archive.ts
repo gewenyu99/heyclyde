@@ -298,24 +298,31 @@ function keepBatch(key: string, records: ColdRecord[], size: number) {
   }
 }
 
+/** A batch of the archive is listed and can't be read now, so what is in it is unknown. */
+export class ArchiveUnreadable extends Error {}
+
 /** Every cold-archive record of the active DB tenant, newest batch first (R95). An owner's batches are few and small, since a
- * sweep writes at most one an hour, so all of them are read, COLD_READS at a time, and only the first time. */
-export async function loadColdRecords(db: Sql, backend: ColdBlobBackend = defaultBackend): Promise<ColdRecord[]> {
+ * sweep writes at most one an hour, so all of them are read, COLD_READS at a time, and only the first time. A search does without
+ * a batch that is missing. `whole` is for a caller that must know what isn't there: it throws ArchiveUnreadable instead. */
+export async function loadColdRecords(db: Sql, backend: ColdBlobBackend = defaultBackend, whole = false): Promise<ColdRecord[]> {
   const blobs = await db`select owner_id::text as owner_id, sha256, stored, size
     from memory.blob
     where owner_id = memory.owner_default() and media_type = ${COLD_ARCHIVE_MEDIA_TYPE}
     order by created_at desc, sha256 asc`;
   const batches: ColdRecord[][] = blobs.map(() => []);
-  const missing: number[] = [], inline: number[] = [];
+  const missing: number[] = [], inline: number[] = [], got = new Set<number>();
   blobs.forEach((b, i) => {
     const kept = coldCache.get(`${b.owner_id}:${b.sha256}`);
-    if (kept) batches[i] = kept.records;
-    else if (b.stored === "storage") missing.push(i);
+    if (kept) {
+      batches[i] = kept.records;
+      got.add(i);
+    } else if (b.stored === "storage") missing.push(i);
     else inline.push(i);
   });
   const read = (i: number, bytes: Uint8Array) => {
     batches[i] = parseNdjson(new TextDecoder().decode(bytes));
     keepBatch(`${blobs[i].owner_id}:${blobs[i].sha256}`, batches[i], bytes.byteLength);
+    got.add(i);
   };
   if (inline.length) {
     const rows = await db`select sha256, content from memory.blob
@@ -330,11 +337,16 @@ export async function loadColdRecords(db: Sql, backend: ColdBlobBackend = defaul
     const queue = [...missing];
     await Promise.all(Array.from({ length: Math.min(COLD_READS, queue.length) }, async () => {
       for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
-        const bytes = await backend.getBlob(String(blobs[i].sha256), String(blobs[i].owner_id));
+        const bytes = await backend.getBlob(String(blobs[i].sha256), String(blobs[i].owner_id)).catch((e) => {
+          if (whole) return null;
+          throw e;
+        });
         if (bytes) read(i, bytes);
       }
     }));
   }
+  const lost = blobs.filter((_, i) => !got.has(i)).map((b) => String(b.sha256));
+  if (whole && lost.length) throw new ArchiveUnreadable(`Cold archive batches that can't be read: ${lost.join(", ")}.`);
   // Copies, so no caller can change a kept record.
   return await withLivePolicy(db, batches.flat().map((r) => ({ ...r, readers: r.readers ?? null })));
 }

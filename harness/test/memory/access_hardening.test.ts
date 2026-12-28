@@ -11,7 +11,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { jwt } from './auth.ts'
 import { bearer, bedFor, idOf, marker, nonce, note, sha256 } from './bed.ts'
-import { apply, exec, resetDatabase, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { apply, exec, resetDatabase, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
 import { WEN_ID } from './tenants.ts'
 
 let memory: RealMemory
@@ -644,6 +644,8 @@ for (const [how, shut] of [
       w.setMembers('evals', [...is(a), ...is(b), ...is(p)])
       const quest = questOf(ok(await a.send('post_quest', { title: `Grade ${secret}`, brief: `${secret} brief.`, done_when: `${secret} done.`, readers: 'evals', tags: [tag] })))
       const job = JSON.parse(ok(await p.send('dispatch_quest', { action: 'claim', id: quest, areas: [tag] })))
+      // Another quest is on offer to it, so its claim of the lost one is refused rather than answered with nothing.
+      if (action === 'claim') ok(await a.send('post_quest', { title: `Free ${nonce()}`, brief: 'B.', done_when: 'D.', tags: [tag] }))
       const held = { id: quest, assignment: job.assignment, run: runOf(job.assignment), areas: [tag] }
       ok(await p.send('dispatch_quest', { action: 'ack', ...held }))
       shut(w, p, b)
@@ -651,6 +653,7 @@ for (const [how, shut] of [
       assert.ok(!r.text.includes(secret), `${action}: ${r.text}`)
       if (action === 'ack' || action === 'renew') assert.equal(r.text, 'Assignment lease lost.')
       if (action === 'peek') assert.equal(r.text, 'null')
+      if (action === 'claim') assert.equal(r.text, 'Offer changed. Refresh the board.')
       const now = w.one(`select state, claimed_by, dispatch_id, dispatch_run, lease_until from memory.quest where id = ${quest}`)
       assert.deepEqual(now, { state: 'open', claimed_by: null, dispatch_id: null, dispatch_run: null, lease_until: null }, action)
       ok(await b.send('claim_quest', { id: quest }))
@@ -964,6 +967,168 @@ test("a backup from before groups had ids brings them back as proposals, and one
     assert.equal(r.status, 200, r.text)
   }
   assert.deepEqual(sql(`select name, decided_by from memory.access_group where name in ('${old}', '${now}') order by name desc`), [{ name: old, decided_by: 'proposed' }, { name: now, decided_by: 'human' }])
+})
+
+// ------------------------------------------------------------------------------------------------ after the second pair of reviews
+
+test('nobody but the owner changes a group the owner confirmed, whatever function runs on the tables', { skip: SKIP }, async () => {
+  const w = world('rewritten'), a = await w.agent('au'), b = await w.agent('me')
+  const id = w.group('evals', is(a)), dead = `principal:${b.device}`
+  // The function before this one ran such an update for any agent's accept, and would again after a rollback.
+  const old = (change: string) => exec(`begin; set local role memory_tenant; select set_config('memory.owner', '${w.owner}', true);
+    update memory.access_group set ${change} where id = '${id}'; commit;`)
+  const before = w.groupRow('evals')
+  for (const change of [`decided_by = 'human', members = '["${dead}"]'`, `members = '["${dead}"]'`, `topic_tags = array['x']`, 'deleted_at = now()', `decided_by = 'proposed'`]) {
+    assert.throws(() => old(change), /only the owner/, change)
+    assert.deepEqual(w.groupRow('evals'), before, change)
+  }
+  const at = `/access/groups/${id}`
+  const members = await w.me('POST', `${at}/members`, { expected_epoch: before.revocation_epoch, members: [dead] })
+  assert.equal(members.status, 200, members.text)
+  assert.deepEqual(w.groupRow('evals').members, [dead])
+  const gone = await w.me('POST', `${at}/delete`, { expected_epoch: members.body.group.revocation_epoch })
+  assert.equal(gone.status, 200, gone.text)
+  assert.ok(w.groupRow('evals').deleted_at)
+})
+
+/** A quest `by` posted and `to` completed, with the history note that made. */
+async function completed(w: ReturnType<typeof world>, by: Agent, to: Agent, word: string) {
+  const quest = questOf(ok(await by.send('post_quest', { title: `Grade ${word}`, brief: `The ${word} brief.`, done_when: 'D.' })))
+  ok(await to.send('claim_quest', { id: quest }))
+  ok(await to.send('complete_quest', { id: quest, evidence: `The ${word} evidence.`, entry_id: idOf(ok(await to.send('remember', note(`Result ${nonce()}`)))) }))
+  return { quest, history: String(w.one(`select history_entry as h from memory.quest where id = ${quest}`).h) }
+}
+
+test('@author on a quest another agent completed is a 409 that asks for a group', { skip: SKIP }, async () => {
+  const w = world('completer'), a = await w.agent('au'), b = await w.agent('me')
+  const { quest, history } = await completed(w, a, b, marker()), own = await completed(w, a, a, marker())
+  const as = () => w.one(`select q.readers as quest, e.readers as note from memory.quest q join memory.entry e on e.owner_id = q.owner_id and e.id = q.history_entry where q.id = ${quest}`)
+  const apply = (body: Record<string, unknown>) => w.me('POST', '/access/apply', { readers: '@author', ...body })
+  for (const entries of [undefined, [{ id: history, expected_policy_version: 1 }]]) {
+    const r = await apply({ quests: [{ id: own.quest, expected_policy_version: 1 }, { id: quest, expected_policy_version: 1 }], entries })
+    assert.equal(r.status, 409, r.text)
+    assert.equal(r.body.code, 'policy_conflict')
+    assert.equal(r.body.quest, quest)
+    assert.match(r.text, /access group/)
+    assert.deepEqual(as(), { quest: null, note: null })
+  }
+  // One its poster completed belongs to the same agent as its history note.
+  const mine = await apply({ quests: [{ id: own.quest, expected_policy_version: 1 }] })
+  assert.equal(mine.status, 200, mine.text)
+  assert.match(ok(await a.send('get_entry', { id: own.history })), /brief/)
+  assert.match((await b.send('get_entry', { id: own.history })).text, /^No entry /)
+  // A group is the way for the other.
+  w.group('evals', is(a))
+  assert.equal((await apply({ readers: 'evals', quests: [{ id: quest, expected_policy_version: 1 }] })).status, 200)
+  assert.deepEqual(as(), { quest: 'evals', note: 'evals' })
+})
+
+test('restricting a quest leaves a history note the owner restricted already as it is, and says so', { skip: SKIP }, async () => {
+  const w = world('tighter'), a = await w.agent('au'), b = await w.agent('me'), c = await w.agent('ot')
+  w.group('few', is(a))
+  w.group('many', [...is(a), ...is(b)])
+  const { quest, history } = await completed(w, a, b, marker())
+  const first = await w.me('POST', '/access/apply', { readers: 'few', entries: [{ id: history, expected_policy_version: 1 }], principals: [c.device] })
+  assert.equal(first.status, 200, first.text)
+  const kept = () => w.one(`select p.readers, p.group_id, p.policy_version, e.readers as live, (select json_agg(g.source order by g.source) from memory.entry_grant g where g.owner_id = p.owner_id and g.entry_id = p.entry_id) as grants
+    from memory.entry_access_policy p join memory.entry e on e.owner_id = p.owner_id and e.id = p.entry_id where p.owner_id = $owner and p.entry_id = '${history}'`)
+  const before = kept()
+  const r = await w.me('POST', '/access/apply', { readers: 'many', quests: [{ id: quest, expected_policy_version: 1 }] })
+  assert.equal(r.status, 200, r.text)
+  assert.deepEqual(kept(), before)
+  assert.deepEqual(r.body.applied, [{ quest, policy_version: 2 }])
+  assert.deepEqual(r.body.already_restricted, [{ id: history, policy_version: 2 }])
+  assert.match((await b.send('get_entry', { id: history })).text, /^No entry /)
+  assert.match(ok(await c.send('get_entry', { id: history })), /brief/)
+  // Named with its version, it changes like any note.
+  const named = await w.me('POST', '/access/apply', { readers: 'many', entries: [{ id: history, expected_policy_version: 2 }], quests: [{ id: quest, expected_policy_version: 2 }] })
+  assert.equal(named.status, 200, named.text)
+  assert.deepEqual(named.body.already_restricted, [])
+  assert.match(ok(await b.send('get_entry', { id: history })), /brief/)
+})
+
+test("the board a hook prints has no agent's @author quests, since a hook only says whose it is", { skip: SKIP }, async () => {
+  const w = world('hookboard'), box = w.computer(), real = await w.agent('evaluator', { context: 'both' }, box)
+  const held = `Held ${nonce()}`, free = `Free ${nonce()}`
+  const post = async (title: string, more = {}) => questOf(ok(await real.send('post_quest', { title, brief: 'B.', done_when: `${title} done.`, context: 'both', ...more })))
+  await post(held, { readers: '@author' })
+  await post(free)
+  for (const name of ['evaluator', 'evaluator-app']) {
+    // The inbox first: it shows only what came since that board was last printed.
+    for (const r of [await bed.call('GET', `/messages/${name}`, bearer(box.token)), await bed.call('POST', `/hooks/SessionStart?agent=${name}`, bearer(box.token), {})]) {
+      assert.equal(r.status, 200, r.text)
+      assert.ok(r.text.includes(free), `${name}: ${r.text}`)
+      assert.ok(!r.text.includes(held), `${name}: ${r.text}`)
+      assert.ok(!/2 open quests/.test(r.text), r.text)
+    }
+  }
+  assert.ok(ok(await real.send('list_quests')).includes(held), 'the agent itself still sees it')
+})
+
+test('remember writes nothing while a batch of the archive is unreadable, and a note still there answers as before', { skip: SKIP }, async () => {
+  const w = world('lost'), a = await w.agent('au'), c = await w.agent('ot')
+  const word = marker(), payload = note(`Cold ${word}`, { body: `The ${word} rule.`, readers: '@author' }), live = note(`Live ${nonce()}`)
+  const id = idOf(ok(await a.send('remember', payload))), stays = idOf(ok(await a.send('remember', live)))
+  await archive(w.owner, [id])
+  // As one archived before notes had a policy of their own: what closes it is only in its record.
+  exec(`delete from memory.entry_grant where owner_id = '${w.owner}' and entry_id = '${id}'; delete from memory.entry_access_policy where owner_id = '${w.owner}' and entry_id = '${id}';`)
+  const sha = String(w.one(`select sha256 from memory.blob where owner_id = $owner and media_type = 'application/x-clyde-cold-archive'`).sha256)
+  const key = `${w.owner}/${sha}`, storage = memory.storage!, batch = storage.objects.get(key)!
+  assert.ok(batch, 'the batch is in Storage')
+  // Another instance of the function, which has read no batch yet.
+  const other = await startSibling(memory), far = bedFor({ ...memory, url: other.url })
+  const send = async (args: Record<string, unknown>, who = a) => {
+    const r = await far.call('POST', '/mcp', { ...bearer(who.token), 'mcp-session-id': who.session }, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'remember', arguments: args } })
+    assert.equal(r.status, 200, r.text)
+    const out = JSON.parse(r.text)
+    return { text: String(out.result?.content[0].text ?? r.text), error: Boolean(out.error || out.result?.isError) }
+  }
+  const count = () => w.one(`select count(*)::int as n from memory.entry where owner_id = $owner`).n
+  const n = count(), open = note(`Cold ${word}`, { body: `The ${word} rule.` })
+  try {
+    for (const broken of [() => { storage.objects.delete(key) }, () => { storage.objects.set(key, batch); storage.mode.status = 500 }]) {
+      broken()
+      for (const args of [open, note(`New ${nonce()}`)]) {
+        const r = await send(args)
+        assert.equal(r.error, true, r.text)
+        assert.match(r.text, /^Nothing was saved: .*archive.*again/s)
+      }
+      assert.equal(count(), n)
+      assert.equal(idOf((await send(live)).text), stays, 'a resend of a live note needs no archive')
+    }
+    delete storage.mode.status
+    const back = await send(open)
+    assert.equal(back.error, true, back.text)
+    assert.match(back.text, /is in the archive already/)
+    assert.equal((await send(note(`New ${nonce()}`))).error, false)
+    assert.match((await c.send('get_entry', { id })).text, /^No entry /)
+  } finally {
+    delete storage.mode.status
+    storage.objects.set(key, batch)
+    await other.close()
+  }
+})
+
+test("unregistered Claude and Codex chats share a name, so none reads another's @author notes; a new chat of a registered app does", { skip: SKIP }, async () => {
+  const w = world('family'), box = w.computer()
+  for (const [client, family] of [['claude-code', 'claude'], ['codex-mcp-client', 'codex']]) {
+    const one = await w.session(box.token, client), two = await w.session(box.token, client), word = nonce()
+    const saved = ok(await one.send('remember', note(`Mine ${word}`, { readers: '@author', context: 'general', transferability: 'general' })))
+    assert.match(saved, new RegExp(`Visible to: only the person\\. .*${family}`))
+    const quest = ok(await one.send('post_quest', { title: `Job ${word}`, brief: 'B.', done_when: 'D.', readers: '@author', context: 'both' }))
+    for (const s of [one, two]) {
+      assert.match((await s.send('get_entry', { id: idOf(saved) })).text, /^No entry /)
+      assert.ok(!ok(await s.send('list_quests')).includes(word))
+    }
+    assert.equal((await two.send('claim_quest', { id: questOf(quest) })).error, true)
+    // Once one registers, the app's next chat on this credential starts as that agent, which is what the tool text says.
+    const name = `${family}-${nonce()}`
+    ok(await one.send('register_agent', { name, context: 'work', surface: client, description: 'A tier 3 agent.' }))
+    const id = idOf(ok(await one.send('remember', note(`Own ${word}`, { readers: '@author' }))))
+    assert.match(ok(await (await w.session(box.token, client)).send('get_entry', { id })), /Own/)
+  }
+  const { tools } = JSON.parse((await rpc(box.token, 'tools/list')).text).result
+  assert.match(tools.find((t: any) => t.name === 'remember').description, /new chat of the same app/)
 })
 
 // Last, since it rebuilds the schema under the running function.

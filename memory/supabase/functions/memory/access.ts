@@ -34,15 +34,15 @@ const callerSql = (db: Sql, principal: string) => db`me as (
     select g.id, g.name from memory.access_group g, me where g.owner_id = memory.owner_default() and g.decided_by = 'human'
       and g.deleted_at is null and not me.quarantined and g.members ?| me.selectors)`;
 
-/** What a client that gave no name is called, so any number of chats go by it. */
-const NAMELESS = "agent";
+/** What agentName calls a client that gave no name, and every Claude and every Codex client. Any number of chats go by these. */
+const NAMELESS = ["agent", "claude", "codex"];
 
 /** What this caller's scope carries to every read. `name` counts only for its own @author notes, which it must also have
- * written from this same credential. An unregistered caller only says its name, so one that says no name, or the name of an agent
- * registered on this credential, owns nothing (anonymous). One statement, since every recall runs it. */
+ * written from this same credential. An unregistered caller only says its name, so one that goes by a name chats share, or by the
+ * name of an agent registered on this credential, owns nothing (anonymous). One statement, since every recall runs it. */
 export async function accessOf(db: Sql, name: string, principal: string, registered = true): Promise<Access> {
   const [r] = await db`with ${callerSql(db, principal)},
-    said as (select not ${registered}::boolean and (${name}::text = ${NAMELESS} or exists (select 1 from memory.agent a
+    said as (select not ${registered}::boolean and (${name}::text = any(${NAMELESS}::text[]) or exists (select 1 from memory.agent a
       where a.owner_id = memory.owner_default() and a.name = ${name} and (a.registered_by = ${principal}
         or exists (select 1 from memory.agent_binding b where b.owner_id = a.owner_id and b.agent = a.name and b.principal = ${principal})))) as anonymous),
     open as (
@@ -80,7 +80,8 @@ export type Caller = { name: string; principal: string; anonymous?: boolean };
 export async function visibleLine(db: Sql, readers: string | null, writer: Caller, asked = false): Promise<string> {
   if (readers === null) return "Visible to: all your agents.";
   if (readers === AUTHOR_ONLY && writer.anonymous) {
-    return writer.name === NAMELESS ? "Visible to: only the person. Your app gave no session or name to tell this chat from another, so you can't read this back."
+    if (writer.name === "agent") return "Visible to: only the person. Your app gave no session or name to tell this chat from another, so you can't read this back.";
+    return NAMELESS.includes(writer.name) ? `Visible to: only the person. Every chat of this app that hasn't registered goes by ${writer.name}, so you can't read this back. register_agent gives you a name of your own.`
       : `Visible to: only the registered agent ${writer.name} on this credential. You haven't registered as it, so you can't read this back.`;
   }
   // Whoever connects with the same credential and gives this name is the writer too, so it says so rather than "only you".
