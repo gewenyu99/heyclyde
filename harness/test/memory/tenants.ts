@@ -1,5 +1,5 @@
 /**
- * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 18 global ones and the 32 an owner holds, and
+ * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 18 global ones and the 36 an owner holds, and
  * SQL that writes one row into every owned table for whoever memory.owner names. The SQL never names owner_id except on the
  * four billing tables whose key always was the owner, so it runs both before the tenancy migration (to check its backfill)
  * and after it (where each row's owner comes from memory.owner).
@@ -18,8 +18,8 @@ export const GLOBAL_TABLES = [
 
 export const OWNED_TABLES = [
   'access_group', 'account', 'admin_audit', 'agent', 'agent_binding', 'blob', 'board_seen', 'burst', 'co_use', 'confidence_log', 'device',
-  'entitlement', 'entry', 'entry_blob', 'entry_embedding', 'entry_provenance', 'event', 'feedback', 'judge_cache', 'link',
-  'mcp_client', 'mcp_session', 'message', 'message_delivery', 'quest', 'quest_blob', 'quest_note', 'retrieval',
+  'entitlement', 'entry', 'entry_access_policy', 'entry_blob', 'entry_embedding', 'entry_grant', 'entry_provenance', 'event', 'feedback', 'grant_audit',
+  'judge_cache', 'link', 'mcp_client', 'mcp_session', 'message', 'message_delivery', 'principal_policy', 'quest', 'quest_blob', 'quest_note', 'retrieval',
   'shadow_retrieval', 'source', 'upload', 'usage',
 ]
 
@@ -68,13 +68,19 @@ begin
   insert into memory.upload (sha256, principal, size, media_type) values (${sha(2)}, 'seed-device', 4, 'text/plain');
   -- R48's backfill test seeds the schema from before access groups.
   if to_regclass('memory.access_group') is not null then
-    insert into memory.access_group (name, members, created_by) values ('seed-group', '["agent:seed-agent"]', 'seed-agent');
+    insert into memory.access_group (name, members, created_by) values ('seed-group', '["principal:seed-device"]', 'seed-agent');
+  end if;
+  if to_regclass('memory.entry_access_policy') is not null then
+    insert into memory.entry_access_policy (entry_id, readers) values ('seed-a', '@author') on conflict (owner_id, entry_id) do nothing;
+    insert into memory.entry_grant (entry_id, source) values ('seed-a', '@author') on conflict do nothing;
+    insert into memory.principal_policy (principal, role_tags) values ('seed-device', '{seed}');
+    insert into memory.grant_audit (actor, target_type, target_id, action) values ('owner', 'entry', 'seed-a', 'seed');
   end if;
 end $seed$;`
 }
 
 /** Owned tables made after the tenancy migration, which R48's backfill never saw. */
-export const AFTER_TENANCY = ['access_group']
+export const AFTER_TENANCY = ['access_group', 'entry_access_policy', 'entry_grant', 'principal_policy', 'grant_audit']
 
 /** A statement that counts each owned table's rows: total, null owners, and the rows of owner a and of owner b. */
 export function countsBy(a = '', b = '', withOwner = true, tables = OWNED_TABLES): string {

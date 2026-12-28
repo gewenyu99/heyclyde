@@ -59,7 +59,8 @@ function user(email = `r59-${nonce()}@example.com`): User {
 
 async function rpc(token: string, method: string, params: Record<string, unknown> = {}) {
   return await request('POST', `${memory.url}/mcp`, {
-    headers: bearer(token),
+    // An app names its session in every call but the first.
+    headers: { ...bearer(token), ...(method === 'initialize' ? {} : { 'mcp-session-id': 'one-chat' }) },
     body: { jsonrpc: '2.0', id: 1, method, params },
     timeoutMs: 60_000,
   })

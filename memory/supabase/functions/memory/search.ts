@@ -44,9 +44,11 @@ import {
   canReadEntry,
   type EntryFilter,
   type EntryMeta,
+  entryReadable,
   entryWhereSql,
   entryWhereStartSql,
   hasFilter,
+  readersSql,
 } from "./permissions.ts";
 
 export type { ArmResult, Frontier, Ranked, Scoped, Trace };
@@ -93,7 +95,7 @@ export async function indexLines(db: Sql, agentScope: AgentScope = null, filter?
       (select string_agg(l.src, ', ' order by l.src)
         from memory.link l join memory.entry s2 on s2.owner_id = l.owner_id and s2.id = l.src
         where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes' ${entryWhereSql(db, "s2", agentScope)}) as superseded_by
-    from memory.entry e left join memory.entry p on p.owner_id = e.owner_id and p.id = e.project
+    from memory.entry e left join memory.entry p on p.owner_id = e.owner_id and p.id = e.project ${entryWhereSql(db, "p", agentScope)}
     where ${searchableProjectSql(db, "e")} ${entryWhereSql(db, "e", agentScope, filter)}
     order by e.project, e.pattern, e.id`;
   return rows.filter((r) => canReadEntry(agentScope, r, filter)).map((r) => {
@@ -344,7 +346,7 @@ export const forgetGraph = (owner?: string | null) => {
   else graphCaches.clear();
 };
 
-/** The links, cached per owner per isolate for a minute. A co_used link counts only once CO_USE_SESSIONS sessions have co-used the pair. */
+/** The links, cached per owner per isolate for a minute. Who may read a note is not in here: hiddenNow asks every time. A co_used link counts only once CO_USE_SESSIONS sessions have co-used the pair. */
 async function graph(db: Sql): Promise<Graph> {
   const [{ o }] = await db`select coalesce(memory.owner_default()::text, '') as o`;
   const ownerKey = o || "default";
@@ -352,8 +354,7 @@ async function graph(db: Sql): Promise<Graph> {
   if (hit && Date.now() - hit.at < 60_000) return hit;
   const links = await db`select l.src, l.dst, l.type, coalesce(l.weight, 1) as weight,
          s.pattern as sp, s.scope as ss, s.category as sc, s.context as sctx, s.transferability as str, s.project_slug as sps, s.computer as scomp,
-         d.pattern as dp, d.scope as ds, d.category as dc, d.context as dctx, d.transferability as dtr, d.project_slug as dps, d.computer as dcomp,
-         s.readers as sr, d.readers as dr
+         d.pattern as dp, d.scope as ds, d.category as dc, d.context as dctx, d.transferability as dtr, d.project_slug as dps, d.computer as dcomp
        from memory.link l join memory.entry s on s.owner_id = l.owner_id and s.id = l.src join memory.entry d on d.owner_id = l.owner_id and d.id = l.dst
        where l.owner_id = memory.owner_default()
          and (l.type <> 'co_used' or exists (select 1 from memory.co_use c
@@ -361,10 +362,10 @@ async function graph(db: Sql): Promise<Graph> {
   const nodes = new Map<string, EntryMeta>();
   for (const l of links) {
     if (!nodes.has(l.src)) {
-      nodes.set(l.src, { id: l.src, readers: l.sr, pattern: l.sp, scope: l.ss, category: l.sc, context: l.sctx, transferability: l.str, project_slug: l.sps, computer: l.scomp });
+      nodes.set(l.src, { id: l.src, pattern: l.sp, scope: l.ss, category: l.sc, context: l.sctx, transferability: l.str, project_slug: l.sps, computer: l.scomp });
     }
     if (!nodes.has(l.dst)) {
-      nodes.set(l.dst, { id: l.dst, readers: l.dr, pattern: l.dp, scope: l.ds, category: l.dc, context: l.dctx, transferability: l.dtr, project_slug: l.dps, computer: l.dcomp });
+      nodes.set(l.dst, { id: l.dst, pattern: l.dp, scope: l.ds, category: l.dc, context: l.dctx, transferability: l.dtr, project_slug: l.dps, computer: l.dcomp });
     }
   }
   const fresh: Graph = {
@@ -434,12 +435,23 @@ async function spreadSeeds(
   return [merged, degraded, { ...trace, phrase: unscored(hits) }];
 }
 
-function permittedEdges(out: Edges, g: Graph, agentScope: AgentScope, filter?: EntryFilter): Edges {
+/** The restricted notes this agent can't read, as the database has them now (access groups). */
+async function hiddenNow(db: Sql, agentScope: AgentScope): Promise<Set<string>> {
+  const readers = readersSql(db, "e", agentScope);
+  if (!readers) return new Set();
+  return new Set((await db`select e.id from memory.entry e where e.owner_id = memory.owner_default() and e.readers is not null and not ${readers}`)
+    .map((r) => String(r.id)));
+}
+
+/** Whether a node may be walked: not hidden from this agent, and inside its realm, projects and filter. */
+const walkable = (g: Graph, hidden: Set<string>, agentScope: AgentScope, filter?: EntryFilter) => (id: string) => {
+  if (hidden.has(id)) return false;
+  const meta = g.nodes.get(id);
+  return meta ? canReadEntry(agentScope, meta, filter) : true;
+};
+
+function permittedEdges(out: Edges, allowed: (id: string) => boolean, agentScope: AgentScope, filter?: EntryFilter): Edges {
   if (!agentScope && !hasFilter(filter)) return out;
-  const allowed = (id: string) => {
-    const meta = g.nodes.get(id);
-    return meta ? canReadEntry(agentScope, meta, filter) : true;
-  };
   const filtered: Edges = new Map();
   for (const [src, list] of out) {
     if (!allowed(src)) continue;
@@ -462,13 +474,9 @@ export async function spreadMore(
 ) {
   const k = spreadKnobs(p as CoreParams);
   const g = await graph(db);
-  const out = permittedEdges(edgesUnder(g, p.linkTypeWeights), g, agentScope, filter);
-  const allowedFrontier = (!agentScope && !hasFilter(filter))
-    ? frontier
-    : frontier.filter(([id]) => {
-      const m = g.nodes.get(id);
-      return m ? canReadEntry(agentScope, m, filter) : true;
-    });
+  const allowed = walkable(g, await hiddenNow(db, agentScope), agentScope, filter);
+  const out = permittedEdges(edgesUnder(g, p.linkTypeWeights), allowed, agentScope, filter);
+  const allowedFrontier = !agentScope && !hasFilter(filter) ? frontier : frontier.filter(([id]) => allowed(id));
   return bestFirst(out, new Map(allowedFrontier), limits.maxHops ?? k.maxHops,
     limits.minPath ?? k.minPath, SPREAD.frontierCap);
 }
@@ -484,7 +492,8 @@ export async function spreadingSearch(
 ): Promise<ArmResult> {
   const [seedsRanked, degraded, seedTrace] = await spreadSeeds(db, query, scope, p, agentScope, filter, rawQuery);
   const g = await stage("graph", () => graph(db));
-  const out = permittedEdges(edgesUnder(g, p.linkTypeWeights), g, agentScope, filter);
+  const allowed = walkable(g, await hiddenNow(db, agentScope), agentScope, filter);
+  const out = permittedEdges(edgesUnder(g, p.linkTypeWeights), allowed, agentScope, filter);
   if (spreadKnobs(p as CoreParams).mode === "bestfirst") {
     const [ranked, frontier] = bestFirstRanked(out, seedsRanked, g.superseded, p);
     return [ranked, degraded, { ...seedTrace, spreading: scored(ranked) }, frontier];
@@ -512,6 +521,8 @@ export const ARMS: Record<string, (
 };
 
 // ---------------------------------------------------------------- packing
+/** These entries by id. One this agent can't read (access groups) isn't among them, private or not, so nothing downstream can say
+ * it exists, and a project it can't read isn't named. */
 export async function fetchEntries(db: Sql, ids: string[], agentScope: AgentScope = null): Promise<Record<string, Row>> {
   if (!ids.length) return {};
   const rows = await db`select e.*, s.title as source_title, s.uri as source_uri,
@@ -520,9 +531,12 @@ export async function fetchEntries(db: Sql, ids: string[], agentScope: AgentScop
         where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes' ${entryWhereSql(db, "s2", agentScope)}) as superseded_by,
       (select jsonb_agg(jsonb_build_object('name', x.name, 'kind', x.kind, 'size', b.size) order by x.name)
         from memory.entry_blob x join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256
-        where x.owner_id = e.owner_id and x.entry_id = e.id) as artifacts
+        where x.owner_id = e.owner_id and x.entry_id = e.id) as artifacts,
+      e.project is null or e.project = e.id or exists (select 1 from memory.entry pr
+        where pr.owner_id = e.owner_id and pr.id = e.project ${entryWhereSql(db, "pr", agentScope)}) as project_shown
     from memory.entry e left join memory.source s on s.owner_id = e.owner_id and s.id = e.source_id where e.id = any(${ids}::text[])`;
-  return Object.fromEntries(rows.map((r) => [r.id, r]));
+  return Object.fromEntries(rows.filter((r) => entryReadable(agentScope, r))
+    .map(({ project_shown, ...r }) => [r.id, project_shown ? r : { ...r, project: null }]));
 }
 
 /** Private entries never leave the server unredacted: the agent sees the title and the id only. */

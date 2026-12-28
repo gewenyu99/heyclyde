@@ -33,10 +33,10 @@ type Person = ReturnType<typeof person>
 const app = (p: Person) => jwt({ sub: p.id, email: p.email, client_id: 'claude-test', jti: randomUUID() })
 const own = (p: Person) => jwt({ sub: p.id, email: p.email, jti: randomUUID() })
 const tools = (token: string, url = memory.url) =>
-  request('POST', `${url}/mcp`, { headers: { ...proxied(), ...bearer(token) }, body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, timeoutMs: 30_000 })
+  request('POST', `${url}/mcp`, { headers: { ...proxied(), ...bearer(token), 'mcp-session-id': 'one-chat' }, body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, timeoutMs: 30_000 })
 /** Whether a recall is answered. Without a seat or a plan, tools/list still shows what's there and a call answers 402. */
 const works = async (token: string, url = memory.url) => {
-  const r = await request('POST', `${url}/mcp`, { headers: { ...proxied(), ...bearer(token) }, timeoutMs: 30_000,
+  const r = await request('POST', `${url}/mcp`, { headers: { ...proxied(), ...bearer(token), 'mcp-session-id': 'one-chat' }, timeoutMs: 30_000,
     body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recall', arguments: { query: 'anything at all' } } } })
   assert.ok([200, 401, 402].includes(r.status), `${r.status} ${r.text}`)
   return r.status === 200 && !/"isError":true|"error"/.test(r.text)

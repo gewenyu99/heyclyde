@@ -13,7 +13,7 @@ import { CLIENT_VERSION } from '../../../memory/supabase/functions/memory/versio
 import { bearer, bedFor, countOf, idOf, marker, nonce, note } from './bed.ts'
 import { FAKE_REFUSE } from './openai.ts'
 import { waitFor } from '../helpers.ts'
-import { apply, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { applyOld, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 
 const MIGRATION = '20261115000000_quest_board.sql'
 
@@ -491,7 +491,7 @@ test('R47 recall finds a completed quest', { skip: SKIP }, async () => {
     const v = row && JSON.parse(row.value)
     return v && !v.running ? v : null
   }, 60_000, 'the embedding sync')
-  const reader = await open(memory.token, 'r47-reader-app')
+  const reader = await agent('r47-reader')
   const r = await reader.send('recall', { query: `What did agents do about the ${m} pages?` })
   assert.equal(r.error, false, r.text)
   assert.ok(r.text.includes(`Quest #${id} done:`), r.text)
@@ -634,12 +634,12 @@ test('R47 the migration purges junk deliveries and keeps real ones', { skip: SKI
   const [m] = sql(`insert into memory.message (sender, recipient, body) values ('claude', 'all', 'r47 junk ${nonce()}') returning id`)
   sql(`insert into memory.message_delivery (message_id, recipient) select ${m.id}, n
     from unnest(array['check', 'install-sh', 'acceptance-check', 'codex', 'r47-reg2']) n`)
-  apply(MIGRATION)
+  applyOld(MIGRATION)
   const live = () => sql(`select recipient from memory.message_delivery where message_id = ${m.id} and acked_at is null and dropped_at is null
     order by recipient`).map((r) => r.recipient)
   assert.deepEqual(live(), ['codex', 'r47-reg2'])
   const total = countOf('message_delivery', 'true')
-  apply(MIGRATION)
+  applyOld(MIGRATION)
   assert.deepEqual(live(), ['codex', 'r47-reg2'])
   assert.equal(countOf('message_delivery', 'true'), total, 'a second apply changes nothing')
 })

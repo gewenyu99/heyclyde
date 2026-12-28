@@ -18,6 +18,7 @@ import { WEN_ID } from './tenants.ts'
 
 const PLANS = '20261116030000_plans.sql'
 const ACCESS = '20261219000000_access_groups.sql'
+const HARDEN = '20261228000000_harden_access_groups_slice1.sql'
 const PILE = '20261223000000_quest_pile.sql'
 const TTL = 1500
 let memory: RealMemory
@@ -93,7 +94,7 @@ test('R50: the allowlist and comp move together', { skip: SKIP }, async () => {
     exec(`insert into memory.allowed_email (email, plan) values ('${email}', 'clyde');`)
     const token = jwt({ sub: id, email, client_id: 'claude-test', jti: randomUUID() })
     const call = (method: string, params: Record<string, unknown>) =>
-      request('POST', `${memory.url}/mcp`, { headers: bearer(token), body: { jsonrpc: '2.0', id: 1, method, params }, timeoutMs: 60_000 })
+      request('POST', `${memory.url}/mcp`, { headers: { ...bearer(token), ...(method === 'initialize' ? {} : { 'mcp-session-id': 'one-chat' }) }, body: { jsonrpc: '2.0', id: 1, method, params }, timeoutMs: 60_000 })
     assert.equal((await call('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'claude-ai' } })).status, 200)
     const comp = () => sql(`select plan, state from memory.entitlement where owner_id = '${id}'`)
     assert.deepEqual(comp(), [{ plan: 'clyde', state: 'comp' }])
@@ -203,6 +204,7 @@ test('R50: allowlisted addresses become comp', { skip: SKIP }, async () => {
   // Every recall reads the access groups and asks which chat holds a claim, and a deploy applies its migrations before the function: so does this.
   apply(ACCESS)
   apply(PILE)
+  apply(HARDEN)
   for (const o of [a, b]) {
     const s = await bed.mcp(o.token)
     const r = await s.tool('recall', { query: 'anything' })

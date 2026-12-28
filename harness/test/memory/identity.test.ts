@@ -499,6 +499,8 @@ test("R41: recall shows another machine's note with its origin, on every arm and
   for (const set of SETS) {
     await serve(set)
     const s = await open(tokens.air, 'claude-code-p2')
+    // It never registered, so it reads a project's notes only from a folder of that project.
+    await inFolder(tokens.air, s, POSTHOG)
     const packet = (await s.send('recall', { query: `${W.one} codex note` })).text
     assert.ok(packet.includes('from codex on mac-mini'), `${set}:\n${packet}`)
     assert.ok(packet.includes('repo:posthog'), `${set}:\n${packet}`)
@@ -509,6 +511,7 @@ test("R41: recall shows another machine's note with its origin, on every arm and
 test("R41: the reader's own notes are marked, and another agent's are not", { skip: SKIP }, async () => {
   await serve('hybrid.v1')
   const s = await open(tokens.air, 'claude-code-p3')
+  await inFolder(tokens.air, s, POSTHOG)
   const wrote = await s.send('remember', note(`${W.own} claude note`, { body: `${W.own} written on the air.` }))
   assert.equal(wrote.error, false, wrote.text)
   const packet = (await s.send('recall', { query: `${W.own} claude note ${W.one} codex note` })).text

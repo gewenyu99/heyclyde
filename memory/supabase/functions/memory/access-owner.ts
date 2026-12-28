@@ -1,0 +1,252 @@
+// The owner's half of access groups, under /me/access. /me takes only the owner's own sign-in, never a computer's token or an
+// app's, so what is decided here was decided by the person. Each change names the version the person was looking at, and one that
+// moved since is a 409 that changes nothing. Every change leaves a grant_audit row.
+import { type Row, type Sql, sql } from "./db.ts";
+import { audit, tags } from "./access.ts";
+import { loadColdRecords } from "./archive.ts";
+import { AUTHOR_ONLY, GROUP_RE, MAX_MEMBERS, MAX_ROLES, parseMembers, parseSelector, TAG_RE } from "./core/access.ts";
+import { redactText } from "./redact.ts";
+import { forgetGraph } from "./search.ts";
+
+/** An answer other than 200. Thrown inside the transaction, so nothing written before it stays. */
+class Answer extends Error {
+  constructor(readonly status: number, message: string, readonly more: Record<string, unknown> = {}) {
+    super(message);
+  }
+}
+type Body = Record<string, unknown>;
+const OWNER = "owner";
+const MAX_ITEMS = 50;
+const ENTRY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const s = (v: unknown) => typeof v === "string" ? v : "";
+// deno-lint-ignore no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]+/g;
+
+const stale = (epoch: number) =>
+  new Answer(409, "This group changed since you looked at it. Read it again, then decide.", { code: "stale_epoch", epoch });
+const conflict = (message: string, more: Record<string, unknown> = {}) => new Answer(409, message, { code: "policy_conflict", ...more });
+
+function version(v: unknown, name: string): number {
+  if (!Number.isSafeInteger(v) || (v as number) < 0) throw new Answer(400, `${name} is required: the number you were shown.`);
+  return v as number;
+}
+function reasonOf(body: Body): string | null {
+  const reason = redactText(s(body.reason).replace(CONTROL, " ").trim())[0];
+  if (reason.length > 500) throw new Answer(400, "reason is at most 500 characters.");
+  return reason || null;
+}
+function membersOf(raw: unknown): string[] {
+  const { members, errs } = parseMembers(raw);
+  if (errs.length) throw new Answer(400, errs.join("\n"));
+  return members;
+}
+
+const view = (g: Row) => ({
+  id: String(g.id), name: String(g.name), members: g.members, topic_tags: g.topic_tags ?? [], decided_by: String(g.decided_by),
+  reason: g.reason ?? null, created_by: g.created_by, created_principal: g.created_principal ?? null,
+  revocation_epoch: Number(g.revocation_epoch), created_at: g.created_at, updated_at: g.updated_at, deleted_at: g.deleted_at ?? null,
+});
+const state = (g: Row) => {
+  const { name, members, topic_tags, decided_by, revocation_epoch, deleted_at } = view(g);
+  return { name, members, topic_tags, decided_by, revocation_epoch, deleted: deleted_at !== null };
+};
+
+/** The group, locked, if it is still as the owner saw it. */
+async function seen(tx: Sql, id: string, body: Body): Promise<Row> {
+  const expected = version(body.expected_epoch, "expected_epoch");
+  const [g] = UUID.test(id) ? await tx`select * from memory.access_group where id = ${id}::uuid and deleted_at is null for update` : [];
+  if (!g) throw new Answer(404, "No such access group.");
+  if (Number(g.revocation_epoch) !== expected) throw stale(Number(g.revocation_epoch));
+  return g;
+}
+
+/** accept: the owner confirms a proposal, as it stands or with other members or topics. */
+async function accept(tx: Sql, id: string, body: Body) {
+  const g = await seen(tx, id, body);
+  if (g.decided_by === "human") {
+    throw new Answer(409, "You already confirmed this group. Change its members instead.", { code: "human_group_protected", epoch: Number(g.revocation_epoch) });
+  }
+  // A proposal from before selectors named credentials can hold ones that match nobody, so what is stored is checked too.
+  const members = membersOf(body.members ?? g.members), errs: string[] = [];
+  const topics = body.topic_tags === undefined ? g.topic_tags as string[] : tags(errs, body.topic_tags);
+  if (errs.length) throw new Answer(400, errs.join("\n"));
+  const [after] = await tx`update memory.access_group set decided_by = 'human', members = ${tx.json(members)}, topic_tags = ${topics}::text[], updated_at = now()
+    where id = ${g.id} returning *`;
+  await audit(tx, OWNER, "group", String(g.id), "accept", state(g), state(after), reasonOf(body));
+  return { group: view(after) };
+}
+
+/** members: who is in a confirmed group from now on. An agent left out loses what the group reads at its next request. */
+async function members(tx: Sql, id: string, body: Body) {
+  const g = await seen(tx, id, body);
+  if (g.decided_by !== "human") throw conflict("This group is still a proposal. Accept it, with the members you want.");
+  const list = membersOf(body.members);
+  const [after] = await tx`update memory.access_group set members = ${tx.json(list)}, updated_at = now() where id = ${g.id} returning *`;
+  await audit(tx, OWNER, "group", String(g.id), "members", state(g), state(after), reasonOf(body));
+  return { group: view(after) };
+}
+
+/** delete: for good. The row stays, so its name can be used again without the new group reading what this one could. */
+async function remove(tx: Sql, id: string, body: Body) {
+  const g = await seen(tx, id, body);
+  const [after] = await tx`update memory.access_group set deleted_at = now(), updated_at = now() where id = ${g.id} returning *`;
+  await audit(tx, OWNER, "group", String(g.id), "delete", state(g), state(after), reasonOf(body));
+  return { group: view(after) };
+}
+
+type Item = { id: string; expected: number };
+function items(raw: unknown, what: string, ok: RegExp): Item[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_ITEMS) throw new Answer(400, `${what} must be a list of at most ${MAX_ITEMS} {id, expected_policy_version}.`);
+  const out = raw.map((x) => {
+    const id = typeof x?.id === "number" ? String(x.id) : s(x?.id).trim();
+    if (!ok.test(id)) throw new Answer(400, `${JSON.stringify(x?.id ?? null)} in ${what} isn't an id.`);
+    return { id, expected: version(x.expected_policy_version, "expected_policy_version") };
+  });
+  if (new Set(out.map((x) => x.id)).size !== out.length) throw new Answer(400, `${what} names an id twice.`);
+  return out;
+}
+
+/** What may read an entry now, live or archived, and that policy's version. null when there is no such entry. */
+async function entryPolicy(tx: Sql, id: string) {
+  const [live] = await tx`select readers, policy_version from memory.entry where id = ${id} for update`;
+  const [kept] = await tx`select readers, group_id, policy_version from memory.entry_access_policy where entry_id = ${id} for update`;
+  const cold = live ? null : (await loadColdRecords(tx)).find((r) => r.id === id);
+  if (!live && !cold) return null;
+  const sources = (await tx`select source from memory.entry_grant where entry_id = ${id} order by source`).map((r) => String(r.source));
+  return {
+    live: Boolean(live), version: Number((live ?? kept)?.policy_version ?? 1),
+    state: { readers: (live ?? kept ?? cold!).readers ?? null, grants: sources },
+  };
+}
+
+/** apply: sets who reads these notes and quests, archived notes included. All of them, or none. */
+async function apply(tx: Sql, body: Body) {
+  const raw = s(body.readers).trim().toLowerCase();
+  if (raw !== "open" && raw !== AUTHOR_ONLY && !GROUP_RE.test(raw)) throw new Answer(400, "readers must be open, @author or an access group's name.");
+  const readers = raw === "open" ? null : raw;
+  const entries = items(body.entries, "entries", ENTRY_ID), quests = items(body.quests, "quests", /^[1-9]\d{0,14}$/);
+  if (!entries.length && !quests.length) throw new Answer(400, "Name entries or quests to apply it to.");
+  const principals = body.principals === undefined || body.principals === null ? [] : body.principals;
+  if (!Array.isArray(principals) || principals.length > MAX_MEMBERS) throw new Answer(400, `principals must be a list of at most ${MAX_MEMBERS} credentials.`);
+  const direct = [...new Set(principals.map((p) => {
+    const parsed = parseSelector(s(p).startsWith("principal:") ? p : `principal:${s(p)}`);
+    if ("error" in parsed) throw new Answer(400, parsed.error);
+    return parsed.selector;
+  }))];
+  if (direct.length && (readers === null || quests.length)) throw new Answer(400, "principals go with restricted entries only.");
+  const reason = reasonOf(body);
+
+  let groupId: string | null = null;
+  if (readers && readers !== AUTHOR_ONLY) {
+    const [g] = await tx`select id, decided_by from memory.access_group where name = ${readers} and deleted_at is null for share`;
+    if (!g) throw new Answer(404, `No access group ${readers}.`);
+    if (g.decided_by !== "human") throw conflict(`Access group ${readers} is still a proposal. Accept it first.`);
+    groupId = String(g.id);
+  }
+  const sources = [...(groupId ? [`group:${groupId}`] : readers ? [AUTHOR_ONLY] : []), ...direct];
+
+  // In id order, so two of these at once can't each hold what the other waits for.
+  const done: Record<string, unknown>[] = [];
+  for (const { id, expected } of [...entries].sort((a, b) => a.id < b.id ? -1 : 1)) {
+    const now = await entryPolicy(tx, id);
+    if (!now) throw new Answer(404, `No entry ${id}.`);
+    if (now.version !== expected) throw conflict(`Who can read entry ${id} changed since you looked at it.`, { entry: id, policy_version: now.version });
+    const next = now.version + 1;
+    if (now.live) await tx`update memory.entry set readers = ${readers}, policy_version = ${next} where id = ${id}`;
+    // The triggers keep up with readers by name. This says which group, and what is granted besides.
+    await tx`insert into memory.entry_access_policy (entry_id, readers, group_id, policy_version) values (${id}, ${readers}, ${groupId}, ${next})
+      on conflict (owner_id, entry_id) do update set readers = excluded.readers, group_id = excluded.group_id,
+        policy_version = excluded.policy_version, updated_at = now()`;
+    await tx`delete from memory.entry_grant where entry_id = ${id}`;
+    for (const source of sources) await tx`insert into memory.entry_grant (entry_id, source) values (${id}, ${source})`;
+    await audit(tx, OWNER, "entry", id, "apply", { ...now.state, policy_version: now.version }, { readers, grants: sources, policy_version: next }, reason);
+    done.push({ entry: id, policy_version: next });
+  }
+  for (const { id, expected } of [...quests].sort((a, b) => Number(a.id) - Number(b.id))) {
+    const [q] = await tx`select readers, readers_group, policy_version from memory.quest where id = ${id} for update`;
+    if (!q) throw new Answer(404, `No quest #${id}.`);
+    if (Number(q.policy_version) !== expected) {
+      throw conflict(`Who can read quest #${id} changed since you looked at it.`, { quest: Number(id), policy_version: Number(q.policy_version) });
+    }
+    const next = expected + 1;
+    // A restricted quest leaves the pickup pile, which starts agents without asking who may read it.
+    await tx`update memory.quest set readers = ${readers}, readers_group = ${groupId}, policy_version = ${next}, updated_at = now(),
+      pile_rank = case when ${readers}::text is null then pile_rank end where id = ${id}`;
+    await audit(tx, OWNER, "quest", id, "apply", { readers: q.readers, group_id: q.readers_group, policy_version: expected },
+      { readers, group_id: groupId, policy_version: next }, reason);
+    done.push({ quest: Number(id), policy_version: next });
+  }
+  return { readers: readers ?? "open", applied: done };
+}
+
+/** principals: the role tags the owner gives one credential, and whether it is shut out of everything restricted. */
+async function setPrincipal(tx: Sql, body: Body) {
+  const parsed = parseSelector(`principal:${s(body.principal)}`);
+  if ("error" in parsed) throw new Answer(400, "principal must be a computer's name or oauth:<client id>.");
+  const principal = parsed.selector.slice("principal:".length);
+  if (!principal.startsWith("oauth:") && !(await tx`select 1 from memory.device where name = ${principal}`).length) {
+    throw new Answer(404, `No computer ${principal}.`);
+  }
+  const roles = body.role_tags;
+  if (roles !== undefined && !(Array.isArray(roles) && roles.length <= MAX_ROLES && roles.every((t) => TAG_RE.test(s(t))))) {
+    throw new Answer(400, `role_tags must be at most ${MAX_ROLES} tags of lowercase letters, digits and dashes.`);
+  }
+  if (body.quarantined !== undefined && typeof body.quarantined !== "boolean") throw new Answer(400, "quarantined must be true or false.");
+  if (roles === undefined && body.quarantined === undefined) throw new Answer(400, "Pass role_tags or quarantined.");
+  const reason = reasonOf(body);
+  // Two first answers at once would both find no row, so they take turns.
+  await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${"principal:" + principal}))`;
+  const [old] = await tx`select * from memory.principal_policy where principal = ${principal} for update`;
+  const have = Number(old?.policy_version ?? 0);
+  if ((body.expected_policy_version === undefined ? 0 : version(body.expected_policy_version, "expected_policy_version")) !== have) {
+    throw conflict(`What you decided about ${principal} changed since you looked at it.`, { policy_version: have });
+  }
+  const shut = body.quarantined === undefined ? Boolean(old?.quarantined_at) : body.quarantined as boolean;
+  const [row] = await tx`insert into memory.principal_policy (principal, role_tags, quarantined_at, reason, policy_version)
+    values (${principal}, ${[...new Set((roles ?? old?.role_tags ?? []) as string[])]}::text[], ${shut ? old?.quarantined_at ?? new Date() : null}, ${reason}, ${have + 1})
+    on conflict (owner_id, principal) do update set role_tags = excluded.role_tags, quarantined_at = excluded.quarantined_at,
+      reason = excluded.reason, policy_version = excluded.policy_version, updated_at = now() returning *`;
+  const short = (r: Row | undefined) => r ? { role_tags: r.role_tags, quarantined: r.quarantined_at !== null, policy_version: Number(r.policy_version) } : null;
+  await audit(tx, OWNER, "principal", principal, shut !== Boolean(old?.quarantined_at) ? (shut ? "quarantine" : "release") : "roles", short(old), short(row), reason);
+  return { principal, ...short(row) };
+}
+
+/** Every /me/access route, or null for a path that isn't one. */
+export async function handle(req: Request, path: string, owner: string, read: () => Promise<Body | null>): Promise<Response | null> {
+  if (!path.startsWith("/me/access/")) return null;
+  const route = path.slice("/me/access/".length);
+  if (req.method === "GET") {
+    if (route === "groups") {
+      return Response.json({ groups: (await sql`select * from memory.access_group where deleted_at is null order by name`).map(view) });
+    }
+    if (route === "principals") {
+      const rows = await sql`select principal, role_tags, quarantined_at, reason, policy_version, updated_at from memory.principal_policy order by principal`;
+      return Response.json({ principals: rows.map((r) => ({ ...r, policy_version: Number(r.policy_version) })) });
+    }
+    if (route === "audit") {
+      const n = Number(new URL(req.url).searchParams.get("limit") ?? 100);
+      return Response.json({
+        audit: await sql`select id, actor, target_type, target_id, action, old_state, new_state, reason, created_at from memory.grant_audit
+          order by created_at desc, id limit ${Number.isInteger(n) ? Math.min(Math.max(n, 1), 500) : 100}`,
+      });
+    }
+    return null;
+  }
+  const on = /^groups\/([^/]+)\/(accept|members|delete)$/.exec(route);
+  if (req.method !== "POST" || !(on || route === "apply" || route === "principals")) return null;
+  const body = await read();
+  if (!body) return Response.json({ error: "Body must be a JSON object." }, { status: 400 });
+  try {
+    const out = await sql.begin(async (tx): Promise<Body> =>
+      on ? await { accept, members, delete: remove }[on[2] as "accept" | "members" | "delete"](tx, on[1], body)
+        : route === "apply" ? await apply(tx, body) : await setPrincipal(tx, body)
+    );
+    forgetGraph(owner);
+    return Response.json(out);
+  } catch (e) {
+    if (e instanceof Answer) return Response.json({ error: e.message, ...e.more }, { status: e.status });
+    throw e;
+  }
+}

@@ -1,40 +1,33 @@
-// Access groups: which of the person's agents a group's selectors name. Pure, so the server and the tests share one matcher.
-import { AGENT_TYPES } from "./permissions.ts";
-
+// Access groups: what a group's selectors may name. Pure, so the server and the tests share one parser. access.ts matches them.
+//
+// A selector matches only what the server itself verified: the credential the request came in on, that credential's device row,
+// or a role tag the owner put on it. What an agent says of itself (its name, type, harness, client name) names nobody.
 export const GROUP_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const TAG_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 /** The readers value that lets only the writer read an item. Group names can't start with @, so it never names one. */
 export const AUTHOR_ONLY = "@author";
 export const MAX_MEMBERS = 50;
 export const MAX_TAGS = 8;
-export const SELECTOR_KINDS = ["agent", "type", "harness", "device", "prefix"] as const;
+export const MAX_ROLES = 16;
+export const SELECTOR_KINDS = ["principal", "device", "role"] as const;
 
-/** The caller a selector is matched against: its registered profile, or only its client name when it never registered. */
-export type Member = {
-  name: string;
-  type?: string | null;
-  harness?: string | null;
-  deviceId?: number | null;
-  registered: boolean;
-};
+/** A credential as the server names one: a device name or oauth:<client id>. */
+// deno-lint-ignore no-control-regex
+export const PRINCIPAL_RE = /^[^\s\u0000-\u001f\u007f-\u009f]{1,190}$/;
 
-const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
-
-/** A selector, lowercased and checked, or the reason it isn't one. */
+/** A selector, checked, or the reason it isn't one. A principal keeps its case, since a client id can have any. */
 export function parseSelector(raw: unknown): { selector: string } | { error: string } {
-  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  const s = typeof raw === "string" ? raw.trim() : "";
   const i = s.indexOf(":");
-  const kind = i > 0 ? s.slice(0, i) : "", value = i > 0 ? s.slice(i + 1).trim() : "";
-  const bad = { error: `${JSON.stringify(raw)} isn't a selector. Use agent:<name>, type:<type>, harness:<harness>, device:<id> or prefix:<name start>.` };
-  if (!value) return bad;
-  if (kind === "agent" && NAME_RE.test(value)) return { selector: `agent:${value}` };
-  if (kind === "prefix" && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(value)) return { selector: `prefix:${value}` };
-  if (kind === "type") {
-    return (AGENT_TYPES as readonly string[]).includes(value) ? { selector: `type:${value}` } : { error: `type must be one of ${AGENT_TYPES.join(", ")}.` };
-  }
-  if (kind === "harness" && value.length <= 64) return { selector: `harness:${value}` };
+  const kind = i > 0 ? s.slice(0, i).toLowerCase() : "", value = i > 0 ? s.slice(i + 1).trim() : "";
+  // A computer can be named runtime too, so that word doesn't tell one credential from the other. device:<id> does.
+  if (kind === "principal" && PRINCIPAL_RE.test(value) && value !== "runtime") return { selector: `principal:${value}` };
   if (kind === "device" && /^[1-9]\d{0,14}$/.test(value)) return { selector: `device:${value}` };
-  return bad;
+  if (kind === "role" && TAG_RE.test(value.toLowerCase())) return { selector: `role:${value.toLowerCase()}` };
+  return {
+    error: `${JSON.stringify(raw ?? null)} isn't a selector. Use principal:<computer name or oauth:client id>, device:<id> or role:<tag>. ` +
+      "What an agent says of itself (its name, type or harness) can't be one.",
+  };
 }
 
 /** Members as stored: deduplicated selectors, or the errors. At most MAX_MEMBERS, at least one. */
@@ -50,21 +43,3 @@ export function parseMembers(raw: unknown): { members: string[]; errs: string[] 
   }
   return { members, errs };
 }
-
-/** Whether one selector names this caller. An unregistered caller has only its client name, so only agent: and prefix: can. */
-export function selectorMatches(selector: string, m: Member): boolean {
-  const i = selector.indexOf(":");
-  const kind = selector.slice(0, i), value = selector.slice(i + 1);
-  const name = m.name.toLowerCase();
-  if (kind === "agent") return name === value;
-  if (kind === "prefix") return name.startsWith(value);
-  if (!m.registered) return false;
-  if (kind === "type") return (m.type ?? "other").toLowerCase() === value;
-  if (kind === "harness") return Boolean(m.harness) && m.harness!.trim().toLowerCase() === value;
-  if (kind === "device") return m.deviceId !== null && m.deviceId !== undefined && String(m.deviceId) === value;
-  return false;
-}
-
-/** Whether any of a group's selectors names this caller. */
-export const inGroup = (members: unknown, m: Member) =>
-  Array.isArray(members) && members.some((s) => typeof s === "string" && selectorMatches(s, m));

@@ -448,6 +448,8 @@ async function deleteEntry(id: string) {
     await audit(tx, "entry.delete", `entry:${id}`, before, null);
     try {
       await tx`delete from memory.entry where id = ${id}`;
+      // Its readers and grants go with it, so another note under this id starts with its own.
+      await tx`delete from memory.entry_access_policy where entry_id = ${id}`;
     } catch (e) {
       if (pgCode(e) === "23503") throw new ApiError(409, `Something still references ${id}.`);
       throw e;
@@ -1023,10 +1025,10 @@ async function usageOf(owner: string) {
 // Tables /import fills, the same set /export writes, and the serial columns whose sequences follow the rows in.
 const IMPORTABLE = new Set(["source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "agent", "agent_binding", "mcp_session", "mcp_client",
   "retrieval", "event", "feedback", "message", "message_delivery", "admin_audit", "link_type_weight", "device", "embed_usage", "param_set",
-  "allocation", "openai_usage", "quest", "quest_note", "quest_blob"]);
+  "allocation", "openai_usage", "quest", "quest_note", "quest_blob", "access_group", "entry_access_policy", "entry_grant", "principal_policy", "grant_audit"]);
 const SERIAL = ["event", "feedback", "message", "message_delivery", "admin_audit", "device", "quest", "quest_note"];
 // jsonb columns go in through sql.json, or a list of strings would be sent as text[].
-const JSONB = new Set(["payload", "candidates", "delivered", "rejected", "on_trial", "context", "before", "after", "params", "target"]);
+const JSONB = new Set(["payload", "candidates", "delivered", "rejected", "on_trial", "context", "before", "after", "params", "target", "members", "old_state", "new_state"]);
 const MAX_IMPORT = 8 * 1024 * 1024;
 
 /** Parameter sets never change, so a restore can't just overwrite one. A set that's there with the same params is skipped. A set
@@ -1139,6 +1141,8 @@ async function importRows(req: Request) {
       await tx`select memory.deliver_legacy(l.id, array(select jsonb_array_elements_text(l.read_by)))
         from jsonb_to_recordset(${tx.json(legacy)}) as l(id bigint, read_by jsonb)`;
     }
+    // A backup from before groups had ids loads its notes first, so what they name is bound once the groups are in.
+    if (groups.some(([t, rows]) => t === "access_group" && rows.some((r) => !r.id))) await tx`select memory.bind_unbound_readers()`;
     for (const t of SERIAL) {
       await tx`select setval(${`memory.${t}_id_seq`}, greatest(coalesce((select max(id) from ${tx("memory." + t)}), 1), 1))`;
     }

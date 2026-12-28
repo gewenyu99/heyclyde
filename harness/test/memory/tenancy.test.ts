@@ -57,7 +57,7 @@ test('R48: every owned table has owner_id and forced RLS', { skip: SKIP }, () =>
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'memory' and c.relkind in ('r', 'p') order by 1`)
   const owned = tables.filter((r) => !GLOBAL_TABLES.includes(r.t))
-  assert.deepEqual(owned.map((r) => r.t).sort(), [...OWNED_TABLES].sort(), 'the owned tables are exactly the 32: the 31 of R48 and access_group')
+  assert.deepEqual(owned.map((r) => r.t).sort(), [...OWNED_TABLES].sort(), 'the owned tables are exactly the 36: the 31 of R48, access_group and the 4 of its hardening')
   const lacking = owned.filter((r) => !(r.rls && r.forced && r.owner_id && r.policy))
   assert.deepEqual(lacking, [], 'every owned table has owner_id uuid not null, RLS, forced RLS and a memory_tenant policy')
   const views = sql(`select c.relname as v, coalesce(c.reloptions, '{}') as options from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -189,7 +189,7 @@ test("R49: no route returns another owner's rows", { skip: SKIP }, async () => {
     dispatch_quest: { action: 'peek', areas: ['isolation'] },
     search_archive: { query: `${MB} B first` },
     blame: { id: b1 },
-    access_group: { action: 'apply', name: 'open', entries: [b1] },
+    access_group: { action: 'propose', name: 'iso', members: ['principal:iso'], reason: 'Isolation.' },
   }
   const list = JSON.parse((await bed.call('POST', '/mcp', bearer(A.token), { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })).text)
   const tools: string[] = list.result.tools.map((t: { name: string }) => t.name)

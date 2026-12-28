@@ -3,7 +3,7 @@ import {cardVoteReceipt} from "../feedback.ts";
 // redaction, so a card never shows what the text hides: a private entry is its title only, a private blob is withheld, and
 // a recall card lists only what that recall delivered to this MCP session. The text result itself is never touched.
 import { type Row, sql } from "../db.ts";
-import { type AgentScope, canReadEntry, questReadable } from "../permissions.ts";
+import { type AgentScope, canReadEntry, entryReadable, questReadable } from "../permissions.ts";
 import { provenanceLines, type Viewer } from "../provenance.ts";
 import { fetchEntries, redact } from "../search.ts";
 import { TRIAL_CHANCES } from "../trial.ts";
@@ -137,7 +137,11 @@ async function questsCard(c: CardCall) {
   if (!ids.length) return { action: c.tool, head: head ?? c.text.split("\n")[0], show: c.args.show ?? "open", quests: [] };
   // Access groups: a quest this agent can't read gets no card.
   const rows = (await sql`select * from memory.quest where id = any(${ids}::bigint[])`).filter((q) => questReadable(c.agentScope ?? null, q));
-  const byId = new Map(rows.map((q) => [Number(q.id), q]));
+  const results = rows.map((q) => q.result_entry).filter(Boolean) as string[];
+  const shown = new Set((results.length && c.agentScope
+    ? (await sql`select id, readers from memory.entry where id = any(${results}::text[])`).filter((e) => entryReadable(c.agentScope!, e)).map((e) => e.id as string)
+    : results));
+  const byId = new Map(rows.map((q) => [Number(q.id), { ...q, result_entry: shown.has(q.result_entry) ? q.result_entry : null }]));
   return {
     action: c.tool, head: head ?? c.text.split("\n")[0], show: c.args.show ?? "open",
     quests: ids.filter((id) => byId.has(id)).map((id) => questOf(byId.get(id)!)),

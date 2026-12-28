@@ -56,7 +56,7 @@ export const INSTRUCTIONS = "Clyde keeps one set of notes for all of a person's 
   "Notes and quests are open to all of the person's agents by default. One that some agents should not read (evaluator-only " +
   "material, an independent review, anything the person said to keep from a worker) takes readers in remember or post_quest: " +
   "an access group, or @author. When unsure who should see it, readers \"ask\" with an audience tag saves it for its writer " +
-  "alone, and the agent asks the person, proposing a grouping with access_group.";
+  "alone, and the agent asks the person, proposing a grouping with access_group. Only the person confirms one.";
 
 const str = (description: string) => ({ type: "string", description });
 const int = (description: string) => ({ type: "integer", description });
@@ -228,7 +228,7 @@ export const TOOLS = [
       "readers: optional. A note is open to all the person's agents. When some shouldn't read it (evaluator-only material, an " +
       "independent review, anything the person said to keep from a worker), pass an access group's name, or @author for this " +
       "agent alone. When unsure, pass \"ask\" with audience, a short topic tag, and ask the person who should see it, " +
-      "proposing a grouping (access_group). A replacement keeps the readers of the note it supersedes unless it passes its own.\n" +
+      "proposing a grouping (access_group). A replacement keeps the readers of the note it supersedes: only the person changes them.\n" +
       "Returns the entry's id, each artifact's sha256, and who can read it.",
     inputSchema: {
       type: "object", required: ["pattern", "title", "body", "evidence"],
@@ -312,9 +312,8 @@ export const TOOLS = [
       "it's dropped and its sender is told.\n\n" +
       "sent: true lists this agent's own newest 20 messages instead, with each recipient's state (waiting, handled, deferred, " +
       "needs_human or dropped) and how many times it was delivered.\n" +
-      "needs_human: true lists the messages any agent set aside for the person, so the agent the person is talking to can ask " +
-      "them.\n" +
-      "Neither marks anything.",
+      "needs_human: true lists the messages this agent sent or was sent that were set aside for the person, so it can ask them.\n" +
+      "A message about a note or quest this agent can't read isn't listed. Neither view marks anything.",
     inputSchema: {
       type: "object",
       properties: {
@@ -327,10 +326,10 @@ export const TOOLS = [
     name: "ack_messages",
     ...hints("Acknowledge messages", false, true),
     description: "Settles messages, by the ids check_messages listed (the hook prints the same ids). Only this agent's own " +
-      "count, except that any agent can close one waiting on the person.\n\n" +
+      "count, and one waiting on the person can also be closed by the agent that sent it.\n\n" +
       "status: handled (default) closes them. deferred brings them back to this agent at until, without using up one of " +
       "their 3 deliveries. needs_human sets them aside for the person: they never come back to this agent and are never " +
-      "dropped, and the session-start board counts them until an ack with handled closes them. Deferring or setting aside " +
+      "dropped, and this agent's session-start board counts them until an ack with handled closes them. Deferring or setting aside " +
       "also reopens a message the hook already showed.\n" +
       "until: for deferred, an ISO time. Default 24 hours ahead, 14 days at most.",
     inputSchema: {
@@ -483,24 +482,21 @@ export const TOOLS = [
     name: "access_group",
     ...hints("Access groups", false, true),
     description: "Groups of the person's agents that may read a restricted note or quest. A group restricts what agents read, " +
-      "never which tools they use.\n\n" +
-      "list: each group with its members, whether the person confirmed it, its topics, and which registered agents it lets in.\n" +
-      "propose {name, members, topic_tags, reason}: drafts a group and returns the question to put to the person word for word: " +
-      "who would be in, who out. members are selectors: agent:<name>, type:<type>, harness:<harness>, device:<id> or " +
-      "prefix:<name start>. A group the person decided is never replaced by a proposal.\n" +
-      "accept {name, members, topic_tags}: records the person's answer, with their changes. An agent uses it only once the " +
-      "person has answered in the conversation.\n" +
-      "apply {name, entries, quests}: sets readers on notes and quests this agent wrote: a group, @author, or open.",
+      "never which tools they use. Agents propose. Only the person confirms a group, changes it, or changes who reads a note, " +
+      "signed in to their own Clyde account.\n\n" +
+      "list: the groups this agent is in, and its own proposals.\n" +
+      "propose {name, members, topic_tags, reason}: drafts a group and returns the question to put to the person word for word. " +
+      "Nobody reads through it until they confirm it. members are selectors for what Clyde itself verified: " +
+      "principal:<computer name, as a note's provenance shows it, or oauth:client id>, device:<id>, or role:<tag> for a tag the " +
+      "person gave. An agent's own name, type or harness can't be one. Only the agent that proposed a group can change its proposal.",
     inputSchema: {
       type: "object", required: ["action"],
       properties: {
-        action: { type: "string", enum: ["list", "propose", "accept", "apply"], description: "list, propose, accept or apply" },
-        name: str("The group: 1 to 40 lowercase letters, digits and dashes. For apply, also @author or open"),
-        members: { type: "array", items: { type: "string" }, description: "Up to 50 selectors, like agent:eval-bot or type:review" },
-        topic_tags: { type: "array", items: { type: "string" }, description: "Up to 8 topics the person's answer covers, like evals" },
+        action: { type: "string", enum: ["list", "propose"], description: "list or propose" },
+        name: str("The group: 1 to 40 lowercase letters, digits and dashes"),
+        members: { type: "array", items: { type: "string" }, description: "Up to 50 selectors, like principal:work-laptop or role:reviewer" },
+        topic_tags: { type: "array", items: { type: "string" }, description: "Up to 8 topics to tell the person about, like evals" },
         reason: str("Why these agents, in a sentence the person reads"),
-        entries: { type: "array", items: { type: "string" }, description: "For apply: ids of notes this agent wrote" },
-        quests: { type: "array", items: { type: "integer" }, description: "For apply: ids of quests this agent posted" },
       },
     },
   },
@@ -549,8 +545,8 @@ type Call = {
   scope: AgentScope;
 };
 const s = (v: unknown, fallback = "") => typeof v === "string" ? v : fallback;
-/** The caller's scope: its registered profile's R70 rules and the access groups it is in. An agent that never registered is
- * held to the readers rule alone, under its client's name. */
+/** The caller's scope: its registered profile's R70 rules, and what the owner's answers open to its credential. An agent that never
+ * registered said no realm, so it reads what is general and its own (unregisteredScope). */
 async function callerScope(c: Pick<Call, "agent" | "sessionRepo" | "principal" | "client">): Promise<AgentScope> {
   if (!c.agent) return await access.unregisteredScope(sql, service.agentName(c.client), c.principal, c.sessionRepo);
   return {
@@ -562,9 +558,7 @@ async function callerScope(c: Pick<Call, "agent" | "sessionRepo" | "principal" |
     strictProjects: c.agent.strict_projects,
     sessionRepo: c.sessionRepo,
     principal: c.principal,
-    ...await access.accessOf(sql, {
-      name: c.agent.name, type: c.agent.type, harness: c.agent.harness, deviceId: c.agent.device_id, registered: true,
-    }, c.principal),
+    ...await access.accessOf(sql, c.agent.name, c.principal),
   };
 }
 
@@ -752,7 +746,7 @@ const questor = (c: Call): quests.Who => ({
   agentType: c.agent?.type ?? c.agent?.agent_type ?? (c.agent ? "other" : null),
   harness: c.agent?.harness ?? c.client ?? null, deviceId: c.agent?.device_id ?? null,
   strictProjects: c.agent?.strict_projects ?? false, sessionRepo: c.sessionRepo,
-  groups: c.scope?.groups ?? [], authored: c.scope?.authored ?? new Set(),
+  groupIds: c.scope?.groupIds ?? [], granted: c.scope?.granted ?? new Set(), quarantined: Boolean(c.scope?.quarantined),
 });
 
 function recallFilter(args: Record<string, unknown>): EntryFilter {
@@ -827,7 +821,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       ...(r.similar ? [nearDupLine(r.similar)] : []),
       ...r.blobs.map((b: { name: string; sha256: string; kind: string; size: number }) => `Blob ${b.name}: ${b.sha256} (${b.kind}, ${b.size} bytes)`),
       "Keyword search finds it now. Vector search finds it after the next embedding sync.",
-      await access.readersNote(sql, { ...asked, readers: r.readers, asked: asked.asked && r.readers === access.AUTHOR_ONLY }, me, { entry: r.id }),
+      await access.readersNote(sql, { ...asked, readers: r.readers, asked: asked.asked && r.readers === access.AUTHOR_ONLY }, { name: me, principal: c.principal }, { entry: r.id }),
     ].join("\n");
   },
   feedback: ({ session, args }) => service.agentFeedback(session, args),
@@ -837,10 +831,10 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   }),
   // mailboxes(c)[0] is nameOf(c), the name sent messages carry.
   check_messages: async (c) =>
-    ((await service.checkMessages(mailboxes(c), c.args.needs_human === true ? "needs_human" : c.args.sent === true ? "sent" : "inbox")) ||
+    ((await service.checkMessages(mailboxes(c), c.args.needs_human === true ? "needs_human" : c.args.sent === true ? "sent" : "inbox", c.scope)) ||
       "No new messages.") + (c.note ? `\n${c.note}` : ""),
-  ack_messages: (c) => service.ackMessages(mailboxes(c), c.args.ids, c.args.status, c.args.until),
-  dismiss_messages: (c) => service.dismissMessages(mailboxes(c), c.args.ids),
+  ack_messages: (c) => service.ackMessages(mailboxes(c), c.args.ids, c.args.status, c.args.until, c.scope),
+  dismiss_messages: (c) => service.dismissMessages(mailboxes(c), c.args.ids, c.scope),
   post_quest: (c) => quests.postQuest(questor(c), c.args),
   list_quests: (c) => {
     if(c.args.show !== "board")return quests.listQuests(questor(c),c.args);
@@ -873,26 +867,15 @@ async function sessionOf(
   session: string | null,
   principal: string,
 ): Promise<{ client: string | null; agent: Profile | null; sessionRepo: string | null; ui: boolean }> {
-  if (!session && !principal.startsWith("oauth:")) return { client: null, agent: null, sessionRepo: null, ui: false };
-  const [row] = session
-    ? await sql`select c.client, c.principal, c.ui,
-        c.session_context, c.session_projects, c.session_computer, c.session_strict_projects,
-        to_jsonb(a) as aj,
-        s.repo as session_repo
-      from memory.mcp_client c
-      left join memory.agent a on a.owner_id = c.owner_id and a.name = c.agent
-      left join memory.mcp_session s on s.owner_id = c.owner_id and s.id = c.session_id
-      where c.session_id = ${session}`
-    : await sql`select c.client, c.principal, c.ui,
-        c.session_context, c.session_projects, c.session_computer, c.session_strict_projects,
-        to_jsonb(a) as aj,
-        null::text as session_repo
-      from memory.mcp_client c
-      left join memory.agent_binding b on b.owner_id = c.owner_id and b.principal = c.principal and b.client = c.client
-      left join memory.agent a on a.owner_id = c.owner_id and a.name = coalesce(c.agent, b.agent)
-      where c.owner_id = memory.owner_default() and c.principal = ${principal}
-      order by c.created_at desc
-      limit 1`;
+  if (!session) return { client: null, agent: null, sessionRepo: null, ui: false };
+  const [row] = await sql`select c.client, c.principal, c.ui,
+      c.session_context, c.session_projects, c.session_computer, c.session_strict_projects,
+      to_jsonb(a) as aj,
+      s.repo as session_repo
+    from memory.mcp_client c
+    left join memory.agent a on a.owner_id = c.owner_id and a.name = c.agent
+    left join memory.mcp_session s on s.owner_id = c.owner_id and s.id = c.session_id
+    where c.session_id = ${session}`;
   const aj = (row?.aj ?? null) as Record<string, any> | null;
   const mine = row?.principal === principal && aj?.name;
   return {
@@ -918,13 +901,7 @@ async function sessionOf(
 /** Whether this request's client renders cards (R67): it said so at initialize, or says so on this request. */
 async function rendersCards(msg: RpcMessage, session: string | null, principal: string, userAgent: string | null) {
   if (requestWantsUi(msg.params, userAgent)) return true;
-  if (!session) {
-    if (!principal.startsWith("oauth:")) return false;
-    const [row] = await sql`select ui from memory.mcp_client
-      where owner_id = memory.owner_default() and principal = ${principal}
-      order by created_at desc limit 1`;
-    return row?.ui === true;
-  }
+  if (!session) return false;
   const [row] = await sql`select ui from memory.mcp_client where session_id = ${session} and principal = ${principal}`;
   return row?.ui === true;
 }
@@ -1075,6 +1052,8 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
           badge = badgeOf(updated);
           currentScope = await callerScope({ agent: updated.agent, sessionRepo: updated.sessionRepo, principal, client: updated.client });
         }
+        // What a remember just wrote is granted to its writer only now.
+        if (cards && name === "remember") currentScope = await callerScope({ agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client });
         const meta = cards ? await card({ tool: name, args, text, error: false, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope }) : null;
         return result(id, { content: [{ type: "text", text: await warn(await remind(text)) }, ...nudge], ...meta });
       } catch (e) {
@@ -1109,6 +1088,11 @@ export async function handle(req: Request, who: Principal): Promise<Response> {
   const minted: { id?: string } = {};
   const batch = Array.isArray(body);
   const replies = [];
+  // An app's sessions all share one credential, so without its session id a call can't be told apart from another chat's. It's told
+  // so, and never guessed to be the newest one.
+  if (!session && (who.device ?? "").startsWith("oauth:") && (batch ? body as RpcMessage[] : [body as RpcMessage]).some((m) => m?.method !== "initialize")) {
+    return Response.json(error(null, -32600, "Missing Mcp-Session-Id. Send initialize first, then its session id with every call."), { status: 400 });
+  }
   for (const msg of batch ? body as RpcMessage[] : [body as RpcMessage]) {
     let reply;
     try {

@@ -26,7 +26,7 @@ after(async () => {
 const token = (id = randomUUID(), more: Record<string, unknown> = { client_id: 'claude-test' }) =>
   jwt({ sub: id, email: `o-${id.slice(0, 8)}@example.com`, jti: randomUUID(), ...more })
 const tools = (t: string) =>
-  request('POST', `${memory.url}/mcp`, { headers: bearer(t), body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, timeoutMs: 30_000 })
+  request('POST', `${memory.url}/mcp`, { headers: { ...bearer(t), 'mcp-session-id': 'one-chat' }, body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, timeoutMs: 30_000 })
 
 test('R94: an Auth outage signs nobody out', { skip: SKIP }, async () => {
   const t = token(), from = memory.log!().length

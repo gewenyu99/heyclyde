@@ -49,7 +49,7 @@ function user(email = `l-${nonce()}@example.com`): User {
 }
 
 async function rpc(token: string, method: string, params: Record<string, unknown> = {}, base = memory.url) {
-  return await request('POST', `${base}/mcp`, { headers: bearer(token), body: { jsonrpc: '2.0', id: 1, method, params }, timeoutMs: 60_000 })
+  return await request('POST', `${base}/mcp`, { headers: { ...bearer(token), ...(method === 'initialize' ? {} : { 'mcp-session-id': 'one-chat' }) }, body: { jsonrpc: '2.0', id: 1, method, params }, timeoutMs: 60_000 })
 }
 const tool = (token: string, name: string, args: Record<string, unknown>, base = memory.url) => rpc(token, 'tools/call', { name, arguments: args }, base)
 const recall = (token: string, base = memory.url) => tool(token, 'recall', { query: 'oolong temperature' }, base)

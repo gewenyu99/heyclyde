@@ -17,7 +17,7 @@ import { tempDir, waitFor } from '../helpers.ts'
 import { repoRoot } from '../../src/config.ts'
 import { extractAllow, jwt, submitAllow } from './auth.ts'
 import { FAKE_DOWN, FAKE_REFUSE } from './openai.ts'
-import { apply, exec, purge, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { apply, applyOld, exec, purge, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 import { verifies } from './signing.ts'
 import { CLIENT_SURFACE_FILES } from './surface-hash.ts'
 
@@ -478,16 +478,16 @@ function newDevice(name: string): string {
 }
 
 /** An MCP call, JSON-RPC over HTTP, answered as a parsed object. */
-async function mcp(method: string, params: Record<string, unknown> = {}, token = memory.token): Promise<any> {
+async function mcp(method: string, params: Record<string, unknown> = {}, token = memory.token, headers: Record<string, string> = {}): Promise<any> {
   const r = await request('POST', `${memory.url}/mcp`, {
-    headers: { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream' },
+    headers: { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream', ...headers },
     body: { jsonrpc: '2.0', id: 1, method, params },
   })
   assert.equal(r.status, 200, r.text)
   return JSON.parse(r.text).result
 }
 
-const checkMessages = async (token: string): Promise<string> => (await mcp('tools/call', { name: 'check_messages', arguments: {} }, token)).content[0].text
+const checkMessages = async (token: string, headers = {}): Promise<string> => (await mcp('tools/call', { name: 'check_messages', arguments: {} }, token, headers)).content[0].text
 
 /** A hook call from this computer: the client version it sends (or none), and whether it says its last update failed. */
 function hook(version: string | null, event = 'Stop', token = memory.token, failed = false) {
@@ -593,7 +593,7 @@ test('check_messages shows the installer note only to a computer with hooks that
   assert.doesNotMatch(await checkMessages(mcpOnly), NOTE, 'no hooks, so no hook to rerun the installer for')
   // claude.ai and the like come in on an OAuth token, and have no hooks at all.
   const oauth = jwt({ email: ownerEmail(), client_id: 'claude-ai-client', jti: randomUUID() })
-  assert.doesNotMatch(await checkMessages(oauth), NOTE)
+  assert.doesNotMatch(await checkMessages(oauth, { 'mcp-session-id': 'r31-app' }), NOTE)
   // An old hook: it has called the server but never sent a version.
   const old = newDevice('old-hook-mcp')
   await hook(null, 'Stop', old)
@@ -1030,7 +1030,7 @@ test('queue: the migration moves legacy messages into deliveries and the contrac
     from generate_series(1, 17) g`)
   sql(`insert into memory.message (sender, recipient, body, read_by, created_at)
     values ('codex', 'all', 'legacy all', array['claude', 'gemini'], '2026-10-11')`)
-  apply('20261103000000_message_queue.sql')
+  applyOld('20261103000000_message_queue.sql')
   assert.equal(countOf(readByColumns), 1, 'the expand step keeps read_by, so the old function still works')
   assert.equal(countOf(`select count(*) as n from memory.message_delivery d join memory.message m on m.id = d.message_id
     where m.recipient = 'queue11-reader'`), 17)

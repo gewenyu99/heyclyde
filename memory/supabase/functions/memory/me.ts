@@ -2,6 +2,7 @@
 // R62-R64 quests/graph). Every request runs inside the owner's tenant (R49), except PATCH /me/billing which updates
 // spend_limit_cents through rootSql scoped to owner_id (memory_tenant has SELECT-only on entitlement).
 import { encodeBase64 } from "jsr:@std/encoding@1/base64";
+import * as access from "./access-owner.ts";
 import { entitlementOf, forgetOwners } from "./auth.ts";
 import { OverBudget } from "./budget.ts";
 import { chargeFor, includedCostMicroUsd, METERED_KINDS, PLANNED, SUPABASE_PRO } from "./billing/cost.ts";
@@ -80,6 +81,25 @@ function includedQuotaFor(plan: Plan, kind: typeof METERED_KINDS[number]): numbe
 /** Owner-scoped /me endpoints. */
 export async function handle(req: Request, path: string, owner: string): Promise<Response> {
   const url = new URL(req.url);
+
+  // ---------------------------------------------------------------- access groups
+  const answered = await access.handle(req, path, owner, () => readJsonObject(req));
+  if (answered) return answered;
+
+  // ---------------------------------------------------------------- what waits on the owner
+  // Agents see only the messages they sent or were sent, so this is where the rest are read and closed.
+  if (path === "/me/messages/needs-human" && req.method === "GET") {
+    const messages = await sql`select m.id, m.sender, d.recipient, m.body, m.created_at, m.reply_to, m.about
+      from memory.message_delivery d join memory.message m on m.owner_id = d.owner_id and m.id = d.message_id
+      where d.state = 'needs_human' and d.acked_at is null and d.dropped_at is null order by d.id limit 200`;
+    return json({ messages });
+  }
+  const handled = /^\/me\/messages\/(\d{1,15})\/handled$/.exec(path);
+  if (handled && req.method === "POST") {
+    const closed = await sql`update memory.message_delivery set acked_at = now(), state = 'handled'
+      where message_id = ${handled[1]}::bigint and state = 'needs_human' and acked_at is null and dropped_at is null returning id`;
+    return closed.length ? json({ handled: Number(handled[1]) }) : json({ error: `Message ${handled[1]} isn't waiting on you.` }, 404);
+  }
 
   // ---------------------------------------------------------------- onboarding & partner invite redeem
   if (path === "/me/invite/redeem" && req.method === "POST") {
@@ -548,6 +568,8 @@ export async function handle(req: Request, path: string, owner: string): Promise
       await tx`update memory.entry set project = null where project = ${id} and id <> ${id}`;
       const del = await tx`delete from memory.entry where id = ${id} returning id`;
       if (del.length) {
+        // Its readers and grants go with it, so another note under this id starts with its own.
+        await tx`delete from memory.entry_access_policy where entry_id = ${id}`;
         await tx`insert into memory.admin_audit (action, target, before, after)
           values ('entry_delete', ${"entry:" + id}, null, ${tx.json({ entry_id: id })})`;
       }
@@ -990,6 +1012,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       "confidence_log", "mcp_session", "mcp_client", "retrieval", "shadow_retrieval", "feedback",
       "message", "message_delivery", "board_seen", "quest", "quest_note", "quest_blob",
       "judge_cache", "upload", "event", "burst", "usage", "admin_audit", "access_group",
+      "entry_access_policy", "entry_grant", "principal_policy", "grant_audit",
     ] as const;
     const enc = new TextEncoder();
     let cancelled = false;

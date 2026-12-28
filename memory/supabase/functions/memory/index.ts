@@ -32,7 +32,7 @@ const MAX_HOOK_BODY = 2_000_000;
 const MAX_ENTRY_BODY = 12 * 1024 * 1024;
 const WRITE_DEADLINE_MS = 1500;
 // Tables the export carries, parents first, so a restore can load them in order. Embeddings are rebuilt, not kept.
-const EXPORT = ["source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "access_group", "mcp_session",
+const EXPORT = ["source", "access_group", "entry_access_policy", "entry_grant", "principal_policy", "grant_audit", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "device", "agent", "agent_binding", "mcp_session",
   "mcp_client", "retrieval",
   "event", "feedback", "message", "message_delivery", "admin_audit", "link_type_weight", "embed_usage", "param_set", "allocation",
   "openai_usage", "quest", "quest_note", "quest_blob"];
@@ -98,6 +98,10 @@ async function hooks(req: Request, event: string, url: URL, who: Principal) {
   return new Response("");
 }
 
+/** What an HTTP caller may read, whatever route it takes: it is no registered agent, so it goes by its credential, under the name
+ * its writes carry. The runtime token is the owner's own service and serves every realm. */
+const httpScope = (who: Principal) => unregisteredScope(sql, "http", who.device ?? who.role, null, who.role === "runtime");
+
 /** clyde-flow's write, with the runtime token, up to approved. A device token writes as remember does. */
 async function httpRemember(req: Request, who: Principal) {
   const payload = await jsonObject(req, MAX_ENTRY_BODY);
@@ -110,7 +114,8 @@ async function httpRemember(req: Request, who: Principal) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<"late">((resolve) => timer = setTimeout(() => resolve("late"), WRITE_DEADLINE_MS));
   try {
-    const write = remember(payload, who.role === "runtime" ? "runtime" : "agent", "agent", who.device ?? who.role, { agent: "http", context: null, session: null });
+    const write = remember(payload, who.role === "runtime" ? "runtime" : "agent", "agent", who.device ?? who.role,
+      { agent: "http", context: null, session: null, agentScope: await httpScope(who) });
     const result = await Promise.race([write, deadline]);
     // The write goes on, and commits with this request's transaction, so a retry of the same entry finds it (R49).
     if (result === "late") {
@@ -145,9 +150,8 @@ async function httpRecall(req: Request, who: Principal) {
   await limits.charge(who.entitlement, "recalls_month");
   try {
     // Each scope is its own session, so a run draws one arm and keeps it.
-    // An HTTP caller is no registered agent: the readers rule (access groups) holds it, under the name its writes carry.
-    const reader = await unregisteredScope(sql, "http", who.device ?? who.role);
-    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, "http", "packet", reader, filter));
+    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, "http", "packet",
+      await httpScope(who), filter));
   } catch (e) {
     if (e instanceof Refused) return json({ error: e.message }, 400);
     throw e;
@@ -158,7 +162,8 @@ async function httpRecall(req: Request, who: Principal) {
 const ORDER: Record<string, string> = {
   source: "owner_id, id", entry: "owner_id, id", link: "owner_id, src, dst, type", co_use: "owner_id, src, dst", question: "id",
   qrel: "question_id, entry_id", blob: "owner_id, sha256", entry_blob: "owner_id, entry_id, name", entry_provenance: "owner_id, entry_id",
-  agent: "owner_id, name", agent_binding: "owner_id, principal, client", access_group: "owner_id, name", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
+  agent: "owner_id, name", agent_binding: "owner_id, principal, client", access_group: "owner_id, id", entry_access_policy: "owner_id, entry_id", entry_grant: "owner_id, entry_id, source",
+  principal_policy: "owner_id, principal", grant_audit: "owner_id, created_at, id", mcp_session: "owner_id, id", mcp_client: "owner_id, session_id",
   retrieval: "created_at, id", event: "id",
   feedback: "id", message: "id", message_delivery: "id", quest: "id", quest_note: "id", quest_blob: "quest_id, name", admin_audit: "id", link_type_weight: "src_pattern, link_type, dst_pattern", device: "id",
   embed_usage: "month", param_set: "id", allocation: "param_set", openai_usage: "month, kind",
@@ -391,13 +396,14 @@ async function serve(req: Request, url: URL, path: string, who: Principal): Prom
   }
   if (m === "POST" && path === "/entries") return httpRemember(req, who);
   if (m === "GET" && (match = /^\/entries\/([^/]+)$/.exec(path))) {
-    const entry = await service.getEntry("http", decodeURIComponent(match[1]), null, await unregisteredScope(sql, "http", who.device ?? who.role));
+    const entry = await service.getEntry("http", decodeURIComponent(match[1]), null, await httpScope(who));
     return entry === null ? json({ error: "no such entry" }, 404) : text(entry);
   }
   if (m === "GET" && (match = /^\/blobs\/([^/]+)$/.exec(path))) {
     await limits.assertArtifacts(who.entitlement);
-    const blob = await service.readBlob(match[1], await unregisteredScope(sql, "http", who.device ?? who.role));
-    if (!blob) return json({ error: "no such blob" }, 404);
+    const blob = await service.readBlob(match[1], await httpScope(who));
+    // A file on nothing this caller may read is a missing one, private or not.
+    if (!blob || (blob.public && !blob.permitted)) return json({ error: "no such blob" }, 404);
     if (!blob.public) return json({ error: service.PRIVATE_BLOB }, 403);
     if (blob.stored === "storage") {
       // A link that works for 10 minutes. A restored blob whose file wasn't in the backup is a 404.

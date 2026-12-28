@@ -79,6 +79,8 @@ export type ColdRecord = {
   computer: string | null;
   /** Access groups (readers on the live entry). A record archived before groups has none: it was open. */
   readers?: string | null;
+  /** Never in the archive: loadColdRecords fills it in for a record whose readers named a group before grants existed. */
+  readers_group?: string | null;
   confidence: number;
   miss_streak: number;
   payload_sha256: string | null;
@@ -334,7 +336,27 @@ export async function loadColdRecords(db: Sql, backend: ColdBlobBackend = defaul
     }));
   }
   // Copies, so no caller can change a kept record.
-  return batches.flat().map((r) => ({ ...r, readers: r.readers ?? null }));
+  return await withLivePolicy(db, batches.flat().map((r) => ({ ...r, readers: r.readers ?? null })));
+}
+
+/** A record keeps the readers its note had when it was archived, for good. What the owner decides since is in
+ * entry_access_policy, read here on every call and never kept with the batches, so it's the owner's latest answer that counts.
+ * A record archived before grants existed names its group, and means the first group that ever had that name. */
+async function withLivePolicy(db: Sql, records: ColdRecord[]): Promise<ColdRecord[]> {
+  if (!records.length) return records;
+  const policies = new Map((await db`select entry_id, readers, group_id from memory.entry_access_policy
+    where owner_id = memory.owner_default()`).map((p) => [String(p.entry_id), p]));
+  const named = [...new Set(records.filter((r) => r.readers && r.readers !== "@author" && !policies.has(r.id)).map((r) => r.readers!))];
+  const first = named.length
+    ? new Map((await db`select distinct on (name) name, id from memory.access_group
+        where owner_id = memory.owner_default() and name = any(${named}::text[]) order by name, created_at, id`).map((g) => [String(g.name), String(g.id)]))
+    : new Map<string, string>();
+  for (const r of records) {
+    const p = policies.get(r.id);
+    if (p) Object.assign(r, { readers: p.readers ?? null, readers_group: p.group_id ?? null });
+    else if (r.readers) r.readers_group = first.get(r.readers) ?? null;
+  }
+  return records;
 }
 
 /** Sweep one owner's qualified cold entries into an immutable content-addressed memory.blob (in Supabase Storage when on,
@@ -627,7 +649,8 @@ export async function getColdEntry(
       repo: found.provenance.repo,
     }, viewer);
   }
-  const hidden = await unreadable(db, records, (found.links ?? []).map((l) => l.other).concat(found.superseded_by ?? []), agentScope);
+  const hidden = await unreadable(db, records, (found.links ?? []).map((l) => l.other).concat(found.superseded_by ?? [], found.project ?? []), agentScope);
+  if (found.project && hidden.has(found.project)) asRow.project = null;
   const links = (found.links ?? []).filter((l) => !hidden.has(l.other)).map((l) => ({
     dir: l.dir,
     type: l.type,

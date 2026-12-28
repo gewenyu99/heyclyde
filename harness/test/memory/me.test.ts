@@ -446,14 +446,14 @@ test('revoke an app', { skip: SKIP }, async () => {
   assert.equal(rev.status, 200, rev.text)
 
   const call1 = await request('POST', `${memory.url}/mcp`, {
-    headers: bearer(t1),
+    headers: { ...bearer(t1), 'mcp-session-id': 'one-chat' },
     body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
     timeoutMs: 30_000,
   })
   assert.equal(call1.status, 401, call1.text)
 
   const call2 = await request('POST', `${memory.url}/mcp`, {
-    headers: bearer(t2),
+    headers: { ...bearer(t2), 'mcp-session-id': 'one-chat' },
     body: { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
     timeoutMs: 30_000,
   })
