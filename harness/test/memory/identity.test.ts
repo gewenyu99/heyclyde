@@ -320,29 +320,30 @@ test("R19: another credential can't take over a registered agent's name or its m
 })
 
 // #23 criterion 20 (a session id minted for one credential).
-test('R19: a session id minted for one credential is not registered under another', { skip: SKIP }, async () => {
+test('R19: a session id minted for one credential opens nothing under another', { skip: SKIP }, async () => {
   const owner = await registered(memory.token, 'r19-t18-app', 'r19-t18')
   const poster = await registered(memory.token, 'r19-t18p-app', 'r19-t18p')
   const body = `for t18 ${nonce()}`
   await poster.send('post_message', { to: 'r19-t18', body })
   const t2 = newDevice('r19-t18-dev')
   for (const name of ['recall', 'check_messages']) {
-    const r = await owner.send(name, { query: 'oolong' }, { token: t2 })
-    assert.equal(r.blocks.length, 2, `${name}: the other credential is not that agent`)
+    const r = await owner.rpc('tools/call', { name, arguments: { query: 'oolong' } }, { token: t2 })
+    assert.equal(r.status, 404, `${name}: the other credential has no such session`)
     assert.ok(!r.text.includes(body))
   }
   assert.equal((await owner.send('check_messages', {})).text.split(body).length - 1, 1)
 })
 
-// #23 criterion 21: an unregistered session works with no session header and with a forged one.
+// #23 criterion 21: a call with no session header works, unregistered. A forged one is told to initialize (slice 1 review, 2026-12-28).
 test('R19: no session, a forged session or no token never gets a registered agent', { skip: SKIP }, async () => {
   await registered(memory.token, 'r19-t19-app', 'r19-t19')
   const a = agents()
-  for (const session of [null, randomUUID()]) {
-    const r = await (await open(memory.token, 'r19-t19-app')).send('recall', { query: 'oolong' }, { session })
-    assert.equal(r.error, false)
-    assert.equal(r.blocks.length, 2, `session ${session}: nudged`)
-  }
+  const s = await open(memory.token, 'r19-t19-app')
+  const r = await s.send('recall', { query: 'oolong' }, { session: null })
+  assert.equal(r.error, false)
+  assert.equal(r.blocks.length, 2, 'nudged')
+  const forged = await s.rpc('tools/call', { name: 'recall', arguments: { query: 'oolong' } }, { session: randomUUID() })
+  assert.equal(forged.status, 404, forged.text)
   const anon = await call('POST', '/mcp', {}, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'register_agent', arguments: GOOD } })
   assert.equal(anon.status, 401)
   assert.equal(agents(), a)

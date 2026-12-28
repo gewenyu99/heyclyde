@@ -71,6 +71,8 @@ async function accept(tx: Sql, id: string, body: Body) {
   const members = membersOf(body.members ?? g.members), errs: string[] = [];
   const topics = body.topic_tags === undefined ? g.topic_tags as string[] : tags(errs, body.topic_tags);
   if (errs.length) throw new Answer(400, errs.join("\n"));
+  // The table takes this word from nothing but this route: access_group_guard refuses it from a function that doesn't say so.
+  await tx`select set_config('memory.decided_by', 'owner', true)`;
   const [after] = await tx`update memory.access_group set decided_by = 'human', members = ${tx.json(members)}, topic_tags = ${topics}::text[], updated_at = now()
     where id = ${g.id} returning *`;
   await audit(tx, OWNER, "group", String(g.id), "accept", state(g), state(after), reasonOf(body));
@@ -95,7 +97,8 @@ async function remove(tx: Sql, id: string, body: Body) {
   return { group: view(after) };
 }
 
-type Item = { id: string; expected: number };
+/** expected is null for what is changed along with something the owner named: they were shown no version of it. */
+type Item = { id: string; expected: number | null };
 function items(raw: unknown, what: string, ok: RegExp): Item[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw) || raw.length > MAX_ITEMS) throw new Answer(400, `${what} must be a list of at most ${MAX_ITEMS} {id, expected_policy_version}.`);
@@ -121,7 +124,34 @@ async function entryPolicy(tx: Sql, id: string) {
   };
 }
 
-/** apply: sets who reads these notes and quests, archived notes included. All of them, or none. */
+/** The notes that say the same as these and are still open: every other version of one, older or newer, archived or not. */
+async function openCopies(tx: Sql, ids: string[]): Promise<{ id: string; policy_version: number }[]> {
+  if (!ids.length) return [];
+  const cold = await loadColdRecords(tx), family = new Set(ids);
+  for (let from = ids; from.length;) {
+    const near = (await tx`select src, dst from memory.link where type = 'supersedes' and (src = any(${from}::text[]) or dst = any(${from}::text[]))`)
+      .flatMap((l) => [String(l.src), String(l.dst)]);
+    // The archive drops a note's links and keeps the note that replaced it, and the ones it replaced, in its record.
+    for (const r of cold) {
+      const next = [r.superseded_by, ...(r.links ?? []).filter((l) => l.type === "supersedes").map((l) => l.other)].filter((x): x is string => Boolean(x));
+      if (from.includes(r.id)) near.push(...next);
+      else if (next.some((x) => from.includes(x))) near.push(r.id);
+    }
+    from = [...new Set(near)].filter((id) => !family.has(id));
+    for (const id of from) family.add(id);
+  }
+  const all = [...family];
+  const live = new Map((await tx`select id, readers, policy_version from memory.entry where id = any(${all}::text[])`).map((r) => [String(r.id), r]));
+  const kept = new Map((await tx`select entry_id, policy_version from memory.entry_access_policy where entry_id = any(${all}::text[])`)
+    .map((r) => [String(r.entry_id), Number(r.policy_version)]));
+  const records = new Map(cold.map((r) => [r.id, r]));
+  return all.filter((id) => live.has(id) ? live.get(id)!.readers === null : records.has(id) && !records.get(id)!.readers).sort()
+    .map((id) => ({ id, policy_version: Number(live.get(id)?.policy_version ?? kept.get(id) ?? 1) }));
+}
+
+/** apply: sets who reads these notes and quests, archived notes included. All of them, or none. A quest that gets restricted takes
+ * the history note of its completion along, which repeats its text. What else repeats one of them and is still open (another
+ * version of a note, a quest's result) is named in also_open, for the owner to decide. */
 async function apply(tx: Sql, body: Body) {
   const raw = s(body.readers).trim().toLowerCase();
   if (raw !== "open" && raw !== AUTHOR_ONLY && !GROUP_RE.test(raw)) throw new Answer(400, "readers must be open, @author or an access group's name.");
@@ -147,12 +177,20 @@ async function apply(tx: Sql, body: Body) {
   }
   const sources = [...(groupId ? [`group:${groupId}`] : readers ? [AUTHOR_ONLY] : []), ...direct];
 
-  // In id order, so two of these at once can't each hold what the other waits for.
-  const done: Record<string, unknown>[] = [];
-  for (const { id, expected } of [...entries].sort((a, b) => a.id < b.id ? -1 : 1)) {
+  // Quests first, as completing one does, then notes, each in id order, so two of these at once can't each hold what the other waits for.
+  const board = new Map((quests.length ? await tx`select id, readers, readers_group, policy_version, history_entry, result_entry from memory.quest
+      where id = any(${quests.map((q) => q.id)}::bigint[]) order by id for update` : []).map((q) => [String(q.id), q]));
+  const along: Item[] = [];
+  for (const q of readers ? board.values() : []) {
+    const id = q.history_entry ? String(q.history_entry) : null;
+    if (id && ![...entries, ...along].some((e) => e.id === id)) along.push({ id, expected: null });
+  }
+  const changed: Record<string, unknown>[] = [], done: Record<string, unknown>[] = [];
+  for (const { id, expected } of [...entries, ...along].sort((a, b) => a.id < b.id ? -1 : 1)) {
     const now = await entryPolicy(tx, id);
+    if (!now && expected === null) continue;
     if (!now) throw new Answer(404, `No entry ${id}.`);
-    if (now.version !== expected) throw conflict(`Who can read entry ${id} changed since you looked at it.`, { entry: id, policy_version: now.version });
+    if (expected !== null && now.version !== expected) throw conflict(`Who can read entry ${id} changed since you looked at it.`, { entry: id, policy_version: now.version });
     const next = now.version + 1;
     if (now.live) await tx`update memory.entry set readers = ${readers}, policy_version = ${next} where id = ${id}`;
     // The triggers keep up with readers by name. This says which group, and what is granted besides.
@@ -162,15 +200,15 @@ async function apply(tx: Sql, body: Body) {
     await tx`delete from memory.entry_grant where entry_id = ${id}`;
     for (const source of sources) await tx`insert into memory.entry_grant (entry_id, source) values (${id}, ${source})`;
     await audit(tx, OWNER, "entry", id, "apply", { ...now.state, policy_version: now.version }, { readers, grants: sources, policy_version: next }, reason);
-    done.push({ entry: id, policy_version: next });
+    changed.push({ entry: id, policy_version: next });
   }
   for (const { id, expected } of [...quests].sort((a, b) => Number(a.id) - Number(b.id))) {
-    const [q] = await tx`select readers, readers_group, policy_version from memory.quest where id = ${id} for update`;
+    const q = board.get(id);
     if (!q) throw new Answer(404, `No quest #${id}.`);
     if (Number(q.policy_version) !== expected) {
       throw conflict(`Who can read quest #${id} changed since you looked at it.`, { quest: Number(id), policy_version: Number(q.policy_version) });
     }
-    const next = expected + 1;
+    const next = Number(q.policy_version) + 1;
     // A restricted quest leaves the pickup pile, which starts agents without asking who may read it.
     await tx`update memory.quest set readers = ${readers}, readers_group = ${groupId}, policy_version = ${next}, updated_at = now(),
       pile_rank = case when ${readers}::text is null then pile_rank end where id = ${id}`;
@@ -178,7 +216,12 @@ async function apply(tx: Sql, body: Body) {
       { readers, group_id: groupId, policy_version: next }, reason);
     done.push({ quest: Number(id), policy_version: next });
   }
-  return { readers: readers ?? "open", applied: done };
+  // The notes the owner named come first, then the quests, then what those took along.
+  const taken = new Set(along.map((e) => e.id));
+  const applied = [...changed.filter((c) => !taken.has(String(c.entry))), ...done, ...changed.filter((c) => taken.has(String(c.entry)))];
+  if (!readers) return { readers: "open", applied };
+  const results = [...board.values()].map((q) => q.result_entry).filter(Boolean).map(String);
+  return { readers, applied, also_open: await openCopies(tx, [...new Set([...entries, ...along].map((e) => e.id).concat(results))]) };
 }
 
 /** principals: the role tags the owner gives one credential, and whether it is shut out of everything restricted. */

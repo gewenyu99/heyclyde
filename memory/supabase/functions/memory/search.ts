@@ -101,13 +101,15 @@ export async function indexLines(db: Sql, agentScope: AgentScope = null, filter?
   return rows.filter((r) => canReadEntry(agentScope, r, filter)).map((r) => {
     const title = r.superseded_by ? `~~${r.title}~~ → ${r.superseded_by}` : r.title;
     const lock = r.sensitivity === "private" ? " 🔒" : "";
+    // A project its reader may not see has no title here.
+    const under = r.project_title === null ? "" : ` (${r.project_title})`;
     // Ranking reads `line`, as it was before kinds. `shown` is what the packet prints: kind, confidence, and a draft marked unreviewed.
-    const line = `- \`${r.id}\` ${title} [${r.authority}, ${r.scope}]${lock} (${r.project_title})`;
+    const line = `- \`${r.id}\` ${title} [${r.authority}, ${r.scope}]${lock}${under}`;
     return {
       id: r.id as string,
       title: r.title as string,
       line,
-      shown: `- \`${r.id}\` ${title} [${kindLabel(r, ", ")}, ${r.authority}${r.authority === "draft" ? ", unreviewed" : ""}, ${r.scope}]${lock} (${r.project_title})`,
+      shown: `- \`${r.id}\` ${title} [${kindLabel(r, ", ")}, ${r.authority}${r.authority === "draft" ? ", unreviewed" : ""}, ${r.scope}]${lock}${under}`,
       authority: r.authority as string,
       scope: r.scope as string,
       superseded: Boolean(r.superseded_by),

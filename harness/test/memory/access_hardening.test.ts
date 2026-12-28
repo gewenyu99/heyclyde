@@ -11,7 +11,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { jwt } from './auth.ts'
 import { bearer, bedFor, idOf, marker, nonce, note, sha256 } from './bed.ts'
-import { apply, exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { apply, exec, resetDatabase, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { WEN_ID } from './tenants.ts'
 
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -553,20 +554,6 @@ test("a private note outside its caller's readers is a missing one, not a privat
   assert.equal(masked((await c.send('get_blob', { sha256: far })).text, far), masked((await c.send('get_blob', { sha256: none })).text, none))
 })
 
-test('an app call after initialize names its session, or is a 400', { skip: SKIP }, async () => {
-  const w = world('oauth'), token = w.app('client-one')
-  const rpc = (method: string, params: unknown, session?: string) => bed.call('POST', '/mcp', { ...bearer(token), ...(session ? { 'mcp-session-id': session } : {}) },
-    { jsonrpc: '2.0', id: 1, method, params })
-  const init = await rpc('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'claude-ai' } })
-  assert.equal(init.status, 200, init.text)
-  for (const [method, params] of [['tools/list', {}], ['tools/call', { name: 'recall', arguments: { query: 'x' } }]] as const) {
-    const r = await rpc(method, params)
-    assert.equal(r.status, 400, `${method}: ${r.text}`)
-    assert.match(r.text, /session/i)
-    assert.equal((await rpc(method, params, String(init.headers['mcp-session-id']))).status, 200)
-  }
-})
-
 test('a deleted note takes its grants with it', { skip: SKIP }, async () => {
   const w = world('deleted'), a = await w.agent('au')
   w.group('evals', is(a))
@@ -618,4 +605,390 @@ test("audit rows never change, a group's epoch only goes up, and its id stays", 
   exec(`update memory.access_group set members = '["role:y"]', revocation_epoch = 0 where id = '${id}'`)
   assert.equal(Number(w.groupRow('evals').revocation_epoch), before + 1)
   assert.throws(() => exec(`update memory.access_group set id = gen_random_uuid() where id = '${id}'`), /keeps its id/)
+})
+
+// ------------------------------------------------------------------------------------------------ after the two reviews
+
+const HARDEN = '20261228000000_harden_access_groups_slice1.sql'
+const runOf = (assignment: string) => `r-${assignment}`
+/** Moves these notes to the cold archive, as the nightly sweep does with old weak ones. */
+async function archive(owner: string, ids: string[]) {
+  const list = ids.map((id) => `'${id}'`).join(',')
+  exec(`alter table memory.entry disable trigger user;
+    update memory.entry set created_at = now() - interval '60 days', confidence = 0.05 where owner_id = '${owner}' and id in (${list});
+    alter table memory.entry enable trigger user;`)
+  const swept = await bed.call('POST', '/blobs/sweep?sync=1', bearer(memory.cronSecret))
+  assert.equal(swept.status, 200, swept.text)
+  assert.equal(sql(`select count(*)::int as n from memory.entry where owner_id = '${owner}' and id in (${list})`)[0].n, 0, swept.text)
+}
+/** One MCP request, with no session unless one is named. */
+const rpc = (token: string, method: string, params: unknown = {}, session?: string) =>
+  bed.call('POST', '/mcp', { ...bearer(token), ...(session ? { 'mcp-session-id': session } : {}) }, { jsonrpc: '2.0', id: 1, method, params })
+const tool = async (token: string, name: string, args: Record<string, unknown> = {}, session?: string): Promise<Reply> => {
+  const r = await rpc(token, 'tools/call', { name, arguments: args }, session)
+  assert.equal(r.status, 200, r.text)
+  const out = JSON.parse(r.text).result
+  return { text: out.content[0].text, error: Boolean(out.isError) }
+}
+
+for (const [how, shut] of [
+  ['taken out of its group', (w: ReturnType<typeof world>, p: Agent, b: Agent) => w.setMembers('evals', is(b))],
+  ['quarantined', (w: ReturnType<typeof world>, p: Agent) => exec(`insert into memory.principal_policy (owner_id, principal, quarantined_at) values ('${w.owner}', '${p.device}', now())
+    on conflict (owner_id, principal) do update set quarantined_at = now()`)],
+] as const) {
+  test(`dispatch_quest: an agent ${how} loses the assignment it held, and the quest goes back to the group`, { skip: SKIP }, async () => {
+    const w = world('dispatch'), a = await w.agent('au'), b = await w.agent('me')
+    for (const action of ['peek', 'claim', 'ack', 'renew']) {
+      const p = await w.agent(`paseo-${action}-${nonce()}`), tag = `t${nonce()}`, secret = marker()
+      if (!w.groupRow('evals')) w.group('evals', [...is(b), ...is(p)])
+      w.setMembers('evals', [...is(a), ...is(b), ...is(p)])
+      const quest = questOf(ok(await a.send('post_quest', { title: `Grade ${secret}`, brief: `${secret} brief.`, done_when: `${secret} done.`, readers: 'evals', tags: [tag] })))
+      const job = JSON.parse(ok(await p.send('dispatch_quest', { action: 'claim', id: quest, areas: [tag] })))
+      const held = { id: quest, assignment: job.assignment, run: runOf(job.assignment), areas: [tag] }
+      ok(await p.send('dispatch_quest', { action: 'ack', ...held }))
+      shut(w, p, b)
+      const r = await p.send('dispatch_quest', { action, ...held })
+      assert.ok(!r.text.includes(secret), `${action}: ${r.text}`)
+      if (action === 'ack' || action === 'renew') assert.equal(r.text, 'Assignment lease lost.')
+      if (action === 'peek') assert.equal(r.text, 'null')
+      const now = w.one(`select state, claimed_by, dispatch_id, dispatch_run, lease_until from memory.quest where id = ${quest}`)
+      assert.deepEqual(now, { state: 'open', claimed_by: null, dispatch_id: null, dispatch_run: null, lease_until: null }, action)
+      ok(await b.send('claim_quest', { id: quest }))
+    }
+  })
+}
+
+test('the calls of an agent that lost a quest no longer renew its lease', { skip: SKIP }, async () => {
+  const w = world('renew'), a = await w.agent('au'), b = await w.agent('me')
+  w.group('evals', [...is(a), ...is(b)])
+  const quest = questOf(ok(await a.send('post_quest', { title: `Q ${nonce()}`, brief: 'B.', done_when: 'D.', readers: 'evals' })))
+  ok(await b.send('claim_quest', { id: quest }))
+  exec(`update memory.quest set lease_until = now() + interval '10 minutes' where id = ${quest}`)
+  const left = () => Number(w.one(`select extract(epoch from lease_until - now())::int as s from memory.quest where id = ${quest}`).s)
+  w.setMembers('evals', is(a))
+  const r = ok(await b.send('check_messages'))
+  assert.ok(left() <= 600, 'not renewed')
+  assert.ok(!r.includes(`#${quest}`), r)
+  w.setMembers('evals', [...is(a), ...is(b)])
+  ok(await b.send('check_messages'))
+  assert.ok(left() > 600, 'renewed again for one who may read it')
+})
+
+test("what a restricted archived note held can't be reopened by writing under its id again", { skip: SKIP }, async () => {
+  const w = world('rewrite'), a = await w.agent('au'), b = await w.agent('me'), c = await w.agent('ot')
+  const word = marker(), payload = note(`Cold ${word}`, { body: `The ${word} rule.` })
+  const id = idOf(ok(await a.send('remember', payload)))
+  const left = idOf(ok(await a.send('remember', note(`Left ${word}`, { body: `The ${word} aside.` }))))
+  await archive(w.owner, [id, left])
+  w.group('evals', is(b))
+  const applied = await w.me('POST', '/access/apply', { readers: 'evals', entries: [{ id, expected_policy_version: 1 }] })
+  assert.equal(applied.status, 200, applied.text)
+  const kept = () => w.one(`select readers, group_id, policy_version, (select json_agg(source) from memory.entry_grant g where g.owner_id = p.owner_id and g.entry_id = p.entry_id) as grants
+    from memory.entry_access_policy p where owner_id = $owner and entry_id = '${id}'`)
+  const before = kept()
+  const again = await a.send('remember', payload)
+  assert.equal(again.error, true, again.text)
+  assert.match(again.text, /archive/)
+  assert.deepEqual(kept(), before)
+  for (const who of [a, c]) {
+    assert.match((await who.send('get_entry', { id })).text, /^No entry /)
+    assert.ok(!ok(await who.send('search_archive', { query: word })).includes(id))
+    assert.match((await who.send('blame', { id })).text, /No (entry|record|history)/i)
+  }
+  assert.match(ok(await b.send('get_entry', { id })), /cold storage/)
+  // One nobody restricted is an archived note too: its record stays what its id means.
+  const open = await a.send('remember', note(`Left ${word}`, { body: `The ${word} aside.` }))
+  assert.equal(open.error, true, open.text)
+  assert.equal(w.one(`select count(*)::int as n from memory.entry where owner_id = $owner and id in ('${id}', '${left}')`).n, 0)
+  // Whatever writes the row, the owner's answer stands and the row takes it.
+  exec(`insert into memory.source (owner_id, id, kind) values ('${w.owner}', 'src-back', 'test');
+    insert into memory.entry (owner_id, id, title, body, source_id) values ('${w.owner}', '${id}', 'Back', 'Back.', 'src-back');`)
+  assert.deepEqual(kept(), before)
+  assert.deepEqual(w.one(`select readers, policy_version from memory.entry where owner_id = $owner and id = '${id}'`), { readers: before.readers, policy_version: before.policy_version })
+  assert.match((await c.send('get_entry', { id })).text, /^No entry /)
+})
+
+test("POST /entries with the runtime token can't take the id of an archived note", { skip: SKIP }, async () => {
+  const word = marker(), id = `obs-held-${nonce()}`
+  const entry = (title: string) => ({ ...note(title, { body: `${title} body.` }), id, evidence_kind: 'summary', authority: 'draft', sensitivity: 'normal', lang: 'en', scope: 'global', project: 'proj-tea', source: { id: 'src-a' }, links: [], supersedes: [] })
+  const write = (title: string) => bed.call('POST', '/entries', bearer(memory.runtimeToken), entry(title))
+  const first = await write(`Held ${word}`)
+  assert.equal(first.status, 200, first.text)
+  await archive(WEN_ID, [id])
+  exec(`insert into memory.entry_access_policy (owner_id, entry_id, readers, policy_version) values ('${WEN_ID}', '${id}', '@author', 4)`)
+  const outsider = await bed.mcp(memory.token)
+  assert.match((await outsider.tool('get_entry', { id })).text, /^No entry /)
+  const r = await write(`Other ${nonce()}`)
+  assert.ok(r.status >= 400, r.text)
+  assert.match(r.text, /archive/)
+  assert.deepEqual(sql(`select readers, policy_version from memory.entry_access_policy where owner_id = '${WEN_ID}' and entry_id = '${id}'`), [{ readers: '@author', policy_version: '4' }])
+  assert.equal(sql(`select count(*)::int as n from memory.entry where owner_id = '${WEN_ID}' and id = '${id}'`)[0].n, 0)
+  assert.ok(!(await outsider.tool('search_archive', { query: word })).text.includes(id))
+})
+
+test('a quest the owner restricts takes its history note along, and names the result it leaves open', { skip: SKIP }, async () => {
+  const w = world('history'), a = await w.agent('au'), b = await w.agent('me'), c = await w.agent('ot')
+  w.group('evals', is(a))
+  const word = marker()
+  const quest = questOf(ok(await a.send('post_quest', { title: `Grade ${word}`, brief: `The ${word} brief.`, done_when: 'D.' })))
+  ok(await b.send('claim_quest', { id: quest }))
+  const result = idOf(ok(await b.send('remember', note(`Result ${nonce()}`))))
+  ok(await b.send('complete_quest', { id: quest, evidence: `The ${word} evidence.`, entry_id: result }))
+  const history = String(w.one(`select history_entry as h from memory.quest where id = ${quest}`).h)
+  assert.match(ok(await c.send('get_entry', { id: history })), new RegExp(word))
+  const applied = await w.me('POST', '/access/apply', { readers: 'evals', quests: [{ id: quest, expected_policy_version: 1 }] })
+  assert.equal(applied.status, 200, applied.text)
+  assert.deepEqual(applied.body.applied, [{ quest, policy_version: 2 }, { entry: history, policy_version: 2 }])
+  assert.deepEqual(applied.body.also_open, [{ id: result, policy_version: 1 }])
+  for (const who of [b, c]) {
+    assert.match((await who.send('get_entry', { id: history })).text, /^No entry /)
+    assert.ok(!ok(await who.send('recall', { query: word, depth: 'deep' })).includes(history))
+  }
+  assert.match(ok(await a.send('get_entry', { id: history })), new RegExp(word))
+  const audited = (await w.me('GET', '/access/audit')).body.audit.filter((r: any) => r.target_id === history)
+  assert.deepEqual(audited.map((r: any) => [r.action, r.old_state.readers, r.new_state.readers]), [['apply', null, 'evals']])
+  // What it named is closed with the version it gave, and then nothing is left open.
+  const rest = await w.me('POST', '/access/apply', { readers: 'evals', entries: applied.body.also_open.map((x: any) => ({ id: x.id, expected_policy_version: x.policy_version })) })
+  assert.equal(rest.status, 200, rest.text)
+  assert.deepEqual(rest.body.also_open, [])
+})
+
+test('a restricted note names every other version of it that is still open, archived ones included', { skip: SKIP }, async () => {
+  const w = world('versions'), a = await w.agent('au'), c = await w.agent('ot')
+  w.group('evals', is(a))
+  const word = marker(), ids: string[] = []
+  for (const v of ['one', 'two', 'three']) ids.push(idOf(ok(await a.send('remember', note(`${word} ${v}`, { body: `The ${word} rule ${v}.`, supersedes: ids.slice(-1) })))))
+  await archive(w.owner, [ids[0]])
+  const apply = (id: string, version = 1, readers = 'evals') => w.me('POST', '/access/apply', { readers, entries: [{ id, expected_policy_version: version }] })
+  const first = await apply(ids[2])
+  assert.equal(first.status, 200, first.text)
+  assert.deepEqual(first.body.also_open.map((x: any) => x.id).sort(), [ids[0], ids[1]].sort(), 'both older versions are still open')
+  assert.match(ok(await c.send('get_entry', { id: ids[1] })), new RegExp(word))
+  const all = await w.me('POST', '/access/apply', { readers: 'evals', entries: first.body.also_open.map((x: any) => ({ id: x.id, expected_policy_version: x.policy_version })) })
+  assert.equal(all.status, 200, all.text)
+  assert.deepEqual(all.body.also_open, [])
+  for (const id of ids) assert.match((await c.send('get_entry', { id })).text, /^No entry /)
+  assert.equal((await apply(ids[2], 2, 'open')).body.also_open, undefined, 'opening one leaves nothing to warn of')
+})
+
+test('an app that sends no session id is served as no one: its tools work, and nothing of another chat is its own', { skip: SKIP }, async () => {
+  const w = world('oauth'), token = w.app('client-one'), principal = 'oauth:client-one'
+  const chat = await w.session(token, 'claude-ai')
+  ok(await chat.send('register_agent', { name: 'evaluator', context: 'work', surface: 'claude.ai', description: 'Grades.' }))
+  const word = marker()
+  const own = idOf(ok(await chat.send('remember', note(`Own ${word}`, { body: `The ${word} own rule.`, readers: '@author' }))))
+  const work = idOf(ok(await chat.send('remember', note(`Work ${word}`, { body: `The ${word} work rule.`, context: 'work', transferability: 'context' }))))
+  const open = idOf(ok(await chat.send('remember', note(`Open ${word}`, { body: `The ${word} open rule.`, context: 'general', transferability: 'general' }))))
+  w.group('apps', [`principal:${principal}`])
+  const granted = idOf(ok(await chat.send('remember', note(`Group ${word}`, { body: `The ${word} group rule.`, context: 'general', transferability: 'general', readers: 'apps' }))))
+  // The newest chat of the app has a repo and a name of its own, and neither is the caller's.
+  for (const method of ['ping', 'tools/list']) assert.equal((await rpc(token, method)).status, 200, method)
+  const ready = await bed.call('POST', '/mcp', bearer(token), { jsonrpc: '2.0', method: 'notifications/initialized' })
+  assert.equal(ready.status, 202, ready.text)
+  const recalled = ok(await tool(token, 'recall', { query: word, depth: 'deep' }))
+  for (const [id, seen] of [[own, false], [work, false], [open, true], [granted, true]] as const) assert.equal(recalled.includes(id), seen, `${id}\n${recalled}`)
+  assert.match((await tool(token, 'get_entry', { id: own })).text, /^No entry /)
+  assert.equal(w.one(`select count(*)::int as n from memory.retrieval where owner_id = $owner and mcp_session = '${chat.id}'`).n, 0, 'the call is not booked on the other chat')
+  const wrote = idOf(ok(await tool(token, 'remember', note(`Headerless ${nonce()}`))))
+  assert.deepEqual(w.one(`select agent, session = '${chat.id}' as theirs from memory.entry_provenance where owner_id = $owner and entry_id = '${wrote}'`), { agent: 'agent', theirs: false })
+  // Two such calls can be two chats, so neither reads what the other kept to its author.
+  const alone = ok(await tool(token, 'remember', note(`Alone ${nonce()}`, { readers: '@author' })))
+  assert.match(alone, /Visible to: only the person/)
+  assert.match((await tool(token, 'get_entry', { id: idOf(alone) })).text, /^No entry /)
+})
+
+test('a session id nobody opened, or another credential did, is a 404 that asks for a new one', { skip: SKIP }, async () => {
+  const w = world('unknown'), one = w.app('client-one'), box = w.computer()
+  const theirs = await w.session(w.computer().token)
+  for (const token of [one, box.token]) {
+    for (const session of [randomUUID(), 'one-chat', theirs.id]) {
+      for (const [method, params] of [['tools/list', {}], ['ping', {}], ['tools/call', { name: 'recall', arguments: { query: 'x' } }]] as const) {
+        const r = await rpc(token, method, params, session)
+        assert.equal(r.status, 404, `${method}: ${r.text}`)
+        assert.equal(JSON.parse(r.text).error.code, -32001)
+        assert.match(r.text, /initialize/)
+      }
+      // It may always start again, whatever header it still sends.
+      const init = await rpc(token, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'x' } }, session)
+      assert.equal(init.status, 200, init.text)
+      assert.equal((await rpc(token, 'ping', {}, String(init.headers['mcp-session-id']))).status, 200)
+    }
+  }
+})
+
+test("an unregistered chat under a registered agent's name isn't that agent", { skip: SKIP }, async () => {
+  const w = world('name'), box = w.computer(), real = await w.agent('evaluator', {}, box)
+  const fake = await w.session(box.token, 'evaluator')
+  const id = idOf(ok(await real.send('remember', note(`Held out ${nonce()}`, { readers: '@author', context: 'general', transferability: 'general' }))))
+  const title = `Held out ${nonce()}`
+  const quest = questOf(ok(await real.send('post_quest', { title, brief: 'B.', done_when: 'D.', readers: '@author', context: 'both' })))
+  assert.match(ok(await real.send('get_entry', { id })), /Held out/)
+  assert.match((await fake.send('get_entry', { id })).text, /^No entry /)
+  assert.ok(!ok(await fake.send('list_quests')).includes(title))
+  assert.equal((await fake.send('claim_quest', { id: quest })).text, `No quest #${quest}.`)
+  const propose = (who: { send: Agent['send'] }, member: string) => who.send('access_group', { action: 'propose', name: 'graders', members: [member], reason: 'Why.' })
+  ok(await propose(real, `principal:${box.name}`))
+  const taken = await propose(fake, 'role:anyone')
+  assert.equal(taken.error, true, taken.text)
+  assert.deepEqual(w.groupRow('graders').members, [`principal:${box.name}`])
+  assert.ok(!ok(await fake.send('access_group', { action: 'list' })).includes('graders'))
+  assert.ok(ok(await real.send('access_group', { action: 'list' })).includes('graders'))
+  // Under a name no agent registered it still reads its own.
+  const other = await w.session(box.token, 'lone-app')
+  const own = ok(await other.send('remember', note(`Lone ${nonce()}`, { readers: '@author' })))
+  assert.match(own, /Visible to: only lone-app on this credential\./)
+  assert.match(ok(await other.send('get_entry', { id: idOf(own) })), /Lone/)
+})
+
+test("a credential let into an @author note can read it, not take it over", { skip: SKIP }, async () => {
+  const w = world('takeover'), a = await w.agent('au'), b = await w.agent('me')
+  const id = idOf(ok(await a.send('remember', note(`Mine ${nonce()}`, { readers: '@author' }))))
+  const applied = await w.me('POST', '/access/apply', { readers: '@author', principals: [b.device], entries: [{ id, expected_policy_version: 1 }] })
+  assert.equal(applied.status, 200, applied.text)
+  assert.match(ok(await b.send('get_entry', { id })), /Mine/)
+  const taken = await b.send('remember', note(`Theirs ${nonce()}`, { supersedes: [id] }))
+  assert.equal(taken.error, true, taken.text)
+  const next = idOf(ok(await a.send('remember', note(`Mine again ${nonce()}`, { supersedes: [id] }))))
+  for (const who of [a, b]) assert.match(ok(await who.send('get_entry', { id: next })), /Mine again/)
+})
+
+test('a file goes only where everyone let into the new note could already read it', { skip: SKIP }, async () => {
+  const w = world('grants'), a = await w.agent('au'), p = await w.agent('pe')
+  w.group('evals', is(a))
+  const secret = `${marker()} the held-out answers`
+  const holder = (extra: Record<string, unknown> = {}) => a.send('remember', note(`Answers ${nonce()}`, { readers: 'evals', ...extra }))
+  const sha = /Blob x\.txt: ([0-9a-f]{64})/.exec(ok(await holder({ artifacts: [{ name: 'x.txt', kind: 'document', text: secret }] })))![1]
+  const artifacts = [{ name: 'copy.txt', kind: 'document', sha256: sha }]
+  const wider = async (readers: string) => {
+    const id = idOf(ok(await holder({ readers })))
+    const applied = await w.me('POST', '/access/apply', { readers, principals: [p.device], entries: [{ id, expected_policy_version: 1 }] })
+    assert.equal(applied.status, 200, applied.text)
+    return id
+  }
+  for (const readers of ['evals', '@author']) {
+    const r = await a.send('remember', note(`Copy ${nonce()}`, { supersedes: [await wider(readers)], artifacts }))
+    assert.equal(r.error, true, `${readers}: ${r.text}`)
+    assert.match(r.text, /no blob/i)
+  }
+  assert.ok(!(await p.send('get_blob', { sha256: sha })).text.includes(secret))
+  // Where the same people read both, it goes along.
+  ok(await holder({ artifacts }))
+  const both = idOf(ok(await holder({ artifacts: [{ name: 'y.txt', kind: 'document', text: `${secret} two` }] })))
+  assert.equal((await w.me('POST', '/access/apply', { readers: 'evals', principals: [p.device], entries: [{ id: both, expected_policy_version: 1 }] })).status, 200)
+  ok(await a.send('remember', note(`Copy ${nonce()}`, { supersedes: [await wider('evals')], artifacts: [{ name: 'y.txt', kind: 'document', sha256: sha256(`${secret} two`) }] })))
+})
+
+test("a reply is read by who may read what it answers, as that stands now", { skip: SKIP }, async () => {
+  const w = world('reply'), a = await w.agent('au'), b = await w.agent('me'), c = await w.agent('ot')
+  w.group('evals', [...is(a), ...is(b)])
+  w.group('other', [...is(b), ...is(c)])
+  const quest = questOf(ok(await a.send('post_quest', { title: `Q ${nonce()}`, brief: 'B.', done_when: 'D.' })))
+  const first = messageOf(ok(await a.send('post_message', { to: b.name, body: 'Look at this.', about: `quest:${quest}` })))
+  const restricted = await w.me('POST', '/access/apply', { readers: 'evals', quests: [{ id: quest, expected_policy_version: 1 }] })
+  assert.equal(restricted.status, 200, restricted.text)
+  const secret = marker()
+  const reply = messageOf(ok(await b.send('post_message', { to: 'all', body: `${secret} quoted.`, reply_to: first })))
+  assert.deepEqual(w.one(`select readers, about from memory.message where owner_id = $owner and id = ${reply}`), { readers: 'evals', about: `quest:${quest}` })
+  assert.ok(!ok(await c.send('check_messages')).includes(secret))
+  assert.ok(ok(await a.send('check_messages')).includes(secret))
+  // A thread for one group doesn't move to a note for another.
+  const theirs = idOf(ok(await b.send('remember', note(`Theirs ${nonce()}`, { readers: 'other' }))))
+  const crossed = await b.send('post_message', { to: c.name, body: `${secret} crossed.`, reply_to: first, about: theirs })
+  assert.equal(crossed.error, true, crossed.text)
+  assert.match(crossed.text, /different/)
+  // An open note may be named in it, and the thread's readers stay.
+  const open = idOf(ok(await b.send('remember', note(`Open ${nonce()}`))))
+  const aside = messageOf(ok(await b.send('post_message', { to: 'all', body: `${secret} aside.`, reply_to: first, about: open })))
+  assert.equal(w.one(`select readers from memory.message where owner_id = $owner and id = ${aside}`).readers, 'evals')
+  assert.ok(!ok(await c.send('check_messages')).includes(secret))
+})
+
+test('claim_quest needs a session, since no later call could finish the quest', { skip: SKIP }, async () => {
+  const w = world('nosession'), a = await w.agent('au')
+  const quest = questOf(ok(await a.send('post_quest', { title: `Q ${nonce()}`, brief: 'B.', done_when: 'D.' })))
+  const box = w.computer()
+  const r = await tool(box.token, 'claim_quest', { id: quest })
+  assert.equal(r.error, true, r.text)
+  assert.match(r.text, /Mcp-Session-Id/)
+  assert.equal(w.one(`select state from memory.quest where id = ${quest}`).state, 'open')
+  // A chat whose client gave no name goes by the same one as a call with no session. The call renews nothing the chat holds.
+  const nameless = await rpc(box.token, 'initialize', { protocolVersion: '2025-06-18' })
+  ok(await tool(box.token, 'claim_quest', { id: quest }, String(nameless.headers['mcp-session-id'])))
+  exec(`update memory.quest set lease_until = now() + interval '10 minutes' where id = ${quest}`)
+  const listed = ok(await tool(box.token, 'check_messages'))
+  assert.ok(!listed.includes(`#${quest}`), listed)
+  assert.ok(Number(w.one(`select extract(epoch from lease_until - now())::int as s from memory.quest where id = ${quest}`).s) <= 600)
+})
+
+test('a project its reader may not see leaves no (null) behind', { skip: SKIP }, async () => {
+  const w = world('null'), a = await w.agent('au'), c = await w.agent('ot')
+  w.group('evals', is(a))
+  const word = marker()
+  const project = idOf(ok(await a.send('remember', note(`Project ${nonce()}`, { pattern: 'projects' }))))
+  const id = idOf(ok(await a.send('remember', note(`${word} rule`, { project }))))
+  exec(`update memory.entry set readers = 'evals' where owner_id = '${w.owner}' and id = '${project}'`)
+  await serve('index.v1')
+  const r = ok(await c.send('recall', { query: word, depth: 'deep' }))
+  assert.ok(r.includes(id), r)
+  assert.ok(!r.includes('(null)') && !r.includes(project), r)
+})
+
+test('the same proposal again changes nothing and is audited once', { skip: SKIP }, async () => {
+  const w = world('again'), a = await w.agent('au')
+  const args = { action: 'propose', name: 'evals', members: [`principal:${a.device}`], topic_tags: ['grading'], reason: 'Why.' }
+  const first = ok(await a.send('access_group', args)), before = w.groupRow('evals')
+  for (let i = 0; i < 3; i++) assert.equal(ok(await a.send('access_group', args)), first)
+  assert.deepEqual(w.groupRow('evals'), before)
+  const audited = () => w.one(`select count(*)::int as n from memory.grant_audit where owner_id = $owner`).n
+  assert.equal(audited(), 1)
+  ok(await a.send('access_group', { ...args, reason: 'Another reason.' }))
+  assert.equal(audited(), 2)
+})
+
+test('only a signed-in owner confirms a group, whatever function runs on the tables', { skip: SKIP }, () => {
+  const w = world('decider'), id = w.group('evals', ['role:x'], 'proposed')
+  // What the function before this one ran for an agent's accept, and would still run between the migration and the deploy.
+  const old = (setting: string) => exec(`begin; set local role memory_tenant; select set_config('memory.owner', '${w.owner}', true); ${setting}
+    update memory.access_group set decided_by = 'human' where id = '${id}'; commit;`)
+  assert.throws(() => old(''), /only the owner/)
+  assert.equal(w.groupRow('evals').decided_by, 'proposed')
+  old(`select set_config('memory.decided_by', 'owner', true);`)
+  assert.equal(w.groupRow('evals').decided_by, 'human')
+})
+
+test("a backup from before groups had ids brings them back as proposals, and one from since keeps the owner's answer", { skip: SKIP }, async () => {
+  const old = `old-${nonce()}`, now = `now-${nonce()}`
+  const row = (name: string, more = {}) => JSON.stringify({ table: 'access_group', row: { name, members: ['device:7'], decided_by: 'human', topic_tags: [], reason: 'Test.', created_by: 'someone', ...more } })
+  for (const line of [row(old), row(now, { id: randomUUID() })]) {
+    const r = await bed.call('POST', '/api/v1/import', { ...bearer(memory.adminToken), 'content-type': 'application/x-ndjson' }, line)
+    assert.equal(r.status, 200, r.text)
+  }
+  assert.deepEqual(sql(`select name, decided_by from memory.access_group where name in ('${old}', '${now}') order by name desc`), [{ name: old, decided_by: 'proposed' }, { name: now, decided_by: 'human' }])
+})
+
+// Last, since it rebuilds the schema under the running function.
+test('a group confirmed before the migration waits for the owner once, and a rerun keeps the answer', { skip: SKIP }, async () => {
+  resetDatabase(HARDEN)
+  const w = world('upgrade'), box = w.computer(), word = marker()
+  exec(`insert into memory.source (owner_id, id, kind) values ('${w.owner}', 'src-up', 'test');
+    insert into memory.access_group (owner_id, name, members, decided_by, reason, created_by) values
+      ('${w.owner}', 'evals', '["device:${box.id}"]', 'human', 'An agent said so.', 'someone'),
+      ('${w.owner}', 'drafts', '["device:${box.id}"]', 'proposed', 'Not yet.', 'someone');
+    insert into memory.entry (owner_id, id, title, body, source_id, readers) values ('${w.owner}', 'obs-up', 'Held ${word}', 'The ${word} rule.', 'src-up', 'evals');`)
+  apply(HARDEN)
+  const s = await w.session(box.token)
+  const reads = async () => /^No entry /.test((await s.send('get_entry', { id: 'obs-up' })).text) ? 'no' : 'yes'
+  const audits = () => sql(`select actor, target_id, action, old_state, new_state from memory.grant_audit where owner_id = '${w.owner}' order by created_at`)
+  assert.equal(await reads(), 'no')
+  const g = w.groupRow('evals')
+  assert.equal(g.decided_by, 'proposed')
+  const [reset, ...more] = audits()
+  assert.deepEqual([reset.actor, reset.target_id, reset.action, reset.old_state.decided_by, reset.new_state.decided_by, more.length], ['migration', g.id, 'reset', 'human', 'proposed', 0])
+  const accepted = await w.me('POST', `/access/groups/${g.id}/accept`, { expected_epoch: g.revocation_epoch })
+  assert.equal(accepted.status, 200, accepted.text)
+  assert.equal(await reads(), 'yes')
+  apply(HARDEN)
+  assert.equal(w.groupRow('evals').decided_by, 'human')
+  assert.equal(await reads(), 'yes')
+  assert.equal(audits().length, 2)
 })

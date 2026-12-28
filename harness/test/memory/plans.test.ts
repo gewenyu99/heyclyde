@@ -94,7 +94,7 @@ test('R50: the allowlist and comp move together', { skip: SKIP }, async () => {
     exec(`insert into memory.allowed_email (email, plan) values ('${email}', 'clyde');`)
     const token = jwt({ sub: id, email, client_id: 'claude-test', jti: randomUUID() })
     const call = (method: string, params: Record<string, unknown>) =>
-      request('POST', `${memory.url}/mcp`, { headers: { ...bearer(token), ...(method === 'initialize' ? {} : { 'mcp-session-id': 'one-chat' }) }, body: { jsonrpc: '2.0', id: 1, method, params }, timeoutMs: 60_000 })
+      request('POST', `${memory.url}/mcp`, { headers: bearer(token), body: { jsonrpc: '2.0', id: 1, method, params }, timeoutMs: 60_000 })
     assert.equal((await call('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'claude-ai' } })).status, 200)
     const comp = () => sql(`select plan, state from memory.entitlement where owner_id = '${id}'`)
     assert.deepEqual(comp(), [{ plan: 'clyde', state: 'comp' }])
@@ -103,6 +103,25 @@ test('R50: the allowlist and comp move together', { skip: SKIP }, async () => {
     assert.deepEqual(comp(), [])
     await lapse()
     assert.equal((await call('tools/call', { name: 'recall', arguments: { query: 'oolong' } })).status, 402)
+  } finally {
+    sql(`update memory.plan set seats = 1000 where id = 'free'`)
+  }
+})
+
+test('a chat opened before there was a plan is told to open a new one, not served as a stranger', { skip: SKIP }, async () => {
+  sql(`update memory.plan set seats = 0 where id = 'free'`)
+  try {
+    const o = owner('early')
+    const call = (method: string, params: Record<string, unknown>, session?: string) => request('POST', `${memory.url}/mcp`,
+      { headers: { ...bearer(o.token), ...(session ? { 'mcp-session-id': session } : {}) }, body: { jsonrpc: '2.0', id: 1, method, params }, timeoutMs: 60_000 })
+    const open = async () => String((await call('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'claude-ai' } })).headers['mcp-session-id'])
+    const recall = async (session: string) => (await call('tools/call', { name: 'recall', arguments: { query: 'oolong' } }, session)).status
+    const early = await open()
+    assert.equal(await recall(early), 402, 'the plan comes first')
+    exec(`insert into memory.entitlement (owner_id, provider, plan, state, event_at, current_period_end) values ('${o.id}', 'polar', 'clyde', 'paid', now(), now() + interval '20 days');`)
+    await lapse()
+    assert.equal(await recall(early), 404)
+    assert.equal(await recall(await open()), 200)
   } finally {
     sql(`update memory.plan set seats = 1000 where id = 'free'`)
   }

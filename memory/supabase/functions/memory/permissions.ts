@@ -81,7 +81,7 @@ export function questReadersSql(db: Sql, alias: string, agent: AgentScope) {
   const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
   if (agent.quarantined) return db`${col("readers")} is null`;
   return db`(${col("readers")} is null or ${col("readers_group")} = any(${agent.groupIds ?? []}::uuid[])
-    or (${col("readers")} = '@author' and ${col("posted_by")} = ${agent.name}::text and ${col("posted_device")} = ${agent.principal ?? null}::text))`;
+    or (${!agent.anonymous}::boolean and ${col("readers")} = '@author' and ${col("posted_by")} = ${agent.name}::text and ${col("posted_device")} = ${agent.principal ?? null}::text))`;
 }
 
 /** `and <quest readers rule>`, or nothing for the owner. */

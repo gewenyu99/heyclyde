@@ -1109,6 +1109,8 @@ async function importRows(req: Request) {
       delete row.read_by;
       legacy.push({ id: row.id, read_by: readBy });
     }
+    // Nor did groups have ids then, and an agent could confirm one itself, so it waits for the owner again as in the migration.
+    if (rec.table === "access_group" && !row.id && row.decided_by === "human") row.decided_by = "proposed";
     for (const [k, v] of Object.entries(row)) {
       if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 1 && "base64" in v) {
         row[k] = Uint8Array.from(atob((v as Row).base64), (c) => c.charCodeAt(0));

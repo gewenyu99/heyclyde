@@ -10,8 +10,14 @@ set lock_timeout = '5s';
 -- note in the cold archive, whose record never changes, still follows the owner's latest answer. memory.principal_policy holds
 -- what the owner says about one credential: its role tags, and whether it is quarantined. memory.grant_audit keeps every decision.
 --
--- Triggers write the grants from readers, so the function before this one keeps them right too. It can't propose a group between
--- this migration and its deploy, since the key it names in on conflict is gone: that call fails and writes nothing.
+-- Until now an agent could confirm a group itself, so 'human' on a row from before says nothing about who decided. Those groups go
+-- back to proposed, once, and wait for the owner at /me/access. From here on the table takes 'human' from no other route.
+--
+-- Deploy order: this migration, then the function, straight after. Triggers write the grants from readers, so the function before
+-- this one keeps them right in between. What it can't do is propose a group, since the key it names in on conflict is gone, or
+-- confirm one: both calls fail and write nothing. That key is dropped here and not in a later migration, because a deleted
+-- group's name can be used again only without it. Going back to that function is safe only while no group is deleted: it doesn't
+-- read deleted_at, and it matches groups by name.
 --
 -- Idempotent: safe to rerun.
 set search_path = memory, extensions, public;
@@ -35,6 +41,15 @@ create unique index if not exists access_group_active_name on memory.access_grou
 
 create or replace function memory.access_group_guard() returns trigger language plpgsql as $$
 begin
+  -- The function's own role confirms a group only on the owner's route, which says so for that one transaction. A restore runs as
+  -- postgres and brings the answers it has.
+  if new.decided_by = 'human' and current_user = 'memory_tenant' and coalesce(current_setting('memory.decided_by', true), '') <> 'owner'
+      and (tg_op = 'INSERT' or old.decided_by <> 'human') then
+    raise exception 'only the owner confirms access group %', new.name using errcode = '42501';
+  end if;
+  if tg_op = 'INSERT' then
+    return new;
+  end if;
   if new.id <> old.id or new.owner_id <> old.owner_id or new.name <> old.name then
     raise exception 'an access group keeps its id, owner and name' using errcode = '23514';
   end if;
@@ -47,8 +62,7 @@ begin
   new.revocation_epoch := greatest(new.revocation_epoch, old.revocation_epoch + 1);
   return new;
 end $$;
-drop trigger if exists access_group_guard on memory.access_group;
-create trigger access_group_guard before update on memory.access_group for each row execute function memory.access_group_guard();
+-- The trigger is made further down, once the groups an agent may have confirmed are proposals again: it forbids that change.
 
 -- ---------------------------------------------------------------- new owned tables
 -- A restricted entry's readers, live or archived. No foreign key to entry: the archive deletes the entry and this row stays.
@@ -103,6 +117,25 @@ begin
 end $$;
 drop trigger if exists grant_audit_immutable on memory.grant_audit;
 create trigger grant_audit_immutable before update on memory.grant_audit for each row execute function memory.grant_audit_immutable();
+
+/* The guard's trigger marks that this ran. Without it no owner has answered at /me/access yet, so every 'human' is an agent's word.
+   With it, each is the owner's and stays. */
+do $$
+begin
+  if not exists (select 1 from pg_trigger where tgrelid = 'memory.access_group'::regclass and tgname = 'access_group_guard') then
+    with was as (select owner_id, id, name, members, topic_tags, revocation_epoch from memory.access_group where decided_by = 'human' for update),
+      back as (update memory.access_group g set decided_by = 'proposed', revocation_epoch = g.revocation_epoch + 1, updated_at = now()
+        from was where g.owner_id = was.owner_id and g.id = was.id)
+    insert into memory.grant_audit (owner_id, actor, target_type, target_id, action, old_state, new_state, reason)
+      select owner_id, 'migration', 'group', id::text, 'reset',
+        jsonb_build_object('name', name, 'members', members, 'topic_tags', to_jsonb(topic_tags), 'decided_by', 'human', 'revocation_epoch', revocation_epoch, 'deleted', false),
+        jsonb_build_object('name', name, 'members', members, 'topic_tags', to_jsonb(topic_tags), 'decided_by', 'proposed', 'revocation_epoch', revocation_epoch + 1, 'deleted', false),
+        'Confirmed before only the owner could confirm a group.'
+      from was;
+  end if;
+end $$;
+drop trigger if exists access_group_guard on memory.access_group;
+create trigger access_group_guard before insert or update on memory.access_group for each row execute function memory.access_group_guard();
 
 -- Owned like every table an owner's agents write (R48). An audit row can be added and read, never changed, and only the deletion
 -- of the whole account, which runs as postgres, removes one.
@@ -172,15 +205,10 @@ begin
       where owner_id = new.owner_id and entry_id = new.id and policy_version <> new.policy_version;
     return null;
   end if;
-  if tg_op = 'INSERT' then
-    if new.readers is null and not exists (select 1 from memory.entry_access_policy where owner_id = new.owner_id and entry_id = new.id) then
-      return null;
-    end if;
-    -- A policy written ahead of its entry stands: a replacement copies its predecessor's, and a restore brings its own.
-    if exists (select 1 from memory.entry_access_policy where owner_id = new.owner_id and entry_id = new.id
-        and readers is not distinct from new.readers) then
-      return null;
-    end if;
+  -- A policy that is there before its entry stands: a restore brought it, or the owner's answer outlived the note in the archive.
+  if tg_op = 'INSERT' and (new.readers is null
+      or exists (select 1 from memory.entry_access_policy where owner_id = new.owner_id and entry_id = new.id)) then
+    return null;
   end if;
   if new.readers is not null and new.readers <> '@author' then
     select g.id into gid from memory.access_group g where g.owner_id = new.owner_id and g.name = new.readers and g.deleted_at is null;
@@ -200,6 +228,20 @@ end $$;
 drop trigger if exists entry_policy_sync on memory.entry;
 create trigger entry_policy_sync after insert or update of readers, policy_version on memory.entry
   for each row execute function memory.sync_entry_policy();
+
+/* An entry written under an id that has a policy takes that policy's readers and version, whatever the write says. */
+create or replace function memory.keep_entry_policy() returns trigger language plpgsql as $$
+declare kept record;
+begin
+  select readers, policy_version into kept from memory.entry_access_policy where owner_id = new.owner_id and entry_id = new.id;
+  if found then
+    new.readers := kept.readers;
+    new.policy_version := kept.policy_version;
+  end if;
+  return new;
+end $$;
+drop trigger if exists entry_policy_kept on memory.entry;
+create trigger entry_policy_kept before insert on memory.entry for each row execute function memory.keep_entry_policy();
 
 create or replace function memory.bind_readers_group() returns trigger language plpgsql as $$
 begin

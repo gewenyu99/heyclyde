@@ -765,23 +765,41 @@ const AGENT = /^[a-z0-9_-]{1,40}$/;
 const REDELIVER_MINUTES = 30;
 const given = (v: unknown) => v !== undefined && v !== null && v !== "";
 
+/** Who may read what a message is about, as it stands now: a quest, or a note, archived or not. */
+async function readersOf(db: Sql, about: string | null): Promise<[string | null, string | null]> {
+  const quest = /^quest:(\d{1,15})$/.exec(about ?? "");
+  const [r] = !about ? [] : quest ? await db`select readers, readers_group from memory.quest where id = ${Number(quest[1])}`
+    : await db`select readers, group_id as readers_group from memory.entry_access_policy where owner_id = memory.owner_default() and entry_id = ${about}`;
+  return [r?.readers ?? null, r?.readers ? r.readers_group ?? null : null];
+}
+
 /** What a message replies to and is about, each checked, and who they name when the sender names no one: the other side
  * of the message it replies to, else the entry's writer, or the quest's poster and claimer. mine is every name the sender
  * sends and reads as, so "sent or received" covers its family mailbox too. */
 async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw: unknown, scope: AgentScope) {
   let replyTo: number | null = null, about: string | null = null, named: string[] = [];
   let readers: string | null = null, group: string | null = null;
+  // A message has one set of readers, so one that answers a thread and names an item, each restricted, needs them to be the same.
+  const narrow = (to: string | null, id: string | null) => {
+    if (!to) return;
+    if (readers && (readers !== to || String(group) !== String(id ?? null))) {
+      throw new Refused(`#${replyTo} and ${about} have different readers, so one message can't be about both. Send two.`);
+    }
+    [readers, group] = [to, id ?? null];
+  };
   if (given(replyRaw)) {
     const t = typeof replyRaw === "string" ? replyRaw.trim().replace(/^#/, "") : replyRaw;
     const id = typeof t === "number" ? t : typeof t === "string" && /^\d{1,15}$/.test(t) ? Number(t) : NaN;
     if (!Number.isSafeInteger(id) || id <= 0) throw new Refused("reply_to takes a message id, like 12, from check_messages.");
-    const [m] = await db`select m.sender, m.recipient, m.readers, m.readers_group from memory.message m where m.id = ${id}
+    const [m] = await db`select m.sender, m.recipient, m.about, m.readers, m.readers_group from memory.message m where m.id = ${id}
       ${andMessageReadersSql(db, scope)}
       and (m.sender = any(${mine}::text[]) or exists (select 1 from memory.message_delivery d
         where d.owner_id = m.owner_id and d.message_id = m.id and d.recipient = any(${mine}::text[])))`;
     if (!m) throw new Refused(`No message #${id} that you sent or received.`);
     replyTo = id;
-    [readers, group] = [m.readers ?? null, m.readers_group ?? null];
+    // It's about what the message it answers is about, so whoever may read that, now and later, is who reads the reply.
+    about = m.about ?? null;
+    [readers, group] = m.readers ? [m.readers, m.readers_group ?? null] : await readersOf(db, about);
     // A reply to my own message follows it up with its recipients. A recipient list is stored as "a, b".
     named = mine.includes(m.sender) ? String(m.recipient).split(", ") : [m.sender];
   }
@@ -793,7 +811,7 @@ async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw
       const [q] = await db`select id, posted_by, posted_device, claimed_by, state, readers, readers_group from memory.quest where id = ${Number(quest[1])}`;
       if (!q || !questReadable(scope, q)) throw new Refused(`No quest #${quest[1]}.`);
       about = `quest:${q.id}`;
-      if (q.readers) [readers, group] = [q.readers, q.readers_group ?? null];
+      narrow(q.readers, q.readers_group);
       found = [q.posted_by, ...(q.state === "claimed" && q.claimed_by ? [q.claimed_by] : [])];
     } else {
       const [e] = !a ? [] : await db`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability,
@@ -803,7 +821,7 @@ async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw
         where e.owner_id = memory.owner_default() and e.id = ${a}`;
       if (!e || !canReadEntry(scope, e)) throw new Refused(`about takes an entry id you can read or quest:<n>, and ${a || "it"} is neither.`);
       about = a;
-      if (e.readers) [readers, group] = [e.readers, e.group_id ?? null];
+      narrow(e.readers, e.group_id);
       found = e.agent ? [e.agent] : [];
     }
     if (replyTo === null) named = found;

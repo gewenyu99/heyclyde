@@ -25,6 +25,9 @@ export type AgentScope = {
   granted?: Set<string>;
   /** The owner shut this credential out of everything restricted, its own items included. */
   quarantined?: boolean;
+  /** Its name is one another chat on this credential could go by just as well: it gave none, or it gave a registered agent's
+   * without being it. No @author item is its own. */
+  anonymous?: boolean;
 } | null;
 
 export type EntryMeta = {
@@ -123,19 +126,19 @@ export function entryReadable(agent: AgentScope, entry: EntryMeta): boolean {
   if (entry.id && agent.granted?.has(String(entry.id))) return true;
   if (entry.readers !== "@author") return inItsGroup(agent, entry);
   const p = entry.provenance as { agent?: string | null; device?: string | null } | null | undefined;
-  return typeof p === "object" && p !== null && p.agent === agent.name && Boolean(p.device) && p.device === agent.principal;
+  return !agent.anonymous && typeof p === "object" && p !== null && p.agent === agent.name && Boolean(p.device) && p.device === agent.principal;
 }
 
 /** The access-group rule for a quest: open, or the caller is in the group it names, or posted it when it's @author. Every query
  * whose rows reach this must select readers, readers_group, posted_by and posted_device. */
 export function questReadable(
-  agent: { name: string; principal?: string | null; groupIds?: string[]; quarantined?: boolean } | null,
+  agent: { name: string; principal?: string | null; groupIds?: string[]; quarantined?: boolean; anonymous?: boolean } | null,
   quest: QuestMeta,
 ): boolean {
   if (!agent || quest.readers === null || quest.readers === undefined) return true;
   if (agent.quarantined) return false;
   if (quest.readers !== "@author") return inItsGroup(agent, quest);
-  return quest.posted_by === agent.name && Boolean(quest.posted_device) && quest.posted_device === agent.principal;
+  return !agent.anonymous && quest.posted_by === agent.name && Boolean(quest.posted_device) && quest.posted_device === agent.principal;
 }
 
 /** Whether an agent may read an entry under optional explicit recall filters.

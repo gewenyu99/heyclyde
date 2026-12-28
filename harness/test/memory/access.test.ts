@@ -235,7 +235,7 @@ test('@author leaves a note to its author alone, and a deleted group leaves one 
   const { author, member, other, group } = await trio()
   const m = marker()
   const w = ok(await author.send('remember', note(`${m} draft`, { body: `${m} mine alone.`, readers: '@author' })))
-  assert.equal(lastLine(w), `Visible to: only you (${author.name}).`)
+  assert.equal(lastLine(w), `Visible to: only ${author.name} on this credential.`)
   const id = idOf(w)
   assert.match(ok(await author.send('get_entry', { id })), /mine alone/)
   for (const reader of [member, other]) assert.match((await reader.send('get_entry', { id })).text, /^No entry /)
@@ -263,7 +263,7 @@ test('readers "ask": saved for the author with the question to ask, every time',
   assert.equal(sql(`select readers from memory.entry where id = '${id}'`)[0].readers, '@author')
   assert.match(asked, /Ask the person who should read notes about/)
   assert.match(asked, /access_group \{action: "propose"/)
-  assert.equal(lastLine(asked), `Visible to: only you (${author.name}) until the person answers.`)
+  assert.equal(lastLine(asked), `Visible to: only ${author.name} on this credential until the person answers.`)
   assert.match((await member.send('get_entry', { id })).text, /^No entry /)
 
   // A proposed group with the topic isn't the person's answer, so it's asked again.

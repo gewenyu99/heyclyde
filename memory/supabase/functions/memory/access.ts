@@ -11,7 +11,7 @@ import { Refused } from "./core/write-rules.ts";
 
 export { AUTHOR_ONLY };
 /** What the owner's answers open to one credential: the groups it is in, and the restricted entries granted to it. */
-export type Access = { groupIds: string[]; granted: Set<string>; quarantined: boolean };
+export type Access = { groupIds: string[]; granted: Set<string>; quarantined: boolean; anonymous: boolean };
 
 const s = (v: unknown) => typeof v === "string" ? v : "";
 // Control characters but newline and tab, NUL included, which Postgres refuses.
@@ -34,20 +34,27 @@ const callerSql = (db: Sql, principal: string) => db`me as (
     select g.id, g.name from memory.access_group g, me where g.owner_id = memory.owner_default() and g.decided_by = 'human'
       and g.deleted_at is null and not me.quarantined and g.members ?| me.selectors)`;
 
+/** What a client that gave no name is called, so any number of chats go by it. */
+const NAMELESS = "agent";
+
 /** What this caller's scope carries to every read. `name` counts only for its own @author notes, which it must also have
- * written from this same credential. One statement, since every recall runs it. */
-export async function accessOf(db: Sql, name: string, principal: string): Promise<Access> {
+ * written from this same credential. An unregistered caller only says its name, so one that says no name, or the name of an agent
+ * registered on this credential, owns nothing (anonymous). One statement, since every recall runs it. */
+export async function accessOf(db: Sql, name: string, principal: string, registered = true): Promise<Access> {
   const [r] = await db`with ${callerSql(db, principal)},
+    said as (select not ${registered}::boolean and (${name}::text = ${NAMELESS} or exists (select 1 from memory.agent a
+      where a.owner_id = memory.owner_default() and a.name = ${name} and (a.registered_by = ${principal}
+        or exists (select 1 from memory.agent_binding b where b.owner_id = a.owner_id and b.agent = a.name and b.principal = ${principal})))) as anonymous),
     open as (
       select g.entry_id from memory.entry_grant g, me where g.owner_id = memory.owner_default() and not me.quarantined
         and (g.source = ${"principal:" + principal} or g.source in (select 'group:' || id from mine))
-      union select g.entry_id from memory.entry_grant g cross join me
+      union select g.entry_id from memory.entry_grant g cross join me cross join said
         join memory.entry_access_policy a on a.owner_id = g.owner_id and a.entry_id = g.entry_id and a.readers = '@author'
         join memory.entry_provenance p on p.owner_id = g.owner_id and p.entry_id = g.entry_id and p.agent = ${name} and p.device = ${principal}
-        where g.owner_id = memory.owner_default() and g.source = '@author' and not me.quarantined)
-    select me.quarantined, (select coalesce(array_agg(id::text), '{}') from mine) as groups,
-      (select coalesce(array_agg(entry_id), '{}') from open) as granted from me`;
-  return { groupIds: r.groups, granted: new Set(r.granted as string[]), quarantined: r.quarantined };
+        where g.owner_id = memory.owner_default() and g.source = '@author' and not me.quarantined and not said.anonymous)
+    select me.quarantined, said.anonymous, (select coalesce(array_agg(id::text), '{}') from mine) as groups,
+      (select coalesce(array_agg(entry_id), '{}') from open) as granted from me, said`;
+  return { groupIds: r.groups, granted: new Set(r.granted as string[]), quarantined: r.quarantined, anonymous: r.anonymous };
 }
 
 /** The scope of a caller that never registered. It said nothing of its realm, so it reads what is general, the project of the
@@ -56,7 +63,7 @@ export async function accessOf(db: Sql, name: string, principal: string): Promis
 export async function unregisteredScope(db: Sql, name: string, principal: string, sessionRepo: string | null = null, service = false): Promise<AgentScope> {
   return {
     name, context: service ? "both" : "general", computer: null, projects: [], agentType: "other", strictProjects: !service, sessionRepo, principal,
-    ...await accessOf(db, name, principal),
+    ...await accessOf(db, name, principal, false),
   };
 }
 
@@ -65,14 +72,19 @@ async function group(db: Sql, name: string): Promise<Row | null> {
   return g ?? null;
 }
 
-/** The writer, as its credential. */
-export type Caller = { name: string; principal: string };
+/** The writer, as its credential. anonymous: no @author item or proposal under its name is its own (accessOf). */
+export type Caller = { name: string; principal: string; anonymous?: boolean };
 
 /** The line every remember and post_quest reply ends with: who can read what was just written. It names the group and never
  * its members, and says so when the writer itself can't read the item back. */
 export async function visibleLine(db: Sql, readers: string | null, writer: Caller, asked = false): Promise<string> {
   if (readers === null) return "Visible to: all your agents.";
-  if (readers === AUTHOR_ONLY) return `Visible to: only you (${writer.name})${asked ? " until the person answers" : ""}.`;
+  if (readers === AUTHOR_ONLY && writer.anonymous) {
+    return writer.name === NAMELESS ? "Visible to: only the person. Your app gave no session or name to tell this chat from another, so you can't read this back."
+      : `Visible to: only the registered agent ${writer.name} on this credential. You haven't registered as it, so you can't read this back.`;
+  }
+  // Whoever connects with the same credential and gives this name is the writer too, so it says so rather than "only you".
+  if (readers === AUTHOR_ONLY) return `Visible to: only ${writer.name} on this credential${asked ? " until the person answers" : ""}.`;
   const g = await group(db, readers);
   if (!g) return `Visible to: only the person: group ${readers} no longer exists.`;
   if (g.decided_by !== "human") return `Visible to: only the person until they confirm access group ${readers}. Then the agents in it read this.`;
@@ -144,7 +156,7 @@ export async function accessGroup(who: Caller, args: Record<string, unknown>): P
 async function list(db: Sql, who: Caller) {
   const mine = await db`with ${callerSql(db, who.principal)} select name from mine order by name`;
   const proposed = await db`select name from memory.access_group where owner_id = memory.owner_default() and decided_by = 'proposed'
-    and deleted_at is null and created_by = ${who.name} and created_principal = ${who.principal} order by name`;
+    and deleted_at is null and created_by = ${who.name} and created_principal = ${who.principal} and not ${Boolean(who.anonymous)}::boolean order by name`;
   if (!mine.length && !proposed.length) {
     return 'You are in no access group. access_group {action: "propose"} drafts one for the person to confirm.';
   }
@@ -163,16 +175,22 @@ async function propose(db: Sql, who: Caller, args: Record<string, unknown>) {
   if (reason.length > 500) errs.push(`reason is ${reason.length} characters. The most is 500.`);
   if (errs.length) throw new Refused(errs.join("\n"));
   // One statement, so two proposals at once can't both take the name. Only the agent that proposed a group, on the credential it
-  // used then, changes it, and nobody changes one the person decided.
+  // used then, changes it, and nobody changes one the person decided. The same proposal again writes nothing.
   const [row] = await db`insert into memory.access_group (name, members, decided_by, topic_tags, reason, created_by, created_principal)
     values (${name}, ${db.json(members)}, 'proposed', ${topics}::text[], ${reason}, ${who.name}, ${who.principal})
     on conflict (owner_id, name) where deleted_at is null do update set members = excluded.members, topic_tags = excluded.topic_tags,
       reason = excluded.reason, updated_at = now()
       where memory.access_group.decided_by = 'proposed' and memory.access_group.created_by = excluded.created_by
-        and memory.access_group.created_principal = excluded.created_principal
+        and memory.access_group.created_principal = excluded.created_principal and not ${Boolean(who.anonymous)}::boolean
+        and (memory.access_group.members, memory.access_group.topic_tags, memory.access_group.reason)
+          is distinct from (excluded.members, excluded.topic_tags, excluded.reason)
     returning id, revocation_epoch`;
-  if (!row) throw new Refused(`Access group ${name} is taken: the person decided it, or another agent proposed it. Propose another name.`);
-  await audit(db, `agent:${who.name}@${who.principal}`, "group", String(row.id), "propose", null,
+  if (!row) {
+    const [same] = who.anonymous ? [] : await db`select 1 from memory.access_group where owner_id = memory.owner_default() and name = ${name}
+      and deleted_at is null and decided_by = 'proposed' and created_by = ${who.name} and created_principal = ${who.principal}
+      and members = ${db.json(members)} and topic_tags = ${topics}::text[] and reason = ${reason}`;
+    if (!same) throw new Refused(`Access group ${name} is taken: the person decided it, or another agent proposed it. Propose another name.`);
+  } else await audit(db, `agent:${who.name}@${who.principal}`, "group", String(row.id), "propose", null,
     { name, members, topic_tags: topics, decided_by: "proposed", revocation_epoch: Number(row.revocation_epoch) }, reason);
   const what = topics.length ? `notes and quests about ${topics.join(", ")}` : "some notes and quests";
   return `Proposed access group ${name}. Nobody reads through it until the person confirms it. Ask them this, word for word:\n\n` +

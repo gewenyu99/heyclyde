@@ -56,7 +56,7 @@ export const INSTRUCTIONS = "Clyde keeps one set of notes for all of a person's 
   "Notes and quests are open to all of the person's agents by default. One that some agents should not read (evaluator-only " +
   "material, an independent review, anything the person said to keep from a worker) takes readers in remember or post_quest: " +
   "an access group, or @author. When unsure who should see it, readers \"ask\" with an audience tag saves it for its writer " +
-  "alone, and the agent asks the person, proposing a grouping with access_group. Only the person confirms one.";
+  "on this credential, and the agent asks the person, proposing a grouping with access_group. Only the person confirms one.";
 
 const str = (description: string) => ({ type: "string", description });
 const int = (description: string) => ({ type: "integer", description });
@@ -227,7 +227,8 @@ export const TOOLS = [
       "long: true lets a body past 500 characters through.\n" +
       "readers: optional. A note is open to all the person's agents. When some shouldn't read it (evaluator-only material, an " +
       "independent review, anything the person said to keep from a worker), pass an access group's name, or @author for this " +
-      "agent alone. When unsure, pass \"ask\" with audience, a short topic tag, and ask the person who should see it, " +
+      "agent on this credential. Agents on one computer or in one app share its credential, so @author keeps a note from the others, " +
+      "not from one that registers this agent's name there. When unsure, pass \"ask\" with audience, a short topic tag, and ask the person who should see it, " +
       "proposing a grouping (access_group). A replacement keeps the readers of the note it supersedes: only the person changes them.\n" +
       "Returns the entry's id, each artifact's sha256, and who can read it.",
     inputSchema: {
@@ -422,7 +423,7 @@ export const TOOLS = [
     description: "Takes a quest from the board, so no other agent works on it. The claim is a lease, 4 hours unless " +
       "lease_minutes says otherwise. Any Clyde tool this agent uses renews it, up to 8 hours past its last update_quest, and " +
       "if it runs out the quest goes back on the board. The reply " +
-      "has the brief, done_when, the artifacts and the latest notes. Only one chat can hold a quest.",
+      "has the brief, done_when, the artifacts and the latest notes. Only one chat can hold a quest, so claiming needs an MCP session.",
     inputSchema: {
       type: "object", required: ["id"],
       properties: { id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 240") },
@@ -488,7 +489,7 @@ export const TOOLS = [
       "propose {name, members, topic_tags, reason}: drafts a group and returns the question to put to the person word for word. " +
       "Nobody reads through it until they confirm it. members are selectors for what Clyde itself verified: " +
       "principal:<computer name, as a note's provenance shows it, or oauth:client id>, device:<id>, or role:<tag> for a tag the " +
-      "person gave. An agent's own name, type or harness can't be one. Only the agent that proposed a group can change its proposal.",
+      "person gave. An agent's own name, type or harness can't be one. Only the agent that proposed a group, on this credential, can change its proposal.",
     inputSchema: {
       type: "object", required: ["action"],
       properties: {
@@ -541,6 +542,8 @@ type Profile = {
 type Call = {
   session: string; client: string | null; agent: Profile | null; sessionRepo: string | null;
   principal: string; physicalDevice:boolean; args: Record<string, any>; note: string; entitlement?: Verdict;
+  /** Whether the call named an open session. Without one, no later call can be told to come from the same chat. */
+  chat: boolean;
   /** What this caller may read: its R70 scope and its access groups (callerScope). */
   scope: AgentScope;
 };
@@ -747,6 +750,7 @@ const questor = (c: Call): quests.Who => ({
   harness: c.agent?.harness ?? c.client ?? null, deviceId: c.agent?.device_id ?? null,
   strictProjects: c.agent?.strict_projects ?? false, sessionRepo: c.sessionRepo,
   groupIds: c.scope?.groupIds ?? [], granted: c.scope?.granted ?? new Set(), quarantined: Boolean(c.scope?.quarantined),
+  anonymous: Boolean(c.scope?.anonymous),
 });
 
 function recallFilter(args: Record<string, unknown>): EntryFilter {
@@ -821,7 +825,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       ...(r.similar ? [nearDupLine(r.similar)] : []),
       ...r.blobs.map((b: { name: string; sha256: string; kind: string; size: number }) => `Blob ${b.name}: ${b.sha256} (${b.kind}, ${b.size} bytes)`),
       "Keyword search finds it now. Vector search finds it after the next embedding sync.",
-      await access.readersNote(sql, { ...asked, readers: r.readers, asked: asked.asked && r.readers === access.AUTHOR_ONLY }, { name: me, principal: c.principal }, { entry: r.id }),
+      await access.readersNote(sql, { ...asked, readers: r.readers, asked: asked.asked && r.readers === access.AUTHOR_ONLY }, { name: me, principal: c.principal, anonymous: c.scope?.anonymous }, { entry: r.id }),
     ].join("\n");
   },
   feedback: ({ session, args }) => service.agentFeedback(session, args),
@@ -850,24 +854,29 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   },
   // Older servers must refuse a restart instead of interpreting it as an unconditional release.
   restart_quest: (c) => pile.restartQuest({ desk: atDesk(c), who: questor(c) }, c.args),
-  claim_quest: (c) => quests.claimQuest(questor(c), c.args),
+  claim_quest: (c) => {
+    if (!c.chat) {
+      throw new Refused("claim_quest needs a session: send initialize, then its Mcp-Session-Id with every request. " +
+        "A claim belongs to one chat, and without a session none of your later requests could report on the quest or finish it.");
+    }
+    return quests.claimQuest(questor(c), c.args);
+  },
   update_quest: (c) => quests.updateQuest(questor(c), c.args),
   complete_quest: (c) => quests.completeQuest(questor(c), c.args),
   abandon_quest: (c) => quests.abandonQuest(questor(c), c.args),
-  access_group: (c) => access.accessGroup({ name: nameOf(c), principal: c.principal }, c.args),
+  access_group: (c) => access.accessGroup({ name: nameOf(c), principal: c.principal, anonymous: c.scope?.anonymous }, c.args),
 };
 
 type RpcMessage = { jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
 const result = (id: RpcMessage["id"], value: unknown) => ({ jsonrpc: "2.0", id, result: value });
 const error = (id: RpcMessage["id"], code: number, message: string) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
 
-/** The client name a session gave at initialize, and the agent it is. A session opened under another credential is no one:
- * its id is not a bearer token. */
-async function sessionOf(
-  session: string | null,
-  principal: string,
-): Promise<{ client: string | null; agent: Profile | null; sessionRepo: string | null; ui: boolean }> {
-  if (!session) return { client: null, agent: null, sessionRepo: null, ui: false };
+type Known = { found: boolean; client: string | null; agent: Profile | null; sessionRepo: string | null; ui: boolean };
+
+/** The client name a session gave at initialize, and the agent it is. A session opened under another credential isn't found:
+ * its id is not a bearer token. No session is no one, and never guessed to be the credential's newest. */
+async function sessionOf(session: string | null, principal: string): Promise<Known> {
+  if (!session) return { found: false, client: null, agent: null, sessionRepo: null, ui: false };
   const [row] = await sql`select c.client, c.principal, c.ui,
       c.session_context, c.session_projects, c.session_computer, c.session_strict_projects,
       to_jsonb(a) as aj,
@@ -877,9 +886,10 @@ async function sessionOf(
     left join memory.mcp_session s on s.owner_id = c.owner_id and s.id = c.session_id
     where c.session_id = ${session}`;
   const aj = (row?.aj ?? null) as Record<string, any> | null;
-  const mine = row?.principal === principal && aj?.name;
+  const found = row?.principal === principal, mine = found && aj?.name;
   return {
-    client: row?.client ?? null,
+    found,
+    client: found ? row.client ?? null : null,
     agent: mine ? {
       name: aj!.name,
       context: row.session_context ?? aj!.context,
@@ -893,17 +903,9 @@ async function sessionOf(
       device_id: aj!.device_id !== null && aj!.device_id !== undefined ? Number(aj!.device_id) : null,
       strict_projects: row.session_strict_projects ?? aj!.strict_projects ?? false,
     } : null,
-    sessionRepo: (row?.principal === principal ? row?.session_repo : null) ?? null,
-    ui: row?.principal === principal && row?.ui === true,
+    sessionRepo: (found ? row.session_repo : null) ?? null,
+    ui: found && row.ui === true,
   };
-}
-
-/** Whether this request's client renders cards (R67): it said so at initialize, or says so on this request. */
-async function rendersCards(msg: RpcMessage, session: string | null, principal: string, userAgent: string | null) {
-  if (requestWantsUi(msg.params, userAgent)) return true;
-  if (!session) return false;
-  const [row] = await sql`select ui from memory.mcp_client where session_id = ${session} and principal = ${principal}`;
-  return row?.ui === true;
 }
 
 /** The origin a Storage download link comes from, so a card may show an image artifact. */
@@ -933,7 +935,8 @@ async function card(c: Parameters<typeof cardData>[0]): Promise<{ _meta: Record<
 
 const QUEST_TOOLS = new Set(["dispatch_quest", "move_quest", "start_quest", "restart_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
 
-async function answer(msg: RpcMessage, session: string | null, minted: { id?: string }, who: Principal, userAgent: string | null) {
+/** `at` is the request's session as it was read. A tools/call may change it, so the next one in a batch reads it again. */
+async function answer(msg: RpcMessage, session: string | null, at: { known: Known | null }, minted: { id?: string }, who: Principal, userAgent: string | null) {
   const id = msg.id;
   switch (msg.method) {
     case "initialize": {
@@ -964,7 +967,8 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
     case "ping":
       return result(id, {});
     case "tools/list":
-      return result(id, { tools: (await rendersCards(msg, session, who.device ?? who.role, userAgent)) ? uiTools(TOOLS) : TOOLS });
+      // R67: a client renders cards when it said so at initialize, or says so on this request.
+      return result(id, { tools: at.known?.ui || requestWantsUi(msg.params, userAgent) ? uiTools(TOOLS) : TOOLS });
     // R67: the cards. Only a client that renders them is told they exist, but reading one is harmless for anyone.
     case "resources/list":
       return result(id, { resources: uiResources() });
@@ -1022,7 +1026,8 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
       let nudge: { type: string; text: string }[] = [];
       let cards = false, badge: Badge | null = null, currentScope: AgentScope = null;
       try {
-        const known = await sessionOf(session, principal);
+        const known = at.known ?? await sessionOf(session, principal);
+        at.known = null;
         // Registration is gentle: an unregistered session works, and hears this after every reply until it registers.
         if (!known.agent && name !== "register_agent") nudge = [{ type: "text", text: NUDGE }];
         if (known.agent) {
@@ -1030,20 +1035,22 @@ async function answer(msg: RpcMessage, session: string | null, minted: { id?: st
             where owner_id = memory.owner_default() and name = ${known.agent.name} and last_seen < now() - interval '1 minute'`;
         }
         // R86: any call by the agent holding a claim renews its leases. A failure here never costs the call itself.
+        // One on a quest it may no longer read isn't renewed, so the agents that may get it back.
+        // A call with no session has one of its own (sid), so it renews nothing another chat holds.
+        currentScope = await callerScope({ agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client });
         leaseHolder = nameOf({ agent: known.agent, client: known.client });
         try {
-          held = await quests.renewLeases(leaseHolder, principal, session);
+          held = await quests.renewLeases(leaseHolder, principal, sid, currentScope);
         } catch (e) {
           console.error(e);
         }
         cards = known.ui || requestWantsUi(msg.params, userAgent);
         badge = badgeOf(known);
-        currentScope = await callerScope({ agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client });
         const args = msg.params?.arguments ?? {};
         const text = await run({
           session: sid, client: known.client, agent: known.agent, sessionRepo: known.sessionRepo,
           principal, physicalDevice:who.role==="device" && !!who.device && !who.device.startsWith("oauth:"), args, note: installNote(who), entitlement: who.entitlement,
-          scope: currentScope,
+          chat: session !== null, scope: currentScope,
         });
         // R67: the text is what it always was. A card-rendering client also gets the card's data, in _meta, which the
         // model never reads. A registration's card shows the agent it just became.
@@ -1083,20 +1090,24 @@ export async function handle(req: Request, who: Principal): Promise<Response> {
   } catch {
     return Response.json(error(null, -32700, "Parse error"), { status: 400 });
   }
-  const session = req.headers.get("mcp-session-id");
+  const messages = Array.isArray(body) ? body : [body];
+  // initialize opens a session, whatever id a client still sends with it.
+  const session = messages.some((m) => m?.method === "initialize") ? null : req.headers.get("mcp-session-id");
   const userAgent = req.headers.get("user-agent");
   const minted: { id?: string } = {};
   const batch = Array.isArray(body);
   const replies = [];
-  // An app's sessions all share one credential, so without its session id a call can't be told apart from another chat's. It's told
-  // so, and never guessed to be the newest one.
-  if (!session && (who.device ?? "").startsWith("oauth:") && (batch ? body as RpcMessage[] : [body as RpcMessage]).some((m) => m?.method !== "initialize")) {
-    return Response.json(error(null, -32600, "Missing Mcp-Session-Id. Send initialize first, then its session id with every call."), { status: 400 });
+  // A session id that isn't this credential's, or was purged, is the 404 that tells an MCP client to initialize again. Served, it
+  // would be an unregistered caller that sees less and is never told. Whoever can't use memory yet (R38) has no session stored, and
+  // keeps getting its 402. A call with no session id is served as no one (sessionOf).
+  const at: { known: Known | null } = { known: who.denied ? null : await sessionOf(session, who.device ?? who.role) };
+  if (session && at.known && !at.known.found) {
+    return Response.json(error(null, -32001, "Session not found. Send initialize again, then its Mcp-Session-Id with every request."), { status: 404 });
   }
-  for (const msg of batch ? body as RpcMessage[] : [body as RpcMessage]) {
+  for (const msg of messages) {
     let reply;
     try {
-      reply = await answer(msg, session, minted, who, userAgent);
+      reply = await answer(msg, session, at, minted, who, userAgent);
     } catch (e) {
       if (e instanceof limits.Limited) return e.response;
       throw e;

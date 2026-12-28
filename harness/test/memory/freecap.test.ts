@@ -100,7 +100,7 @@ test('R74: free_open off gives no seat', { skip: SKIP }, async () => {
     assert.equal(sql(`select free_slot from memory.account where owner_id = '${u.id}'`)[0].free_slot, false)
     await lapse()
     const r = await request('POST', `${memory.url}/mcp`, {
-      headers: { ...bearer(u.token), 'mcp-session-id': 'one-chat' }, timeoutMs: 60_000,
+      headers: bearer(u.token), timeoutMs: 60_000,
       body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'recall', arguments: { query: 'oolong' } } },
     })
     assert.equal(r.status, 402, r.text)
@@ -191,7 +191,7 @@ test('R75: free seats scale as N per M paid users (Clyde is 1st paid user) and s
     const rejected = batch1.find((u) => !sql(`select free_slot from memory.account where owner_id = '${u.id}'`)[0].free_slot)!
     await lapse()
     const denied = await request('POST', `${memory.url}/mcp`, {
-      headers: { ...bearer(rejected.token), 'mcp-session-id': 'one-chat' }, timeoutMs: 60_000,
+      headers: bearer(rejected.token), timeoutMs: 60_000,
       body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'recall', arguments: { query: 'oolong' } } },
     })
     assert.equal(denied.status, 402, denied.text)
@@ -217,13 +217,13 @@ test('R75: free monthly spend pool, per-user token cap, and quest-board gate sto
     assert.equal(sql(`select free_slot from memory.account where owner_id = '${u.id}'`)[0].free_slot, true)
     // Quest board is paid-only on free.
     const quest = await request('POST', `${memory.url}/mcp`, {
-      headers: { ...bearer(u.token), 'mcp-session-id': 'one-chat' }, timeoutMs: 60_000,
+      headers: bearer(u.token), timeoutMs: 60_000,
       body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_quests', arguments: {} } },
     })
     assert.equal(quest.status, 402, quest.text)
     assert.match(quest.text, /quest board/)
     const okRecall = await request('POST', `${memory.url}/mcp`, {
-      headers: { ...bearer(u.token), 'mcp-session-id': 'one-chat' }, timeoutMs: 60_000,
+      headers: bearer(u.token), timeoutMs: 60_000,
       body: { jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'recall', arguments: { query: 'oolong' } } },
     })
     assert.equal(okRecall.status, 200, okRecall.text)
@@ -234,7 +234,7 @@ test('R75: free monthly spend pool, per-user token cap, and quest-board gate sto
       values ('00000000-0000-0000-0000-00000000f4ee', ${month}, 'free_pool_micro_usd_month', 5000000)
       on conflict (owner_id, period, kind) do update set amount = excluded.amount;`)
     const pooled = await request('POST', `${memory.url}/mcp`, {
-      headers: { ...bearer(u.token), 'mcp-session-id': 'one-chat' }, timeoutMs: 60_000,
+      headers: bearer(u.token), timeoutMs: 60_000,
       body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'recall', arguments: { query: 'oolong' } } },
     })
     assert.equal(pooled.status, 402, pooled.text)

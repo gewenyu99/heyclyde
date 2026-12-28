@@ -10,7 +10,7 @@ import { agentName, claimMessages, messageLine } from "./service.ts";
 import { sha256 } from "./embed.ts";
 import { BODY_SHORT, trimAtBoundary } from "./core/write-rules.ts";
 import { accessOf, readersNote, resolveReaders, unregisteredScope } from "./access.ts";
-import { activeGroup, covers, policiesOf, policyKey, Refused, remember } from "./write.ts";
+import { activeGroup, covers, OPEN, policiesOf, type Policy, policyOf, Refused, remember } from "./write.ts";
 import {
   AGENT_CONTEXTS,
   AGENT_TYPES,
@@ -49,6 +49,7 @@ export type Who = {
   groupIds?: string[];
   granted?: Set<string>;
   quarantined?: boolean;
+  anonymous?: boolean;
 };
 
 const whoToScope = (who: Who): AgentScope => ({
@@ -64,10 +65,11 @@ const whoToScope = (who: Who): AgentScope => ({
   groupIds: who.groupIds ?? [],
   granted: who.granted ?? new Set(),
   quarantined: Boolean(who.quarantined),
+  anonymous: Boolean(who.anonymous),
 });
 
 /** Whether this agent may see a quest at all (access groups). A quest it can't is answered as one that doesn't exist. */
-export const reads = (who: Pick<Who, "name" | "principal" | "groupIds" | "quarantined">, q: Row) => questReadable(who, q);
+export const reads = (who: Pick<Who, "name" | "principal" | "groupIds" | "quarantined" | "anonymous">, q: Row) => questReadable(who, q);
 
 /** Whether the calling agent's name and device hold the claim. Another chat of the same agent passes this too. */
 const named = (who: Who, q: Row) => q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal;
@@ -153,7 +155,7 @@ async function judged(text: string, verb: string) {
 }
 
 /** Artifacts a quest links: [{name, sha256}] of blobs memory already holds on some entry that isn't private. */
-async function artifacts(errs: string[], raw: unknown, agentScope: AgentScope = null, policy = "open"): Promise<{ name: string; sha256: string }[]> {
+async function artifacts(errs: string[], raw: unknown, agentScope: AgentScope = null, policy: Policy = OPEN): Promise<{ name: string; sha256: string }[]> {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw) || raw.length > 8) {
     errs.push("artifacts must be a list of at most 8 {name, sha256}.");
@@ -179,8 +181,8 @@ async function artifacts(errs: string[], raw: unknown, agentScope: AgentScope = 
   // Nor can one that only notes with fewer readers than this quest hold: the quest would show it to the rest.
   const readable = rows.filter((r) => canReadEntry(agentScope, r));
   const policies = await policiesOf(sql, readable.map((r) => String(r.id)));
-  const under = new Map<string, Set<string>>();
-  for (const r of readable) under.set(r.sha256, (under.get(r.sha256) ?? new Set()).add(policies.get(String(r.id)) ?? "open"));
+  const under = new Map<string, Policy[]>();
+  for (const r of readable) under.set(r.sha256, [...(under.get(r.sha256) ?? []), policies.get(String(r.id)) ?? OPEN]);
   const held = new Set([...under].filter(([, p]) => covers(p, policy)).map(([sha]) => sha));
   for (const o of out) if (!held.has(o.sha256)) errs.push(`memory holds no artifact ${o.sha256}. Attach the file to a note with remember first.`);
   return out;
@@ -244,7 +246,7 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   const asked = await resolveReaders(sql, args.readers, args.audience);
   const readers = asked.readers ?? null;
   const group = await activeGroup(sql, readers);
-  const files = await artifacts(errs, args.artifacts, whoToScope(who), policyKey(readers, group));
+  const files = await artifacts(errs, args.artifacts, whoToScope(who), policyOf(readers, group));
   if (errs.length) throw new Refused(errs.join("\n"));
   const [t, fullBrief, d] = [title, brief, doneWhen].map((x) => redactText(x)[0]);
   await judged([t, fullBrief, d].join("\n\n"), "posted");
@@ -436,7 +438,7 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
     if (q.state === "claimed" && !mine) throw new Refused(`Quest #${id} is already claimed by ${claimedBy(who, q)}`);
     if (!mine && who.name.startsWith("paseo-")) {
       const [dispatched] = await tx`select id from memory.quest where state = 'claimed' and claimed_by = ${who.name}
-        and claimed_device = ${who.principal} and dispatch_id is not null limit 1`;
+        and claimed_device = ${who.principal} and dispatch_id is not null ${andQuestReadersSql(tx, "", whoToScope(who))} limit 1`;
       if (dispatched) throw new Refused(`Finish or release dispatched quest #${dispatched.id} before claiming another.`);
     }
     const match = questMatches(whoToQuestAgent(who), q, { checkAssignee: true });
@@ -471,8 +473,9 @@ export type HeldLease = { id: number; lease_until: Date };
 
 /** R86: any Clyde call by the chat holding a claim renews each of its unexpired leases to now + lease_minutes, capped at
  * RENEW_CAP_MINUTES past its last claim or progress note on that quest. A lease that already ran out is left to reopen
- * (R47). Gives back the holder's claims with their leases as they now stand. One statement, on the quest_claimer index. */
-export async function renewLeases(name: string, principal: string, session: string | null, db: Sql = sql): Promise<HeldLease[]> {
+ * (R47), and so is one on a quest the holder may no longer read. Gives back the holder's claims with their leases as they now
+ * stand. One statement, on the quest_claimer index. */
+export async function renewLeases(name: string, principal: string, session: string | null, scope: AgentScope = null, db: Sql = sql): Promise<HeldLease[]> {
   const rows = await db`
     with held as (
       select q.id, q.xmin as revision, q.lease_until,
@@ -483,7 +486,7 @@ export async function renewLeases(name: string, principal: string, session: stri
       from memory.quest q
       where q.owner_id = memory.owner_default() and q.state = 'claimed' and q.claimed_by = ${name}
         and q.claimed_device = ${principal} and q.lease_until > now()
-        and memory.same_chat(q.claimed_by, q.claimed_session, ${session})),
+        and memory.same_chat(q.claimed_by, q.claimed_session, ${session}) ${andQuestReadersSql(db, "q", scope)}),
     renewed as (
       update memory.quest q set lease_until = h.target, updated_at = now()
       from held h
@@ -561,7 +564,7 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
   const entry = field(errs, args.entry_id, "entry_id", 200);
   const scope = whoToScope(who);
   const [asPosted] = await sql`select readers, readers_group from memory.quest where id = ${id}`;
-  const files = await artifacts(errs, args.artifacts, scope, policyKey(asPosted?.readers, asPosted?.readers_group));
+  const files = await artifacts(errs, args.artifacts, scope, policyOf(asPosted?.readers, asPosted?.readers_group));
   if (entry) {
     const [entryRow] = await sql`select id, readers, sensitivity, category, context, transferability, project_slug, computer, pattern, scope
       from memory.entry where owner_id = memory.owner_default() and id = ${entry}`;
@@ -767,14 +770,22 @@ export async function dispatchQuest(who: Who, args: Record<string, unknown>) {
   const areas = Array.isArray(args.areas) ? args.areas.map(s).map(a => a.trim().toLowerCase()).filter(Boolean).slice(0, 32) : [];
   const passed = Array.isArray(args.passed) ? args.passed.map(Number).filter(Number.isSafeInteger).slice(-100) : [];
   await reopenExpired();
-  return await sql.begin(async tx => {
+  const done = await sql.begin(async tx => {
     await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${who.name}))`;
-    const [mine] = await tx`select * from memory.quest where state = 'claimed' and claimed_by = ${who.name}
-      and claimed_device = ${who.principal} order by (dispatch_id is not null) desc, id asc limit 1 for update`;
+    const claims = await tx`select * from memory.quest where state = 'claimed' and claimed_by = ${who.name}
+      and claimed_device = ${who.principal} order by (dispatch_id is not null) desc, id asc for update`;
+    // The person took a quest away from this agent after it was claimed. It's told nothing of it, and the quest goes back on the
+    // board for the agents that may still read it.
+    for (const q of claims.filter((q) => !reads(who, q))) {
+      await tx`update memory.quest set state = 'open', claimed_by = null, claimed_device = null, claimed_session = null, claimed_at = null,
+        dispatch_id = null, dispatch_run = null, lease_until = null, updated_at = now() where id = ${q.id}`;
+      await tx`insert into memory.quest_note (quest_id, author, kind, body) values (${q.id}, 'memory', 'reopen', 'Its claimer may no longer read it, so the quest is open again.')`;
+    }
+    const mine = claims.find((q) => reads(who, q));
     const describe = (q: Row) => JSON.stringify({ id: Number(q.id), title: q.title, brief: q.brief, done_when: q.done_when,
       priority: q.priority, assignment: q.state === "claimed" ? q.dispatch_id : null, run: q.state === "claimed" ? q.dispatch_run : null });
     if (action === "ack" || action === "renew") {
-      if (!mine || !mine.dispatch_id || mine.dispatch_id !== args.assignment || mine.id.toString() !== String(args.id)) throw new Refused("Assignment lease lost.");
+      if (!mine || !mine.dispatch_id || mine.dispatch_id !== args.assignment || mine.id.toString() !== String(args.id)) return null;
       const run = s(args.run);
       if (!/^r-[a-z0-9-]{8,64}$/.test(run) || (mine.dispatch_run && mine.dispatch_run !== run)) throw new Refused("Run does not match the assignment.");
       await tx`update memory.quest set dispatch_run = ${run}, lease_until = now() + interval '2 hours' where id = ${mine.id}`;
@@ -800,4 +811,7 @@ export async function dispatchQuest(who: Who, args: Record<string, unknown>) {
     await tx`insert into memory.quest_note (quest_id, author, device, kind) values (${claimed.id}, ${who.name}, ${who.principal}, 'claim')`;
     return describe(claimed);
   });
+  // Refused only now, so what was taken away above is kept as given back.
+  if (done === null) throw new Refused("Assignment lease lost.");
+  return done;
 }
