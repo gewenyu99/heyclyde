@@ -605,3 +605,23 @@ test("the bot tells a chat whose claim ran out to take its quest back, then answ
   Object.assign(d.clyde.by(7), { state: "claimed", claimed_by: "claude" });
   assert.equal(await answer({ quest: 7, code, pick: "1" }), "Sent to #7: Red");
 });
+
+// A chat that took its quest back by itself cleared the board's start time, and its sheet then refused every answer.
+test("carry-on ties a sheet to its chat again after the chat reclaimed the quest by itself", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, answer = d["bot.answer"];
+  writeSheet(ws, [{ type: "decision", question: "Which one?", options: [{ label: "Red" }, { label: "Blue" }] }]);
+  const code = (await answer({ quest: 7 })).match(/^([0-9a-f]{6}) /m)![1], sends = () => d.orca.calls.filter((c: string[]) => c[0] === "agent" && c[1] === "send");
+  Object.assign(d.clyde.by(7), { started_at: null, started_from: null });
+  await assert.rejects(answer({ quest: 7, code, pick: "1" }), /current chat/);
+  // Two chats started for one quest: nobody can tell whose claim it is.
+  d.home.change((s) => void (s.launches.other = { ...s.launches.abc, id: "other", startedAt: "2026-12-23T09:00:00.000Z", chat: "chat-2" }));
+  await assert.rejects(answer({ quest: 7, code: "carry-on" }), /current chat/);
+  d.home.change((s) => void delete s.launches.other);
+  await answer({ quest: 7, code: "carry-on" });
+  assert.match(sends()[0][3], /claim_quest, id 7.*another chat has it/s);
+  assert.equal(await answer({ quest: 7, code, pick: "1" }), "Sent to #7: Red");
+  // A later start belongs to another chat, so this one is out again.
+  d.clyde.by(7).started_at = "2026-12-23T20:00:00.000Z";
+  await assert.rejects(answer({ quest: 7, code: "carry-on" }), /current chat/);
+  assert.equal(sends().length, 2);
+});

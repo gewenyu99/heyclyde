@@ -427,6 +427,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       if (!launch) throw new Error(`The wall never started #${quest}, so it has no sheet here.`);
       if (code === "carry-on") {
         // A chat whose claim ran out refuses every answer until it takes its quest back.
+        await tieBack(launch);
         const told = await reply(launch, `Carry on from where you stopped.${FOR_THEM}`);
         if (told.phase !== "sent") throw new Error(`That may not have arrived: ${told.error ?? told.phase}`);
         return `Told #${quest}'s chat to carry on. Answer its questions once it has claimed the quest again.`;
@@ -454,6 +455,16 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       return `Sent to #${quest}: ${said}`;
     },
   });
+
+  /** A chat that reclaims its quest by itself leaves the board without a start time, so its sheet refuses every answer. Ties them again
+   * when no other chat could be meant. `carrying` makes the message ask for the claim first, and a chat that's refused it stops. */
+  async function tieBack({ id, quest, chat }: Launch): Promise<void> {
+    const q = await readQuest(quest);
+    if (!q || q.started_at !== null || !["open", "claimed"].includes(q.state) || launchOf(q, [launchBy(id)])) return;
+    const { chats } = await readChats(cli), own = Object.values(home.read().launches).filter((l) => l.quest === quest && !l.cleared);
+    if (own.length !== 1 || !chat || !chats || !(chat in chats)) return;
+    home.change((s) => void Object.assign(s.launches[id], { direct: true, carrying: new Date().toISOString() }));
+  }
 
   async function reply(launch: Launch, said: string): Promise<Answer> {
     const id = launch.id;
