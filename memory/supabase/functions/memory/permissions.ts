@@ -11,6 +11,7 @@ import {
   canonicalRealm,
   CATEGORY_RE,
   canReadEntry,
+  effectiveAllowedRealms,
   ENTRY_CONTEXTS,
   entryReadable,
   type EntryFilter,
@@ -37,6 +38,7 @@ export {
   canonicalRealm,
   canReadEntry,
   CATEGORY_RE,
+  effectiveAllowedRealms,
   ENTRY_CONTEXTS,
   entryReadable,
   hasFilter,
@@ -112,7 +114,7 @@ export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, fil
   // An unregistered caller has no realm, projects or computer to hold it to.
   const agent = scope?.unregistered ? null : scope;
   if (agent) {
-    const realms = allowedRealms(agent.context);
+    const realms = effectiveAllowedRealms(agent);
     if (realms !== null) {
       clauses.push(db`(${col("transferability")} = 'general' or ${col("context")} = 'general' or ${col("context")} = any(${[...realms]}::text[]))`);
     }
@@ -129,7 +131,7 @@ export function entryWhereClauses(db: Sql, alias: string, scope: AgentScope, fil
       clauses.push(db`(${col("transferability")} <> 'project' or ${col("project_slug")} is not null)`);
     }
 
-    const myComp = (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
+    const myComp = agent.blockComputer ? null : (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
     if (myComp) {
       clauses.push(db`(${col("transferability")} <> 'computer' or (${col("computer")} is not null and lower(${col("computer")}) = ${myComp}))`);
     } else {
@@ -164,7 +166,7 @@ export function questWhereSql(db: Sql, alias: string, agent: AgentScope, project
   }
 
   if (agent) {
-    const realms = allowedRealms(agent.context);
+    const realms = effectiveAllowedRealms(agent);
     if (realms !== null) {
       clauses.push(db`(${col("context")} = 'both' or ${col("context")} = any(${[...realms]}::text[]))`);
     }
@@ -182,7 +184,7 @@ export function questWhereSql(db: Sql, alias: string, agent: AgentScope, project
       clauses.push(db`(${col("project")} is null or (${projOr}))`);
     }
 
-    const myComp = (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
+    const myComp = agent.blockComputer ? null : (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
     if (myComp) {
       clauses.push(db`(${col("computer")} is null or lower(${col("computer")}) = ${myComp})`);
     } else {

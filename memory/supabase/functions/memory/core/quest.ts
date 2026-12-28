@@ -4,7 +4,7 @@ import {
   AGENT_TYPES,
   type AgentScope,
   agentProjectsOf,
-  allowedRealms,
+  effectiveAllowedRealms,
   normalizeComputer,
   normalizeProjectSlug,
   projectMatches,
@@ -35,6 +35,9 @@ export type QuestAgent = {
   projects?: string[];
   strictProjects?: boolean;
   sessionRepo?: string | null;
+  allowedRealmsOverride?: Set<string> | null;
+  blockComputer?: boolean;
+  blockSessionRepo?: boolean;
 } | null;
 
 export function parseQuestTarget(raw: unknown): { target: QuestTarget; errs: string[] } {
@@ -118,6 +121,9 @@ export function scopeToQuestAgent(scope: AgentScope): QuestAgent {
     strictProjects: scope.strictProjects,
     sessionRepo: scope.sessionRepo ?? null,
     principal: scope.principal ?? null,
+    allowedRealmsOverride: scope.allowedRealmsOverride,
+    blockComputer: scope.blockComputer,
+    blockSessionRepo: scope.blockSessionRepo,
   };
 }
 
@@ -144,10 +150,10 @@ export function questMatches(
   }
 
   const qc = (target.context ?? (quest.context ? String(quest.context) : "both")).trim().toLowerCase();
-  if (qc !== "both" && agent?.context) {
-    const realms = allowedRealms(agent.context);
+  if (qc !== "both" && agent && (agent.context || agent.allowedRealmsOverride !== undefined)) {
+    const realms = effectiveAllowedRealms(agent);
     if (realms !== null && !realms.has(qc)) {
-      return { ok: false, reason: `quest context ${qc} does not match ${agent.name ?? "agent"}'s ${agent.context} realm` };
+      return { ok: false, reason: `quest context ${qc} does not match ${agent.name ?? "agent"}'s ${agent.context ?? "shared"} realm` };
     }
   }
 
@@ -179,6 +185,9 @@ export function questMatches(
 
   const targetDevice = target.device ?? quest.computer ?? null;
   if (targetDevice) {
+    if (agent?.blockComputer) {
+      return { ok: false, reason: `quest requires device ${String(targetDevice)}` };
+    }
     const wantDev = String(targetDevice).trim().toLowerCase();
     const myDev = [agent?.computer, agent?.device, agent?.principal].find((v) => v && String(v).trim());
     if (!myDev || String(myDev).trim().toLowerCase() !== wantDev) {
@@ -201,6 +210,7 @@ export function questMatches(
         strictProjects: Boolean(agent.strictProjects),
         sessionRepo: agent.sessionRepo ?? null,
         principal: agent.principal ?? null,
+        blockSessionRepo: Boolean(agent.blockSessionRepo),
       })
       : [];
     if (explicitRepo) {

@@ -25,6 +25,16 @@ export type AgentScope = {
   authored?: Set<string>;
   /** An agent that never registered: the realm, project and computer rules don't bind it, the readers rule does. */
   unregistered?: boolean;
+  /** Explicit realm intersection ceiling (e.g. empty Set for disjoint sharing bots). When defined, overrides allowedRealms(context). */
+  allowedRealmsOverride?: Set<string> | null;
+  /** Blocks all computer-scoped items (checked before falling back to principal). */
+  blockComputer?: boolean;
+  /** Prevents agentProjectsOf from falling back to sessionRepo when declared projects are empty. */
+  blockSessionRepo?: boolean;
+  /** Disables provenance/poster name+principal fallback for @author entries and quests (shared unregistered callers). */
+  noAuthorMatch?: boolean;
+  /** True when an unregistered caller is operating on a shared connection. */
+  sharedUnregistered?: boolean;
 } | null;
 
 export type EntryMeta = {
@@ -86,6 +96,15 @@ export function allowedRealms(ctx: string | null | undefined): Set<string> | nul
   return new Set([c]);
 }
 
+/** Effective permitted realms for a scope, honoring explicit allowedRealmsOverride (including empty Set). */
+export function effectiveAllowedRealms(
+  agent: { context?: string | null; allowedRealmsOverride?: Set<string> | null } | null | undefined,
+): Set<string> | null {
+  if (!agent) return null;
+  if (agent.allowedRealmsOverride !== undefined) return agent.allowedRealmsOverride;
+  return allowedRealms(agent.context);
+}
+
 /** Symmetric match for project slugs: exact lowercase match, or short slug matching 'owner/repo' basename.
  * Two distinct 'owner/repo' paths with different owners never collide. */
 export function projectMatches(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -103,7 +122,7 @@ export function projectMatches(a: string | null | undefined, b: string | null | 
 export function agentProjectsOf(agent: AgentScope): string[] {
   if (!agent) return [];
   const declared = (agent.projects ?? []).map((p) => p.trim().toLowerCase()).filter(Boolean);
-  const useSessionRepo = !(agent.strictProjects && declared.length > 0);
+  const useSessionRepo = !agent.blockSessionRepo && !(agent.strictProjects && declared.length > 0);
   const repos = useSessionRepo && agent.sessionRepo ? [...declared, agent.sessionRepo.trim().toLowerCase()] : declared;
   return [...new Set(repos.filter(Boolean))];
 }
@@ -114,14 +133,19 @@ export function entryReadable(agent: AgentScope, entry: EntryMeta): boolean {
   if (!agent || entry.readers === null || entry.readers === undefined) return true;
   if (agent.groups?.includes(entry.readers)) return true;
   if (entry.id && agent.authored?.has(String(entry.id))) return true;
+  if (agent.noAuthorMatch) return false;
   const p = entry.provenance as { agent?: string | null; device?: string | null } | null | undefined;
   return typeof p === "object" && p !== null && p.agent === agent.name && Boolean(p.device) && p.device === agent.principal;
 }
 
 /** The access-group rule for a quest: open, or the caller posted it or is in the group it names. */
-export function questReadable(agent: { name: string; principal?: string | null; groups?: string[] } | null, quest: QuestMeta): boolean {
+export function questReadable(
+  agent: { name: string; principal?: string | null; groups?: string[]; noAuthorMatch?: boolean } | null,
+  quest: QuestMeta,
+): boolean {
   if (!agent || quest.readers === null || quest.readers === undefined) return true;
   if (agent.groups?.includes(quest.readers)) return true;
+  if (agent.noAuthorMatch) return false;
   return quest.posted_by === agent.name && Boolean(quest.posted_device) && quest.posted_device === agent.principal;
 }
 
@@ -159,7 +183,7 @@ export function canReadEntry(scope: AgentScope, entry: EntryMeta, explicitFilter
 
   // 2. Hard realm ceiling (transferability === 'general' is universally readable; non-general binds to realm).
   if (t !== "general" && ec !== "general" && agent) {
-    const realms = allowedRealms(agent.context);
+    const realms = effectiveAllowedRealms(agent);
     if (realms !== null && !realms.has(ec)) return false;
   }
 
@@ -172,9 +196,9 @@ export function canReadEntry(scope: AgentScope, entry: EntryMeta, explicitFilter
     }
   }
 
-  // 4. Computer isolation (fail closed if computer-transferable entry lacks computer).
+  // 4. Computer isolation (fail closed if computer-transferable entry lacks computer or caller is computer-blocked).
   if (t === "computer" && agent) {
-    if (!entry.computer) return false;
+    if (!entry.computer || agent.blockComputer) return false;
     const myComp = (agent.computer ?? agent.principal)?.trim().toLowerCase();
     if (!myComp || entry.computer.trim().toLowerCase() !== myComp) return false;
   }

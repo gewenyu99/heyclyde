@@ -2,6 +2,7 @@
 import { sessionSet, unitOf } from "./allocation.ts";
 import { tallied } from "./budget.ts";
 import { meterSignedEgress } from "./billing/limits.ts";
+import { bindingCandidateAgents, parseSlot, resolveSlotBinding, uniqueStrings } from "./core/binding.ts";
 import { attempt, later, type Row, type Sql, sql } from "./db.ts";
 import { sha256 } from "./embed.ts";
 import { type Clocked, clocked, features, finalScore, relevanceOf } from "./features.ts";
@@ -599,6 +600,7 @@ async function syncRepoToAgent(
   principal: string | null,
   cwd: string | null,
   gitRemote: string | null = null,
+  rawSlot: string | null = null,
 ) {
   let repo = parseGitRemote(gitRemote);
   if (!repo && cwd) {
@@ -606,11 +608,17 @@ async function syncRepoToAgent(
     repo = r ?? null;
   }
   if (!repo) return;
+  const parsedSlot = parseSlot(rawSlot);
+  if (parsedSlot.invalid) return;
+  const slot = parsedSlot.slot;
+  const familyPrefix = agent === "gemini" || agent === "antigravity" ? `${agent}-%` : "";
   let boundAgent: string | null = null;
   let boundOwner: string | null = null;
-  if (sessionId) {
+  if (sessionId && sessionId !== "default") {
     const [bound] = await sql`select c.owner_id, c.agent from memory.mcp_client c
-      where c.owner_id = memory.owner_default() and c.session_id = ${sessionId} and c.agent is not null`;
+      where c.owner_id = memory.owner_default() and c.session_id = ${sessionId} and c.agent is not null
+        and (${principal}::text is null or c.principal = ${principal})
+        and (${slot}::text = '' or c.slot = ${slot})`;
     if (bound) {
       boundAgent = bound.agent;
       boundOwner = bound.owner_id;
@@ -618,31 +626,86 @@ async function syncRepoToAgent(
       const [tied] = await sql`select c.owner_id, c.agent from memory.mcp_session s
         join memory.mcp_client c on c.owner_id = s.owner_id and c.session_id = s.id
         where s.owner_id = memory.owner_default() and s.claude_session_id = ${sessionId} and c.agent is not null
+          and (${principal}::text is null or c.principal = ${principal})
+          and (${slot}::text = '' or c.slot = ${slot})
         order by c.created_at desc limit 1`;
       boundAgent = tied?.agent ?? null;
       boundOwner = tied?.owner_id ?? null;
     }
   }
-  if (!boundAgent && agent && principal) {
-    const rows = await sql`select distinct a.owner_id, a.name from memory.agent a
-      where a.owner_id = memory.owner_default()
-        and (a.name = ${agent} or lower(coalesce(a.nickname, '')) = ${agent}
-          or exists (select 1 from memory.agent_binding b
-            where b.owner_id = a.owner_id and b.principal = ${principal} and b.agent = a.name
-              and (memory.agent_name(b.client) = ${agent} or lower(b.client) = ${agent})))`;
-    if (rows.length === 1) {
-      boundAgent = rows[0].name;
-      boundOwner = rows[0].owner_id;
+  let blockDeviceFallback = Boolean(slot);
+  if (!boundAgent && principal && slot) {
+    const bindings = agent
+      ? await sql`select owner_id, agent, agents, registered_session, slots from memory.agent_binding
+          where owner_id = memory.owner_default() and principal = ${principal} and slots ? ${slot}
+            and (memory.agent_name(client) = ${agent} or lower(client) = ${agent}
+              or (${familyPrefix}::text <> '' and lower(client) like ${familyPrefix}))`
+      : await sql`select owner_id, agent, agents, registered_session, slots from memory.agent_binding
+          where owner_id = memory.owner_default() and principal = ${principal} and slots ? ${slot}`;
+    const candidates = uniqueStrings(bindings.flatMap((b) => bindingCandidateAgents(b)));
+    if (candidates.length) {
+      const liveRows = await sql`select owner_id, name from memory.agent
+        where owner_id = memory.owner_default() and name = any(${candidates}::text[])`;
+      const liveSet = new Set(liveRows.map((r) => String(r.name)));
+      const ownerByName = new Map(liveRows.map((r) => [String(r.name), String(r.owner_id)]));
+      const matched = uniqueStrings(bindings.flatMap((b) => resolveSlotBinding(b, liveSet, slot).slotLive));
+      if (matched.length === 1) {
+        boundAgent = matched[0];
+        boundOwner = ownerByName.get(matched[0]) ?? null;
+      }
+    }
+  } else if (!boundAgent && agent && principal) {
+    const direct = await sql`select owner_id, name from memory.agent
+      where owner_id = memory.owner_default() and (name = ${agent} or lower(coalesce(nickname, '')) = ${agent})
+        and (registered_by = ${principal} or registered_by is null
+          or device_id = (select d.id from memory.device d where d.owner_id = memory.owner_default() and d.name = ${principal} limit 1))`;
+    const bindings = await sql`select owner_id, agent, agents, registered_session, slots from memory.agent_binding
+      where owner_id = memory.owner_default() and principal = ${principal}
+        and (memory.agent_name(client) = ${agent} or lower(client) = ${agent}
+          or (${familyPrefix}::text <> '' and lower(client) like ${familyPrefix}))`;
+    const candidates = uniqueStrings([
+      ...direct.map((r) => String(r.name)),
+      ...bindings.flatMap((b) => bindingCandidateAgents(b)),
+    ]);
+    if (candidates.length) {
+      const liveRows = await sql`select owner_id, name from memory.agent
+        where owner_id = memory.owner_default() and name = any(${candidates}::text[])`;
+      const liveSet = new Set(liveRows.map((r) => String(r.name)));
+      const ownerByName = new Map(liveRows.map((r) => [String(r.name), String(r.owner_id)]));
+      const unslotted = new Set<string>();
+      const allBound = new Set<string>();
+      let sawSharedOrSlotted = false;
+      for (const b of bindings) {
+        const res = resolveSlotBinding(b, liveSet, "");
+        if (res.shared) sawSharedOrSlotted = true;
+        for (const n of res.slotLive) unslotted.add(n);
+        for (const n of res.allLive) allBound.add(n);
+      }
+      for (const r of direct) {
+        const n = String(r.name);
+        if (liveSet.has(n) && (!allBound.has(n) || unslotted.has(n))) unslotted.add(n);
+      }
+      if (sawSharedOrSlotted || unslotted.size > 1) {
+        blockDeviceFallback = true;
+      } else if (unslotted.size === 1) {
+        const [only] = [...unslotted];
+        boundAgent = only;
+        boundOwner = ownerByName.get(only) ?? null;
+      }
     }
   }
-  if (!boundAgent && principal && principal !== "runtime" && !principal.startsWith("oauth:")) {
-    const rows = await sql`select a.owner_id, a.name from memory.agent a
-      where a.owner_id = memory.owner_default()
-        and (a.registered_by = ${principal}
-          or a.device_id = (select d.id from memory.device d where d.owner_id = memory.owner_default() and d.name = ${principal}))`;
-    if (rows.length === 1) {
-      boundAgent = rows[0].name;
-      boundOwner = rows[0].owner_id;
+  if (!boundAgent && !blockDeviceFallback && principal && principal !== "runtime" && !principal.startsWith("oauth:")) {
+    const [slotted] = await sql`select 1 from memory.agent_binding
+      where owner_id = memory.owner_default() and principal = ${principal} and slots <> '{}'::jsonb limit 1`;
+    if (!slotted) {
+      const rows = await sql`select a.owner_id, a.name from memory.agent a
+        where a.owner_id = memory.owner_default()
+          and (a.registered_by = ${principal}
+            or a.device_id = (select d.id from memory.device d where d.owner_id = memory.owner_default() and d.name = ${principal}))`;
+      if (rows.length === 1) {
+        boundAgent = rows[0].name;
+        boundOwner = rows[0].owner_id;
+      }
     }
   }
   if (!boundAgent || !boundOwner) return;
@@ -663,7 +726,7 @@ async function syncRepoToAgent(
   }
 }
 
-export async function hook(event: string, payload: Row, agent: string | null = null, principal: string | null = null) {
+export async function hook(event: string, payload: Row, agent: string | null = null, principal: string | null = null, slot: string | null = null) {
   event = noNul(event);
   payload = redact(noNul(payload));
   const sessionId = typeof payload.session_id === "string" ? payload.session_id : null;
@@ -671,7 +734,7 @@ export async function hook(event: string, payload: Row, agent: string | null = n
   const cwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd.trim() : null;
   const gitRemote = typeof payload.git_remote === "string" && payload.git_remote.trim() ? payload.git_remote.trim() : null;
   if (event === "SessionStart" && (cwd || gitRemote)) {
-    await syncRepoToAgent(sessionId, agent, principal, cwd, gitRemote);
+    await syncRepoToAgent(sessionId, agent, principal, cwd, gitRemote, slot);
   }
   if (event === "PostToolUse" && String(payload.tool_name ?? "").endsWith("recall") && sessionId) {
     const m = RID.exec(JSON.stringify(payload.tool_response ?? ""));
@@ -685,7 +748,7 @@ export async function hook(event: string, payload: Row, agent: string | null = n
       if (tied && (cwd || gitRemote)) {
         await sql`update memory.entry_provenance set cwd = ${cwd}::text, repo = memory.repo_of(${cwd}::text)
           where session = ${tied.id} and cwd is null`;
-        await syncRepoToAgent(tied.id, agent, principal, cwd, gitRemote);
+        await syncRepoToAgent(tied.id, agent, principal, cwd, gitRemote, slot);
       }
     }
   }
@@ -903,6 +966,7 @@ const oneLine = (t: string) => String(t).replace(/\s+/g, " ").trim();
  * they exist. An ack here sets acked_at only, which is what closes a delivery; state says why an open one waits. */
 export async function claimMessages(mine: string | string[], ack: boolean, limit: number | null = null) {
   const me = Array.isArray(mine) ? mine : [mine];
+  if (!me.length) return [];
   return await sql.begin(async (tx) => {
     for (const name of me) await tx`select memory.drop_exhausted(${name}::text)`;
     return await tx`with picked as (
@@ -954,6 +1018,7 @@ const DELIVERY_STATE = `case when d.dropped_at is not null then 'dropped' when d
 export async function checkMessages(me: string | string[], view: "inbox" | "sent" | "needs_human" = "inbox") {
   const mine = Array.isArray(me) ? me : [me];
   if (view === "sent") {
+    if (!mine.length || !mine[0]) return "You have no sent messages on the board.";
     const rows = await sql`select m.id, m.recipient, m.body, m.created_at, m.reply_to, m.about,
         coalesce((select jsonb_agg(jsonb_build_object('to', d.recipient, 'state', ${sql.unsafe(DELIVERY_STATE)},
           'n', d.delivered_count) order by d.recipient)
@@ -998,6 +1063,7 @@ function messageIds(raw: unknown): number[] | null {
 async function settle(mine: string | string[], raw: unknown, verb: string, everything: boolean, status = "handled",
   until: Date | null = null) {
   const me = Array.isArray(mine) ? mine : [mine];
+  if (!me.length) return "No waiting messages.";
   const ids = everything ? null : messageIds(raw);
   if (!everything && !ids) return "Need the ids check_messages listed, like [12, 13].";
   const done = everything
