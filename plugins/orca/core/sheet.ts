@@ -43,7 +43,7 @@ export type Block =
   | { type: "decision"; question: string; options: Option[]; at: string; by: string[] }
   | { type: "action"; text: string; tool: string; why: string };
 export type Sheet = { kind: "sheet"; quest: number | null; launch: string; title: string; plan: Stage[]; blocks: Block[] } & Brief;
-export type File = { kind: "wall" } | Sheet | { kind: "broken"; why: string };
+export type File = { kind: "wall" } | Sheet | { kind: "broken"; why: string; wrongQuest?: number };
 
 type Bag = Record<string, unknown>;
 const bag = (v: unknown): Bag => (v && typeof v === "object" && !Array.isArray(v) ? v as Bag : {});
@@ -60,8 +60,15 @@ export function readFile(text: string): File {
   }
   if (doc.kind === "wall") return { kind: "wall" };
   if (doc.kind !== "sheet") return { kind: "broken", why: "Its \"kind\" is neither \"wall\" nor \"sheet\"." };
-  const quest = Number(doc.quest);
-  return { kind: "sheet", quest: Number.isSafeInteger(quest) && quest > 0 ? quest : null, launch: str(doc.launch), title: str(doc.title), impact: str(doc.impact), status: str(doc.status), needs: str(doc.needs), plan: list(doc.plan).map(bag).filter((s) => str(s.name)).map(readStage), blocks: list(doc.blocks).map(readBlock) };
+  const quest = Number(str(doc.quest));
+  return { kind: "sheet", quest: Number.isSafeInteger(quest) && quest > 0 ? quest : null, launch: str(doc.launch), title: str(doc.title), impact: str(doc.impact), status: str(doc.status), needs: str(doc.needs), plan: list(doc.plan).map(stageFields).filter((s) => str(s.name)).map(readStage), blocks: list(doc.blocks).map(readBlock) };
+}
+
+/** Some chats write a step as title/status. Preserve the canonical fields when both are present. */
+function stageFields(value: unknown): Bag {
+  const s = bag(value);
+  if (str(s.name) || typeof s.title !== "string" || !s.title.trim()) return s;
+  return { ...s, name: s.title.trim(), state: s.state ?? s.status };
 }
 
 /** A count past this is a mistake in the file. */
@@ -114,7 +121,7 @@ export function readBlock(v: unknown): Block {
     return { type: "code", name: str(b.name), file: str(b.file), traces, states, end: traces.length && (end.title || end.text) ? { title: str(end.title), text: str(end.text) } : null, passed: b.passed === true };
   }
   if (b.type === "strips") {
-    const items = list(b.items).map(bag).map((i) => ({ name: str(i.name), size: Number(i.size), cut: i.cut === true })).filter((i) => i.name && i.size > 0);
+    const items = list(b.items).map(bag).map((i) => ({ name: str(i.name), size: Number(str(i.size)), cut: i.cut === true })).filter((i) => i.name && Number.isFinite(i.size) && i.size > 0);
     return items.length ? { type: "strips", unit: str(b.unit), items } : plain(v);
   }
   if (b.type === "progress") {
@@ -145,7 +152,7 @@ export function readBlock(v: unknown): Block {
   }
   if (b.type === "decision") {
     const options = list(b.options).map((o) => ({ label: str(bag(o).label) || str(o), text: str(bag(o).text) })).filter((o) => o.label);
-    return options.length ? { type: "decision", question: str(b.question), options, at: str(b.at), by: names(b.by) } : plain(v);
+    return options.length || str(b.question).trim() ? { type: "decision", question: str(b.question), options, at: str(b.at), by: names(b.by) } : plain(v);
   }
   if (b.type === "action") {
     const tool = str(b.tool), command = str(b.command).trim();
@@ -252,6 +259,9 @@ export function stepsMessage(plan: Stage[], said: Record<string, string>, go: bo
   return `${go ? "start, with these comments." : begun ? "updated comments on the plan." : "my comments on the plan. Change the plan on the sheet, and don't start yet."}\n\n${notes.join("\n")}`;
 }
 
+/** What the person reviewed. The separate receipt key stays stable across edits and upgrades. */
+export const planVersion = (plan: Stage[]) => JSON.stringify(plan.map(({ blocks, log, ...step }) => step));
+
 /** The key of a Start click. It changes with the step names and with each step that gets done, so a plan that stops halfway can be started again. */
 export function startKey(plan: Stage[]): string {
   const done = plan.filter((s) => s.state === "done").length;
@@ -263,7 +273,7 @@ export const START_WAIT_MS = 60_000;
 
 /**
  * What the header offers for a plan: Start, the stamp that Start was sent, or nothing.
- * A plan that hasn't begun always has Start. Once a step is done or a Start went out, it comes back whenever the chat isn't working
+ * A plan that hasn't begun has Start once its questions are answered. Once a step is done or a Start went out, it comes back whenever the chat isn't working
  * with steps left and nothing asked, so "Waiting for you" always has something to click. A Start the chat took and then sat on
  * can be pressed again after a minute.
  */
@@ -272,6 +282,7 @@ export function startOf(plan: Stage[], answers: Answers, stamp: string | null, a
   const sent = (a?: Answer) => a?.phase === "sent" || a?.phase === "sending", mine = answers[startKey(plan)];
   const stopped = stamp !== "WORKING" && stamp !== "DONE" && !asked;
   if (mine?.phase === "sending" || (mine?.phase === "sent" && !(stopped && now - Date.parse(mine.at) >= START_WAIT_MS))) return "sent";
+  if (asked) return null;
   const begun = plan.some((s) => s.state === "done") || Object.entries(answers).some(([key, a]) => key.startsWith('["step","start",') && sent(a));
   return begun && !stopped ? null : "start";
 }

@@ -26,7 +26,7 @@ The person reads the first four lines and may stop there. They stand together at
 - `quest` and `launch` come from your prompt. Without the right `launch`, nobody can answer the sheet.
 - Show code with real values from a run. Leave out anything the person doesn't need for the next click.
 - Keep it to one screen of a laptop: one code block and one decision, or one review. The person often has the chat open beside it.
-- Keep a decision's words the same while it waits. New words make it a new question, and the old answer no longer counts.
+- Give each open decision a distinct question and list each command once. Keep a decision's words the same while it waits. New words make it a new question, and the old answer no longer counts.
 
 ## The plan
 
@@ -43,9 +43,10 @@ The steps you'll take, in order. Write it before you change anything, then wait.
 }
 ```
 
+- Give each step a distinct `id` and keep it when the plan changes.
 - `name` is what the step does, in two to four words. `how` says how you'll do it, and `ends` what has to be true before the next step.
 - `skill` groups steps under the skill they come from. `why` on the first of them says why you use it.
-- `state` is `next`, `now`, `done` or `skipped`. The page is one list of steps. The `now` step is open and holds the blocks. A `done` step is one line with its `note`, and opens on a click. Have one step `now` whenever you work or wait for the person, since without one the blocks stand under the list.
+- `state` is `next`, `now`, `done` or `skipped`. The page is one list of steps. The `now` step is open and holds the blocks. A `done` step is one line with its `note`, and opens on a click. After Start, have one step `now` whenever you work or wait for the person. Without one the blocks stand under the list.
 - Leave every step `next` until the person presses Start. What you read to write the plan isn't a step, so don't mark one `done` for it. If you stop later with steps left and nothing asked, the page offers Start again. If you stop inside a step, it offers **Carry on**.
 - `agents` is how many run the step at once, 1 when left out. `0` is a step the person does. `agents_done` counts the finished ones.
 - `note` is the progress in a few words while the step runs. Once it's done, it's the result in one sentence, with a number: "Two chats took quest 7 in 10 of 10 runs." It's all the person sees of a closed step.
@@ -290,7 +291,7 @@ A question the person answers with one click. Write what each answer does, in a 
 { "type": "decision", "question": "Who owns a claim?", "options": [{ "label": "One chat per quest", "text": "Use the fix" }, { "label": "Leave it", "text": "Sharing is fine" }] }
 ```
 
-The person can also write an answer of their own. A question about one line stands beside it: give the code block that shows the line a `file` and line numbers, and the decision `"at": "claims.ts:41"`. `by` names who found it.
+The person can also write an answer of their own. Leave out `options` for a question that needs a typed answer. A question about one line stands beside it: give the code block that shows the line a `file` and line numbers, and the decision `"at": "claims.ts:41"`. `by` names who found it.
 
 ### `action`
 

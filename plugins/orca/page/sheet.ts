@@ -1,11 +1,11 @@
 // A sheet: the work on one quest, drawn from the file its agent writes, and answered by clicking.
-import { type Answer, answerKey, type Answers, type Block, hides, placeOf, readFile, type Sheet, type Stage, type Step, stepsMessage, tally, visible } from "../core/sheet.ts";
+import { type Answer, answerKey, type Answers, type Block, hides, placeOf, planVersion, readFile, type Sheet, type Stage, type Step, stepsMessage, tally, visible } from "../core/sheet.ts";
 import type { SheetData } from "../core/views.ts";
 import { ask, face, h, svg } from "./dom.ts";
 import { planEl } from "./plan.ts";
 import { reviewEl, type ReviewView } from "./review.ts";
 import { startKey, startOf } from "../core/sheet.ts";
-import { needOf, questionKey, REPLY, stampNow, unanswered } from "../core/need.ts";
+import { conflictOf, needOf, questionKey, REPLY, stampNow, unanswered } from "../core/need.ts";
 import { stuckEl } from "./stuck.ts";
 
 type Code = Extract<Block, { type: "code" }>;
@@ -56,7 +56,7 @@ export function showSheet(root: HTMLElement, first: string) {
   const live = () => data.linked && Boolean(launchId());
   /** The stamp, and what the person can do about it. Null while the chat works, or nobody knows. */
   function standing() {
-    const need = needOf(sheet ?? { kind: "broken", why: broken }, launchId(), data.answers), stamp = stampNow(data.stamp, need, data.answers);
+    const need = needOf(sheet && !data.repair ? sheet : { kind: "broken", why: data.repair || broken }, launchId(), data.answers), stamp = stampNow(data.stamp, need, data.answers);
     return { stamp, need: stamp === "WAITING FOR YOU" && live() ? need : null };
   }
   const offering = () => { const { stamp, need } = standing(); return [stamp, need?.kind, sheet && startOf(sheet.plan, data.answers, data.stamp, asking)].join(); };
@@ -153,7 +153,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const key = go ? startKey(sheet!.plan) : answerKey("step", "send", message, ...notes.map((s) => answered(stepKey(s)).at));
     // A Start the chat took and then sat on goes out again under the same key.
     const again = go && answered(key)?.phase === "sent";
-    void reply(key, go ? "start" : "send", () => dispatch("sheet.answer", { launch: sheet!.launch, key, said: go ? "start" : "send", message, held: Object.keys(held), comments: held, again }));
+    void reply(key, go ? "start" : "send", () => dispatch("sheet.answer", { launch: sheet!.launch, key, said: go ? "start" : "send", message, held: Object.keys(held), comments: held, again, plan: planVersion(sheet!.plan) }));
   }
   const whenEl = () => h("span", { class: "when", role: "radiogroup", "aria-label": "When it's read" }, ...([[false, "Now"], [true, "After this step"]] as const).map(([v, text]) =>
     h("label", null, h("input", { type: "radio", name: "when", checked: later === v, onchange: () => void (later = v) }), text)));
@@ -394,9 +394,11 @@ export function showSheet(root: HTMLElement, first: string) {
     const linked = launchId() && link !== "checked" ? h("p", { class: "aside" }, link === "checking" ? "Checking the chat…" : "Couldn't check the chat. Trying again…")
       : h("p", { class: "aside" }, "This sheet has no current chat to answer. ", h("button", { class: "link", onclick: () => void ask("wall.show").catch((e: Error) => (says = e.message, draw())) }, "Open the wall"));
     const stuck = need?.kind === "reply" ? stuckEl({ said: data.said, lost: data.lost, last: answered(REPLY), stamp: (a) => stamp(...STAMPS[a.phase]), field: (go) => field(REPLY, "reply", "Tell it what to do", "Send", go), reply: (said) => void reply(REPLY, said || "Carry on", () => dispatch("quest.reply", { launch: launchId(), said })), restart }) : null;
-    if (!sheet) {
+    // Keep the parsed quest number for the worker's link check even when no controls are safe to show.
+    const repair = data.repair || (sheet && conflictOf(sheet));
+    if (!sheet || repair) {
       offered = offering();
-      root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, broken)), h("div", { class: "side" }, stands ? stamp(stands, stands === "WAITING FOR YOU" ? "" : "dim") : null)),
+      root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, repair || broken)), h("div", { class: "side" }, stands ? stamp(stands, stands === "WAITING FOR YOU" ? "" : "dim") : null)),
         says ? h("p", { class: "says", role: "status" }, says) : "", stuck, data.linked ? null : linked), h("pre", { class: "snip" }, raw));
       if (focus) root.querySelector<HTMLElement>(`[data-focus="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
       return;
@@ -431,7 +433,7 @@ export function showSheet(root: HTMLElement, first: string) {
     if (document.hidden || !launch) return;
     const reading = ++sequence;
     try {
-      const next = await ask<SheetData>("sheet.read", { launch });
+      const next = await ask<SheetData>("sheet.read", { launch, quest: sheet?.quest ?? null });
       if (launch !== launchId() || reading < applied) return;
       applied = reading;
       const checked = link === "checked";
@@ -449,7 +451,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const file = readFile(text);
     raw = text;
     if (file.kind === "sheet") {
-      if (file.launch !== sheet?.launch) {
+      if (file.launch !== sheet?.launch || file.quest !== sheet?.quest) {
         data = { linked: false, stamp: null, answers: {}, said: "", lost: false };
         replying.clear(), link = "checking", applied = ++sequence;
       }

@@ -22,6 +22,7 @@ test("a plan that waits offers Start, whatever its steps say", () => {
 test("a plan that runs, or asks something else, offers no Start", () => {
   assert.equal(startOf(plan("dwn"), {}, "WORKING", 0), null);
   assert.equal(startOf(plan("dnn"), {}, "WORKING", 0), null, "the chat is between two steps");
+  assert.equal(startOf(plan("nn"), {}, WAITS, 1), null, "a new plan must also wait for its question");
   assert.equal(startOf(plan("dnn"), {}, WAITS, 1), null, "a question waits, and that's what to answer");
   assert.equal(startOf(plan("ddd"), {}, WAITS, 0), null, "nothing is left to start");
 });
@@ -86,4 +87,42 @@ test("the page never says it waits for you with nothing to click", drawn, () => 
   const working = drawSheet(sheet("nn", ["Read", "Mend"]), { page, answers, stamp: "WORKING" });
   assert.deepEqual([working.buttons, working.stamps], [[], ["WORKING"]], "revised after Start, and the chat works");
   assert.deepEqual(drawSheet(sheet("dn", ["Read", "Mend"]), { page, answers }).buttons, ["Start"], "revised after Start, and the chat stopped");
+});
+
+// A native Claude chat used title/status when its bundled read of the sheet guide was refused.
+const alternate = { ...sheet("nn"), plan: [
+  { id: "read", title: "Read line one", status: "next" },
+  { id: "record", title: "Record the marker", status: "next" },
+] };
+test("a title/status plan keeps its steps, actions and progress", async () => {
+  const { needOf, questionKey } = await import("../core/need.ts");
+  const action = { type: "action", command: "cat guide" };
+  const file = readFile(JSON.stringify({ ...alternate, blocks: [action] }));
+  assert.ok(file.kind === "sheet" && file.blocks[0].type === "action");
+  assert.deepEqual(file.plan.map(s => [s.id, s.name, s.state]), [["read", "Read line one", "next"], ["record", "Record the marker", "next"]]);
+  assert.equal(needOf(file, file.launch, {}).kind, "answer");
+  assert.equal(needOf(file, file.launch, { [questionKey(file.blocks[0])]: { said: "approve", phase: "sent", at: "" } }).kind, "start");
+  const mixed = readFile(JSON.stringify({ ...alternate, plan: [
+    { ...alternate.plan[0], status: "done" }, { ...alternate.plan[1], status: "now" },
+    { name: "Original", title: "Alternate", state: "skipped", status: "now" }, { title: "  " }, { title: {} },
+  ] }));
+  assert.ok(mixed.kind === "sheet");
+  assert.deepEqual(mixed.plan.map(s => [s.name, s.state]), [["Read line one", "done"], ["Record the marker", "now"], ["Original", "skipped"]]);
+});
+
+test("a title/status plan offers a working Start in a narrow pane", drawn, () => {
+  const got = drawSheet(alternate, { page, width: 520, press: true });
+  const { start, width, height } = got;
+  assert.ok(start && start.top >= 0 && start.left >= 0 && start.right <= width && start.bottom <= height);
+  assert.deepEqual(got.asked.map(([name, input]) => [name, input.message]), [["sheet.answer", "start."]]);
+});
+
+test("invalid numeric fields in a handwritten plan cannot hide the rest of the sheet", () => {
+  const invalid = { toString: null };
+  const blocks = [{ type: "strips", items: [{ name: "rows", size: invalid }] }, { type: "action", command: "cat guide" }];
+  const file = readFile(JSON.stringify({ ...alternate, plan: [{ ...alternate.plan[0], status: "now", blocks }] }));
+  assert.ok(file.kind === "sheet");
+  assert.deepEqual(file.plan[0].blocks.map(b => b.type), ["text", "action"]);
+  const badId = readFile(JSON.stringify({ ...alternate, quest: invalid }));
+  assert.ok(badId.kind === "sheet" && badId.quest === null);
 });

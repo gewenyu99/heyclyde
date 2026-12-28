@@ -438,3 +438,18 @@ test("Codex may patch any file but the guard's own settings", () => {
 test("the same tool input always gives the same text", () => {
   assert.equal(toolText("t", { b: 1, a: { d: 1, c: [2] } }), toolText("t", { a: { c: [2], d: 1 }, b: 1 }));
 });
+
+test("the quest prompt separates the guide read and supplies a working plan for this launch", async () => {
+  const { questPrompt } = await import("../core/prompt.ts");
+  const { readFile, startOf } = await import("../core/sheet.ts");
+  const app = ctx.desk + "/a folder";
+  const prompt = questPrompt({ id: "unique", quest: 17, title: "Check a fixture" }, app);
+  const command = prompt.split("\n").find((line) => line.startsWith("cat "));
+  assert.equal(command, `cat '${app}/SHEET.md'`);
+  assert.equal(judgeCommand(command!, ctx), null);
+  assert.match(judgeCommand(command + "; echo ----; cat README.md; ls -laR .claude", ctx) ?? "", /desk/);
+  const example = readFile(prompt.split("\n").find((line) => line.startsWith('{"kind"')) ?? "");
+  assert.ok(example.kind === "sheet");
+  assert.deepEqual([example.quest, example.launch, example.blocks], [17, "unique", []]);
+  assert.equal(startOf(example.plan, {}, "WAITING FOR YOU", 0), "start");
+});

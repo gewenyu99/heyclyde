@@ -18,4 +18,4 @@ export type WallData = {
   bot: boolean;
 };
 /** `said` is what a chat that waits said last. `lost` is true when it may be gone, so a new chat is offered too. */
-export type SheetData = { claim?: string; linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers; said: string; lost: boolean };
+export type SheetData = { claim?: string; repair?: string; linked: boolean; stamp: Stamp | "DONE" | null; answers: Answers; said: string; lost: boolean };

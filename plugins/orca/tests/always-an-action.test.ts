@@ -39,6 +39,13 @@ const FILES: Record<string, ((launch: string, id: number) => string) | null> = {
   "a question": sheet({ blocks: [ASK] }),
   "a question while a step runs": sheet({ plan: plan("dwn"), blocks: [ASK] }),
   "a question inside the running step": sheet({ plan: plan("dwn", [ASK]) }),
+  "a question in an unstarted step": sheet({ plan: [{ title: "Prepare", status: "in_progress", blocks: [RUN] }] }),
+  "two questions": sheet({ blocks: [ASK, { ...ASK, question: "Which fruit?", options: [{ label: "Pear", text: "" }] }] }),
+  "a plan numbered for another quest": sheet({ quest: 9001, plan: plan("nn") }),
+  "two running steps": sheet({ plan: [{ title: "Check", status: "now", blocks: [ASK] }, ...plan("w", [RUN])] }),
+  "two matching decisions": sheet({ plan: plan("w", [{ ...ASK, at: "fruit.ts:1" }]), blocks: [{ ...ASK, at: "fruit.ts:2" }] }),
+  "two matching commands": sheet({ plan: plan("w", [RUN]), blocks: [RUN] }),
+  "two matching step ids": sheet({ plan: [plan("n")[0], { id: "s0", title: "Prepare", status: "next" }] }),
   "a question with no options": sheet({ blocks: [{ type: "decision", question: "Which name?" }] }),
   "a command": sheet({ plan: plan("dwn"), blocks: [RUN] }),
   "a command that hides characters": sheet({ blocks: [ODD] }),
@@ -102,8 +109,8 @@ test("every quest that waits on the wall has something to press, whatever its ch
   assert.deepEqual(await page.broke(), []);
 });
 
-/** The first thing on a sheet that sends the person's word on. */
-const FIRST = `[...document.querySelectorAll('.side .go:not([disabled]), .ask .opt:not([disabled]), .rv button:not([disabled]), .ask .field .lift:not([disabled])')].find((b) => b.getClientRects().length)`;
+/** The first unanswered request. Clicking an option already marked SENT correctly sends nothing. */
+const FIRST = `[...document.querySelectorAll('.side .go:not([disabled]), .ask .opt:not([disabled]), .rv button:not([disabled]), .ask .field .lift:not([disabled])')].find((b) => b.getClientRects().length && !b.closest('.ask')?.querySelector('.opt[aria-pressed=true]'))`;
 
 test("every sheet of a quest that waits has something to press, and pressing it reaches the chat", { skip }, async () => {
   const { cases, orca } = await everything(Object.keys(FILES), ["done", "gone"]), bare: string[] = [], deaf: string[] = [];
@@ -223,8 +230,8 @@ test("a sheet read delayed across a click cannot erase its receipt", { skip }, a
 });
 
 test("answers to different questions stay sent when their receipts arrive in reverse order", { skip }, async () => {
-  const { orca } = await everything(["a question"], ["done"], ["not answered"]);
-  await page.sheet(sheet({ blocks: [ASK, { ...ASK, question: "Which fruit?", options: [{ label: "Pear", text: "" }] }] })("launch-1", 1));
+  const { orca, cases } = await everything(["two questions"], ["done"], ["not answered"]);
+  await page.sheet(cases[0].file!);
   await delay("sheet.answer", 'document.querySelector(".opt").click()');
   await page.click(button("Pear", ".paper"));
   await page.js("releaseReply()");
@@ -275,4 +282,76 @@ test("a conflicting reply keeps the words that were not sent", { skip }, async (
   assert.equal(await page.js("document.querySelector('.stuck input').value"), "Use red");
   assert.match(await page.says(), /not sent/);
   assert.equal(orca.count("agent send"), 0);
+});
+
+test("ambiguous controls ask the right chat to repair the sheet instead of guessing", { skip }, async () => {
+  for (const [file, fix] of [
+    ["a plan numbered for another quest", /Set "quest" to 1\./],
+    ["a question in an unstarted step", /unstarted step/],
+    ["two running steps", /one step.*"now"/], ["two matching decisions", /distinct question/],
+    ["two matching commands", /each command once/], ["two matching step ids", /distinct id/],
+  ] as const) {
+    const { cases, orca } = await everything([file], ["done"], ["not answered"]);
+    await page.sheet(cases[0].file!, { width: 520, height: 800 });
+    assert.match(await page.js("document.querySelector('.mast').innerText"), fix);
+    assert.equal(await page.js("document.querySelectorAll('.plan, .ask:not(.stuck), .go').length"), 0);
+    await page.click(button("Carry on", ".paper"));
+    const messages = sent(orca);
+    assert.deepEqual(messages.map(([chat]) => chat), ["chat-1"]);
+    assert.match(messages[0][1], fix);
+    assert.deepEqual(await page.broke(), []);
+  }
+});
+
+test("a question without options accepts a typed answer on its own sheet", { skip }, async () => {
+  const { cases, orca } = await everything(["a question with no options"], ["done"], ["not answered"]);
+  await page.sheet(cases[0].file!, { width: 520, height: 800 });
+  assert.equal(await page.js("document.querySelector('.ask h2')?.textContent"), "Which name?");
+  await page.click("document.querySelector('.ask .field input')");
+  await page.type("Juniper");
+  await page.click(button("Send", ".ask"));
+  const messages = sent(orca);
+  assert.deepEqual(messages.map(([chat]) => chat), ["chat-1"]);
+  assert.match(messages[0][1], /"Which name\?" My answer: Juniper$/);
+  assert.deepEqual(await page.broke(), []);
+});
+
+test("a stale Start cannot send changed instructions under the same step name", { skip }, async () => {
+  const { cases, home, orca } = await everything(["a new plan"], ["done"], ["not answered"]);
+  await page.sheet(cases[0].file!);
+  const revised = plan("nnn");
+  revised[0].how = "Use the other file.";
+  const update = sheet({ plan: revised })("launch-1", 1);
+  writeFileSync(join(home.read().launches["launch-1"].workspace!, ".clyde/quest-1.clyde"), update);
+  await page.click(button("Start", ".paper"));
+  assert.equal(orca.count("agent send"), 0);
+  assert.match(await page.js("document.querySelector('.says')?.textContent"), /sheet changed/);
+  await page.sheet(update);
+  await page.click(button("Start", ".paper"));
+  assert.equal(orca.count("agent send"), 1);
+  assert.deepEqual(await page.broke(), []);
+});
+
+test("a stray copy stays unlinked even when it has conflicting controls", { skip }, async () => {
+  const { orca } = await everything(["a sheet with nothing on it"], ["done"], ["not answered"]);
+  for (const steps of [plan("nn"), plan("ww")]) {
+    await page.sheet(sheet({ plan: steps })("launch-1", 9001));
+    assert.equal(await page.js("document.querySelectorAll('.stuck, .go').length"), 0);
+    assert.match(await page.js("document.querySelector('.paper').innerText"), /Open the wall/);
+  }
+  assert.equal(orca.count("agent send"), 0);
+});
+
+test("the person can retry a Start left unconfirmed by a worker restart", { skip }, async () => {
+  const { cases, stored, orca } = await everything(["a new plan"], ["done"], ["not answered"]);
+  const key = answerKey("step", "start", "Step 1", "Step 2", "Step 3");
+  stored["answers:launch-1"] = { [key]: { said: "start", at: new Date().toISOString(), phase: "sending" } };
+  await page.sheet(cases[0].file!);
+  assert.match(await page.js("document.querySelector('.side .stamp')?.textContent"), /CONFIRM/);
+  assert.equal(orca.count("agent send"), 0);
+  await page.click(button("Start", ".paper"));
+  assert.equal(orca.count("agent send"), 1);
+  assert.equal(stored["answers:launch-1"][key].phase, "sent");
+  await page.look();
+  assert.equal(await page.js("document.querySelectorAll('button.go').length"), 0);
 });

@@ -13,8 +13,8 @@ import { json } from "./core/json.ts";
 import { botOf, showChat, showWall } from "./core/place.ts";
 import { sheetPath } from "./core/prompt.ts";
 import { checkouts, homeless, reposOf } from "./core/repos.ts";
-import { justAnswered, needOf, REPLY, replyMessage, stampNow, type Waits } from "./core/need.ts";
-import { type Answer, type Answers, type File, hides, readFile } from "./core/sheet.ts";
+import { justAnswered, needOf, REPLY, replyMessage, stampNow, stillAsked, type Waits } from "./core/need.ts";
+import { type Answer, type Answers, type File, hides, planVersion, readFile } from "./core/sheet.ts";
 import { readBoard, readChats, start } from "./core/start.ts";
 import type { SheetData, WallData } from "./core/views.ts";
 import { bare, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, stampOf, wallOf } from "./core/wall.ts";
@@ -58,8 +58,9 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
   const answersKey = (launch: string) => `answers:${launch}`;
   const answersOf = async (launch: string) => (await orca.storage.get(answersKey(launch)) ?? {}) as Answers;
   /** The answers as they stand. A click whose worker stopped halfway may or may not have arrived. */
-  const answersNow = async (launch: string): Promise<Answers> =>
-    Object.fromEntries(Object.entries(await answersOf(launch)).map(([key, a]) => [key, a.phase === "sending" && !sending.has(`${launch} ${key}`) ? { ...a, phase: "unsure" } : a]));
+  // A click we just reserved cannot own a sending receipt already on disk.
+  const answersNow = async (launch: string, reserved?: string): Promise<Answers> =>
+    Object.fromEntries(Object.entries(await answersOf(launch)).map(([key, a]) => [key, a.phase === "sending" && (key === reserved || !sending.has(`${launch} ${key}`)) ? { ...a, phase: "unsure" } : a]));
 
   // One write at a time: each reads the stored answers first, so two clicks can't drop each other.
   let writes: Promise<unknown> = Promise.resolve();
@@ -83,7 +84,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
   const canReply = (q: Quest | undefined, launch: Launch) =>
     Boolean(q && (q.state === "claimed" || q.state === "open") && !q.stopped_at && launchOf(q, [launch]));
 
-  type Message = { text: string | (() => string); again?: boolean; held?: Record<string, string>; steer?: boolean; refused?: () => void };
+  type Message = { text: string | (() => string); again?: boolean; held?: Record<string, string>; steer?: boolean; action?: string; plan?: string; refused?: () => void };
   /** Reserve before any wait, including reading the chat for Carry on. Only identical concurrent answers share a receipt. */
   async function send(launch: Launch, key: string, said: string, prepare: () => Message | Promise<Message>, words = said): Promise<Answer> {
     if (restarting.has(launch.quest)) throw new Error("This quest is restarting. Refresh the wall before replying.");
@@ -102,8 +103,8 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     }
 
     async function deliver(chat: string): Promise<Answer> {
-      const { text, again, held = {}, steer, refused } = await prepare();
-      const before = (await answersOf(launch.id))[key];
+      const { text, again, held = {}, steer, action, plan, refused } = await prepare();
+      const answers = await answersNow(launch.id, key), before = answers[key];
       if (!again && before?.phase === "sent" && before.said === said) return before;
       const at = new Date().toISOString();
       await store(launch.id, (now) => ({ ...now, [key]: { said, at, phase: "sending" } }));
@@ -111,6 +112,12 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       try {
         if (!canReply(await readQuest(launch.quest), launch) || launchBy(launch.id).chat !== chat)
           throw new Error("This isn't the current chat for the quest. Open the wall to see its latest start.");
+        // Carry on can ask the chat to repair a missing or broken sheet. Other clicks need a current request.
+        if (key !== REPLY || action !== undefined) {
+          const file = sheetOf(launch);
+          if (file?.kind !== "sheet" || file.launch !== launch.id || (plan !== undefined && planVersion(file.plan) !== plan) || !stillAsked(file, key, answers, action))
+            throw new Error("The sheet changed or can't be read. Reopen it and check what it asks before replying.");
+        }
       } catch (e) {
         await store(launch.id, (now) => {
           if (now[key]?.phase !== "sending" || now[key].at !== at) return now;
@@ -153,12 +160,14 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
   }
 
   /** The sheet in a quest's workspace, or null while there's none. A file that can't be read is a broken one. */
-  function sheetOf({ workspace, quest }: Launch): File | null {
+  function sheetOf({ workspace, quest, id }: Launch): File | null {
     const at = workspace ? join(workspace, sheetPath(quest)) : "";
     if (!at || !existsSync(at)) return null;
     try {
       if (!statSync(at).isFile()) throw new Error("It isn't a file.");
       const file = readFile(readFileSync(at, "utf8"));
+      if (file.kind === "sheet" && file.launch === id && file.quest !== null && file.quest !== quest)
+        return { kind: "broken", wrongQuest: file.quest, why: `The sheet has the wrong quest number. Set "quest" to ${quest}.` };
       return file.kind === "wall" ? { kind: "broken", why: "It's empty, or it says it's the wall." } : file;
     } catch (e) {
       return { kind: "broken", why: (e as Error).message };
@@ -306,15 +315,19 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     async "bot.setup"() {
       return { said: await setup({ orca: cli, home }, "Clyde") };
     },
-    async "sheet.read"({ launch: id }: { launch: string }): Promise<SheetData> {
+    async "sheet.read"({ launch: id, quest: shown }: { launch: string; quest?: number | null }): Promise<SheetData> {
       const launch = home.read().launches[id];
       if (!launch || launch.cleared) return { linked: false, stamp: null, answers: {}, said: "", lost: false };
       const [quest, { chats, said }, answers] = await Promise.all([readQuest(launch.quest), readChats(cli), answersNow(id)]);
       const current = quest && launchOf(quest, [launch]);
       const stamp = !quest || !current ? null : quest.state === "done" ? "DONE" : stampOf(quest, launch, chats, Date.now()), stopped = stamp === "WAITING FOR YOU" && launch.chat;
+      // Only offer repair if the desk's own file has this problem. A stray copy must not wake the chat.
+      const wrong = shown != null && shown !== launch.quest, file = stopped || wrong ? sheetOf(launch) : null;
+      const repair = wrong && file?.kind === "broken" && file.wrongQuest === shown ? file.why : "";
       return {
-        linked: Boolean(launch.chat && canReply(quest, launch)), answers, stamp, ...(quest && current ? { claim: claimVersion(quest) } : {}),
-        said: stopped && needOf(sheetOf(launch), id, answers).kind === "reply" ? await lastWords(stopped, said[stopped]) : "",
+        ...(repair ? { repair } : {}),
+        linked: Boolean((!wrong || repair) && launch.chat && canReply(quest, launch)), answers, stamp, ...(quest && current ? { claim: claimVersion(quest) } : {}),
+        said: stopped && needOf(file, id, answers).kind === "reply" ? await lastWords(stopped, said[stopped]) : "",
         lost: Boolean(stopped) && (!(stopped as string in chats!) || answers[REPLY]?.phase === "refused"),
       };
     },
@@ -371,10 +384,10 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       return answer;
     },
     /** `again` sends words the chat already took once more: a Start it sat on. */
-    async "sheet.answer"({ launch: id, key, said, message, held, comments, again }: { launch: string; key: string; said: string; message: string; held?: string[]; comments?: Record<string, string>; again?: boolean }) {
+    async "sheet.answer"({ launch: id, key, said, message, held, comments, again, plan }: { launch: string; key: string; said: string; message: string; plan?: string; held?: string[]; comments?: Record<string, string>; again?: boolean }) {
       const launch = launchBy(id);
       if (held?.length && !comments) throw new Error("Reload this sheet before sending comments.");
-      return await send(launch, key, said, () => ({ text: `From the sheet for quest #${launch.quest}: ${message}`, again: again === true, held: comments }), JSON.stringify([said, message]));
+      return await send(launch, key, said, () => ({ text: `From the sheet for quest #${launch.quest}: ${message}`, again: again === true, held: comments, plan }), JSON.stringify([said, message, plan]));
     },
     /** Approves one action for its exact words, then tells the chat. The guard uses the approval up. */
     async "sheet.approve"({ launch: id, key, text }: { launch: string; key: string; text: string }) {
@@ -386,7 +399,7 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
         // Capture before any wait. Mint only for the same work, after the click is saved and the start is checked.
         const clicked = workOf(workspace, more);
         return {
-          again: !isApproved(home.approvals, workspace, text),
+          action: text, again: !isApproved(home.approvals, workspace, text),
           refused: () => withdraw(home.approvals, workspace, text),
           text: () => {
             const commit = approve(home.approvals, workspace, text, undefined, more, clicked.work);

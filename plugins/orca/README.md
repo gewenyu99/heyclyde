@@ -101,12 +101,13 @@ Before a chat starts, the plugin puts a guard in the workspace's `.claude/settin
 
 Reading and fetching pass. If the guard itself fails, it refuses the call.
 
-An agent that needs one of these puts the exact command on its sheet. **Approve once** lets those exact words through one time, from that workspace, while its files are as they were when you clicked. If another of your hooks refuses the call first, the approval stays good for the next try.
+An agent that needs one of these puts the exact command on its sheet. **Approve once** lets those exact words through one time, from that workspace, after checking the commit, tracked changes and Git status against what you clicked. If another of your hooks refuses the call first, the approval stays good for the next try.
 
 ### What the guard can't catch
 
 It reads commands. It isn't a sandbox.
 
+- **Edits inside already untracked files or ignored files.** Git status can stay the same when their contents change. Review and stage the files you intend to send before approving. Check ignored build inputs separately.
 - **Programs that send something themselves.** It checks shell scripts in the workspace and npm scripts for the commands above, and code passed to `node -e` or `python -c` for the usual signs. It doesn't read what `node build.js`, a test suite, a Makefile recipe or a git hook does.
 - **Reading that carries data out.** A GET request can hold anything in its address.
 - **Your own shell aliases and functions.** It knows the usual short names for `git push`, such as `gp`, and no others.

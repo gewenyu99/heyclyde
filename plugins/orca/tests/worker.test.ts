@@ -5,10 +5,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { isApproved, useApproval } from "../core/approvals.ts";
 import type { Reply } from "../core/cli.ts";
-import type { Answers } from "../core/sheet.ts";
+import { answerKey, type Answers } from "../core/sheet.ts";
 import type { Launch, Quest } from "../core/wall.ts";
 import { desk } from "../worker.ts";
 import { botFolder, fakeClyde, fakeOrca, onlyJson, quest, tempDir, tempHome } from "./fakes.ts";
+
+function writeSheet(workspace: string, blocks: object[] = [], more: object = {}) {
+  mkdirSync(join(workspace, ".clyde"), { recursive: true });
+  writeFileSync(join(workspace, ".clyde/quest-7.clyde"), JSON.stringify({ kind: "sheet", quest: 7, launch: "abc", blocks, ...more }));
+}
 
 function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {}, web?: { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> }) {
   const stored = new Map<string, any>(), posts: { launch: string; answers: Answers }[] = [], bar: any[] = [];
@@ -24,6 +29,7 @@ function mount(more: Quest[] = [], answers: Parameters<typeof fakeOrca>[0] = {},
   const started_at = "2026-12-23T10:00:00.000Z", home = tempHome(), orca = fakeOrca(answers);
   const clyde = fakeClyde([quest(7, { state: "claimed", claimed_by: "claude", claim_revision: "41", started_at, started_from: "pile" }), ...more]);
   const launch: Launch = { id: "abc", quest: 7, title: "Quest 7", startedAt: started_at, from: "pile", phase: "started", name: "n", workspace: mkdtempSync(join(home.dir, "ws-")), chat: "chat-1" };
+  writeSheet(launch.workspace!);
   home.change((s) => void (s.launches.abc = launch));
   orca.agents.push({ orcaSessionId: "chat-1", kind: "chat", state: "done", worktreeId: "r::/ws/n" });
   return { host, ...desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, ...(web ? { web } : {}) } as Parameters<typeof desk>[1]), stored, posts, bar, orca, home, clyde };
@@ -366,6 +372,7 @@ test("a restart and a reply cannot both leave the same worker", async () => {
 });
 
 function commitFixture(workspace: string) {
+  writeSheet(workspace, ["example", "first", "second", "denied", "lost"].map((command) => ({ type: "action", command })));
   execFileSync("git", ["init", "-q", workspace]);
   writeFileSync(join(workspace, "work"), "seen");
   execFileSync("git", ["-C", workspace, "add", "work"]);
@@ -487,4 +494,63 @@ test("failure to save the receipt cannot leave refused permission or misreport a
     assert.match(answer.error!, /save/i);
     assert.equal(d.orca.count("agent send"), 1);
   }
+});
+
+test("a changed sheet cannot send a stale answer or approve a removed command", async () => {
+  const ask = { type: "decision", question: "Who owns it?" }, key = answerKey("decision", ask.question);
+  for (const replacement of [
+    (ws: string) => writeSheet(ws, [ask, ask]),
+    (ws: string) => writeSheet(ws, [{ ...ask, question: "Which line?" }]),
+    (ws: string) => writeSheet(ws, [ask], { launch: "other" }),
+    (ws: string) => writeSheet(ws, [ask], { quest: 8 }),
+    (ws: string) => rmSync(join(ws, ".clyde/quest-7.clyde")),
+  ]) {
+    const d = mount(), ws = d.home.read().launches.abc.workspace!, save = d.host.storage.set;
+    writeSheet(ws, [ask]);
+    d.host.storage.set = async (k, value) => {
+      if ((value as Answers)[key]?.phase === "sending") replacement(ws);
+      await save(k, value);
+    };
+    await assert.rejects(d["sheet.answer"]({ ...click, key }), /sheet/i);
+    assert.equal(d.orca.count("agent send"), 0);
+    assert.equal((await d["sheet.read"]({ launch: "abc" })).answers[key], undefined);
+    d.host.storage.set = save;
+    writeSheet(ws, [ask]);
+    assert.equal((await d["sheet.answer"]({ ...click, key })).phase, "sent");
+  }
+  const d = mount(), ws = realpathSync(d.home.read().launches.abc.workspace!), save = d.host.storage.set;
+  commitFixture(ws);
+  d.host.storage.set = async (k, value) => {
+    writeSheet(ws, [{ type: "action", command: "other" }]);
+    await save(k, value);
+  };
+  await assert.rejects(d["sheet.approve"]({ launch: "abc", key: answerKey("action", "example"), text: "example" }), /sheet/i);
+  assert.equal(isApproved(d.home.approvals, ws, "example"), false);
+  assert.equal(d.orca.count("agent send"), 0);
+});
+
+test("a Start from an old view cannot skip a new question or start a revised plan", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!;
+  const start = { launch: "abc", key: answerKey("step", "start", "Read"), said: "start", message: "start." };
+  writeSheet(ws, [{ type: "decision", question: "Which file?" }], { plan: [{ name: "Read" }] });
+  await assert.rejects(d["sheet.answer"](start), /sheet/i);
+  writeSheet(ws, [], { plan: [{ name: "Publish" }] });
+  await assert.rejects(d["sheet.answer"](start), /sheet/i);
+  assert.equal(d.orca.count("agent send"), 0);
+  writeSheet(ws, [], { plan: [{ name: "Read" }] });
+  assert.equal((await d["sheet.answer"](start)).phase, "sent");
+});
+
+test("only the misnumbered file in the current workspace can ask its chat for a correction", async () => {
+  const d = mount(), ws = d.home.read().launches.abc.workspace!, read = () => d["sheet.read"]({ launch: "abc", quest: 8 });
+  assert.equal((await read()).linked, false, "stray copy");
+  writeSheet(ws, [], { launch: "other", quest: 8 });
+  assert.equal((await read()).linked, false, "another launch");
+  writeSheet(ws, [], { quest: 9 });
+  assert.equal((await read()).linked, false, "another incorrect number");
+  writeSheet(ws, [], { quest: 8 });
+  const current = await read();
+  assert.ok(current.linked && current.repair?.includes('Set "quest" to 7.'));
+  assert.equal((await d["wall.read"]()).waits.abc.kind, "reply");
+  assert.equal(d.orca.count("agent send"), 0);
 });
