@@ -226,3 +226,28 @@ test('a message only the owner can answer waits on the page until it is marked a
   assert.match(p.text(), /Waiting on you Nothing\./)
   assert.equal(sql(`select state from memory.message_delivery where owner_id = '${w.owner}' and message_id = ${id}`)[0].state, 'handled')
 })
+
+test('a computer whose bots share one connection is listed with the name of every one of them', { skip: SKIP }, async () => {
+  const w = world(), a = await w.computer(`shared-${nonce()}`, 'au'), alone = await w.computer(`alone-${nonce()}`, 'lone')
+  const register = async (name: string, client: string, slot?: string) => {
+    const headers = { ...bearer(a.token), ...(slot ? { 'x-clyde-slot': slot } : {}) }
+    const init = await bed.call('POST', '/mcp', headers, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: client } } })
+    const r = await bed.call('POST', '/mcp', { ...headers, 'mcp-session-id': String(init.headers['mcp-session-id']) }, { jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'register_agent', arguments: { name, context: 'work', surface: 'claude-code', description: 'A tier 3 agent.' } } })
+    assert.equal(JSON.parse(r.text).result.isError, undefined, r.text)
+  }
+  // On the connection `au` already uses, on one with a slot for each bot, and one name on both.
+  await register('be', 'au-app')
+  await register('cy', 'orca', 'orca-bot-1')
+  await register('dee', 'orca', 'orca-bot-2')
+  await register('be', 'orca', 'orca-bot-3')
+  const listed = async () => Object.fromEntries((await bed.call('GET', '/me/access/principals', bearer(w.signIn())).then((r) => JSON.parse(r.text))).principals.map((p: any) => [p.principal, p.agents]))
+  const now = await listed()
+  assert.deepEqual([now[a.name], now[alone.name], now['oauth:client-x']], [['au', 'be', 'cy', 'dee'], ['lone'], []])
+  const p = w.page()
+  await p.load()
+  assert.match(p.text(), new RegExp(`${a.name} Computer: au, be, cy, dee `))
+  // One that is gone isn't named any more.
+  exec(`delete from memory.agent where owner_id = '${w.owner}' and name = 'cy'`)
+  assert.deepEqual((await listed())[a.name], ['au', 'be', 'dee'])
+})

@@ -2,7 +2,7 @@
 // evidence and the entry its work produced. A completed quest becomes a history note, so recall answers "what did agents do
 // about X". board() is the at-most-5-line summary the SessionStart hook and the hook inbox print.
 import { OverBudget } from "./budget.ts";
-import { SHA_RE } from "./blobs.ts";
+import { isReserved, SHA_RE } from "./blobs.ts";
 import { attempt, type Row, type Sql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
 import { redactText } from "./redact.ts";
@@ -10,7 +10,7 @@ import { agentName, claimMessages, messageLine } from "./service.ts";
 import { sha256 } from "./embed.ts";
 import { BODY_SHORT, trimAtBoundary } from "./core/write-rules.ts";
 import { accessOf, readersNote, resolveReaders, unregisteredScope } from "./access.ts";
-import { activeGroup, covers, OPEN, policiesOf, type Policy, policyOf, Refused, remember } from "./write.ts";
+import { activeGroup, covers, noBlob, OPEN, policiesOf, type Policy, policyOf, Refused, remember } from "./write.ts";
 import {
   AGENT_CONTEXTS,
   AGENT_TYPES,
@@ -300,6 +300,9 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
     if (briefName && briefBytes && briefSha) {
       await tx`insert into memory.blob (sha256, media_type, size, content, stored)
         values (${briefSha}, 'text/markdown', ${briefBytes.length}, ${briefBytes}, 'db') on conflict (owner_id, sha256) do nothing`;
+      // A batch a quest held would no longer count as one (archive.ts), and its notes would be gone.
+      const [kept] = await tx`select media_type from memory.blob where sha256 = ${briefSha}`;
+      if (isReserved(kept?.media_type)) throw new Refused(noBlob(briefSha));
       await tx`insert into memory.quest_blob (quest_id, name, sha256, role) values (${q.id}, ${briefName}, ${briefSha}, 'brief')`;
     }
     return Number(q.id);

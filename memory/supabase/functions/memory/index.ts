@@ -31,8 +31,9 @@ const MAX_HOOK_BODY = 2_000_000;
 // 8 MiB of blobs, base64-encoded, plus the rest of the entry.
 const MAX_ENTRY_BODY = 12 * 1024 * 1024;
 const WRITE_DEADLINE_MS = 1500;
-/** How long a write waits for the archive's batches before its transaction opens. POST /entries answers within about 2 seconds. */
-const ARCHIVE_WAIT_MS = { http: 500, mcp: 20_000 };
+/** How long a write waits for the archive's batches before its transaction opens. POST /entries answers within about 2 seconds, and
+ * the Paseo and Orca plugins give an MCP call 10. */
+const ARCHIVE_WAIT_MS = { http: 500, mcp: 7_000 };
 /** An MCP body with a call that writes a note. A match in the wrong place only reads the archive early. */
 const WRITES_A_NOTE = /"name"\s*:\s*"(remember|complete_quest)"/;
 // Tables the export carries, parents first, so a restore can load them in order. Embeddings are rebuilt, not kept.

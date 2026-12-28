@@ -11,7 +11,10 @@
  */
 import assert from 'node:assert/strict'
 import {
+  archivedAlready,
   archiveReason,
+  ArchiveUnreadable,
+  batchIndex,
   blameEntry,
   COLD_ARCHIVE_MEDIA_TYPE,
   type ColdBlobBackend,
@@ -310,4 +313,49 @@ Deno.test('9. Multi-hop supersedes chain resolves head and bridges transitive bl
   const r1 = makeColdRecord({ id: 'v1', title: 'V1', created_at: '2026-10-01T00:00:00Z' })
   const r2 = makeColdRecord({ id: 'v2', title: 'V2', created_at: '2026-10-10T00:00:00Z' })
   assert.deepEqual(mergeBlame([r1], [r2]).map((r) => r.id), ['v2', 'v1'])
+})
+
+Deno.test('the ids of batches are capped by how many ids there are, and an owner never loses their own to make room', () => {
+  const index = batchIndex(10), ids = (n: number, tag: string) => Array.from({ length: n }, (_, i) => `${tag}${i}`)
+  index.keep('a:1', ids(4, 'a'))
+  index.keep('b:1', ids(4, 'b'))
+  index.keep('b:2', ids(1, 'c'))
+  assert.equal(index.total(), 9)
+  // The oldest of the others goes, and only as many as it takes.
+  index.keep('c:1', ids(4, 'd'))
+  assert.deepEqual(['a:1', 'b:1', 'b:2', 'c:1'].map(index.has), [false, true, true, true])
+  assert.equal(index.total(), 9)
+  // One owner over the cap alone keeps every batch: without one of them no write of theirs could go through.
+  for (let i = 0; i < 5; i++) index.keep(`big:${i}`, ids(5, `e${i}-`))
+  assert.deepEqual([0, 1, 2, 3, 4].map((i) => index.get(`big:${i}`)?.size), [5, 5, 5, 5, 5])
+  assert.deepEqual(['b:1', 'b:2', 'c:1'].map(index.has), [false, false, false])
+  assert.equal(index.total(), 25)
+  // And makes room as soon as someone else needs it. A batch kept twice counts once.
+  for (let i = 0; i < 2; i++) index.keep('a:1', ids(4, 'a'))
+  assert.deepEqual([index.total(), index.has('a:1'), index.has('big:0')], [9, true, false])
+})
+
+Deno.test('archivedAlready never waits for Storage, and asks for each unread batch once, whatever comes back', async () => {
+  const owner = crypto.randomUUID(), rows = Array.from({ length: 25 }, (_, i) => ({ owner_id: owner, sha256: String(i).padStart(64, '0'), stored: 'storage' }))
+  // Every query part and the one query itself.
+  const db: any = () => Promise.resolve(rows)
+  const asked: string[] = [], open: ((bytes: Uint8Array | null) => void)[] = []
+  const backend: ColdBlobBackend = {
+    storageOn: () => true,
+    putBlob: async () => {},
+    getBlob: (sha) => {
+      asked.push(sha)
+      return new Promise((resolve) => open.push(resolve))
+    },
+  }
+  for (let i = 0; i < 3; i++) await assert.rejects(() => archivedAlready(db, 'x', backend), ArchiveUnreadable)
+  assert.equal(asked.length, 10, 'the other 15 wait for their turn, and no second request asks for them')
+  // Bytes that aren't the batch's are no answer: nothing counts as read, and a batch that just failed isn't asked for again.
+  while (open.length) {
+    for (const answer of open.splice(0)) answer(new TextEncoder().encode('{"id":"x"}\n'))
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  assert.equal(new Set(asked).size, 25)
+  for (let i = 0; i < 2; i++) await assert.rejects(() => archivedAlready(db, 'x', backend), ArchiveUnreadable)
+  assert.equal(asked.length, 25)
 })

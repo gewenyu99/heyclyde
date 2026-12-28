@@ -154,3 +154,82 @@ Deno.test('what cannot be undone takes a second press', async () => {
   assert.doesNotMatch(c.html(), /data-act="(delete|quarantine)"/)
   assert.deepEqual(posts, [])
 })
+
+/** Two groups and two computers. `broken` makes the next loads fail, as a lost connection does. */
+const two = (posts: unknown[] = [], state: { broken?: boolean } = {}) => {
+  const data: Record<string, unknown> = {
+    '/me/access/groups': { groups: [group({ decided_by: 'human' }), group({ id: 'g-2', name: 'other', decided_by: 'human', members: ['principal:desk'] })] },
+    '/me/access/principals': { principals: [box(), box({ principal: 'desk', name: 'desk', device_id: 5, selectors: ['principal:desk', 'device:5'] })] },
+  }
+  return accessClient({
+    esc, time: (t: string) => esc(t),
+    api: (path: string, opts?: { method?: string; body?: string }) => {
+      if (opts?.method === 'POST') posts.push([path, JSON.parse(opts.body!)])
+      else if (state.broken) return Promise.reject(new Error('Failed to fetch'))
+      return Promise.resolve(data[path.split('?')[0]] ?? {})
+    },
+  })
+}
+
+Deno.test('Save and Confirm refuse while something is picked and not added, and send nothing', async () => {
+  for (const decided_by of ['human', 'proposed']) {
+    const posts: unknown[] = []
+    const c = clientOver({ '/me/access/groups': { groups: [group({ decided_by })] }, '/me/access/principals': { principals: [box(), box({ principal: 'desk', name: 'desk', device_id: 5, selectors: ['principal:desk'] })] } }, posts)
+    await c.load()
+    await c.act('edit', { id: 'g-1' })
+    const said: any = await c.act('save', { id: 'g-1' }, 'principal:desk')
+    assert.deepEqual([said?.kind, said?.stay, posts.length], ['warn', true, 0])
+    assert.match(said!.text, /^Press Add first/)
+    assert.match(c.html(), /data-act="save"/, 'the editor is still open')
+    await c.act('add', {}, 'principal:desk')
+    assert.equal((await c.act('save', { id: 'g-1' }, ''))?.kind, 'ok')
+    assert.deepEqual(posts, [[`/me/access/groups/g-1/${decided_by === 'human' ? 'members' : 'accept'}`, { expected_epoch: 3, members: ['principal:box', 'principal:desk'] }]])
+  }
+})
+
+Deno.test("another group's editor doesn't open over changes that aren't saved", async () => {
+  const c = two()
+  await c.load()
+  const editing = () => /aria-label="Who reads (\w+)"/.exec(c.html())?.[1]
+  // Nothing changed yet, so nothing is lost.
+  await c.act('edit', { id: 'g-1' })
+  await c.act('edit', { id: 'g-2' })
+  assert.equal(editing(), 'other')
+  await c.act('add', {}, 'principal:box')
+  const said: any = await c.act('edit', { id: 'g-1' })
+  assert.deepEqual([said?.kind, said?.stay, editing()], ['warn', true, 'other'])
+  assert.match(said!.text, /changes to other aren't saved/)
+  assert.match(c.html(), /data-act="drop" data-member="principal:box"/, 'the pick is still there')
+  // Picked and not added counts, and undoing the change by hand clears it.
+  await c.act('drop', { member: 'principal:box' })
+  assert.equal((await c.act('edit', { id: 'g-1' }, 'principal:box'))?.kind, 'warn')
+  assert.equal(await c.act('edit', { id: 'g-1' }, ''), null)
+  assert.equal(editing(), 'evals')
+  await c.act('drop', { member: 'principal:box' })
+  await c.act('close', { id: 'g-1' })
+  assert.equal(await c.act('edit', { id: 'g-2' }), null)
+})
+
+Deno.test('a change that went through is never reported as failed because the page could not load again', async () => {
+  const posts: unknown[] = [], state: { broken?: boolean } = {}
+  const c = two(posts, state)
+  await c.load()
+  await c.act('edit', { id: 'g-1' })
+  await c.act('add', {}, 'principal:desk')
+  state.broken = true
+  const at = { principal: 'box', version: '0' }
+  for (const [name, d] of [['save', { id: 'g-1' }], ['delete', { id: 'g-2', version: '3' }], ['quarantine', at], ['release', at], ['handled', { id: '1' }]] as const) {
+    const said = await c.act(name, d as Record<string, string>)
+    assert.deepEqual(said, { kind: 'warn', text: "Saved, but the page couldn't refresh. Reload it." }, name)
+  }
+  assert.equal(posts.length, 5)
+})
+
+Deno.test('a computer several agents share shows all their names', async () => {
+  const agents = ['ann', 'bob', 'cy', 'dee']
+  const c = clientOver({ '/me/access/groups': { groups: [group({ members: [] })] }, '/me/access/principals': { principals: [box({ agents })] } })
+  await c.load()
+  assert.match(c.html(), /Computer: ann, bob, cy, dee</)
+  await c.act('edit', { id: 'g-1' })
+  assert.match(c.html(), />box: ann, bob, cy and 1 more</)
+})

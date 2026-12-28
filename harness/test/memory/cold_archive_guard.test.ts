@@ -202,7 +202,7 @@ test('POST /entries never waits out a slow batch: it asks for a retry in time, a
 
 test("API.md's queries find a lost batch and a file of the archive's type, and its recovery lets the owner write again", { skip: SKIP }, async () => {
   const doc = readFileSync(new URL('../../../memory/API.md', import.meta.url), 'utf8').split('### A lost archive batch')[1].split('\n## ')[0]
-  const [lost, retype, retire] = [...doc.matchAll(/```sql\n([\s\S]*?);\n```/g)].map((m) => m[1])
+  const [lost, holding, detach, retype, retire] = [...doc.matchAll(/```sql\n([\s\S]*?);\n```/g)].map((m) => m[1])
   const w = world('doc'), a = await bed.mcp(w.token), old = note(`Old ${marker()}`), storage = memory.storage!
   const sha = await archive(w.owner, [idOf((await a.tool('remember', old)).text)]), key = `${w.owner}/${sha}`, file = storage.objects.get(key)!
   const id = idOf((await a.tool('remember', note(`Holds it ${nonce()}`))).text)
@@ -216,7 +216,19 @@ test("API.md's queries find a lost batch and a file of the archive's type, and i
   exec(`insert into memory.blob (owner_id, sha256, media_type, size, content, stored) values ('${w.owner}', '${held}', '${COLD}', 10, null, 'storage');
     insert into memory.entry_blob (owner_id, entry_id, name, sha256, kind) values ('${w.owner}', '${id}', 'b', '${held}', 'data');`)
   assert.deepEqual(found(), [sha], 'a file a note holds is no lost batch')
-  exec(retype.replace(/returning[\s\S]*$/, ''))
+  // A real batch that something holds is listed beside it, and only what the operator names is retyped.
+  const kept = await archive(w.owner, [idOf((await a.tool('remember', note(`Kept ${marker()}`))).text)])
+  exec(`insert into memory.entry_blob (owner_id, entry_id, name, sha256, kind) values ('${w.owner}', '${id}', 'k', '${kept}', 'data')`)
+  const holders = () => sql(holding).filter((r) => r.owner_id === w.owner).map((r) => `${r.sha256} ${r.held_by}`).sort()
+  assert.match(holding, /^select/)
+  assert.deepEqual(holders(), [`${held} entry ${id}`, `${kept} entry ${id}`].sort())
+  const named = (statement: string, one: string) => statement.replace('<owner_id>', w.owner).replace('<sha256>', one)
+  assert.throws(() => exec(retype), /uuid/, 'as written it names nothing')
+  exec(named(retype, held).replace(/returning[\s\S]*$/, ''))
+  assert.equal(w.count('blob', `sha256 = '${kept}' and media_type = '${COLD}'`), 1, 'a batch nobody named')
+  exec(named(detach, kept))
+  assert.deepEqual(holders(), [])
+  assert.equal(w.count('entry_blob', `sha256 = '${kept}'`), 0)
   assert.deepEqual([w.count('blob', `sha256 = '${held}' and media_type = 'application/octet-stream'`), w.count('blob', `sha256 = '${sha}' and media_type = '${COLD}'`)], [1, 1])
 
   const other = await startSibling(memory), far = bedFor({ ...memory, url: other.url })
@@ -240,4 +252,133 @@ test("API.md's queries find a lost batch and a file of the archive's type, and i
   } finally {
     await third.close()
   }
+})
+
+/** Puts batches of the archive straight into the table and the bucket, one old note in each. Their ids and hashes. */
+function plant(owner: string, n: number) {
+  const batches = Array.from({ length: n }, (_, i) => {
+    const id = `old-${i}-${nonce()}`, bytes = Buffer.from(JSON.stringify({ id, title: `Old ${i}`, archived_at: '2026-01-01T00:00:00Z', reason: 'dormant', links: [] }) + '\n')
+    return { id, bytes, sha: sha256(bytes) }
+  })
+  exec(`insert into memory.blob (owner_id, sha256, media_type, size, content, stored) values ${batches.map((b) => `('${owner}', '${b.sha}', '${COLD}', ${b.bytes.length}, null, 'storage')`).join(', ')}`)
+  for (const b of batches) memory.storage!.put(`${owner}/${b.sha}`, b.bytes, { contentType: COLD })
+  return batches
+}
+
+test('with 25 batches to read and Storage slow, no write waits for one with its transaction open', { skip: SKIP }, async () => {
+  const w = world('many'), storage = memory.storage!
+  plant(w.owner, 25)
+  const other = await startSibling(memory), far = bedFor({ ...memory, url: other.url })
+  const from = storage.requests.length, reads = () => storage.count(`${w.owner}/`, ['GET'], from)
+  try {
+    storage.mode.readDelayMs = 1500
+    const at = Date.now()
+    const sent = [0, 1, 2, 3].map(async (i) => {
+      const r = await far.call('POST', '/entries', bearer(w.token), http(note(`New ${i} ${nonce()}`)))
+      return { status: r.status, ms: Date.now() - at, reads: reads() }
+    })
+    const answers = await Promise.all(sent), open = waiting()
+    // COLD_READS at once, all started before a transaction opened. The other 15 wait for their turn.
+    assert.deepEqual(answers.map((r) => [r.status, r.reads]), [0, 1, 2, 3].map(() => [503, 10]), JSON.stringify(answers))
+    assert.ok(answers.every((r) => r.ms < 1300), JSON.stringify(answers))
+    assert.equal(open, 0, 'transactions open while Storage answers')
+    delete storage.mode.readDelayMs
+    await until('every batch is read', () => reads() === 25)
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal((await far.call('POST', '/entries', bearer(w.token), http(note(`New ${nonce()}`)))).status, 200)
+    assert.equal(reads(), 25, 'each batch once')
+  } finally {
+    delete storage.mode.readDelayMs
+    await other.close()
+  }
+})
+
+test('a batch that failed while MCP waited is not asked for again with the transaction open', { skip: SKIP }, async () => {
+  const w = world('failed'), storage = memory.storage!
+  plant(w.owner, 35)
+  const other = await startSibling(memory), far = bedFor({ ...memory, url: other.url })
+  try {
+    const s = await far.mcp(w.token), from = storage.requests.length
+    // Longer than the function's own Storage timeout here (2 s): 10 fail at 2 s, 10 at 4 s and 10 at 6 s, and MCP stops waiting at 7.
+    storage.mode.readDelayMs = 2500
+    const at = Date.now(), r = await s.tool('remember', note(`New ${nonce()}`)), ms = Date.now() - at
+    assert.equal(r.error, true, r.text)
+    assert.match(r.text, /^Nothing was saved: /)
+    assert.ok(ms > 6500 && ms < 8500, `answered after ${ms} ms`)
+    const asked = storage.requests.slice(from).filter((q) => q.path.includes(`${w.owner}/`)).map((q) => q.path)
+    assert.equal(asked.length, new Set(asked).size, 'no batch was asked for twice')
+    delete storage.mode.readDelayMs
+    await until('a retry goes through', () => storage.count(`${w.owner}/`, ['GET'], from) >= 35)
+    await new Promise((r) => setTimeout(r, 2500))
+    const again = await s.tool('remember', note(`New ${nonce()}`))
+    assert.equal(again.error, false, again.text)
+  } finally {
+    delete storage.mode.readDelayMs
+    await other.close()
+  }
+})
+
+test('a batch whose bytes came damaged hides no archived note: the write waits until Storage gives the right ones', { skip: SKIP }, async () => {
+  const w = world('damaged'), old = note(`Old ${marker()}`), storage = memory.storage!
+  const first = await bed.call('POST', '/entries', bearer(w.token), http(old))
+  assert.equal(first.status, 200, first.text)
+  const sha = await archive(w.owner, [JSON.parse(first.text).id]), key = `${w.owner}/${sha}`, file = storage.objects.get(key)!
+  const other = await startSibling(memory), far = bedFor({ ...memory, url: other.url })
+  try {
+    // Cut short, empty, and another file of the same length: each a 200 from Storage.
+    for (const bytes of [file.bytes.subarray(0, 40), Buffer.alloc(0), Buffer.alloc(file.bytes.length, ' ')]) {
+      storage.objects.set(key, { ...file, bytes, size: bytes.length })
+      const r = await far.call('POST', '/entries', bearer(w.token), http(old))
+      assert.equal(r.status, 503, `${bytes.length} of ${file.bytes.length} bytes: ${r.text}`)
+    }
+    assert.equal(w.count('entry', `title = '${old.title}'`), 0)
+    storage.objects.set(key, file)
+    const r = await far.call('POST', '/entries', bearer(w.token), http(old))
+    assert.equal(r.status, 400, r.text)
+    assert.match(r.text, /archive already/)
+  } finally {
+    storage.objects.set(key, file)
+    await other.close()
+  }
+})
+
+test('complete_quest while Storage is down says so and leaves the quest claimed, and goes through once it is back', { skip: SKIP }, async () => {
+  const w = world('quest'), storage = memory.storage!
+  plant(w.owner, 1)
+  const other = await startSibling(memory), far = bedFor({ ...memory, url: other.url })
+  try {
+    const s = await far.mcp(w.token)
+    const reg = await s.tool('register_agent', { name: 'worker', context: 'work', surface: 'claude-code', description: 'A tier 3 agent.' })
+    assert.equal(reg.error, false, reg.text)
+    const posted = await s.tool('post_quest', { title: `Q ${nonce()}`, brief: 'B.', done_when: 'D.' }), id = Number(/quest #(\d+)/.exec(posted.text)![1])
+    const entry = `result-${nonce()}`
+    exec(`insert into memory.entry (owner_id, id, pattern, title, body, evidence, evidence_kind) values ('${w.owner}', '${entry}', 'observations', 'Result', 'It works.', 'Seen.', 'summary')`)
+    assert.equal((await s.tool('claim_quest', { id })).error, false)
+    const state = () => sql(`select state, claimed_by, history_entry from memory.quest where id = ${id}`)[0], n = w.count('entry')
+    storage.mode.status = 500
+    const down = await s.tool('complete_quest', { id, evidence: 'Done.', entry_id: entry })
+    assert.equal(down.error, true, down.text)
+    assert.match(down.text, /nothing was saved: Clyde can't read all of its archive now.*Try again later/is)
+    assert.deepEqual([state(), w.count('entry')], [{ state: 'claimed', claimed_by: 'worker', history_entry: null }, n])
+    delete storage.mode.status
+    const back = await s.tool('complete_quest', { id, evidence: 'Done.', entry_id: entry })
+    assert.equal(back.error, false, back.text)
+    assert.equal(state().state, 'done')
+  } finally {
+    delete storage.mode.status
+    await other.close()
+  }
+})
+
+test("a quest's brief can't take hold of a batch either", { skip: SKIP }, async () => {
+  const w = world('brief'), a = await bed.mcp(w.token), brief = `${marker()} `.repeat(40).trim(), sha = sha256(brief)
+  exec(`insert into memory.blob (owner_id, sha256, media_type, size, content, stored) values ('${w.owner}', '${sha}', '${COLD}', ${brief.length}, convert_to('${brief}', 'utf8'), 'db')`)
+  const post = (text: string) => a.tool('post_quest', { title: `Long ${nonce()}`, brief: text, done_when: 'It is done.' })
+  const r = await post(brief)
+  assert.equal(r.error, true, r.text)
+  assert.match(r.text, /no blob/)
+  assert.deepEqual([w.count('quest'), w.count('quest_blob'), w.count('blob', `media_type = '${COLD}'`)], [0, 0, 1])
+  // Any other long brief is kept whole, and so is one that a file already has.
+  for (let i = 0; i < 2; i++) assert.equal((await post(`${brief} more`)).error, false)
+  assert.equal(w.count('quest_blob'), 2)
 })

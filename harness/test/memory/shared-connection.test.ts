@@ -899,3 +899,95 @@ test('Q129-10 (Item 49): personal bot on shared connection closes its own quest 
   assert.equal(hostSess.id.length > 0, true)
 })
 
+
+// Slice 1 on a shared connection: an access group names the credential, so every bot on it reads the group's items and so does the
+// connection's unregistered caller, inside the bots' own walls. @author stays with one bot. A quarantine shuts out all of them.
+test('restricted notes and quests on a shared connection: groups go by the credential, @author by the bot, and quarantine closes both', { skip: SKIP }, async () => {
+  const dev = `q129-acl-${nonce()}`, tok = newDevice(dev), out = `q129-out-${nonce()}`, outTok = newDevice(out)
+  const [slotA, slotB] = ['a', 'b'].map((x) => `orca-bot-${sha(`${dev}-${x}`).slice(0, 16)}`)
+  const [nameA, nameB] = ['a', 'b'].map((x) => `q129-acl-${x}-${nonce()}`)
+  const botA = await registerBot(tok, 'claude-code', { name: nameA, context: 'work' }, { slot: slotA })
+  const botB = await registerBot(tok, 'claude-code', { name: nameB, context: 'work' }, { slot: slotB })
+  const unreg = await open(tok, 'claude-code'), writer = await registerBot(outTok, 'claude-code', { name: `q129-w-${nonce()}`, context: 'both' })
+  const groupOf = (name: string, member: string) => sql(`insert into memory.access_group (name, members, decided_by, topic_tags, reason, created_by)
+    values ('${name}', '["principal:${member}"]'::jsonb, 'human', '{}', 'test group', 'test') returning name`)[0].name as string
+  const ours = groupOf(`q129-ours-${nonce()}`, dev), theirs = groupOf(`q129-theirs-${nonce()}`, out)
+  const write = async (s: typeof writer, extra: Record<string, unknown>) => {
+    const word = marker(), r = await s.send('remember', note(`acl ${word}`, { body: `S ${word}.`, context: 'general', transferability: 'general', ...extra }))
+    assert.equal(r.error, false, r.text)
+    return { id: idOf(r.text), word }
+  }
+  const inOurs = await write(writer, { readers: ours }), inTheirs = await write(writer, { readers: theirs }), free = await write(writer, {})
+  const homeOurs = await write(writer, { readers: ours, context: 'home', transferability: 'context' }), workOurs = await write(writer, { readers: ours, context: 'work', transferability: 'context' })
+  const mineA = await write(botA, { readers: '@author' })
+  const quest = async (s: typeof writer, readers: string) => {
+    const title = `acl quest ${marker()}`, r = await s.send('post_quest', { title, brief: 'B.', done_when: 'D.', context: 'both', readers })
+    assert.equal(r.error, false, r.text)
+    return { id: questIdOf(r.text), title }
+  }
+  const qOurs = await quest(writer, ours), qTheirs = await quest(writer, theirs), qA = await quest(botA, '@author')
+
+  // Every recall under one parameter set: which one serves is drawn, and they find different notes.
+  const rows = sql('select id from memory.param_set').map((r) => ({ param_set: r.id, role: r.id === 'index.v1' ? 'default' : 'off', weight: r.id === 'index.v1' ? 1000 : 0 }))
+  assert.equal((await admin('PUT', '/allocation', { rows, by: 'wen' })).status, 200)
+
+  const all = { inOurs, inTheirs, free, homeOurs, workOurs, mineA }, board = { qOurs, qTheirs, qA }
+  const check = async (who: string, s: typeof writer, reads: string[]) => {
+    const listed = (await s.send('list_quests', { context: 'all', limit: 50 })).text
+    for (const [what, e] of Object.entries(all)) {
+      const got = (await s.send('get_entry', { id: e.id })).text, found = (await s.send('recall', { query: e.word, depth: 'deep' })).text
+      assert.deepEqual([got.includes(`S ${e.word}.`), found.includes(e.id)], [reads.includes(what), reads.includes(what)], `${who} ${what}: ${got}\n${found}`)
+      // The group lets the bots at homeOurs, and their own realm keeps them out of it. Anything else is as if it weren't there.
+      if (!reads.includes(what) && !(what === 'homeOurs' && got.startsWith('Access denied: entry belongs to home'))) assert.equal(got, `No entry ${e.id}.`)
+    }
+    for (const [what, q] of Object.entries(board)) assert.equal(listed.includes(q.title), reads.includes(what), `${who} ${what}`)
+  }
+  const shared = ['inOurs', 'free', 'workOurs', 'qOurs']
+  await check('bot A', botA, [...shared, 'mineA', 'qA'])
+  await check('bot B', botB, shared)
+  await check('the unregistered caller', unreg, shared)
+  await check('the unknown slot', await open(tok, 'claude-code', { slot: 'orca-bot-unknown' }), shared)
+
+  // A quest it can't read doesn't exist for it, and one it can read still needs a registered agent.
+  assert.equal((await unreg.send('claim_quest', { id: qTheirs.id })).text, `No quest #${qTheirs.id}.`)
+  assert.equal((await unreg.send('claim_quest', { id: qA.id })).text, `No quest #${qA.id}.`)
+  assert.match((await unreg.send('claim_quest', { id: qOurs.id })).text, /^Register with register_agent/)
+  // It proposes under no name of its own, so it can't take over a bot's proposal, nor list it.
+  const name = `q129-prop-${nonce()}`, proposed = await botA.send('access_group', { action: 'propose', name, members: [`principal:${dev}`], reason: 'Why.' })
+  assert.equal(proposed.error, false, proposed.text)
+  assert.match(proposed.text, /https:\/\/heyclyde\.me\/access$/)
+  assert.equal((await unreg.send('access_group', { action: 'propose', name, members: ['role:x'], reason: 'Mine.' })).error, true)
+  assert.ok(!(await unreg.send('access_group', { action: 'list' })).text.includes(name))
+  for (const action of ['accept', 'apply']) assert.match((await botA.send('access_group', { action, name, entries: [mineA.id] })).text, /only the person/i)
+
+  const hook = async (slot: string) => (await call('POST', `/hooks/SessionStart?agent=claude&slot=${slot}`, bearer(tok), { session_id: randomUUID() })).text
+  sql(`insert into memory.principal_policy (principal, quarantined_at) values ('${dev}', now()) returning principal`)
+  for (const [who, s] of [['bot A', botA], ['bot B', botB], ['the unregistered caller', unreg]] as const) await check(`${who} in quarantine`, s, ['free'])
+  assert.ok(!(await hook(slotA)).includes(qOurs.title))
+  sql(`update memory.principal_policy set quarantined_at = null where principal = '${dev}' returning principal`)
+  await check('bot A after it', botA, [...shared, 'mineA', 'qA'])
+  await check('the unregistered caller after it', unreg, shared)
+})
+
+test('a bot on a shared connection that reclaims its own stopped restricted quest keeps its start, and loses it with the group', { skip: SKIP }, async () => {
+  const dev = `q129-re-${nonce()}`, tok = newDevice(dev), group = `q129-re-${nonce()}`
+  const [nameA, nameB] = ['a', 'b'].map((x) => `q129-re-${x}-${nonce()}`)
+  const botA = await registerBot(tok, 'claude-code', { name: nameA, context: 'work' }, { slot: 'orca-bot-a' })
+  const botB = await registerBot(tok, 'claude-code', { name: nameB, context: 'work' }, { slot: 'orca-bot-b' })
+  sql(`insert into memory.access_group (name, members, decided_by, topic_tags, reason, created_by) values ('${group}', '["principal:${dev}"]'::jsonb, 'human', '{}', 'test group', 'test') returning name`)
+  const posted = await botA.send('post_quest', { title: `re ${nonce()}`, brief: 'B.', done_when: 'D.', context: 'work', readers: group }), id = questIdOf(posted.text)
+  const row = () => sql(`select claimed_by, started_at is not null as started, started_from from memory.quest where id = ${id}`)[0]
+  const lapse = () => sql(`update memory.quest set lease_until = now() - interval '1 minute' where id = ${id} returning id`)
+  sql(`update memory.quest set started_at = now(), started_from = 'desk' where id = ${id} returning id`)
+  assert.equal((await botA.send('claim_quest', { id })).error, false)
+  lapse()
+  assert.equal((await botA.send('claim_quest', { id })).error, false)
+  assert.deepEqual(row(), { claimed_by: nameA, started: true, started_from: 'desk' })
+  // The other bot's chat is another one, on the same credential.
+  lapse()
+  assert.equal((await botB.send('claim_quest', { id })).error, false)
+  assert.deepEqual(row(), { claimed_by: nameB, started: false, started_from: null })
+  lapse()
+  sql(`update memory.access_group set members = '["role:nobody"]' where name = '${group}' returning name`)
+  for (const s of [botA, botB]) assert.equal((await s.send('claim_quest', { id })).text, `No quest #${id}.`)
+})

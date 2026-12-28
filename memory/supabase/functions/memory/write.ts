@@ -438,7 +438,7 @@ async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
   if (errs.length) throw new Refused(errs.join("\n"));
 }
 
-const noBlob = (sha: string) => `memory has no blob ${sha}. Send the file with upload_blob and PUT it before citing its sha256.`;
+export const noBlob = (sha: string) => `memory has no blob ${sha}. Send the file with upload_blob and PUT it before citing its sha256.`;
 
 /** Who reads an item. key is comparable: open, @author, the id of the group it names, or gone when that group is no more. grants is
  * everything that opens a restricted one, as entry_grant has it, the credentials the owner let in one by one included. */

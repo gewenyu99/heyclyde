@@ -14,6 +14,8 @@ export { AUTHOR_ONLY };
 /** What the owner's answers open to one credential: the groups it is in, and the restricted entries granted to it. */
 export type Access = { groupIds: string[]; granted: Set<string>; quarantined: boolean; anonymous: boolean };
 
+/** Where the person answers. */
+const ACCESS_PAGE = "https://heyclyde.me/access";
 const s = (v: unknown) => typeof v === "string" ? v : "";
 // Control characters but newline and tab, NUL included, which Postgres refuses.
 // deno-lint-ignore no-control-regex
@@ -132,7 +134,7 @@ export async function readersNote(db: Sql, r: { readers: string | null; asked: b
   if (r.asked) {
     lines.push(`Ask the person who should read notes about ${r.audience}, and propose a grouping: access_group ` +
       `{action: "propose", name, members, topic_tags: ["${r.audience}"], reason} gives you the question to put to them. ` +
-      `Only they can confirm it and open ${item.entry ? `entry ${item.entry}` : `quest #${item.quest}`} to it, signed in to their own Clyde account.`);
+      `Only they can confirm it and open ${item.entry ? `entry ${item.entry}` : `quest #${item.quest}`} to it, signed in to their own Clyde account at ${ACCESS_PAGE}`);
   }
   lines.push(await visibleLine(db, r.readers, writer, r.asked));
   return lines.join("\n");
@@ -208,7 +210,7 @@ async function propose(db: Sql, who: Caller, args: Record<string, unknown>) {
   return `Proposed access group ${name}. Nobody reads through it until the person confirms it. Ask them this, word for word:\n\n` +
     `"I'd like ${what} to be readable only by ${name}: ${members.join(", ")}. Your other agents would not be able to read them. ` +
     `Why: ${reason} Yes, or name changes?"\n\n` +
-    "Only they can confirm it, signed in to their own Clyde account.";
+    `Only they can confirm it, signed in to their own Clyde account at ${ACCESS_PAGE}`;
 }
 
 /** One line of the audit, which nobody can change afterwards. */

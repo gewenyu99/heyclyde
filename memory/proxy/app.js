@@ -2821,7 +2821,11 @@ async function renderAccess() {
     if (from) at = [].map.call(from.attributes, function(a) { return /^data-/.test(a.name) ? '[' + a.name + '="' + CSS.escape(a.value) + '"]' : ''; }).join('');
     var home = from && (from.closest('details[data-keep] > summary, .ac-group, .ac-who') || from);
     var card = home && home.id, keep = home && home.getAttribute && home.getAttribute('data-keep');
+    var pick = document.getElementById('ac-pick'), picked = pick ? pick.value : '';
     body.innerHTML = client.html();
+    // What is picked and not added yet stays picked, while it can still be added.
+    pick = document.getElementById('ac-pick');
+    if (picked && pick && [].some.call(pick.options, function(o) { return o.value === picked; })) pick.value = picked;
     body.querySelectorAll('details[data-keep]').forEach(function(d) { d.open = Boolean(open[d.getAttribute('data-keep')]); });
     if (!from) return;
     // The control that was pressed, else the one its card goes on with (Cancel, when it asks if you are sure), else what was said.
@@ -2836,14 +2840,15 @@ async function renderAccess() {
     if (busy || btn.disabled) return;
     var data = {}, wrap = btn.closest('.ac-pick'), field = wrap && wrap.querySelector('[data-pick]');
     [].forEach.call(btn.attributes, function(a) { if (/^data-/.test(a.name)) data[a.name.slice(5)] = a.value; });
+    if (data.act === 'save' || data.act === 'edit') field = document.getElementById('ac-pick');
     busy = true;
     setBusyAttr(body, true);
     clearNotice(note);
     try {
       var said = await client.act(data.act, data, field ? field.value : '');
       if (said) notice(note, said.kind, said.text);
-      // A refused role stays in its field, to be put right.
-      if (said && said.kind === 'warn' && field && data.act === 'role') field.focus();
+      // What was refused stays in its field, to be put right.
+      if (said && said.stay) (data.act !== 'edit' && field || btn).focus();
       else paint(btn);
     } catch (err) {
       if (isAuthFlowErr(err)) return;

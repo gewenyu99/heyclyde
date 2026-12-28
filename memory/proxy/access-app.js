@@ -18,7 +18,7 @@ export function accessClient(ui) {
   var SELECTOR = /^(principal|device|role):/;
   var ROLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
   var groups = [], people = [], messages = [], changes = [];
-  /** The group being edited: { id, version, members, dropped, moved }. And the one thing waiting for a second press. */
+  /** The group being edited: { id, version, members, start, dropped, moved }. And the one thing waiting for a second press. */
   var edit = null, sure = "";
 
   async function load() {
@@ -96,7 +96,7 @@ export function accessClient(ui) {
         return p.selectors.filter(function (x) { return x.indexOf(prefix) === 0; }).map(function (x) { return option(x, label(p)); }).join("");
       }).join("");
     };
-    var known = function (p) { return nameOf(p) + (p.agents.length ? ": " + p.agents.slice(0, 3).join(", ") + (p.agents.length > 3 ? "…" : "") : ""); };
+    var known = function (p) { return nameOf(p) + (p.agents.length ? ": " + p.agents.slice(0, 3).join(", ") + (p.agents.length > 3 ? " and " + (p.agents.length - 3) + " more" : "") : ""); };
     return set("Computers", each("computer", "principal:", known)) + set("Apps", each("app", "principal:", known)) +
       set("Roles", roles.sort().map(function (r) { return option("role:" + r, "Everyone with role " + r); }).join("")) +
       set("Computers, this sign-in only", each("computer", "device:", function (p) { return p.name; }));
@@ -228,10 +228,18 @@ export function accessClient(ui) {
       return { kind: "warn", text: err.status === 404 ? "That is gone. This is what is there now." : "Nothing was changed: this moved since you opened it. Check the current version, then decide again." };
     }
     if (edit && path.indexOf(GROUPS + "/" + edit.id) === 0) edit = null;
-    await load();
+    try {
+      await load();
+    } catch (err) {
+      return { kind: "warn", text: "Saved, but the page couldn't refresh. Reload it." };
+    }
     return { kind: "ok", text: done };
   }
 
+  /** Refuses a press before anything is sent. The page stays as it is, with what the owner picked still in its field. */
+  var not = function (text) { return { kind: "warn", text: text, stay: true }; };
+
+  /** `value` is what the field beside the button holds. For edit and save it's what is picked in the open editor and not added yet. */
   async function act(name, d, value) {
     var g = d.id ? byId(d.id) : null, p = d.principal ? person(d.principal) : null, text = String(value || "").trim();
     var policy = function (more, done) { return send(PRINCIPALS, Object.assign({ principal: d.principal, expected_policy_version: Number(d.version) }, more), done); };
@@ -239,13 +247,17 @@ export function accessClient(ui) {
     else if (name === "unask") sure = "";
     else if (name === "close") edit = null;
     else if (name === "edit" && g) {
+      var open = edit && edit.id !== g.id && byId(edit.id);
+      if (open && (text || edit.members.slice().sort().join("\n") !== edit.start)) return not("Your changes to " + open.name + " aren't saved. Save or cancel them first.");
       sure = "";
       edit = { id: g.id, version: g.revocation_epoch, members: g.members.filter(function (m) { return !isOld(m); }), dropped: g.members.filter(isOld), moved: false };
+      edit.start = edit.members.slice().sort().join("\n");
     } else if (name === "add" && edit) {
-      if (!text) return { kind: "warn", text: "Choose a computer, app or role first." };
+      if (!text) return not("Choose a computer, app or role first.");
       if (edit.members.indexOf(text) < 0) edit.members.push(text);
     } else if (name === "drop" && edit) edit.members = edit.members.filter(function (m) { return m !== d.member; });
     else if (name === "save" && g && edit && edit.members.length) {
+      if (text && edit.members.indexOf(text) < 0) return not("Press Add first: " + describe(text).text + " is picked but not in " + g.name + " yet.");
       var asked = g.decided_by !== "human";
       return send(GROUPS + "/" + encodeURIComponent(g.id) + (asked ? "/accept" : "/members"), { expected_epoch: edit.version, members: edit.members },
         asked ? "Confirmed " + g.name + "." : "Saved who reads " + g.name + ".");
@@ -253,8 +265,8 @@ export function accessClient(ui) {
     else if (name === "delete" && g) return send(GROUPS + "/" + encodeURIComponent(g.id) + "/delete", { expected_epoch: Number(d.version) }, "Deleted " + g.name + ".");
     else if (name === "role" && p) {
       text = text.toLowerCase();
-      if (!ROLE.test(text)) return { kind: "warn", text: "A role is up to 40 lowercase letters, digits and dashes, like reviewer." };
-      if (p.role_tags.indexOf(text) >= 0) return { kind: "warn", text: nameOf(p) + " has that role already." };
+      if (!ROLE.test(text)) return not("A role is up to 40 lowercase letters, digits and dashes, like reviewer.");
+      if (p.role_tags.indexOf(text) >= 0) return not(nameOf(p) + " has that role already.");
       return policy({ role_tags: p.role_tags.concat([text]) }, "Gave " + nameOf(p) + " the role " + text + ".");
     } else if (name === "unrole" && p) return policy({ role_tags: p.role_tags.filter(function (r) { return r !== d.role; }) }, "Took the role " + d.role + " from " + nameOf(p) + ".");
     else if (name === "quarantine" && p) return policy({ quarantined: true }, nameOf(p) + " reads nothing restricted now.");

@@ -312,48 +312,93 @@ const batchRows = (db: Sql, owner: string | null = null) => db`b.owner_id = ${ow
 /** A batch of the archive is listed and can't be read now, so nobody knows which notes are in it. Trying again later can work. */
 export class ArchiveUnreadable extends Refused {}
 
-// The ids in each batch, by owner and sha256, which is all remember asks of the archive. They are small, so they stay when the
-// batch itself has left coldCache, and a write asks Storage for a batch once in an instance's life.
-const batchIds = new Map<string, ReadonlySet<string>>();
-const MAX_BATCH_IDS = 20_000;
-/** Batches on their way from Storage now, and when each last couldn't be read. */
+/** The ids in each batch, by `owner:sha256`, at most `max` ids in all. Over that, other owners' batches go, oldest first. The
+ * owner whose batch came last keeps every one of theirs, whatever the count: a write needs all of its owner's batches at once, so
+ * without one of them it could never go through. */
+export function batchIndex(max: number) {
+  const kept = new Map<string, ReadonlySet<string>>();
+  let total = 0;
+  const ownerOf = (key: string) => key.slice(0, key.indexOf(":"));
+  return {
+    get: (key: string) => kept.get(key),
+    has: (key: string) => kept.has(key),
+    total: () => total,
+    keep(key: string, ids: Iterable<string>) {
+      total -= kept.get(key)?.size ?? 0;
+      const set = new Set(ids);
+      kept.set(key, set);
+      total += set.size;
+      if (total <= max) return;
+      for (const [old, gone] of kept) {
+        if (ownerOf(old) === ownerOf(key)) continue;
+        kept.delete(old);
+        total -= gone.size;
+        if (total <= max) return;
+      }
+    },
+  };
+}
+
+// Which ids are in each batch is all remember asks of the archive. They are small, so they stay when the batch itself has left
+// coldCache, and a write asks Storage for a batch once in an instance's life. An id is about 100 bytes here, so about 20 MB.
+const batchIds = batchIndex(200_000);
+/** Batches on their way from Storage or waiting for their turn, and when each last couldn't be read. */
 const fetching = new Map<string, Promise<void>>(), failed = new Map<string, number>();
-/** A batch that failed this recently isn't asked for again while a request holds a database connection. */
-const FAILED_MS = 5_000;
+/** A batch that failed this recently isn't asked for again by a request that has its transaction open. Longer than any request
+ * waits for the archive (ARCHIVE_WAIT_MS), so one that failed during that wait counts. */
+const FAILED_MS = 15_000;
 
-function keepIds(key: string, records: ColdRecord[]) {
-  batchIds.set(key, new Set(records.map((r) => String(r.id))));
-  if (batchIds.size > MAX_BATCH_IDS) batchIds.delete(batchIds.keys().next().value!);
+type Batch = { key: string; owner: string; sha: string };
+const idsOf = (records: ColdRecord[]) => records.map((r) => String(r.id));
+
+/** A batch from Storage, or null when there is no such file or it isn't the one that was put there. Its name is the hash of its
+ * bytes: a file that came cut short or changed would hide the notes it lost, and they'd look as if they were never archived. */
+async function readBatch(b: Batch, backend: ColdBlobBackend): Promise<ColdRecord[] | null> {
+  const bytes = backend.storageOn() ? await backend.getBlob(b.sha, b.owner) : null;
+  if (!bytes || await sha256(bytes) !== b.sha) {
+    console.error(`Cold archive batch ${b.sha}: ${bytes ? `the ${bytes.byteLength} bytes Storage gave don't match its hash` : "no such file"}.`);
+    return null;
+  }
+  const records = parseNdjson(new TextDecoder().decode(bytes));
+  keepBatch(b.key, records, bytes.byteLength);
+  return records;
 }
 
-/** Reads one batch from Storage into this instance. Callers that want the same one share the read. */
-function fetchBatch(key: string, owner: string, sha: string, backend: ColdBlobBackend): Promise<void> {
-  const running = fetching.get(key);
-  if (running) return running;
-  const read = (async () => {
-    try {
-      const bytes = backend.storageOn() ? await backend.getBlob(sha, owner) : null;
-      if (!bytes) throw new Error("no such file");
-      const records = parseNdjson(new TextDecoder().decode(bytes));
-      keepBatch(key, records, bytes.byteLength);
-      keepIds(key, records);
-      failed.delete(key);
-    } catch (e) {
-      failed.set(key, Date.now());
-      console.error(`Cold archive batch ${sha} can't be read:`, (e as Error).message);
-    } finally {
-      fetching.delete(key);
-    }
-  })();
-  fetching.set(key, read);
-  return read;
+/** Reads batches from Storage into this instance, COLD_READS at a time. Every one of them is in `fetching` before the first read
+ * starts, so another request sees the ones still waiting too. Callers that want the same batch share its read. */
+async function fetchAll(batches: Batch[], backend: ColdBlobBackend): Promise<void> {
+  const queue: (() => Promise<void>)[] = [];
+  const reads = batches.map((b) => {
+    const running = fetching.get(b.key);
+    if (running) return running;
+    const read = new Promise<void>((resolve) => queue.push(async () => {
+      try {
+        const records = await readBatch(b, backend);
+        if (!records) throw new Error("missing or damaged");
+        batchIds.keep(b.key, idsOf(records));
+        failed.delete(b.key);
+      } catch (e) {
+        failed.set(b.key, Date.now());
+        console.error(`Cold archive batch ${b.sha} can't be read:`, (e as Error).message);
+      } finally {
+        fetching.delete(b.key);
+        resolve();
+      }
+    }));
+    fetching.set(b.key, read);
+    return read;
+  });
+  for (let i = Math.min(COLD_READS, queue.length); i > 0; i--) {
+    (async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) await next();
+    })();
+  }
+  await Promise.all(reads);
 }
 
-async function fetchAll(batches: { key: string; owner: string; sha: string }[], backend: ColdBlobBackend) {
-  const queue = [...batches];
-  await Promise.all(Array.from({ length: Math.min(COLD_READS, queue.length) }, async () => {
-    for (let b = queue.shift(); b; b = queue.shift()) await fetchBatch(b.key, b.owner, b.sha, backend);
-  }));
+/** Lets reads go on after the response. fetchAll never rejects. */
+function inBackground(read: Promise<void>) {
+  if (typeof EdgeRuntime !== "undefined" && EdgeRuntime) EdgeRuntime.waitUntil(read);
 }
 
 /** Has this instance read an owner's batches from Storage, before a write opens its transaction: that one holds one of few
@@ -366,7 +411,7 @@ export async function warmArchive(owner: string, waitMs: number, backend: ColdBl
     const missing = rows.map((r) => ({ key: `${owner}:${r.sha256}`, owner, sha: String(r.sha256) })).filter((b) => !batchIds.has(b.key));
     if (!missing.length) return;
     const read = fetchAll(missing, backend);
-    if (typeof EdgeRuntime !== "undefined" && EdgeRuntime) EdgeRuntime.waitUntil(read);
+    inBackground(read);
     await Promise.race([read, new Promise((resolve) => timer = setTimeout(resolve, waitMs))]);
   } catch (e) {
     console.error("warmArchive:", e);
@@ -375,8 +420,9 @@ export async function warmArchive(owner: string, waitMs: number, backend: ColdBl
   }
 }
 
-/** Whether a note with this id is in the active tenant's archive. Throws ArchiveUnreadable when a batch can't be read, since the
- * note could be in it. Storage is asked here only for a batch warmArchive didn't see, like one archived a moment ago. */
+/** Whether a note with this id is in the active tenant's archive. Throws ArchiveUnreadable when a batch hasn't been read, since the
+ * note could be in it. It never waits for Storage, whose answer the open transaction would hold a connection for: warmArchive did the
+ * reading before. One that wasn't there yet then, like a batch archived a moment ago, is read for the next try. */
 export async function archivedAlready(db: Sql, id: string, backend: ColdBlobBackend = defaultBackend): Promise<boolean> {
   const rows = await db`select b.owner_id::text as owner_id, b.sha256, b.stored from memory.blob b where ${batchRows(db)}`;
   const batches = rows.map((r) => ({ key: `${r.owner_id}:${r.sha256}`, owner: String(r.owner_id), sha: String(r.sha256), stored: r.stored }));
@@ -386,12 +432,13 @@ export async function archivedAlready(db: Sql, id: string, backend: ColdBlobBack
     const contents = await db`select sha256, content from memory.blob
       where owner_id = memory.owner_default() and sha256 = any(${inline.map((b) => b.sha)}::text[])`;
     for (const r of contents) {
-      if (r.content instanceof Uint8Array) keepIds(inline.find((b) => b.sha === r.sha256)!.key, parseNdjson(new TextDecoder().decode(r.content)));
+      if (r.content instanceof Uint8Array) batchIds.keep(inline.find((b) => b.sha === r.sha256)!.key, idsOf(parseNdjson(new TextDecoder().decode(r.content))));
     }
   }
-  await fetchAll(unread.filter((b) => b.stored === "storage" && !fetching.has(b.key) && Date.now() - (failed.get(b.key) ?? 0) > FAILED_MS), backend);
   const lost = batches.filter((b) => !batchIds.has(b.key));
   if (lost.length) {
+    const unseen = lost.filter((b) => b.stored === "storage" && !fetching.has(b.key) && Date.now() - (failed.get(b.key) ?? 0) > FAILED_MS);
+    if (unseen.length) inBackground(fetchAll(unseen, backend));
     console.error(`Cold archive batches that can't be read: ${lost.map((b) => b.sha).join(", ")}. Every write of owner ${lost[0].owner} waits for them (memory/API.md, "A lost archive batch").`);
     throw new ArchiveUnreadable("Nothing was saved: Clyde can't read all of its archive now, so it can't tell whether this note is in it already. Try again later.");
   }
@@ -400,7 +447,7 @@ export async function archivedAlready(db: Sql, id: string, backend: ColdBlobBack
 
 /** Every cold-archive record of the active DB tenant, newest batch first (R95). An owner's batches are few and small, since a
  * sweep writes at most one an hour, so all of them are read, COLD_READS at a time, and only the first time. A search does without
- * a batch that is missing. */
+ * a batch that is missing or damaged. */
 export async function loadColdRecords(db: Sql, backend: ColdBlobBackend = defaultBackend): Promise<ColdRecord[]> {
   const blobs = await db`select b.owner_id::text as owner_id, b.sha256, b.stored, b.size
     from memory.blob b where ${batchRows(db)} order by b.created_at desc, b.sha256 asc`;
@@ -429,8 +476,8 @@ export async function loadColdRecords(db: Sql, backend: ColdBlobBackend = defaul
     const queue = [...missing];
     await Promise.all(Array.from({ length: Math.min(COLD_READS, queue.length) }, async () => {
       for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
-        const bytes = await backend.getBlob(String(blobs[i].sha256), String(blobs[i].owner_id));
-        if (bytes) read(i, bytes);
+        const owner = String(blobs[i].owner_id), sha = String(blobs[i].sha256);
+        batches[i] = await readBatch({ key: `${owner}:${sha}`, owner, sha }, backend) ?? [];
       }
     }));
   }
