@@ -3,6 +3,7 @@
 // and fonts.css, inlined from memory/design/css.js because the CSP allows only this response's nonce'd styles.
 import { providerBlock } from "../design/auth.js";
 import { AUTH_CSS, COMPONENTS_CSS, FONTS_CSS, TOKENS_CSS } from "../design/css.js";
+import { WORK_INSTALL } from "./plan.js";
 import { AGENT_SETUP_PROMPT, CLYDE_VERIFY_SH, HOOK_APPS, HOOK_INSTALL, HOOK_PATH, INSTALL } from "./hook.js";
 
 // The one connector URL every app and store listing uses (R53). memory.heyclyde.me/mcp stays as an alias.
@@ -99,6 +100,10 @@ details.cl-field[open] summary{margin-bottom:4px}
 form.ask .cl-btn[disabled]{opacity:.55;cursor:progress}
 form.ask .cl-btn[disabled].is-failed{cursor:not-allowed}
 .retry{justify-self:start;text-decoration:none}
+.code{justify-self:start;font:700 28px/1.2 var(--cl-font-mono);letter-spacing:.06em;color:var(--cl-ink);user-select:all;-webkit-user-select:all}
+.cl-input.code-in{font:600 20px/1.3 var(--cl-font-mono);letter-spacing:.08em;height:48px;text-transform:uppercase}
+.code-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px}.code-row [hidden]{display:none}
+.acts{display:flex;flex-wrap:wrap;gap:8px}
 `;
 
 // The hero, section, works and how styles heyclyde.me shares with the connect page (R72 keeps the site home under 50 KB).
@@ -261,6 +266,26 @@ function sentence(message, fallback = "Restart the connection from your app.") {
 
 const today = () => new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 
+/** The field for a code shown somewhere else, with the reason a last try didn't work. Deny and an outage keep what was typed. */
+function codeField(label, data, warning) {
+  const err = data?.error ? `<p class="cl-error" id="code-error" role="alert">${esc(data.error)}</p>` : "";
+  return `${err}<div class="cl-field${err ? " is-error" : ""}"><label for="code">${label}</label><input class="cl-input code-in" id="code" type="text" name="code" value="${esc(data?.typed)}" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20" required${err ? ' aria-describedby="code-error" aria-invalid="true"' : ""}></div>
+<p class="human">${warning}</p>`;
+}
+
+/** An emailed link's form: what the link holds, posted back to spend it. */
+const linkForm = (link, fields, button) => `<form class="ask" id="allow" method="post" action="/auth/v1/verify">
+${["token", "type", "redirect_to"].map((k) => `<input type="hidden" name="${k}" value="${esc(link?.[k])}">`).join("")}${fields}
+<button class="cl-btn cl-btn--primary cl-btn--lg cl-btn--block" type="submit">${button}</button></form>`;
+const TERMINAL_CODE = "Only type a code you see in your own terminal. If someone sent or read you one, close this page.";
+
+/** How to get another link, by where the last one led. */
+const NEW_LINK = {
+  install: "Run the install command again to get a new one.",
+  app: "Go back to the window that asked, choose Use another address, and send a new one.",
+  site: `<a href="https://heyclyde.me/memories">Sign in again</a> to get a new one.`,
+};
+
 export function statePage(data, nonce, id = "") {
   const state = data?.state;
   const app = (fallback = "your app") => data?.client ? `<strong>${esc(data.client)}</strong>` : fallback;
@@ -269,24 +294,78 @@ export function statePage(data, nonce, id = "") {
   const checkNow = validId
     ? `<a class="cl-btn cl-btn--sm retry" href="/oauth/wait?authorization_id=${esc(encodeURIComponent(id))}">Check now</a>`
     : "";
-  let mark, h1, lead, extra = "", title, kind = "Sign-in", script = "";
+  // The window that asked shows the code that the link's page wants, and a way back if the address was wrong.
+  const shown = data?.code
+    ? `<div><p class="human">The link's page asks for this code:</p><div class="code-row"><code class="code" id="code">${esc(data.code)}</code><button class="cl-btn cl-btn--sm" type="button" data-copy="${esc(data.code)}" aria-label="Copy the code" hidden>Copy</button></div></div>` : "";
+  const acts = data?.email && validId
+    ? `<div class="acts">${checkNow}<a class="cl-btn cl-btn--sm cl-btn--ghost retry" href="/oauth/consent?authorization_id=${esc(encodeURIComponent(id))}&amp;change=1">Use another address</a></div>`
+    : checkNow;
+  // The page reloads itself while it waits, which clears a selection, so a button copies the code. It takes JavaScript to work.
+  let mark, h1, lead, extra = "", title, kind = "Sign-in", script = shown ? `document.querySelectorAll('.code-row [hidden]').forEach(function(b){b.hidden=false});${COPY_JS}` : "";
   switch (state) {
     case "check_email":
       mark = `<div class="badge">${ICON.mail}</div>`; h1 = "Check your email"; title = "Check your email";
       lead = `We sent a sign-in link to ${data.email ? `<strong>${esc(data.email)}</strong>` : "your inbox"}. Open it on any device.`;
-      extra = live("This page updates after you click the link.") + checkNow;
+      extra = shown + live("This page updates after you allow it there.") + acts;
       break;
     case "waiting":
       mark = `<div class="badge">${ICON.wait}</div>`; h1 = "Waiting for confirmation"; title = "Waiting for confirmation";
-      lead = "Click the email link to finish connecting. If it isn't in your inbox, check spam.";
-      extra = live("Checking automatically.") + checkNow;
+      lead = data?.code ? `Click the link we sent to <strong>${esc(data.email)}</strong> to finish connecting. If it isn't in your inbox, check spam.`
+        : "Finish signing in to connect.";
+      extra = shown + live("Checking automatically.") + acts;
+      break;
+    case "elsewhere":
+      mark = `<div class="badge">${ICON.wait}</div>`; h1 = "Open in another window"; title = "Open in another window";
+      lead = "This sign-in was started in another browser window. Finish it there, or start connecting again from your app.";
+      break;
+    case "link_open":
+      mark = `<div class="badge">${ICON.shield}</div>`; h1 = "Sign in to Clyde?"; title = "Sign in";
+      lead = "Continue only if you asked for this email in the last few minutes.";
+      extra = linkForm(data?.link, "", "Continue") + note("Didn't ask for it? Close this page and nothing happens.");
+      script = ALLOW_JS;
+      break;
+    case "install_code":
+      kind = "Install";
+      mark = `<div class="badge">${ICON.shield}</div>`; h1 = "Connect this computer?"; title = "Connect a computer";
+      lead = `A computer that calls itself <strong>${esc(data?.computer)}</strong> asked to use your Clyde. It could read and write all your notes.`;
+      extra = linkForm(data?.link, codeField("Code from your terminal", data, TERMINAL_CODE), "Connect it");
+      script = ALLOW_JS;
+      break;
+    case "install_done":
+      kind = "Install";
+      mark = stamp("ok", "Signed in", date); h1 = "Signed in"; title = "Signed in";
+      lead = "Go back to your terminal. It finishes on its own.";
+      break;
+    case "install_over":
+      kind = "Install";
+      mark = stamp("warn", "Ended", date); h1 = "Install not connected"; title = "Install not connected";
+      lead = esc(sentence(data?.message, "Run the install command again."));
+      break;
+    case "install_updating":
+      kind = "Install";
+      mark = `<div class="badge">${ICON.wait}</div>`; h1 = "Clyde is being updated"; title = "Clyde is being updated";
+      lead = "This link can't connect a computer right now, and nothing was connected. Press Ctrl-C in your terminal. Run the install command again in a few minutes.";
+      break;
+    case "link_busy":
+      mark = `<div class="badge">${ICON.wait}</div>`; h1 = "Try again in a minute"; title = "Try again";
+      lead = "Clyde's sign-in server is busy. Your link still works.";
+      extra = linkForm(data?.link, data?.kind === "install" ? codeField("Code from your terminal", data, TERMINAL_CODE) : "", "Try again");
+      script = ALLOW_JS;
+      break;
+    case "link_dead":
+      mark = stamp("warn", "Expired", date); h1 = "Link expired"; title = "Link expired";
+      lead = `This sign-in link expired or was already used. ${NEW_LINK[data?.kind] ?? NEW_LINK.site}`;
+      break;
+    case "link_bad":
+      mark = stamp("bad", "Error", date); h1 = "That link isn't complete"; title = "Link not complete";
+      lead = "It's missing a part, or doesn't lead to Clyde. Open it from the email again, or ask for a new one.";
       break;
     case "connected":
       mark = stamp("ok", "Approved", date); h1 = "Connected"; title = "Connected";
       lead = `${app("Your app")} is connected to Clyde.`;
-      // R74: past the free tier's last seat, the app connects but its tools need a paid plan. Only an https link is a link.
-      extra = data?.free_full && /^https:\/\//.test(String(data.checkout_url ?? ""))
-        ? note(`No free seats are open right now. Subscribe to <a href="${esc(String(data.checkout_url) + (String(data.checkout_url).includes("?") ? "&" : "?") + "plan=starter")}">Starter ($2.99 USD/month)</a> or <a href="${esc(String(data.checkout_url) + (String(data.checkout_url).includes("?") ? "&" : "?") + "plan=clyde")}">Clyde ($12.99 USD/month)</a> to use tools, then return to your app.`)
+      // R74: past the free tier's last seat, the app connects but its tools don't work yet.
+      extra = data?.free_full
+        ? note("This account has no free seat, so Clyde's tools won't work in it. Anything you saved before is still there to read.")
         : note("Close this tab and return to your app.");
       break;
     case "refused":
@@ -305,10 +384,13 @@ export function statePage(data, nonce, id = "") {
         `<p><strong>Access:</strong> Read and write your Clyde notes and quests</p>`,
       ].filter(Boolean).join("");
       const action = `/oauth/approve?authorization_id=${esc(encodeURIComponent(id))}`;
+      const field = data?.needs_code
+        ? codeField("Code from the window that asked", data, "Only type a code you see in your own window. If someone sent or read you one, press Deny.")
+        : data?.error ? `<p class="cl-error" role="alert">${esc(data.error)}</p>` : "";
       extra = `<div class="cl-well">${details}</div><form class="ask" id="allow" method="post" action="${action}">
-<input type="hidden" name="decision_token" value="${esc(String(data?.decision_token ?? ""))}">
+<input type="hidden" name="decision_token" value="${esc(String(data?.decision_token ?? ""))}">${field}
 <button class="cl-btn cl-btn--primary cl-btn--lg cl-btn--block" type="submit" name="decision" value="allow">Allow ${esc(data?.client || "app")}</button>
-<button class="cl-btn cl-btn--ghost cl-btn--lg cl-btn--block" type="submit" name="decision" value="deny">Deny</button></form>`;
+<button class="cl-btn cl-btn--ghost cl-btn--lg cl-btn--block" type="submit" name="decision" value="deny" formnovalidate>Deny</button></form>`;
       script = ALLOW_JS;
       break;
     }
@@ -342,6 +424,10 @@ ${human ? `<div class="cf-turnstile" data-sitekey="${esc(data.turnstile_site_key
       mark = stamp("warn", "Closed", date); h1 = "Sign-ups are closed"; title = "Sign-ups closed";
       lead = "Clyde isn't taking new accounts right now. No account was made and no email went out.";
       break;
+    case "no_seat":
+      mark = stamp("warn", "No seat", date); h1 = "No free seat"; title = "No free seat";
+      lead = esc(sentence(data?.message, "No free accounts are open right now."));
+      break;
     case "blocked":
       mark = stamp("bad", "Not available", date); h1 = "Not available in your region"; title = "Not available";
       lead = esc(sentence(data?.message, "Connection canceled."));
@@ -370,7 +456,9 @@ ${human ? `<div class="cf-turnstile" data-sitekey="${esc(data.turnstile_site_key
       lead = esc(sentence(data?.message));
   }
   // A provider sign-in that failed or was cancelled goes back to this request's own sign-in page, never anywhere else.
-  if (data?.retry === true && validId) {
+  if (data?.reopen === true && validId) {
+    extra += `<a class="cl-btn cl-btn--lg retry" href="/oauth/approve?authorization_id=${esc(encodeURIComponent(id))}">Try again</a>`;
+  } else if (data?.retry === true && validId) {
     extra += `<a class="cl-btn cl-btn--lg retry" href="/oauth/consent?authorization_id=${esc(encodeURIComponent(id))}">Back to sign-in</a>`;
   } else if ((state === "refused" || state === "expired") && data?.retry !== true) {
     extra += `<a class="cl-btn cl-btn--ghost retry" href="https://heyclyde.me/docs">Open setup docs</a>`;
@@ -435,7 +523,7 @@ ${CARD_HOOKS["agent-setup"].map((a) => hookCfg(a)).join("\n")}
     id: "claude-ai", logo: "claude", name: "Claude", sub: "claude.ai, Cowork, and mobile", tag: "Connector",
     body: `<ol class="steps">${REGISTER("Once the connector is on, the first thing Claude does is call")}</span></li>
 <li><span><span class="k">MCP:</span> Open <span class="k">Settings → Connectors → Add custom connector</span> and paste the URL below.</span></li>
-<li><span><span class="k">Login:</span> Click <span class="k">Add</span>, click <span class="k">Connect</span>, and open the sign-in link in your email.</span></li>
+<li><span><span class="k">Login:</span> Click <span class="k">Add</span>, click <span class="k">Connect</span>, open the sign-in link in your email, and type the code from the window that asked.</span></li>
 ${NO_HOOKS("Claude on the web")} into <span class="k">Settings → Profile → Personal preferences</span>.</span></li>
 <li><span><span class="k">Confirm:</span> Ask Claude to save a first note with <code>remember</code> so a note ID returns.</span></li>
 <li><span><span class="k">Restart:</span> Open a new chat so Clyde loads.</span></li></ol>${copyBox(MCP_URL, "Copy Claude MCP server URL")}`,
@@ -444,7 +532,7 @@ ${NO_HOOKS("Claude on the web")} into <span class="k">Settings → Profile → P
     id: "antigravity", logo: "antigravity", name: "Antigravity", sub: "Desktop App, IDE, and CLI", tag: "MCP + hooks",
     body: `<ol class="steps">${REGISTER("The agent calls")} The hooks refuse every other tool until it does.</span></li>
 <li><span><span class="k">Install:</span> Run <code>${INSTALL}</code>. It merges <code>clyde</code> into <code>~/.gemini/config/mcp_config.json</code>, installs <code>${HOOK_PATH}</code>, and merges the hooks below into <code>~/.gemini/config/hooks.json</code>.</span></li>
-<li><span><span class="k">Login:</span> Refresh <span class="k">MCP Servers</span> in Antigravity and click the sign-in link in your email.</span></li>
+<li><span><span class="k">Login:</span> Refresh <span class="k">MCP Servers</span> in Antigravity, click the sign-in link in your email, and type the code from the window that asked.</span></li>
 <li><span><span class="k">Hooks (required):</span> These exact entries, once each. By hand: install the script with the second command and merge them yourself, removing any hard per-step hook.</span></li>
 <li><span><span class="k">Confirm:</span> After the restart, the agent registers, calls <code>recall</code>, and saves a first note with <code>remember</code> so a note ID returns.</span></li>
 <li><span><span class="k">Restart:</span> Restart Antigravity (or check <span class="k">Customizations → Hooks</span>) so the hooks take over.</span></li></ol>
@@ -456,7 +544,7 @@ ${hookCfg("Antigravity")}`,
     id: "grok", logo: "grok", name: "Grok", sub: "grok.com", tag: "Connector",
     body: `<ol class="steps">${REGISTER("Once the connector is on, the first thing Grok does is call")}</span></li>
 <li><span><span class="k">MCP:</span> Open <a href="https://grok.com/connectors" rel="noopener noreferrer" target="_blank">grok.com/connectors</a>, choose <span class="k">Custom</span>, and paste the URL.</span></li>
-<li><span><span class="k">Login:</span> Click <span class="k">Connect</span> and open the sign-in link in your email.</span></li>
+<li><span><span class="k">Login:</span> Click <span class="k">Connect</span>, open the sign-in link in your email, and type the code from the window that asked.</span></li>
 ${NO_HOOKS("Grok")} into <span class="k">Customize Grok</span>.</span></li>
 <li><span><span class="k">Confirm:</span> Ask Grok to save a first note with <code>remember</code> so a note ID returns.</span></li>
 <li><span><span class="k">Restart:</span> Open a new Grok chat so Clyde loads.</span></li></ol>${copyBox(MCP_URL, "Copy Grok MCP server URL")}`,
@@ -465,7 +553,7 @@ ${NO_HOOKS("Grok")} into <span class="k">Customize Grok</span>.</span></li>
     id: "other", logo: "other", name: "Other agents", sub: "Anything that speaks MCP", tag: "Remote MCP",
     body: `<ol class="steps">${REGISTER("The agent calls")}</span></li>
 <li><span><span class="k">MCP:</span> Add a remote MCP server with this URL.</span></li>
-<li><span><span class="k">Login:</span> Click the email sign-in link, or send <span class="k">Authorization: Bearer</span> plus <code>~/.config/memory/token</code> on headless hosts.</span></li>
+<li><span><span class="k">Login:</span> Click the sign-in link in your email and type the code from the window that asked, or send <span class="k">Authorization: Bearer</span> plus <code>~/.config/memory/token</code> on headless hosts.</span></li>
 <li><span><span class="k">Hooks (required where it has them):</span> Install the script with the command below. A client with Claude Code-style hooks takes this config as is. One with no hooks has only Clyde's server instructions.</span></li>
 <li><span><span class="k">Confirm:</span> Call <code>recall</code> and save a first note with <code>remember</code> to confirm a note ID returns.</span></li>
 <li><span><span class="k">Restart:</span> Restart your client so MCP and hooks load.</span></li></ol>
@@ -476,7 +564,7 @@ ${hookCfg("Claude Code", "Your client's hook config (Claude Code format)")}`,
   {
     id: "claude-code", logo: "claude-code", name: "Claude Code and Codex", sub: "Claude Code (CLI and the desktop app's Code tab) and Codex (CLI and app)", tag: "CLI + hooks",
     body: `<ol class="steps">${REGISTER("In each app, the agent calls")} The hooks refuse every other tool until it does.</span></li>
-<li><span><span class="k">MCP &amp; login:</span> Run the one command below and click the email sign-in link. It connects Clyde's MCP server as <code>clyde</code>, installs <code>${HOOK_PATH}</code>, merges the hooks, and turns off each app's own memory (<code>MEMORY_HOOKS=metadata</code> on work machines).</span></li>
+<li><span><span class="k">MCP &amp; login:</span> Run the one command below, open the email sign-in link and type the code from your terminal. It connects Clyde's MCP server as <code>clyde</code>, installs <code>${HOOK_PATH}</code>, merges the hooks, and turns off each app's own memory. On a work machine, run <code>${WORK_INSTALL}</code> instead, so no prompt text is sent.</span></li>
 <li><span><span class="k">Hooks (required):</span> These exact entries, once each. By hand: install the script with the second command and merge them yourself.</span></li>
 <li><span><span class="k">Gate:</span> On a new task every tool but <code>recall</code> is refused until the agent calls it, and writes to the app's own memory files are always refused.</span></li>
 <li><span><span class="k">Confirm:</span> After the restart, the agent registers, calls <code>recall</code>, and saves a first note with <code>remember</code> so a note ID returns.</span></li>
@@ -489,7 +577,7 @@ ${hookCfg("Codex")}`,
     id: "gemini", logo: "gemini", name: "Gemini app and CLI", sub: "gemini.google.com and Gemini CLI", tag: "App + hooks",
     body: `<ol class="steps">${REGISTER("Gemini calls")} In Gemini CLI the hooks refuse every other tool until it does.</span></li>
 <li><span><span class="k">MCP:</span> On web, open <span class="k">Settings → Connected Apps</span> and add the URL (Google AI Ultra or US account). In Gemini CLI, run <code>${INSTALL}</code>, which installs the <code>clyde</code> extension with its hooks.</span></li>
-<li><span><span class="k">Login:</span> Click the one-time sign-in link in your email.</span></li>
+<li><span><span class="k">Login:</span> Click the one-time sign-in link in your email and type the code from the window that asked.</span></li>
 <li><span><span class="k">Hooks:</span> Gemini on the web has no hook system, so Clyde's server instructions carry it there. Gemini CLI's hooks are required: these exact entries, in the extension or in <code>~/.gemini/settings.json</code>, never both.</span></li>
 <li><span><span class="k">Confirm:</span> Ask Gemini to call <code>recall</code> and save a first note with <code>remember</code> so a note ID returns.</span></li>
 <li><span><span class="k">Restart:</span> Restart Gemini CLI (or open a new web chat) so hooks load.</span></li></ol>
@@ -500,7 +588,7 @@ ${hookCfg("Gemini CLI")}`,
     id: "chatgpt", logo: "chatgpt", name: "ChatGPT", sub: "chatgpt.com", tag: "Custom connector",
     body: `<ol class="steps">${REGISTER("Once the connector is on, the first thing ChatGPT does is call")}</span></li>
 <li><span><span class="k">MCP:</span> Turn on developer mode in <span class="k">Settings → Apps &amp; Connectors</span> and add the URL (or in ChatGPT desktop open <span class="k">Settings → Integrations → Plugins → MCPs</span>, click <span class="k">Add</span>, then <span class="k">Add MCP server</span> with Streamable HTTP).</span></li>
-<li><span><span class="k">Login:</span> Connect and click the sign-in link in your email.</span></li>
+<li><span><span class="k">Login:</span> Connect, click the sign-in link in your email, and type the code from the window that asked.</span></li>
 ${NO_HOOKS("ChatGPT")} into <span class="k">Settings → Personalization → Custom instructions</span>.</span></li>
 <li><span><span class="k">Confirm:</span> Ask ChatGPT to save a first note with <code>remember</code>.</span></li>
 <li><span><span class="k">Restart:</span> Start a new chat so Clyde loads.</span></li></ol>${copyBox(MCP_URL, "Copy ChatGPT MCP server URL")}`,
@@ -552,7 +640,7 @@ export function homePage(nonce) {
 <main id="main" tabindex="-1">
 <section class="hero wrap"><div class="hero-text"><span class="cl-label">Get Clyde</span>
 <h1 class="cl-display">Connect your <em class="cl-scribble">apps</em></h1>
-<p class="cl-lead">Add one MCP URL to each app, then sign in with the link Clyde emails you.</p>
+<p class="cl-lead">Add one MCP URL to each app, then sign in with the link Clyde emails you. New here? <a class="cl-link" href="https://heyclyde.me/invite">Create your account</a> first.</p>
 <div class="cl-sticky cl-sticky--tilt hero-note"><b>Use with caution.</b> Put normal context and preferences in it.</div>
 <div class="cta"><a class="cl-btn cl-btn--primary cl-btn--lg" href="#apps">Pick your app</a><a class="cl-btn cl-btn--ghost cl-btn--lg" href="https://heyclyde.me/docs#hooks">Set up hooks</a></div>
 <div class="works"><span class="cl-label">Connects to</span><ul>${works}</ul>${SOON_NOTE}</div></div><div class="hero-art">${SCENE_IMG("relay", "Clyde passing a sticky note from a chat window to a terminal", 484, 280)}</div></section>
@@ -563,7 +651,7 @@ export function homePage(nonce) {
 <section class="wrap" id="how"><div class="section"><span class="cl-label">Authentication</span><h2 class="cl-title-1">OAuth + magic link</h2></div>
 <ol class="how">
 <li>Paste the URL or run the installer. Apps register via OAuth, or the installer saves a device token. No manual API key needed.</li>
-<li>Enter your email and click the sign-in link Clyde sends you, on your phone or computer.</li>
+<li>Enter your email and open the sign-in link Clyde sends you, on your phone or computer. Type the code from your terminal or sign-in window there.</li>
 <li>Clyde refuses callbacks from anything except Claude, ChatGPT, Antigravity, Gemini, Grok, or localhost.</li>
 </ol></section></main>${footer}`;
   return shell({ nonce, title: "Connect · Clyde", css: HOME_CSS, body, script: COPY_JS + STATUS_JS });

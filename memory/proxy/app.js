@@ -5,6 +5,7 @@
 import { AUTH_PROVIDERS, OR_RULE, providerButton } from "../design/auth.js";
 import { AUTH_CSS } from "../design/css.js";
 import { appLogo, DESIGN_URL, esc, INSTALL, LEGAL, LOGO, MARK, MCP_URL, SCENE_IMG, shell } from "./pages.js";
+import { FREE, FREE_FOR, FREE_TOKENS, SEATS_SAY } from "./plan.js";
 import { socialClient } from "./social.js";
 
 const APP_ROUTES = [
@@ -118,6 +119,7 @@ const APP_CSS = `
 .inv-tile__copy{display:grid;gap:3px}
 .inv-tile__copy h3{margin:0;font:700 14px/1.2 var(--cl-font-display);color:var(--cl-ink)}
 .inv-tile__copy p{margin:0;font:400 12px/1.35 var(--cl-font-sans);color:var(--cl-ink-2)}
+.inv-seats{min-height:20px}.inv-stage .inv-seats{text-align:center}
 .inv-cta-row{display:flex;align-items:center;justify-content:center;gap:16px;flex-wrap:wrap;padding-top:4px}
 .inv-cta{min-width:260px;justify-content:center;font-size:16px;padding:14px 28px;box-shadow:var(--cl-copy-2)}
 .inv-signup-wrap{display:grid;gap:14px}
@@ -230,10 +232,10 @@ const PAGE_SPEC = {
   quests: { title: "Quest board · Clyde", heading: "Quest board", sub: "Track open, claimed, and finished agent tasks. Post or claim quests through MCP." },
   agents: { title: "Agents and devices · Clyde", heading: "Agents and devices", sub: "Connect a new agent or inspect registered agents and devices. Updates happen through register_agent." },
   apps: { title: "Connected apps · Clyde", heading: "Connected apps", sub: "See which client apps hold OAuth access to your Clyde brain." },
-  usage: { title: "Usage and billing · Clyde", heading: "Usage and billing", sub: "Check your plan, monthly usage meters, and billing status." },
+  usage: { title: "Usage · Clyde", heading: "Usage", sub: "Check your plan and how much of it you've used this month." },
   settings: { title: "Settings · Clyde", heading: "Settings", sub: "Clyde is read-only on the web. Check your endpoint details and copy MCP prompts below." },
   callback: { title: "Signing in · Clyde", heading: "Signing in", sub: "Finishing your Google or GitHub sign-in." },
-  invite: { title: "You're invited · Clyde", heading: "Shared notes for Claude, Antigravity, and ChatGPT", sub: "Connect Clyde once so your agents recall past chats and save new decisions automatically." },
+  invite: { title: "Create your account · Clyde", heading: "Shared notes for Claude, Antigravity, and ChatGPT", sub: "Connect Clyde once so your agents recall past chats and save new decisions automatically." },
 };
 
 const PROVIDER_BUTTONS = Object.fromEntries(AUTH_PROVIDERS.map((p) => [p, providerButton(p)]));
@@ -607,6 +609,15 @@ async function api(path, opts) {
     }
     throw new Error('Unauthorized');
   }
+  if (r.status === 403) {
+    // Signed in with Google or GitHub, but sign-ups are closed and this person isn't in.
+    var shut = await r.clone().json().catch(function() { return {}; });
+    if (shut.state === 'closed') {
+      writeSession(null);
+      renderSignIn(shut.error);
+      throw new Error('Unauthorized');
+    }
+  }
   if (opts.raw) return r;
   var text = await r.text();
   var data = {};
@@ -818,6 +829,7 @@ var INV_CACHE = {};
 var INV_PENDING_KEY = 'clyde_pending_invite_v1';
 var INV_BANNER_MSG = '';
 var INV_BANNER_KIND = 'ok';
+var SEATS_SAY = ${JSON.stringify(SEATS_SAY)};
 var INV_ARROW = '<svg class="inv-scene__arrow" viewBox="0 0 120 36" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 20 C36 14 72 23 108 17"/><path d="M95 8 C102 12 108 15 113 17 C107 21 101 25 96 30"/></svg>';
 
 function savePendingInvite(code) {
@@ -844,6 +856,21 @@ async function loadInviteInfo(code) {
   }
 }
 
+// Says whether free accounts are open. An invite code can carry its own plan, so its pages don't ask.
+async function showSeats() {
+  var says = '';
+  try {
+    var r = await fetch('/seats', { signal: AbortSignal.timeout(8000) });
+    if (r.ok) says = (await r.json()).seats;
+  } catch (e) {}
+  var el = document.getElementById('inv-seats');
+  if (!el) return;
+  el.textContent = Object.prototype.hasOwnProperty.call(SEATS_SAY, says) ? SEATS_SAY[says] : SEATS_SAY.unknown;
+  if (says !== 'full' && says !== 'closed') return;
+  var go = document.getElementById('btn-inv-start');
+  if (go) go.classList.add('is-hidden');
+}
+
 async function renderInvite(focusId) {
   var s = readSession();
   var sp = new URLSearchParams(location.search);
@@ -865,6 +892,8 @@ async function renderInvite(focusId) {
     ? '<div class="app-banner app-banner--warn">' + esc(info.error || 'That invite link is no longer active.') + ' You can still create a regular account below.</div>'
     : '';
 
+  var seatsLine = validCode ? '' : '<p class="cl-hint inv-seats" id="inv-seats" role="status"></p>';
+
   var appPills =
     '<div class="inv-apps">' +
       '<span class="inv-app-pill">' + CLIENT_ICONS.antigravity + 'Antigravity</span>' +
@@ -884,7 +913,7 @@ async function renderInvite(focusId) {
       '</section>'
     : '<section class="inv-pass">' +
         '<div class="inv-pass__copy">' +
-          '<div class="app-meta"><span class="cl-chip cl-chip--carbon">' + (from ? 'Invited by ' + esc(from) : 'Personal invite') + '</span><span class="cl-stamp">One brain for every agent</span></div>' +
+          '<div class="app-meta"><span class="cl-chip cl-chip--carbon">' + (from ? 'Invited by ' + esc(from) : 'Free for ${FREE_FOR}') + '</span><span class="cl-stamp">One brain for every agent</span></div>' +
           '<p>Tell Claude once on your laptop. Pick it up in Antigravity or ChatGPT later without repeating yourself.</p>' +
         '</div>' +
         '<div class="inv-pass__side">' + appPills + '</div>' +
@@ -907,19 +936,21 @@ async function renderInvite(focusId) {
           '</li>' +
           '<li class="inv-tile">' +
             '<div class="inv-tile__art"><span class="inv-tile__num">3</span>' + INVITE_ART.goldfish + '</div>' +
-            '<div class="inv-tile__copy"><h3>No blank slates</h3><p>Notes cap at 500 chars so chats start fast. Attached files open on demand.</p></div>' +
+            '<div class="inv-tile__copy"><h3>No blank slates</h3><p>Notes cap at 500 chars so chats start fast.</p></div>' +
           '</li>' +
           '<li class="inv-tile">' +
             '<div class="inv-tile__art"><span class="inv-tile__num">4</span>' + INVITE_ART.questboard + '</div>' +
-            '<div class="inv-tile__copy"><h3>Read-only web UI</h3><p>No forms to fill out. Your agents handle every note and quest.</p></div>' +
+            '<div class="inv-tile__copy"><h3>Read-only web UI</h3><p>No forms to fill out. Your agents handle every note.</p></div>' +
           '</li>' +
         '</ol>' +
+        seatsLine +
         '<div class="inv-cta-row">' +
           '<button type="button" class="cl-btn cl-btn--primary cl-btn--lg inv-cta" id="btn-inv-start">' + (isPartner ? 'Claim your partner pass' : 'Create your account') + '</button>' +
           '<a class="cl-link" href="' + (validCode ? ('/memories?invite=' + encodeURIComponent(validCode)) : '/memories') + '">Already have an account? Sign in</a>' +
         '</div>' +
       '</div>';
 
+    if (seatsLine) showSeats();
     var goBtn = document.getElementById('btn-inv-start');
     if (goBtn) goBtn.addEventListener('click', function() {
       if (s) {
@@ -958,7 +989,8 @@ async function renderInvite(focusId) {
             '<li>Free comp plan with no card or monthly bill</li>'
           : '<li>Works with Antigravity, Claude Code, Claude, and ChatGPT / Codex</li>' +
             '<li>One prompt tests agent setup, saving, and recall</li>' +
-            '<li>Read-only web UI so you never maintain notes by hand</li>') +
+            '<li>Read-only web UI so you never maintain notes by hand</li>' +
+            (validCode ? '' : '<li>Free for ${FREE_FOR}, one seat per person: ${FREE.notes} stored notes, ${FREE.recalls} recalls and ${FREE.writes} writes a month, ${FREE_TOKENS} tokens a month, ${FREE.computers} computers</li>')) +
       '</ul>' +
     '</aside>';
 
@@ -972,6 +1004,7 @@ async function renderInvite(focusId) {
           (isPartner ? '<span class="cl-stamp cl-stamp--ok">Free partner plan</span>' : '') +
           '<h2 class="cl-title-2">' + (isPartner ? 'Claim your partner pass' : 'Create your account') + '</h2>' +
           '<p class="cl-hint">Sign up with Google, GitHub, or email. Next, you\\'ll connect your first agent and test it with one prompt.</p>' +
+          seatsLine +
           '<div id="inv-msg" class="is-hidden"></div>' +
           '<div id="inv-providers" class="app-grid" aria-busy="true">' + PROV_SKEL + '</div>' +
           '<form id="inv-email-form" class="app-grid">' +
@@ -988,6 +1021,7 @@ async function renderInvite(focusId) {
       '</div>' +
     '</div>';
 
+  if (seatsLine) showSeats();
   var backBtn = document.getElementById('btn-inv-back');
   if (backBtn) backBtn.addEventListener('click', function() {
     var backQs = new URLSearchParams(location.search);
@@ -1270,7 +1304,7 @@ async function mountOnboarding(container, forceShow, onRefresh) {
 
   function obSig(ob) {
     if (!ob) return '';
-    return [ob.agents, ob.devices, ob.entries, ob.recalls, ob.latest_agent && ob.latest_agent.name, ob.latest_entry && ob.latest_entry.id].join(':');
+    return [ob.no_seat || '', ob.agents, ob.devices, ob.entries, ob.recalls, ob.latest_agent && ob.latest_agent.name, ob.latest_entry && ob.latest_entry.id].join(':');
   }
 
   function clearPoll() {
@@ -1283,7 +1317,7 @@ async function mountOnboarding(container, forceShow, onRefresh) {
 
   function schedulePoll(ob) {
     clearPoll();
-    if (!ob || (ob.agents > 0 && ob.entries > 0 && ob.recalls > 0)) return;
+    if (!ob || ob.no_seat || (ob.agents > 0 && ob.entries > 0 && ob.recalls > 0)) return;
     if (typeof document.addEventListener !== 'function' || !container || !container.isConnected) return;
     if (!visWired) {
       visWired = true;
@@ -1326,6 +1360,10 @@ async function mountOnboarding(container, forceShow, onRefresh) {
 
   function paint(ob, focusTab, focusRefresh) {
     if (!container || !ob) return;
+    if (ob.no_seat) {
+      container.innerHTML = '<section class="cl-card app-grid" id="onb-box"><h2 class="cl-title-2">No free seat</h2><p class="cl-hint" role="alert">' + esc(ob.no_seat) + '</p></section>';
+      return;
+    }
     var needs = ob.agents === 0 || ob.entries === 0 || ob.recalls === 0;
     if (!forceShow && !needs) {
       var hadFocus = Boolean(focusRefresh || (typeof container.contains === 'function' && document.activeElement && container.contains(document.activeElement)));
@@ -2722,10 +2760,10 @@ async function renderUsage() {
     var capChip = (d.plan === 'owner' || d.plan === 'partner')
       ? '<span class="cl-chip">Limits: unlimited</span>'
       : d.plan === 'none'
-      ? '<span class="cl-chip">Access: subscription required</span>'
+      ? '<span class="cl-chip">Access: no free seat</span>'
       : d.overage
       ? '<span class="cl-chip">Spend limit: $' + limitDollars.toFixed(2) + '</span>'
-      : '<span class="cl-chip">Caps: hard limits (no overage)</span>';
+      : '<span class="cl-chip">Limits: monthly ones reset on the 1st (UTC)</span>';
     sumEl.innerHTML =
       '<div class="app-meta"><span class="cl-chip cl-chip--carbon">Plan: ' + esc(PLAN_NAME[d.plan] || d.plan) + '</span>' +
       '<span class="cl-chip">Status: ' + esc(statusText) + '</span>' +
@@ -2882,7 +2920,7 @@ export function appPage(path, nonce) {
     : `<div class="app-head-acts"><a class="cl-btn cl-btn--primary cl-btn--sm" href="/agents?connect=1">Connect new agent</a>${view === "agents" ? "" : '<a class="cl-btn cl-btn--sm" href="/agents">View agents</a>'}</div>`;
 
   const main = `<main id="main" tabindex="-1" class="wrap app-wrap">` +
-    `<div class="app-head"><div><span class="cl-label">${view === "invite" ? "Clyde invite" : "Clyde workspace"}</span><h1 class="cl-title-1">${esc(spec.heading)}</h1>` +
+    `<div class="app-head"><div><span class="cl-label">${view === "invite" ? "Get Clyde" : "Clyde workspace"}</span><h1 class="cl-title-1">${esc(spec.heading)}</h1>` +
     `<p class="cl-hint">${esc(spec.sub)}</p></div>${headActs}</div>` +
     `<div id="app-invite-banner" class="is-hidden"></div>` +
     `<div id="app-root" class="app-grid" data-view="${view}" data-id="${esc(id)}"><noscript><p class="cl-error">Turn on JavaScript to use your Clyde workspace.</p></noscript></div>` +
