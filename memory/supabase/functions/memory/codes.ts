@@ -1,5 +1,6 @@
 // The short code that ties a sign-in to the place it started: the terminal an installer runs in, or the browser window an
-// app opened. The page an emailed link leads to asks for it. No Deno APIs beyond Web Crypto, and nothing here is stored but hashes.
+// app opened. The page an emailed link leads to asks for it. No Deno APIs beyond Web Crypto. A code is never
+// stored, only its hash, and for an app's sign-in the random half the server made it from (startCode).
 
 // 27 characters with no look-alikes: no 0, 1, I, L or O, and only the digit of 2 Z, 5 S and 8 B, and V of U V. 8 of them are 38 bits.
 const ALPHABET = "23456789ACDEFGHJKMNPQRTVWXY";

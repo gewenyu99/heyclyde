@@ -40,6 +40,8 @@ export type FakeAuth = {
   authorizationFailure: number | null
   consentFailure: number | null
   tokenFailure: number | null
+  /** What GET /auth/v1/settings answers: the providers that are on, or a status, as an outage would. When null there is no such route. */
+  settings: Record<string, boolean> | number | null
   deletedUsers: Set<string>
   close: () => Promise<void>
 }
@@ -90,6 +92,7 @@ export async function startFakeAuth(extra?: (req: http.IncomingMessage, res: htt
     authorizationFailure: null,
     consentFailure: null,
     tokenFailure: null,
+    settings: null,
     deletedUsers,
     close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(() => resolve()) }),
   }
@@ -126,6 +129,9 @@ export async function startFakeAuth(extra?: (req: http.IncomingMessage, res: htt
         return res.end()
       }
       if (!req.headers.apikey) return reply(401, { msg: 'No API key found in request' })
+      if (req.method === 'GET' && path === '/auth/v1/settings' && state.settings !== null) {
+        return typeof state.settings === 'number' ? reply(state.settings, { msg: 'fake Supabase Auth is down' }) : reply(200, { external: state.settings })
+      }
       if (req.method === 'GET' && path === '/auth/v1/user') {
         if (state.userFailure) return reply(state.userFailure, { msg: 'fake Supabase Auth says no' })
         const claims = claimsOf(req.headers.authorization ?? '')

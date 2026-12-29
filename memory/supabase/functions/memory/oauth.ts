@@ -236,8 +236,9 @@ async function sendLink(p: Page, req: Request, base: string, id: string, email: 
 
 let providerCache: { at: number; list: string[] } | null = null;
 
-/** Social OAuth providers enabled in Supabase Auth (cached 60s), or overridden via MEMORY_OAUTH_PROVIDERS in tests. */
-async function enabledProviders(): Promise<string[]> {
+/** Social OAuth providers enabled in Supabase Auth (cached 60s), or overridden via MEMORY_OAUTH_PROVIDERS in tests. An answer
+ * without a list is never cached: the last list stands, and the next call asks again. */
+export async function enabledProviders(): Promise<string[]> {
   const override = Deno.env.get("MEMORY_OAUTH_PROVIDERS");
   if (override !== undefined) {
     return override.split(",").map((s) => s.trim().toLowerCase()).filter((s) => PROVIDERS.has(s));
@@ -248,13 +249,10 @@ async function enabledProviders(): Promise<string[]> {
       headers: { apikey: Deno.env.get("SUPABASE_ANON_KEY") ?? "" },
       signal: AbortSignal.timeout(3_000),
     });
-    const body = r.ok ? await r.json().catch(() => null) : null;
-    const list = ["google", "github"].filter((k) => Boolean(body?.external?.[k]));
-    providerCache = { at: Date.now(), list };
-    return list;
-  } catch {
-    return providerCache?.list ?? [];
-  }
+    const external = r.ok ? (await r.json())?.external : null;
+    if (external) providerCache = { at: Date.now(), list: ["google", "github"].filter((k) => Boolean(external[k])) };
+  } catch { /* no answer: the last list stands */ }
+  return providerCache?.list ?? [];
 }
 
 /** With sign-in open (R38), the consent page asks for an email first: state ask_email for the Worker's page, a plain

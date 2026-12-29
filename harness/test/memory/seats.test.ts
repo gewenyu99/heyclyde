@@ -279,6 +279,33 @@ test('a provider callback counts as sign-up only when an enabled provider vouche
   }
 })
 
+test('a provider callback works on the next reload once the provider list can be read again', { skip: SKIP }, async () => {
+  taken(0)
+  const b = door.browser(US, from()), email = newEmail()
+  const there = await b.open(`/oauth/provider?authorization_id=${authorization()}&provider=google`)
+  const back = new URL(new URL(there.url).searchParams.get('redirect_to')!)
+  back.searchParams.set('code', provided(email, 'google'))
+  // An instance with no override asks Supabase Auth, and has no list from before.
+  const main = memory.url, asks = await startSibling(memory, { MEMORY_OAUTH_PROVIDERS: undefined })
+  const trades = () => memory.auth.calls.filter((c) => c.path === '/auth/v1/token').length, before = trades()
+  try {
+    memory.url = asks.url
+    memory.auth.settings = 500
+    const down = await b.open(back.pathname + back.search)
+    assert.equal(down.status, 503, down.text)
+    assert.equal(trades(), before, 'the code is not spent')
+    memory.auth.settings = { google: true, github: true }
+    const page = await b.open(back.pathname + back.search)
+    assert.match(h1(page), /^Allow /, page.text)
+    assert.equal(trades(), before + 1)
+    assert.deepEqual(sql(`select checked, free_slot from memory.account where email = '${email}'`)[0], { checked: true, free_slot: true })
+  } finally {
+    memory.url = main
+    memory.auth.settings = null
+    await asks.close()
+  }
+})
+
 test('one person signs in to the site, the installer and two apps within the hour', { skip: SKIP }, async () => {
   taken(0)
   const email = newEmail()

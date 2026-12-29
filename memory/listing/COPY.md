@@ -413,7 +413,7 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [privacy-13] Subprocessors
 
-[privacy-14] Supabase hosts the database in Canada (ca-central-1) and handles authentication.
+[privacy-14] Supabase hosts the database in Canada (ca-central-1), handles authentication, and keeps daily database backups for 7 days.
 
 [privacy-15] OpenAI generates embeddings, screens notes for secrets, and ranks search results. OpenAI does not train on API data.
 
@@ -422,8 +422,6 @@ Keep the [ids]. Leave a line empty to cut it.
 [privacy-17] Resend delivers sign-in emails.
 
 [privacy-18] Cloudflare provides DNS, CDN, and routing for heyclyde.me.
-
-[privacy-19] GitHub stores encrypted nightly backups with a 30-day retention window.
 
 [privacy-20] What we don't do
 
@@ -435,7 +433,7 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [privacy-24] Export: Email support@heyclyde.me from your account email. We'll send a JSON archive of your notes, tasks, messages, and files within 30 days, usually within a week.
 
-[privacy-25] Delete: Email support@heyclyde.me from your account email to delete specific notes or your entire account. Live data is deleted within 30 days, and encrypted backups expire 30 days after that. Self-serve export and deletion in Settings is coming soon.
+[privacy-25] Delete: Email support@heyclyde.me from your account email to delete specific notes or your entire account. Live data is deleted within 30 days, and then ages out of Supabase's daily database backups within 7 days. Self-serve export and deletion in Settings is coming soon.
 
 [privacy-26] Data access requests are answered within 30 days, as Canada's PIPEDA requires.
 
