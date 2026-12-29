@@ -194,6 +194,10 @@ Deno.test('the ways people write a password down without a colon', () => {
   ].join('\n')])
   for (const w of ['round12', 'owner_id2', '--flag22', 'sha256sum', 'utils2.ts', '917/917', 'argon2id', 'reset', '100000', '20261229000000', '09f5b026a3e2', 'required', 'app/routes22', 'https://example.com/a1b2c3', 'route66ab', 'python3',
     '4711', '17.6', '12345', '1234', 'SHA256', 'confirm-password-step', 'hunter33x']) assert.equal(cleaned(plain, `use ${w} here`), `use ${w} here`, w)
+  // The start of a date, a port mapping or a version after the label is no PIN.
+  const starts = erase(['Passcode: 2026-12-28\npin: 5432:5432\nPIN 8080/8443\nThe pin is 1234.5678'])
+  for (const w of ['2026', '5432', '8080', '1234']) assert.equal(cleaned(starts, `use ${w} here`), `use ${w} here`, w)
+  assert.equal(cleaned(erase(['PIN: 4711.\nPIN 9034, then enter']), 'use 4711 or 9034 here'), 'use [redacted] or [redacted] here')
   // Four digits are a year and a port too.
   const pin = erase(['The PIN is 2026.'])
   assert.equal(cleaned(pin, 'Try 2026 on 2026-12-28 at 127.0.0.1:2026, 2026/12 and 12:2026.'), 'Try [redacted] on 2026-12-28 at 127.0.0.1:2026, 2026/12 and 12:2026.')

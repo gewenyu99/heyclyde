@@ -343,8 +343,8 @@ const LOGIN = /(?<![a-z])credentials?["'`]?\s*(?:[:=：]+|\b(?:is|are)\b)\s*["'`
 /** The one in "login: name / password". A path or an address after "login:" has no spaces around its slash. */
 const SIGN_IN = /(?<![a-z])(?:log-?in|sign-?in|account|user(?:name)?)["'`]?\s*(?:[:=：]+|\bis\b)\s*["'`]?[^\s:/|"'`]{1,80}["'`]?\s+[/|]\s+["'`]?([^\s"'`,;]+)/giu;
 /** A PIN is digits alone, and shorter than any other secret. In capitals it needs nothing between it and them. */
-const PIN = /(?<![a-z])(?:pin|passcode)(?:[ _-]?(?:code|number))?["'`]?\s*(?:(?:\bis\b\s*)?(?:-+>|=+>|→|[:=：]+)|\bis\b|是|为)\s*["'`“]?(\d{4,12})(?!\w|\.\d)/giu;
-const PIN_BARE = /\bPIN\s+(\d{4,12})(?!\w|\.\d)/g;
+const PIN = /(?<![a-z])(?:pin|passcode)(?:[ _-]?(?:code|number))?["'`]?\s*(?:(?:\bis\b\s*)?(?:-+>|=+>|→|[:=：]+)|\bis\b|是|为)\s*["'`“]?(\d{4,12})(?!\w|[-/:.]\d)/giu;
+const PIN_BARE = /\bPIN\s+(\d{4,12})(?!\w|[-/:.]\d)/g;
 /** A password right after its label: "wifi password hunter22x", "user bob, pass hunter22x". "pass" is a verb too. */
 const BARE = /(?<![a-z])(pass(?:wd|word|phrase|code)?|pwd)\s+["'`“]?([^\s"'`“”,;，。；]+)/giu;
 const VERB_BEFORE = /\b(?:tests?|checks?|suites?|jobs?|runs?|must|should|to|we|you|I|can|could|will|would|that|all|they|now|don't|not|never|always|then|every|each|first|second|one)\s+$/i, VERB_AFTER = /^["'`]?\s+(?:to|into|through)\b/i;
