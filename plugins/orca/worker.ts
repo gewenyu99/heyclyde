@@ -9,20 +9,6 @@ import { type Orca, orcaCli, RUNTIME } from "./core/cli.ts";
 import { readBots } from "./core/bots.ts";
 import { setup } from "./core/bot.ts";
 import { type Clyde, connectClyde } from "./core/clyde.ts";
-import {
-  applyOrcaPaneLayout,
-  type DisplayDriver,
-  type DisplayIdentity,
-  type DisplayRole,
-  macOsDisplayDriver,
-  type OrcaLayoutPreset,
-  readDisplayData,
-  readDisplayPrefs,
-  resolveRoles,
-  restoreWindowToRole,
-  saveDisplayRole,
-  saveFontScale,
-} from "./core/display.ts";
 import { type Home, installScripts, openHome } from "./core/home.ts";
 import { json } from "./core/json.ts";
 import { botOf, showChat, showWall } from "./core/place.ts";
@@ -32,12 +18,12 @@ import { type Ask, codeOf, openList, serve } from "./core/relay.ts";
 import { justAnswered, needOf, questionKey, REPLY, replyMessage, stampNow, stillAsked, unanswered, type Waits } from "./core/need.ts";
 import { type Answer, type Answers, type File, hides, planVersion, readFile } from "./core/sheet.ts";
 import { carryOn, findChats, findStarts, MOVED_ON, readBoard, readChats, start } from "./core/start.ts";
-import type { BotsData, DisplayData, SheetData, WallData } from "./core/views.ts";
+import type { BotsData, SheetData, WallData } from "./core/views.ts";
 import { bare, canCarryOn, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, repoIn, stampOf, wallOf } from "./core/wall.ts";
 
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
 export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
-type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web; clone?: (slug: string) => Promise<unknown>; display?: DisplayDriver };
+type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web; clone?: (slug: string) => Promise<unknown> };
 
 const LOCAL = new Set(["127.0.0.1", "localhost"]);
 const browser: Web = {
@@ -63,14 +49,29 @@ const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handl
 /** Ends every answer the bot gives, so the chat knows who pressed. */
 const FOR_THEM = "\n\n(Clyde's bot answered this for the person, who told it to handle this quest.)";
 
-export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser, clone = cloneRepo, display }: Parts) {
-  const displayDriver: DisplayDriver = display ?? macOsDisplayDriver(home, cli);
+export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser, clone = cloneRepo }: Parts) {
   /** Clones that run, as null, and the ones that failed, with why. */
   const clones = new Map<string, string | null>();
   const must = async (args: string[], timeoutMs?: number) => {
     const reply = await cli(args, timeoutMs);
     if (!reply.ok) throw new Error(reply.error);
     return reply.result;
+  };
+  /** A name or id from the page, never something the CLI would read as a flag. */
+  const plainWord = (v: unknown, label: string) => {
+    if (typeof v !== "string") throw new Error(`Missing ${label}.`);
+    if (/[\x00-\x1f\x7f]/.test(v)) throw new Error(`Invalid ${label}.`);
+    const s = v.trim();
+    if (!s || s.startsWith("-")) throw new Error(`Invalid ${label}.`);
+    return s;
+  };
+  /** A bot by its name, and its open chats. */
+  const botChats = async (bot: unknown) => {
+    const want = plainWord(bot, "bot name");
+    const found = ((await must(["bot", "list"])).bots as { name: string }[] | undefined)?.find((b) => b.name.toLowerCase() === want.toLowerCase());
+    if (!found) throw new Error(`Orca has no bot called ${want}.`);
+    const chats = (await must(["bot", "chats", "--bot", found.name])).chats as { id: string; closed?: boolean; home?: boolean; homeOf?: string }[] | undefined;
+    return { name: found.name, chats: (chats ?? []).filter((c) => !c.closed) };
   };
   const launchBy = (id: unknown): Launch => {
     const launch = home.read().launches[String(id)];
@@ -359,63 +360,19 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       return await readBots({ clyde, orca: cli, home });
     },
     async "bots.openChat"({ bot, chatId }: { bot?: unknown; chatId?: unknown }) {
-      const clean = (v: unknown, label: string) => {
-        if (typeof v !== "string") throw new Error(`Missing ${label}.`);
-        if (/[\x00-\x1f\x7f]/.test(v)) throw new Error(`Invalid ${label}.`);
-        const s = v.trim();
-        if (!s || s.startsWith("-")) throw new Error(`Invalid ${label}.`);
-        return s;
-      };
-      const botName = clean(bot, "bot name"), id = clean(chatId, "chat id");
-      const listed = (await must(["bot", "list"])).bots as { name: string }[] | undefined;
-      const foundBot = (listed ?? []).find((b) => b.name.toLowerCase() === botName.toLowerCase());
-      if (!foundBot) throw new Error(`Orca has no bot called ${botName}.`);
-      const chats = (await must(["bot", "chats", "--bot", foundBot.name])).chats as { id: string; closed?: boolean }[] | undefined;
-      const foundChat = (chats ?? []).find((c) => !c.closed && c.id === id);
-      if (!foundChat) throw new Error(`Chat ${id} was not found on ${foundBot.name}.`);
-      await must(["bot", "chats", "open", foundChat.id, "--bot", foundBot.name, "--focus"]);
+      const id = plainWord(chatId, "chat id"), { name, chats } = await botChats(bot);
+      const foundChat = chats.find((c) => c.id === id);
+      if (!foundChat) throw new Error(`Chat ${id} was not found on ${name}.`);
+      await must(["bot", "chats", "open", foundChat.id, "--bot", name, "--focus"]);
       return {};
     },
-    async "display.prefs"() {
-      return readDisplayPrefs(home);
-    },
-    async "display.read"(): Promise<DisplayData> {
-      return await readDisplayData(home, displayDriver);
-    },
-    async "display.setFontScale"(rawInput: unknown = {}) {
-      const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? (rawInput as Record<string, unknown>) : {};
-      const prefs = saveFontScale(home, {
-        ...(typeof input.scale === "number" || typeof input.scale === "string" ? { scale: input.scale } : {}),
-        ...(input.step === -1 || input.step === 1 ? { step: input.step } : {}),
-        ...(input.reset === true ? { reset: true } : {}),
-      });
-      orca.panels.post("display", prefs);
-      return { prefs };
-    },
-    async "display.setRole"(rawInput: unknown) {
-      const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? (rawInput as Record<string, unknown>) : {};
-      const role = input.role as DisplayRole;
-      const identity = input.identity === null ? null : (input.identity as DisplayIdentity);
-      const prefs = saveDisplayRole(home, role, identity);
-      orca.panels.post("display", prefs);
-      const probed = await displayDriver.probe().catch(() => null);
-      return { prefs, resolved: probed ? resolveRoles(probed.displays, prefs) : resolveRoles([], prefs) };
-    },
-    async "display.restore"(rawInput: unknown) {
-      const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? (rawInput as Record<string, unknown>) : {};
-      return await restoreWindowToRole(home, displayDriver, {
-        app: input.app as string,
-        role: input.role as DisplayRole,
-        windowId: input.windowId as number | undefined,
-        mode: input.mode as "fill" | "fit" | undefined,
-        width: input.width as number | undefined,
-        height: input.height as number | undefined,
-        exitFullscreen: input.exitFullscreen as boolean | undefined,
-      });
-    },
-    async "display.layout"(rawInput: unknown) {
-      const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? (rawInput as Record<string, unknown>) : {};
-      return await applyOrcaPaneLayout(home, displayDriver, input.preset as OrcaLayoutPreset);
+    /** The owner's Home with a bot, where its items stand beside the chat and can be answered. */
+    async "bots.openHome"({ bot }: { bot?: unknown }) {
+      const { name, chats } = await botChats(bot), homes = chats.filter((c) => c.home);
+      const found = homes.find((c) => c.homeOf === "owner") ?? homes.find((c) => !c.homeOf);
+      if (!found) throw new Error(`${name} has no Home chat open. Press its name in Orca's Bots list.`);
+      await must(["bot", "chats", "open", found.id, "--bot", name, "--focus"]);
+      return {};
     },
     async "sheet.read"({ launch: id, quest: shown }: { launch: string; quest?: number | null }): Promise<SheetData> {
       let launch = home.read().launches[id];

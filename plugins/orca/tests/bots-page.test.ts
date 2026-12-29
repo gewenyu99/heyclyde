@@ -60,7 +60,8 @@ function botsOrca(opts: { slowBots?: Promise<void>; onBotList?: (call: number) =
           result: {
             bot,
             chats: [
-              { id: "chat-web-home", title: "Home", home: true, closed: false, lastTurn: { state: "settled", at: ago(5) } },
+              { id: "chat-web-guest", title: "Home", home: true, homeOf: "someone-else", closed: false },
+              { id: "chat-web-home", title: "Home", home: true, homeOf: "owner", closed: false, lastTurn: { state: "settled", at: ago(5) } },
               { id: "chat-web-42", title: "Clyde #42 kettle dashboard", home: false, closed: false, lastTurn: { state: "open", at: ago(1) } },
             ],
           },
@@ -125,6 +126,27 @@ test("Bots view beside the wall shows 3 bots, overload, missing Clyde step, part
   assert.deepEqual(mock.opened[0], ["bot", "chats", "open", "chat-web-42", "--bot", "Web Engineer", "--focus"]);
   await wall.click(`document.querySelector('[role="tab"][data-view="wall"]')`);
   assert.equal(await wall.js(`Boolean(document.querySelector('.wall [data-bin]'))`), true);
+  assert.deepEqual(await wall.broke(), []);
+});
+
+test("what waits on you, a bot's name and a claimed quest are all pressable and go there", { skip }, async () => {
+  const mock = botsOrca();
+  await wall.show([quest(42, { title: "Kettle dashboard" }), quest(50, { state: "claimed", claimed_by: "web-engineer", title: "Descale the kettle" })], { orca: { ...fakeOrca(), orca: mock.orca } });
+  const tabs = await wall.js(`[...document.querySelectorAll('[role="tab"]')].map((t) => t.textContent).join()`);
+  assert.equal(tabs, "Wall,Bots");
+  await wall.click(`document.querySelector('[role="tab"][data-view="bots"]')`);
+  const home = ["bot", "chats", "open", "chat-web-home", "--bot", "Web Engineer", "--focus"];
+  await wall.click(`document.querySelector('[data-open-item="22"]')`);
+  await wall.click(`document.querySelector('[data-open-home="Web Engineer"]')`);
+  assert.deepEqual(mock.opened, [home, home], "both open the owner's own Home, not another person's");
+  assert.equal(await wall.js(`document.querySelector('.bot-card').dataset.bot`), "Web Engineer", "a bot that waits on the person stands before one that doesn't");
+  // Its chats can't be read, so the page says why instead of doing nothing.
+  await wall.click(`document.querySelector('[data-open-item="30"]')`);
+  assert.match(await wall.js(`document.querySelector('.told').innerText`), /timed out/i);
+  assert.equal(mock.opened.length, 2);
+  await wall.click(`document.querySelector('[data-open-quest="50"]')`);
+  assert.equal(await wall.js(`document.querySelector('[data-view="wall"]').getAttribute('aria-selected')`), "true");
+  assert.equal(await wall.js(`document.querySelector('[data-row="50"] button').getAttribute('aria-expanded')`), "true", "its row stands open");
   assert.deepEqual(await wall.broke(), []);
 });
 

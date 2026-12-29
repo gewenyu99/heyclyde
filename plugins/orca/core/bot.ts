@@ -9,17 +9,6 @@ import { formatBotsText, handQuestToBot, liveQuestIds, moveQuestToBot, parseBots
 import { type Orca, orcaCallerCli, orcaCli, RUNTIME } from "./cli.ts";
 import { type Clyde, connectClyde } from "./clyde.ts";
 import { codexNeeds } from "./codex.ts";
-import {
-  applyOrcaPaneLayout,
-  findDisplayByTarget,
-  formatDisplayText,
-  macOsDisplayDriver,
-  parseDisplayCli,
-  readDisplayData,
-  restoreWindowToRole,
-  saveDisplayRole,
-  saveFontScale,
-} from "./display.ts";
 import { type Home, installScripts, openHome, writeWhole } from "./home.ts";
 import { type Checkout, checkouts, homeless, reposOf } from "./repos.ts";
 import { CLAUDE_EFFORT, CLAUDE_MODEL, readBoard, readChats, start } from "./start.ts";
@@ -211,58 +200,6 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
   const [command, ...rest] = process.argv.slice(2);
   const arg = rest[0] ?? "", wantJson = rest.includes("--json");
   try {
-    if (command === "display") {
-      const parsed = parseDisplayCli(rest);
-      const home = openHome();
-      const driver = macOsDisplayDriver(home, orcaCli);
-      if (parsed.action === "status") {
-        const data = await readDisplayData(home, driver);
-        console.log(parsed.json ? JSON.stringify(data, null, 2) : formatDisplayText(data));
-      } else if (parsed.action === "scale") {
-        const prefs = saveFontScale(home, parsed.value === "reset" ? { reset: true } : { scale: parsed.value });
-        console.log(parsed.json ? JSON.stringify({ ok: true, prefs }, null, 2) : `Text size set to ${Math.round(prefs.fontScale * 100)}%.`);
-      } else if (parsed.action === "bind") {
-        if (parsed.target.toLowerCase() === "auto") {
-          const prefs = saveDisplayRole(home, parsed.role, null);
-          console.log(parsed.json ? JSON.stringify({ ok: true, prefs }, null, 2) : `Role "${parsed.role}" reset to automatic display selection.`);
-        } else {
-          const probed = await driver.probe();
-          const found = findDisplayByTarget(probed.displays, parsed.target);
-          const prefs = saveDisplayRole(home, parsed.role, found.identity);
-          console.log(
-            parsed.json
-              ? JSON.stringify({ ok: true, prefs, bound: found.identity }, null, 2)
-              : `Bound role "${parsed.role}" to ${found.identity.name || found.displayId} (uuid ${found.identity.uuid ?? "none"}).`,
-          );
-        }
-      } else if (parsed.action === "layout") {
-        const res = await applyOrcaPaneLayout(home, driver, parsed.preset);
-        console.log(
-          parsed.json
-            ? JSON.stringify(res, null, 2)
-            : res.ok
-              ? `Orca layout "${parsed.preset}": ${res.status}${res.actionsTaken.length ? ` (${res.actionsTaken.join(", ")})` : ""}.`
-              : `Orca layout "${parsed.preset}" ${res.status}: ${res.error ?? "failed"}`,
-        );
-        if (!res.ok) process.exit(1);
-      } else if (parsed.action === "restore") {
-        const res = await restoreWindowToRole(home, driver, {
-          app: parsed.app,
-          role: parsed.role,
-          windowId: parsed.windowId,
-          mode: parsed.mode,
-        });
-        console.log(
-          parsed.json
-            ? JSON.stringify(res, null, 2)
-            : res.ok
-              ? `${res.app} (${res.role}): ${res.status}${res.after ? ` at ${res.after.x},${res.after.y} ${res.after.width}x${res.after.height}` : ""}.`
-              : `${res.app} (${res.role}) ${res.status}: ${res.actionNeeded ?? res.error ?? "failed"}`,
-        );
-        if (!res.ok) process.exit(1);
-      }
-      process.exit(0);
-    }
     if (command === "bots") {
       const parsed = parseBotsCli(rest);
       const deps = { clyde: connectClyde(), orca: orcaCli, callerOrca: orcaCallerCli, home: openHome() };
@@ -300,10 +237,10 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
       installScripts(dirname(import.meta.dirname), realpathSync(deps.home.dir) + "/app");
       console.log(await setup(deps, arg || "Clyde"));
     }
-    else throw new Error("Use: desk todo, desk answer <number> [<code> <choice> | carry-on], desk offers, desk brief, desk start <number>, desk bots [setup|hand|move], or desk display [status|scale|bind|layout|restore].");
+    else throw new Error("Use: desk todo, desk answer <number> [<code> <choice> | carry-on], desk offers, desk brief, desk start <number>, or desk bots [setup|hand|move].");
   } catch (e) {
     const message = (e as Error).message;
-    if ((command === "bots" || command === "display") && wantJson) {
+    if (command === "bots" && wantJson) {
       console.log(JSON.stringify({ ok: false, outcome: "refused", reason: message }));
     } else {
       console.error(message);

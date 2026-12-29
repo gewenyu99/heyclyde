@@ -4,7 +4,6 @@ import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { DisplayDriver } from "../core/display.ts";
 import type { Quest } from "../core/wall.ts";
 import { desk } from "../worker.ts";
 import { fakeClyde, fakeOrca, onlyJson, tempDir, tempHome } from "./fakes.ts";
@@ -12,15 +11,11 @@ import { build, chrome } from "./widths.ts";
 
 /** Has the page ask this process, and keeps whatever breaks in it. */
 const BRIDGE = `
-const waiting = new Map(), listeners = new Map(); let nth = 0; window.broke = [];
+const waiting = new Map(); let nth = 0; window.broke = [];
 window.onerror = (m) => void broke.push(String(m)); window.onunhandledrejection = (e) => void broke.push(String(e.reason));
 window.answer = (n, value, error) => { const w = waiting.get(n); waiting.delete(n); error ? w[1](new Error(error)) : w[0](value); };
-window.deliver = (event, payload) => { for (const fn of [...(listeners.get(event) ?? [])]) fn(payload); };
 window.orca = { document: { onDidChange: (cb) => setTimeout(() => cb({ content: { kind: 'text', text: window.FILE ?? '{"kind":"wall"}' } })) },
-  plugin: {
-    on: (event, fn) => { const s = listeners.get(event) ?? new Set(); s.add(fn); listeners.set(event, s); return { dispose() { s.delete(fn); } }; },
-    request: (name, input) => new Promise((ok, no) => (waiting.set(++nth, [ok, no]), toWorker(JSON.stringify([nth, name, input]))))
-  } };`;
+  plugin: { on: () => ({ dispose() {} }), request: (name, input) => new Promise((ok, no) => (waiting.set(++nth, [ok, no]), toWorker(JSON.stringify([nth, name, input])))) } };`;
 
 /** A computer with these repos and no others. The person's own folders never show up in a test. */
 function computer(repos: string[]) {
@@ -97,14 +92,10 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
   };
   return {
     /** A new board, drawn at this size. */
-    async show(quests: Quest[], { repos = ["acme/kettle", "acme/toaster"], width = 1512, height = 982, orca = fakeOrca(), home = tempHome(), stored = {} as Record<string, any>, display = undefined as DisplayDriver | undefined } = {}) {
+    async show(quests: Quest[], { repos = ["acme/kettle", "acme/toaster"], width = 1512, height = 982, orca = fakeOrca(), home = tempHome(), stored = {} as Record<string, any> } = {}) {
       computer(repos);
-      const clyde = fakeClyde(quests), host = {
-        storage: { get: async (k: string) => structuredClone(stored[k] ?? null), set: async (k: string, v: unknown) => void (stored[k] = structuredClone(v)), delete: async (k: string) => void delete stored[k] },
-        host: { call: async () => {} },
-        panels: { post: (event: string, payload: unknown) => { void js(`window.deliver?.(${JSON.stringify(event)}, ${JSON.stringify(onlyJson(payload))})`).catch(() => {}); } },
-      };
-      worker = desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, clone, ...(display ? { display } : {}) }) as typeof worker;
+      const clyde = fakeClyde(quests), host = { storage: { get: async (k: string) => structuredClone(stored[k] ?? null), set: async (k: string, v: unknown) => void (stored[k] = structuredClone(v)), delete: async (k: string) => void delete stored[k] }, host: { call: async () => {} }, panels: { post: () => {} } };
+      worker = desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, clone }) as typeof worker;
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
       await go("wall.html", ".wall [data-bin]");
       return clyde;
@@ -123,6 +114,8 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
     cloned: async (slug: string, error?: string) => (clones.get(slug)!(error), clones.delete(slug), await js("void document.dispatchEvent(new Event('visibilitychange'))"), await settle()),
     look: async () => (await js("void document.dispatchEvent(new Event('visibilitychange'))"), await settle()),
     js,
+    /** Saves what the page looks like now, to look at by eye. */
+    shot: async (file: string) => writeFileSync(file, Buffer.from((await send("Page.captureScreenshot")).data, "base64")),
     /** Opens a note, or presses one of its buttons. */
     press: (id: number, button?: string) => press(button ? `[...(${note(id)}?.querySelectorAll('button') ?? [])].find((b) => b.textContent === ${JSON.stringify(button)})` : note(id), button ? `"${button}" on #${id}` : `#${id}`),
     async drag(id: number, to: string) {

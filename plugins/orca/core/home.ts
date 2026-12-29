@@ -4,7 +4,6 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { DisplayPrefs } from "./display.ts";
 import type { Picked } from "./repos.ts";
 import type { Launch } from "./wall.ts";
 
@@ -23,7 +22,7 @@ export type Bot = { name?: string; folder?: string; offered: number[]; briefed?:
 export type ManagedBot = { id: string; name: string; folder: string; repo?: string; soul?: string; agent?: string; model?: string; effort?: string; updatedAt: string };
 /** A bot handover or move whose Orca reply was not confirmed yet. Keyed by quest id. */
 export type HandoverRecord = { op: "hand" | "move"; quest: number; target: string; targetId?: string; source?: string; sourceId?: string; itemNumber?: number; itemUid?: string; expectedVersion?: number; at: string; error?: string };
-export type State = { pickup: Pickup; launches: Record<string, Launch>; bot?: Bot; repos?: Picked; bots?: Record<string, ManagedBot>; handovers?: Record<string, HandoverRecord>; display?: DisplayPrefs };
+export type State = { pickup: Pickup; launches: Record<string, Launch>; bot?: Bot; repos?: Picked; bots?: Record<string, ManagedBot>; handovers?: Record<string, HandoverRecord> };
 
 export type Home = ReturnType<typeof openHome>;
 export const homeDir = () => join(process.env.CLYDE_HOME || join(homedir(), ".clyde"), "orca");

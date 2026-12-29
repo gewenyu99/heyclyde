@@ -91,27 +91,6 @@ function botDeskAllowed(args: Word[]): boolean {
     if (t.length === 3) return t[2] === "carry-on";
     return t.length === 4 && /^[0-9a-f]{6}$/.test(t[2]) && /^([1-9]|approve|no)$/.test(t[3]);
   }
-  if (t[0] === "display") {
-    const rest = t.slice(1).filter((tok) => tok !== "--json");
-    if (!rest.length || (rest.length === 1 && rest[0] === "status")) return true;
-    if (rest[0] === "scale") return rest.length === 2 && /^(reset|[1-9]\d{1,2}%?)$/.test(rest[1]);
-    if (rest[0] === "bind") return rest.length === 3 && (rest[1] === "agent" || rest[1] === "test") && !rest[2].startsWith("-") && rest[2].trim().length > 0;
-    if (rest[0] === "layout") return rest.length === 2 && /^(portrait|focus|landscape)$/.test(rest[1]);
-    if (rest[0] === "restore") {
-      const app = (rest[1]?.trim() ?? "").replace(/(?:\.app)+$/i, "").trim();
-      if (app.length < 2 || app.startsWith("-") || DISPLAY_CLOSED_APPS.test(app)) return false;
-      for (let i = 2; i < rest.length; i++) {
-        const f = rest[i], v = rest[++i];
-        if (!v || v.startsWith("-")) return false;
-        if (f === "--role" && (v === "agent" || v === "test")) continue;
-        if (f === "--window-id" && /^[1-9]\d*$/.test(v)) continue;
-        if (f === "--mode" && (v === "fill" || v === "fit")) continue;
-        return false;
-      }
-      return true;
-    }
-    return false;
-  }
   if (t[0] !== "bots") return false;
   const rest = t.slice(1).filter((tok) => tok !== "--json");
   if (!rest.length) return true;
@@ -192,7 +171,6 @@ function botOffers(args: Word[]): boolean {
  * settings hold what only the person should touch, so those stay closed. A pid doesn't say which app it is. */
 const COMPUTER_USE = /^(capabilities|list-apps|launch-app|list-windows|get-app-state|wait|click|perform-secondary-action|scroll|drag|type-text|press-key|hotkey|paste-text|set-value)$/;
 const CLOSED_APPS = /^pid:|term|warp|ghostty|kitty|alacritty|hyper|console|script|automator|shortcuts|keychain|password|bitwarden|settings|preferences|securityagent/i;
-const DISPLAY_CLOSED_APPS = /^pid:|term|erminal|warp|ghost|kitty|alacritty|hyper|console|script|automator|shortcuts|keych|passw|1pass|bitwarden|setting|prefer|securityagent|\bsystem\b/i;
 function botUsesComputer(args: Word[]): boolean {
   if (args.some((w) => w.open) || args[0]?.text !== "computer" || !COMPUTER_USE.test(args[1]?.text ?? "")) return false;
   if (args.some((w) => /^--(environment|pairing-code|app=)/.test(w.text))) return false;
@@ -338,7 +316,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
     if (head.text !== "./desk" || full !== resolve(run.ctx.workspace, "desk") || run.cwd !== run.ctx.workspace) {
       return "the bot can only run ./desk from its own folder";
     }
-    return botDeskAllowed(args) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief, ./desk start <number>, ./desk bots [setup|hand|move], or ./desk display [status|scale|bind|layout|restore] with allowed flags";
+    return botDeskAllowed(args) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief, ./desk start <number>, or ./desk bots [setup|hand|move] with allowed flags";
   }
   if (name === "env") {
     const judgeEnv = (envArgs: Word[], curRun: Run): Verdict => {

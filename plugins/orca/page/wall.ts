@@ -2,12 +2,10 @@
 import { agentFor, startsHere, bare, claimVersion, type Bin, Board, missingFor, moved, newsOf, type Note, type Quest, repoIn, type Stamp, wallOf } from "../core/wall.ts";
 import { needText } from "../core/need.ts";
 import { type Answer, visible } from "../core/sheet.ts";
-import type { BotsData, DisplayData, DisplayIdentity, DisplayRole, OrcaLayoutPreset, OrcaLayoutResult, RestoreResult, WallData } from "../core/views.ts";
+import type { BotsData, WallData } from "../core/views.ts";
 import { botsNews, drawBots } from "./bots.ts";
-import { displaysNews, drawDisplays } from "./displays.ts";
 import { basket, spikeFoot, spikeTip } from "./doodles.ts";
 import { ask, clock, day, face, h, svg } from "./dom.ts";
-import { createScaleController } from "./scale.ts";
 
 const TITLES: Record<Exclude<Bin, "pile">, string> = { high: "High", normal: "Normal", low: "Low", you: "Only you" };
 const BAD: Stamp[] = ["DIDN'T START", "COULDN'T CONFIRM"];
@@ -24,31 +22,14 @@ const START_MS = 120_000;
 const BOTS_MS = 60_000;
 
 export function showWall(root: HTMLElement): () => void {
-  const startView = new URLSearchParams(location.search).get("view");
-  let activeTab: "wall" | "bots" | "displays" = startView === "bots" ? "bots" : startView === "displays" ? "displays" : "wall";
-  let stopped = false, viewGen = 0, botsReq = 0, botsData: BotsData | null = null, botsAt = 0, botsError = "";
-  let displaysReq = 0, displaysOp = 0, displaysData: DisplayData | null = null, displaysAt = 0, displaysError = "", displaysBusy = "", displaysNotice = "";
-  const age = h("span", { class: "age" }), says = h("div", { class: "told", role: "status" }), body = h("div", { class: activeTab });
+  let activeTab: "wall" | "bots" = new URLSearchParams(location.search).get("view") === "bots" ? "bots" : "wall";
+  let viewGen = 0, botsReq = 0, botsData: BotsData | null = null, botsAt = 0, botsError = "";
+  const age = h("span", { class: "age" }), says = h("div", { class: "told", role: "status" }), body = h("div", { class: activeTab === "bots" ? "bots" : "wall" });
   const news = h("div", { class: "news" }), talk = h("button", { class: "lift", hidden: true, onclick: () => (board.value?.bot ? act("bot.chat", {})() : makeBot()) });
   const wallTab = h("button", { role: "tab", "data-view": "wall", "aria-selected": String(activeTab === "wall"), onclick: () => switchTab("wall") }, "Wall");
   const botsTab = h("button", { role: "tab", "data-view": "bots", "aria-selected": String(activeTab === "bots"), onclick: () => switchTab("bots") }, "Bots");
-  const displaysTab = h("button", { role: "tab", "data-view": "displays", "aria-selected": String(activeTab === "displays"), onclick: () => switchTab("displays") }, "Displays");
-  const tabs = h("nav", { class: "tabs", role: "tablist", "aria-label": "Clyde views" }, wallTab, botsTab, displaysTab);
-  const tell = (text = "") => says.replaceChildren(...(text ? [h("p", { class: "says" }, text)] : []));
-  const fail = (e: unknown) => tell((e as Error).message);
-  const scaleCtrl = createScaleController(root, {
-    onScaleChange: (scale) => {
-      if (displaysData) {
-        displaysData = { ...displaysData, prefs: { ...displaysData.prefs, fontScale: scale } };
-        if (activeTab === "displays") drawDisplaysView();
-      }
-    },
-    onBusyChange: () => {
-      if (activeTab === "displays") drawDisplaysView();
-    },
-    onError: fail,
-  });
-  root.replaceChildren(h("div", { class: "top" }, face(), news, tabs, scaleCtrl.el, h("div", { class: "side" }, talk, age)), says, body);
+  const tabs = h("nav", { class: "tabs", role: "tablist", "aria-label": "Clyde views" }, wallTab, botsTab);
+  root.replaceChildren(h("div", { class: "top" }, face(), news, tabs, h("div", { class: "side" }, talk, age)), says, body);
 
   let open: number | null = null, dragging = false;
   /** Whether the trash shows what's in it, and the last quest thrown there, until something else moves. */
@@ -69,7 +50,7 @@ export function showWall(root: HTMLElement): () => void {
     else if (board.value) talk.hidden = false, talk.textContent = board.value.bot ? "Talk to Clyde" : "Make Clyde a bot";
   });
 
-  function switchTab(next: "wall" | "bots" | "displays") {
+  function switchTab(next: "wall" | "bots") {
     if (next === activeTab) return;
     activeTab = next;
     viewGen++;
@@ -77,110 +58,14 @@ export function showWall(root: HTMLElement): () => void {
     tell();
     wallTab.setAttribute("aria-selected", String(next === "wall"));
     botsTab.setAttribute("aria-selected", String(next === "bots"));
-    displaysTab.setAttribute("aria-selected", String(next === "displays"));
-    body.className = next;
+    body.className = next === "bots" ? "bots" : "wall";
     if (next === "bots") {
       drawBotsView();
       void refreshBots();
-    } else if (next === "displays") {
-      drawDisplaysView();
-      void refreshDisplays();
     } else {
       draw();
       void board.refresh();
     }
-  }
-
-  async function refreshDisplays() {
-    const gen = viewGen, req = ++displaysReq, began = Date.now();
-    try {
-      const value = await ask<DisplayData>("display.read", {}, 20_000);
-      if (gen !== viewGen || req !== displaysReq || activeTab !== "displays") return;
-      displaysData = value, displaysAt = began, displaysError = "";
-      scaleCtrl.sync(value.prefs);
-    } catch (e) {
-      if (gen !== viewGen || req !== displaysReq || activeTab !== "displays") return;
-      displaysError = (e as Error).message;
-    }
-    if (gen === viewGen && req === displaysReq && activeTab === "displays") drawDisplaysView();
-  }
-
-  async function bindDisplayRole(role: DisplayRole, identity: DisplayIdentity | null) {
-    const gen = viewGen, op = ++displaysOp;
-    displaysBusy = `Saving ${role} display binding…`, displaysNotice = "", drawDisplaysView();
-    try {
-      await ask("display.setRole", { role, identity });
-      if (stopped || op !== displaysOp) return;
-      displaysNotice = identity ? `Bound ${role} role to ${identity.name || identity.uuid || "selected display"}.` : `Reset ${role} role to Auto.`;
-    } catch (e) {
-      if (!stopped && op === displaysOp && gen === viewGen && activeTab === "displays") fail(e);
-    } finally {
-      if (op === displaysOp) displaysBusy = "";
-      if (!stopped && activeTab === "displays") {
-        drawDisplaysView();
-        if (op === displaysOp) void refreshDisplays();
-      }
-    }
-  }
-
-  async function restoreDisplayApp(app: string, role: DisplayRole) {
-    const gen = viewGen, op = ++displaysOp;
-    displaysBusy = `Restoring ${app} to ${role} display…`, displaysNotice = "", tell(), drawDisplaysView();
-    try {
-      const res = await ask<RestoreResult>("display.restore", { app, role }, 30_000);
-      if (stopped || op !== displaysOp) return;
-      displaysNotice = res.ok
-        ? `${res.app}: ${res.status}${res.after ? ` (${res.after.x}, ${res.after.y} · ${res.after.width}×${res.after.height})` : ""}.`
-        : `${res.app} (${res.status}): ${res.actionNeeded || res.error || "Could not move window."}`;
-    } catch (e) {
-      if (!stopped && op === displaysOp && gen === viewGen && activeTab === "displays") fail(e);
-    } finally {
-      if (op === displaysOp) displaysBusy = "";
-      if (!stopped && activeTab === "displays") {
-        drawDisplaysView();
-        if (op === displaysOp) void refreshDisplays();
-      }
-    }
-  }
-
-  async function applyOrcaLayout(preset: OrcaLayoutPreset) {
-    const gen = viewGen, op = ++displaysOp;
-    displaysBusy = `Applying Orca ${preset} pane layout…`, displaysNotice = "", tell(), drawDisplaysView();
-    try {
-      const res = await ask<OrcaLayoutResult>("display.layout", { preset }, 30_000);
-      if (stopped || op !== displaysOp) return;
-      displaysNotice = res.ok
-        ? `Orca ${preset} layout: ${res.status}${res.actionsTaken.length ? ` (${res.actionsTaken.join(", ")})` : ""}.`
-        : `Orca ${preset} layout (${res.status}): ${res.error || "Could not update panes."}`;
-    } catch (e) {
-      if (!stopped && op === displaysOp && gen === viewGen && activeTab === "displays") fail(e);
-    } finally {
-      if (op === displaysOp) displaysBusy = "";
-      if (!stopped && activeTab === "displays") {
-        drawDisplaysView();
-        if (op === displaysOp) void refreshDisplays();
-      }
-    }
-  }
-
-  function drawDisplaysView() {
-    if (stopped || activeTab !== "displays") return;
-    const old = displaysAt > 0 && Date.now() - displaysAt > 90_000;
-    age.className = `age${displaysData && (displaysError || old) ? " old" : ""}`;
-    age.textContent = !displaysData ? "" : displaysError ? `Read at ${clock(displaysAt)}. Couldn't refresh displays.` : `Read at ${clock(displaysAt)}`;
-    age.title = displaysError;
-    const liveScale = scaleCtrl.value();
-    const viewData = displaysData ? { ...displaysData, prefs: { ...displaysData.prefs, fontScale: liveScale } } : null;
-    const { lead, rest } = displaysNews(viewData, displaysError);
-    news.replaceChildren(h("b", null, lead), rest ? h("span", null, rest) : "");
-    if (board.value) talk.hidden = false, talk.textContent = board.value.bot ? "Talk to Clyde" : "Make Clyde a bot";
-    drawDisplays(body, viewData, displaysError, displaysBusy, displaysNotice, {
-      onSetScale: (input) => void scaleCtrl.set(input),
-      onBindRole: (role, identity) => void bindDisplayRole(role, identity),
-      onRestoreApp: (app, role) => void restoreDisplayApp(app, role),
-      onApplyOrcaLayout: (preset) => void applyOrcaLayout(preset),
-      onRefresh: () => void refreshDisplays(),
-    }, liveScale, scaleCtrl.busy());
   }
 
   async function refreshBots() {
@@ -201,6 +86,17 @@ export function showWall(root: HTMLElement): () => void {
     ask("bots.openChat", { bot, chatId }).catch(fail);
   }
 
+  function openBotHome(bot: string) {
+    tell();
+    ask("bots.openHome", { bot }).catch(fail);
+  }
+  /** Turns to the wall with this quest's note open. */
+  function showQuest(id: number) {
+    open = id;
+    switchTab("wall");
+    body.querySelector(`[data-id="${id}"], [data-row="${id}"]`)?.scrollIntoView({ block: "center" });
+  }
+
   function drawBotsView() {
     if (activeTab !== "bots") return;
     const old = botsAt > 0 && Date.now() - botsAt > 90_000;
@@ -210,8 +106,11 @@ export function showWall(root: HTMLElement): () => void {
     const { lead, rest } = botsNews(botsData, botsError);
     news.replaceChildren(h("b", null, lead), rest ? h("span", null, rest) : "");
     if (board.value) talk.hidden = false, talk.textContent = board.value.bot ? "Talk to Clyde" : "Make Clyde a bot";
-    drawBots(body, botsData, botsError, openBotChat);
+    drawBots(body, botsData, botsError, { chat: openBotChat, home: openBotHome, quest: showQuest });
   }
+
+  const tell = (text = "") => says.replaceChildren(...(text ? [h("p", { class: "says" }, text)] : []));
+  const fail = (e: unknown) => tell((e as Error).message);
 
   function move(note: Note, to: Bin, before?: number) {
     const { quest } = note;
@@ -515,18 +414,15 @@ export function showWall(root: HTMLElement): () => void {
     if (input) input.focus({ preventScroll: true }), input.setSelectionRange(at0.from, at0.to);
   }
 
-  const look = () => document.hidden || void (activeTab === "bots" ? refreshBots() : activeTab === "displays" ? refreshDisplays() : board.refresh());
+  const look = () => document.hidden || void (activeTab === "bots" ? refreshBots() : board.refresh());
   const timer = setInterval(look, 30_000);
   document.addEventListener("visibilitychange", look);
   if (activeTab === "bots") {
     drawBotsView();
     void refreshBots();
-  } else if (activeTab === "displays") {
-    drawDisplaysView();
-    void refreshDisplays();
   } else {
     draw();
     void board.refresh();
   }
-  return () => (stopped = true, viewGen++, clearInterval(timer), clearTimeout(soon), scaleCtrl.stop(), document.removeEventListener("visibilitychange", look));
+  return () => (viewGen++, clearInterval(timer), clearTimeout(soon), document.removeEventListener("visibilitychange", look));
 }

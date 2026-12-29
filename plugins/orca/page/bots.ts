@@ -39,7 +39,10 @@ function clydeStamp(b: BotSummary): HTMLElement | null {
   return h("i", { class: "stamp dim", style: "font-style:normal" }, "CLYDE UNCHECKED");
 }
 
-function botCard(b: BotSummary, onOpenChat: (bot: string, chatId: string) => void): HTMLElement {
+/** Where a press on the Bots page goes: a chat, a bot's Home (its items stand beside it), or a quest's note on the wall. */
+export type BotsGo = { chat: (bot: string, chatId: string) => void; home: (bot: string) => void; quest: (id: number) => void };
+
+function botCard(b: BotSummary, go: BotsGo): HTMLElement {
   const spec = [b.agent, b.model, b.effort ? `(${b.effort})` : ""].filter(Boolean).join(" · ");
   const stamps = [
     b.paused ? h("i", { class: "stamp dim", style: "font-style:normal" }, "PAUSED") : null,
@@ -62,7 +65,7 @@ function botCard(b: BotSummary, onOpenChat: (bot: string, chatId: string) => voi
                   : c.questId
                     ? h("span", { class: "bot-note" }, `#${c.questId}${c.boardState ? ` · ${c.boardState}` : ""}`)
                     : null),
-              h("button", { class: "link", "data-open-chat": c.id, onclick: () => onOpenChat(b.name, c.id) }, "Open chat"))))
+              h("button", { class: "link", "data-open-chat": c.id, onclick: () => go.chat(b.name, c.id) }, "Open chat"))))
         : h("p", { class: "bot-empty" }, `No live chats${b.idleChatCount ? ` (${b.idleChatCount} open idle)` : ""}.`));
 
   const itemsSec = h("div", { class: "bot-sec" },
@@ -89,30 +92,32 @@ function botCard(b: BotSummary, onOpenChat: (bot: string, chatId: string) => voi
         h("h3", null, "Waits on you"),
         h("ul", { class: "bot-wait-list" }, ...b.needsYou.map((w) =>
           h("li", null,
-            h("b", null, `#${w.number} ${w.title}`, w.ageMinutes !== null ? h("span", { class: "bot-age" }, ` · ${formatMinutes(w.ageMinutes)}`) : null),
-            h("p", null, w.gist)))))
+            h("button", { class: "bot-go", "data-open-item": String(w.number), title: `Open ${b.name}'s Home to answer`, onclick: () => go.home(b.name) },
+              h("b", null, `#${w.number} ${w.title}`, w.ageMinutes !== null ? h("span", { class: "bot-age" }, ` · ${formatMinutes(w.ageMinutes)}`) : null),
+              h("span", { class: "bot-gist" }, w.gist),
+              h("span", { class: "bot-answer" }, "Answer it"))))))
     : null;
 
   const claimedSec = b.claimedNoLiveChat.length
     ? h("div", { class: "bot-sec" },
         h("h3", null, "Claimed on board, no live chat"),
         h("ul", { class: "bot-list" }, ...b.claimedNoLiveChat.map((q) =>
-          h("li", { class: "bot-claim" }, `#${q.id} ${q.title}`))))
+          h("li", { class: "bot-claim" }, h("button", { class: "bot-go", "data-open-quest": String(q.id), title: "Show it on the wall", onclick: () => go.quest(q.id) }, `#${q.id} ${q.title}`)))))
     : null;
 
   return h("article", { class: `bot-card${b.overload ? " overloaded" : ""}`, "data-bot": b.name },
     h("div", { class: "bot-head" },
-      h("div", { class: "bot-title" }, h("h2", null, b.name), h("div", { class: "bot-meta" }, spec)),
+      h("div", { class: "bot-title" }, h("h2", null, h("button", { class: "bot-go", "data-open-home": b.name, title: `Open ${b.name}'s Home`, onclick: () => go.home(b.name) }, b.name)), h("div", { class: "bot-meta" }, spec)),
       stamps.length ? h("div", { class: "bot-stamps" }, ...stamps) : null),
     b.overload
-      ? h("p", { class: "bot-alert overload" }, h("strong", null, `Overloaded: ${b.overload.reason}. `), b.overload.suggestion)
+      ? h("p", { class: "bot-alert overload" }, h("strong", null, `Overloaded: ${b.overload.reason}. `), "Clyde can move some of its work if you ask.")
       : null,
     b.clydeAccess.state !== "ready"
       ? h("p", { class: "bot-alert clyde" }, b.clydeAccess.detail)
       : null,
+    waitsSec,
     chatsSec,
     itemsSec,
-    waitsSec,
     claimedSec);
 }
 
@@ -120,24 +125,23 @@ export function drawBots(
   container: HTMLElement,
   data: BotsData | null,
   error: string,
-  onOpenChat: (bot: string, chatId: string) => void,
+  go: BotsGo,
 ): void {
   if (!data) {
     container.replaceChildren(h("p", { class: "bot-empty" }, error ? `Orca's bots couldn't be read. ${error}` : "Reading Orca's bots…"));
     return;
   }
-  const notices: HTMLElement[] = [
-    h("p", { class: "bot-rule" },
-      `Overload rule: ${data.rule.notStartedCount}+ items not started, or oldest not started ≥ ${data.rule.notStartedMinutes}m — suggests only.`),
-  ];
+  const notices: HTMLElement[] = [];
   if (data.boardError) notices.push(h("p", { class: "bot-err" }, `Clyde board couldn't be read: ${data.boardError}`));
   if (data.agentsWarning) notices.push(h("p", { class: "bot-err" }, data.agentsWarning));
   if (!data.bots.length) {
     container.replaceChildren(...notices, h("p", { class: "bot-empty" }, "No bots in Orca yet."));
     return;
   }
+  // The ones that wait on the person stand first. The rest keep Orca's order.
+  const waits = (b: BotSummary) => Number(Boolean(b.needsYou?.length)), first = [...data.bots].sort((a, b) => waits(b) - waits(a));
   container.replaceChildren(
     ...notices,
-    h("div", { class: "bot-grid" }, ...data.bots.map((b) => botCard(b, onOpenChat))),
+    h("div", { class: "bot-grid" }, ...first.map((b) => botCard(b, go))),
   );
 }

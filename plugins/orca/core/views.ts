@@ -1,35 +1,9 @@
 // Data the worker sends to the editors. The pages must not depend on the worker's host APIs.
 import type { BotsData } from "./bots.ts";
-import type {
-  DisplayData,
-  DisplayIdentity,
-  DisplayInfo,
-  DisplayPrefs,
-  DisplayRole,
-  OrcaLayoutPreset,
-  OrcaLayoutResult,
-  ResolvedRoles,
-  RestoreResult,
-  RoleResolution,
-  UiFocusLockState,
-} from "./display.ts";
 import type { Waits } from "./need.ts";
 import type { Answers } from "./sheet.ts";
 import type { Launch, Quest, Stamp } from "./wall.ts";
-export type {
-  BotsData,
-  DisplayData,
-  DisplayIdentity,
-  DisplayInfo,
-  DisplayPrefs,
-  DisplayRole,
-  OrcaLayoutPreset,
-  OrcaLayoutResult,
-  ResolvedRoles,
-  RestoreResult,
-  RoleResolution,
-  UiFocusLockState,
-};
+export type { BotsData };
 
 export type WallData = {
   quests: Quest[]; launches: Launch[]; chats: Record<string, string> | null;
