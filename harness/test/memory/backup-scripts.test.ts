@@ -189,11 +189,15 @@ test('restore.py reads its file as a stream', async (t) => {
   let rows = 0
   const { url } = await listen(t, (_u, body) => { rows += body.split('\n').length - 1; return imports(body) })
   const file = await sealed(t, row('a', { text: 'x'.repeat(100_000) }).repeat(2_000))
-  // The script as its own program, then the most memory it ever held.
+  // The script as its own program, then the most memory it ever held. On Linux ru_maxrss starts at what this test's own
+  // process held when it started Python, 200 MB file and all, so there it's VmHWM, which counts Python alone.
   const r = await python(t, ['-c', `import resource, runpy, sys
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
-print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // (1048576 if sys.platform == "darwin" else 1024))`, RESTORE, file, '--to', url])
+if sys.platform == "darwin":
+    print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1048576)
+else:
+    print(next(int(l.split()[1]) for l in open("/proc/self/status") if l.startswith("VmHWM:")) // 1024)`, RESTORE, file, '--to', url])
   assert.equal(r.code, 0, r.err)
   assert.equal(rows, 2_000)
   const mb = Number(r.out.trim().split('\n').at(-1))
