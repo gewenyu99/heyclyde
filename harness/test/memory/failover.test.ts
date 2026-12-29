@@ -58,3 +58,12 @@ test('R91: Wen hears once a day', { skip: SKIP }, async () => {
     await other.close()
   }
 })
+
+test("the Gemini alert reaches clyde's inbox", { skip: SKIP }, async () => {
+  const { tool } = await bedFor(memory).mcp(memory.token, 'clyde-app')
+  const r = await tool('register_agent', { name: 'clyde', context: 'personal', surface: 'claude-code', description: "Reads Clyde's own alerts." })
+  assert.equal(r.error, false, r.text)
+  const alerts = told().length, got = await tool('check_messages', {})
+  assert.ok(alerts > 0)
+  assert.equal(got.text.match(/^- #\d+ from memory .*: Gemini answers 402/gm)?.length, alerts, got.text)
+})

@@ -18,3 +18,13 @@ Deno.test('R74: one quota table', () => {
   const literals = src.replace(/\/\/.*$|\/\*[\s\S]*?\*\//gm, '').match(/\b\d[\d_]{3,}\b|\b\d+e\d+\b/g) ?? []
   assert.deepEqual(literals, [])
 })
+
+Deno.test('the guard counts sign-up emails against the limits sign-up refuses them by', () => {
+  const oauth = Deno.readTextFileSync(new URL('../../../memory/supabase/functions/memory/oauth.ts', import.meta.url))
+  const guard = Deno.readTextFileSync(GUARD)
+  for (const line of [/^const NEW_EMAILS_A_DAY = .*$/m, /^const installerShare = .*$/m]) {
+    const theirs = line.exec(oauth)?.[0]
+    assert.ok(theirs, `oauth.ts has ${line}`)
+    assert.equal(line.exec(guard)?.[0], theirs)
+  }
+})

@@ -3,6 +3,7 @@
 // questions before it's stored. Any yes refuses the write, and so does a judge that can't answer: memory fails closed. Hook
 // events are too many and too time-bound for it, so they get redact.ts alone.
 import { assertBudget, type Kind, meter } from "./budget.ts";
+import { redactText } from "./core/redact.ts";
 import { root, secret } from "./db.ts";
 import { openai } from "./embed.ts";
 
@@ -129,13 +130,16 @@ async function noteFailure(e: unknown, deps?: JudgeDeps) {
   await (deps?.tellWen ?? tellWenOnceADay)(note).catch((err) => console.error("judge: couldn't tell Wen.", err));
 }
 
-/** One message to Wen about Gemini a day, however many instances see it fail. */
+/** One message to Wen about Gemini a day, however many instances see it fail. His agent clyde gets it: a message with no
+ * delivery reaches nobody. Gemini's own words are in it, and those can name the key, so it's redacted like any message. */
 async function tellWenOnceADay(note: string) {
   await root`with claimed as (
       insert into memory.setting as s (name, value) values ('gemini_alert_at', now()::text)
       on conflict (name) do update set value = excluded.value where s.value::timestamptz < now() - interval '1 day'
-      returning 1)
-    insert into memory.message (owner_id, sender, recipient, body) select memory.wen(), 'memory', 'wen', ${note} from claimed`;
+      returning 1),
+    m as (insert into memory.message (owner_id, sender, recipient, body)
+      select memory.wen(), 'memory', 'wen', ${redactText(note)[0]} from claimed returning owner_id, id)
+    insert into memory.message_delivery (owner_id, message_id, recipient) select owner_id, id, 'clyde' from m`;
 }
 
 async function postDecisions(
