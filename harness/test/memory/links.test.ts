@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
 import { waitFor } from '../helpers.ts'
+import { codeFor, looksLikeCode } from '../../../memory/supabase/functions/memory/codes.ts'
 import { jwt } from './auth.ts'
 import { bearer, nonce } from './bed.ts'
 import { setSetting, sha } from './billing.ts'
@@ -255,6 +256,91 @@ test('email: the window that asked shows a code, and only it goes on to the app'
   const moved = await wait(mine, id)
   assert.match(moved.url, /^https:\/\/claude\.ai\/api\/mcp\/auth_callback\?code=/)
   assert.equal(h1(await wait(mine, id)), 'Link expired', 'once only')
+})
+
+test("the window's code is the server's own, whatever cookie the browser brings", { skip: SKIP }, async () => {
+  const id = app(), who = email(), phone = door.browser(), held = 'k'.repeat(32)
+  /** A browser that already has a start cookie. */
+  const bringing = () => { const b = door.browser(); b.jar.set(`memory.heyclyde.me __Host-clyde_start_${id}`, held); return b }
+  const codes: string[] = []
+  for (let i = 0; i < 3; i++) {
+    sql(`delete from memory.oauth_consent where authorization_id = '${id}'`)
+    codes.push(codeOn(await submit(bringing(), id, email())))
+  }
+  // The same request and the same cookie, and a new code each time.
+  assert.equal(new Set(codes).size, 3, codes.join(' '))
+  for (const from of [held, `${id}:${held}`, `${held}:${id}`]) assert.ok(!codes.includes(await codeFor(from)))
+  const mine = bringing(), early = codeOn(await submit(mine, id, email()))
+  assert.match(early, /^[2-9A-Z]{4}-[2-9A-Z]{4}$/)
+  // Starting over in the same window makes a new one, and reloads show that one until Allow.
+  const code = codeOn(await submit(mine, id, who))
+  assert.notEqual(code, early)
+  const shown = async (when: string) => {
+    for (const page of [await wait(mine, id), await wait(mine, id), await consent(mine, id)]) assert.equal(codeOn(page), code, when)
+  }
+  await shown('before the link')
+  const allow = await phone.press(await phone.open(door.emailed(who)))
+  await shown('while Allow is open')
+  assert.ok(formOf(await phone.press(allow, { decision: 'allow', code: early })).asksCode, 'the code from before is over')
+  assert.equal(h1(await phone.press(allow, { decision: 'allow', code })), 'Connected')
+  assert.match((await wait(mine, id)).url, /claude\.ai.*code=/)
+})
+
+test('a sign-in whose code was kept the older way has expired, and starting it again works', { skip: SKIP }, async () => {
+  const id = app(), who = email(), mine = door.browser(), phone = door.browser()
+  const older = () => sql(`update memory.oauth_consent set code_hash = split_part(code_hash, '.', 2) where authorization_id = '${id}'`)
+  const code = codeOn(await submit(mine, id, who)), link = door.emailed(who)
+  // Its link was opened before the change, and Allow pressed after it.
+  const allow = await phone.press(await phone.open(link))
+  older()
+  const late = await phone.press(allow, { decision: 'allow', code })
+  assert.equal(late.status, 410, late.text)
+  assert.match(late.text, /expired/)
+  assert.equal(sql(`select tries from memory.oauth_consent where authorization_id = '${id}'`)[0].tries, 0)
+  const waited = await wait(mine, id)
+  assert.equal(waited.status, 410, waited.text)
+  // Its link, opened after the change.
+  await submit(mine, id, who)
+  older()
+  assert.match((await phone.press(await phone.open(door.emailed(who)))).text, /expired/)
+  // The window that asked gets the form back, and a new start goes all the way.
+  assert.ok(formOf(await consent(mine, id)), 'the email form')
+  const again = codeOn(await submit(mine, id, who))
+  assert.equal(h1(await phone.press(await phone.press(await phone.open(door.emailed(who))), { decision: 'allow', code: again })), 'Connected')
+})
+
+test('an app is named in one short line, and nothing it chose reads like the code', { skip: SKIP }, async () => {
+  const asked = async (name: string, callback = CLAUDE) => {
+    const id = app(callback, name), who = email(), mine = door.browser(), phone = door.browser()
+    const code = codeOn(await submit(mine, id, who))
+    return { id, who, code, phone, allow: await phone.press(await phone.open(door.emailed(who))) }
+  }
+  const PLAIN = 'Allow an app whose name looks like a code to use your Clyde?'
+  for (const name of ['ACDE-FGHJ', 'Your code: acde fghj', 'x_ACDE_FGHJ_x', 'A C D E F G H J', 'mac ACDE\u2011FGHJ']) {
+    const { allow } = await asked(name)
+    assert.equal(h1(allow), PLAIN, name)
+    assert.ok(!allow.text.includes(name), name)
+  }
+  // The name kept after Allow is the one that was shown.
+  const kept = await asked('ACDE-FGHJ')
+  assert.equal(h1(await kept.phone.press(kept.allow, { decision: 'allow', code: kept.code })), 'Connected')
+  const [saved] = sql(`select after->>'name' as name from memory.admin_audit where action = 'oauth_approve' and target = 'client:c-${kept.id}'`)
+  assert.equal(saved.name, 'an app whose name looks like a code')
+  assert.equal(h1((await asked(`Long\n\u200b name ${'w'.repeat(200)}`)).allow), `Allow ${`Long name ${'w'.repeat(200)}`.slice(0, 60)} to use your Clyde?`)
+  // A callback's path is the app's own text too. Its host is still shown.
+  for (const path of ['ACDE-FGHJ', 'type/acdefghj/now', 'ACDE%20FGHJ']) {
+    const { allow } = await asked('Local tool', `http://localhost:9999/${path}`)
+    assert.ok(formOf(allow).asksCode, allow.text)
+    assert.ok(!allow.text.includes(path), path)
+    assert.ok(allow.text.includes('http://localhost:9999/…'), path)
+  }
+  for (const [name, callback] of [['Claude Code (plugin:github)', 'http://localhost:3334/oauth/callback'], ['ChatGPT', 'https://chatgpt.com/connector_platform_oauth_redirect'],
+    ['Codex', 'http://127.0.0.1:8976/callback/a1b2c3'], ['Claude', CLAUDE]]) {
+    assert.ok(!looksLikeCode(name), name)
+    const { allow } = await asked(name, callback)
+    assert.equal(h1(allow), `Allow ${name} to use your Clyde?`)
+    assert.ok(allow.text.includes(callback), callback)
+  }
 })
 
 test("an address typed in one window signs in only with that window's code", { skip: SKIP }, async () => {

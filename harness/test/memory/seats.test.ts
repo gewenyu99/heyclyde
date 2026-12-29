@@ -234,6 +234,51 @@ test("an account made outside Clyde's sign-up gets no seat until it comes throug
   assert.equal(given(), 1)
 })
 
+test('a provider callback counts as sign-up only when an enabled provider vouched for the session', { skip: SKIP }, async () => {
+  taken(0)
+  const stands = (email: string) => sql(`select checked, free_slot from memory.account where email = '${email}'`)[0]
+  /** A provider sign-in in one browser, from its start to the address the provider sends it back to. */
+  const started = async (provider = 'google') => {
+    const b = door.browser(US, from()), there = await b.open(`/oauth/provider?authorization_id=${authorization()}&provider=${provider}`)
+    assert.equal(there.status, 302, there.text)
+    return { b, back: new URL(new URL(there.url).searchParams.get('redirect_to')!) }
+  }
+  const landed = async (session: string, change = (_: URL) => {}) => {
+    const email = newEmail(), { b, back } = await started()
+    change(back)
+    back.searchParams.set('code', provided(email, session))
+    const page = await b.open(back.pathname + back.search)
+    assert.match(h1(page), /^Allow /, page.text)
+    return email
+  }
+  for (const provider of ['google', 'github']) assert.deepEqual(stands(await landed(provider)), { checked: true, free_slot: true }, provider)
+  assert.equal(given(), 2)
+  // A session no provider vouched for, with and without `direct`.
+  assert.deepEqual(stands(await landed('email')), { checked: false, free_slot: false })
+  assert.deepEqual(stands(await landed('email', (to) => to.searchParams.delete('direct'))), { checked: false, free_slot: false })
+  assert.equal(given(), 2)
+
+  const main = memory.url, google = await startSibling(memory, { MEMORY_OAUTH_PROVIDERS: 'google' }), unread = await startSibling(memory, { MEMORY_OAUTH_PROVIDERS: '' })
+  try {
+    memory.url = google.url
+    assert.deepEqual(stands(await landed('google')), { checked: true, free_slot: true })
+    assert.deepEqual(stands(await landed('github')), { checked: false, free_slot: false }, 'a provider that is switched off')
+    // With no list of providers to go by, the sign-in waits rather than count for nothing.
+    const email = newEmail(), { b, back } = await started()
+    back.searchParams.set('code', provided(email, 'google'))
+    memory.url = unread.url
+    const later = await b.open(back.pathname + back.search)
+    assert.equal(later.status, 503, later.text)
+    assert.match(later.text, /[Rr]eload this page/)
+    memory.url = google.url
+    assert.match(h1(await b.open(back.pathname + back.search)), /^Allow /)
+    assert.deepEqual(stands(email), { checked: true, free_slot: true })
+  } finally {
+    memory.url = main
+    await Promise.all([google.close(), unread.close()])
+  }
+})
+
 test('one person signs in to the site, the installer and two apps within the hour', { skip: SKIP }, async () => {
   taken(0)
   const email = newEmail()

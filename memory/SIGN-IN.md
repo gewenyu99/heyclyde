@@ -44,7 +44,8 @@ None of these apps signs a person in to Clyde, and Clyde doesn't use any of them
    - a provider error: the error, with **Back to sign-in**
    - a request older than 15 minutes: **Link expired**
    - a browser without the matching cookie, or a `bind` that doesn't match: 403, with **Back to sign-in**
-4. Otherwise it trades the code and the verifier for a session, and requires a verified email. Then the usual rules apply: the allowlist while sign-up is closed, the region check, the callback check above, and the free tier and plan. The window goes on to the app through `/oauth/wait`.
+   - no provider list from Supabase Auth: 503, and a reload tries again
+4. Otherwise it trades the code and the verifier for a session, and requires a verified email. The sign-in counts as `checked` for sign-up only when the session's `app_metadata` names an enabled provider. Then the usual rules apply: the allowlist while sign-up is closed, the region check, the callback check above, and the free tier and plan. The window goes on to the app through `/oauth/wait`.
 
 ### The workspace
 
@@ -89,5 +90,5 @@ The tests run everything against a fake Supabase Auth: `harness/test/memory/sign
 - **The installer** signs in with an email link. It could open Google or GitHub with the same PKCE hand-off (`/install/approve` stores a Supabase Auth code only for the browser that typed the terminal's code, and only the installer holds the verifier). `install.sh` is client surface, so it needs a `CLIENT_VERSION` bump and an offline-signed release.
 - **Grok** has no documented callback. Its first live connect shows the real one in `admin_audit`.
 - **Consent.** Signing in now shows an explicit *Allow \<app\> to use your Clyde?* confirmation with the client name, signed-in email, and callback host before `/oauth/authorizations/:id/consent` runs (for email link, password, Google, and GitHub sign-ins). After an email link it also asks for the code the starting window shows, and an app approved before asks again.
-- **Codes.** [codes.ts](supabase/functions/memory/codes.ts) makes them. Five wrong ones end a sign-in.
+- **Codes.** [codes.ts](supabase/functions/memory/codes.ts) makes them. An app's code is new at every start: it comes from a random half the server keeps in `oauth_consent.code_hash`, with the code's hash, and the window's own cookie, so a reload shows the same one. Five wrong ones end a sign-in.
 - **Allow screen live check.** Verify `confirm_allow` in a real browser through `memory.heyclyde.me` for email link, password, and social sign-in once deployed with migration `20261118140000_oauth_consent_allow.sql`.

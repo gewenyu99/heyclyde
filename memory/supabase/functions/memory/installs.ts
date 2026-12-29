@@ -4,7 +4,7 @@
 //
 // The server makes the code, after the installer has named its computer, so a computer's name can't carry it to the page.
 import { viaProxy } from "./auth.ts";
-import { codeFor, codeHash, hashOf, looksLikeCode, MAX_TRIES, randomToken, same, wrongCode } from "./codes.ts";
+import { codeFor, codeHash, hashOf, MAX_TRIES, randomToken, same, shownName, wrongCode } from "./codes.ts";
 import { sql } from "./db.ts";
 
 export const CLAIM = /^[A-Za-z0-9_-]{20,100}$/;
@@ -24,12 +24,8 @@ const cookieName = (claim: string) => `__Host-clyde_install_${claim}`;
 const reply = (state: string, message: string, status = 200, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) =>
   Response.json({ state, message, ...extra }, { status, headers: { ...headers, "cache-control": "no-store" } });
 
-/** A computer's own name for itself: anyone's text, so one short line with nothing invisible in it, and never something the
- * page's reader could take for the code it asks for. */
-function named(computer: unknown) {
-  const name = [...String(computer ?? "").normalize("NFKC").replace(/[\p{C}\p{Z}]+/gu, " ").trim()].slice(0, 60).join("");
-  return looksLikeCode(name) ? "A computer whose name looks like a code" : name || "A computer with no name";
-}
+/** A computer's own name for itself, as its link's page shows it. */
+const named = (computer: unknown) => shownName(computer, "A computer whose name looks like a code", "A computer with no name");
 
 /** Starts an install's sign-in and returns its code, or null when that claim was used before. */
 export async function begin(claim: string, computer: unknown): Promise<string | null> {

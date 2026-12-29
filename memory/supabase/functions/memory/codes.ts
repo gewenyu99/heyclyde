@@ -39,9 +39,38 @@ export async function codeFor(secret: string): Promise<string> {
 /** What's stored of a code: its hash with the sign-in it belongs to. Case, spaces and dashes don't count. */
 export const codeHash = (id: string, code: string) => hashOf(`${id}:${code.toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 40)}`);
 
+/** What an app's sign-in keeps for its window's code: a half the server picks at every start, a dot, and the code's hash. The
+ * code comes from that half and the browser's own secret together, so nobody knows it before the sign-in starts, a reload
+ * shows it again, and what's stored doesn't tell it. */
+export async function startCode(id: string, secret: string): Promise<{ code: string; kept: string }> {
+  const half = randomToken(), code = await windowCode(id, secret, half);
+  return { code, kept: `${half}.${await codeHash(id, code)}` };
+}
+
+const windowCode = (id: string, secret: string, half: string) => codeFor(`${id}:${secret}:${half}`);
+
+/** The two parts of what startCode keeps, or null for a sign-in from before it. */
+export function keptCode(kept: unknown): { half: string; hash: string } | null {
+  const [half, hash] = String(kept ?? "").split(".");
+  return half && hash ? { half, hash } : null;
+}
+
+/** The code again, for the browser that holds the secret. "" when there is none to show. */
+export async function codeAgain(id: string, secret: string, kept: unknown): Promise<string> {
+  const had = keptCode(kept);
+  return had && secret ? await windowCode(id, secret, had.half) : "";
+}
+
 const CODE_SHAPED = new RegExp(`(?<![0-9A-Z])(?:[${ALPHABET}]{4}[^0-9A-Z]*[${ALPHABET}]{4}|(?:[${ALPHABET}][^0-9A-Z]+){7}[${ALPHABET}])(?![0-9A-Z])`);
 /** Whether text holds something a person could take for a code. */
 export const looksLikeCode = (text: string) => CODE_SHAPED.test(text.toUpperCase());
+
+/** A name something gave itself, for a page that asks for a code: anyone's text, so one short line with nothing invisible in it,
+ * and never something the page's reader could take for the code. codeLike and none stand in for such a name and for no name. */
+export function shownName(text: unknown, codeLike: string, none: string) {
+  const name = [...String(text ?? "").normalize("NFKC").replace(/[\p{C}\p{Z}]+/gu, " ").trim()].slice(0, 60).join("");
+  return looksLikeCode(name) ? codeLike : name || none;
+}
 
 /** What a wrong code says, after this many of them. */
 export function wrongCode(tries: number) {

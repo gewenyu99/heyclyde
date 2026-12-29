@@ -10,7 +10,7 @@
 import { createHash } from 'node:crypto'
 import http from 'node:http'
 import { request, type Response } from '../../src/request.ts'
-import { codeFor, codeHash, hashOf, randomToken } from '../../../memory/supabase/functions/memory/codes.ts'
+import { hashOf, randomToken, startCode } from '../../../memory/supabase/functions/memory/codes.ts'
 
 export type FakeAuth = {
   url: string
@@ -192,10 +192,10 @@ export async function startFakeAuth(extra?: (req: http.IncomingMessage, res: htt
 /** A sign-in under way, as the browser that asked has it: the statement that puts its row in, that browser's cookie and the
  * code its window shows. */
 export async function startedSignIn(id: string, verifier: string): Promise<{ row: string; cookie: string; code: string }> {
-  const secret = randomToken(), code = await codeFor(secret)
+  const secret = randomToken(), { code, kept } = await startCode(id, secret)
   return {
-    row: `insert into memory.oauth_consent (authorization_id, code_verifier, starter, code_hash)
-      values ('${id}', '${verifier}', '${await hashOf(secret)}', '${await codeHash(id, code)}');`,
+    row: `insert into memory.oauth_consent (authorization_id, code_verifier, starter, code_hash, sent_to)
+      values ('${id}', '${verifier}', '${await hashOf(secret)}', '${kept}', 's•••@example.com');`,
     cookie: `__Host-clyde_start_${id}=${secret}`,
     code,
   }
