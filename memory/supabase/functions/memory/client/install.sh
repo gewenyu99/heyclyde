@@ -228,7 +228,6 @@ print(v, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"
   # This computer's id is saved before the claim, so if the claim's answer gets lost, the next run is still the same computer.
   SAVED=" No app was changed."
   mkdir -p "$DIR"
-  save_not_here || true
   [ -s "$DIR/computer" ] || python3 -c 'import secrets; print(secrets.token_hex(16))' > "$DIR/computer"
   asking=$(python3 -c 'import hashlib, json, sys
 name, computer, hooks, old = sys.argv[1:]
