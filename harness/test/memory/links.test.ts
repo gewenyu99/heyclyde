@@ -343,6 +343,41 @@ test('an app is named in one short line, and nothing it chose reads like the cod
   }
 })
 
+const LOCAL = 'http://localhost:9999/'
+/** The page an app with this callback leads to. */
+async function allowing(callback: string) {
+  const id = app(callback, 'Local tool'), who = email(), mine = door.browser(), phone = door.browser()
+  await submit(mine, id, who)
+  return await phone.press(await phone.open(door.emailed(who)))
+}
+const callbackOn = (page: Page) => /<strong>Callback:<\/strong> <code>([^<]*)</.exec(page.text)?.[1] ?? ''
+
+test("an app's long callback is shown short", { skip: SKIP }, async () => {
+  const long = LOCAL + 'x'.repeat(3000)
+  assert.equal(callbackOn(await allowing(long)), `${long.slice(0, 200)}…`)
+})
+
+test("an app's callback is shown in visible characters", { skip: SKIP }, async () => {
+  assert.equal(callbackOn(await allowing(`${LOCAL}a\u202eb\u200bc`)), `${LOCAL}a%E2%80%AEb%E2%80%8Bc`)
+})
+
+test("a broken escape in an app's callback leaves the others readable", { skip: SKIP }, async () => {
+  for (const path of ['ACDE%20FGHJ%FF', '%zz/ACDE%2DFGHJ', '%41CDE-FGHJ/%E0%A4']) assert.equal(callbackOn(await allowing(LOCAL + path)), `${LOCAL}…`, path)
+})
+
+test("an id in an app's callback is only an id", { skip: SKIP }, async () => {
+  for (const uuid of ['7f3a9c2e-4d5e-4f6a-9c7d-2e3f4a5c6d7e', '22334455-6677-4899-a2c3-d4e5f6a7c9d2']) {
+    const callback = `https://chatgpt.com/connector/oauth/${uuid}`
+    assert.equal(callbackOn(await allowing(callback)), callback)
+  }
+})
+
+test("a callback Clyde doesn't approve is shown short too", { skip: SKIP }, async () => {
+  const no = await allowing(`https://app.example/${'y'.repeat(3000)}`)
+  assert.equal(no.status, 403)
+  assert.ok(no.text.includes(`https://app.example/${'y'.repeat(100)}`) && !no.text.includes('y'.repeat(201)), 'short')
+})
+
 test("an address typed in one window signs in only with that window's code", { skip: SKIP }, async () => {
   const id = app('http://localhost:9999/cb', 'Claude Code'), owner = email(), asker = door.browser(), person = door.browser()
   const code = codeOn(await submit(asker, id, owner))

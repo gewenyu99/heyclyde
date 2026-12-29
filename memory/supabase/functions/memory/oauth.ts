@@ -44,6 +44,8 @@ const MAX_EMAILS = 3;
 const MAX_PER_EMAIL = 5, MAX_PER_CLIENT = 5, MAX_CHECKS = 20;
 // Emails to new people in any 24 hours, all together: the setting new_email_daily_max, else this. People already in aren't counted.
 const NEW_EMAILS_A_DAY = 30;
+// The installer sends to new people only while the day's total is under this part of it. The rest is for the website and apps.
+const INSTALLER_SHARE = 2 / 3;
 const EMAIL = /^[^\s@<>"]{1,64}@[^\s@<>"]{1,255}\.[^\s@<>"]{2,63}$/;
 // Each cookie carries its request's id in its name, so two tabs finish two sign-ins.
 // START_COOKIE is the browser that started a request's sign-in. Its hash is on the row, and the window's code comes from it and
@@ -143,11 +145,28 @@ const BUSY = "Clyde's sign-in server is busy.";
 /** An app's name for itself, as every page shows it and the account keeps it. */
 const appName = (name: unknown) => shownName(name, "an app whose name looks like a code", "an app");
 
-/** An app's callback, as the Allow page shows it. The path is the app's own text, so one that reads like a code is left out. */
+const MAX_CALLBACK = 200;
+const UUIDS = /(?<![0-9a-z])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-z])/gi;
+
+/** An address as a page or a log line shows it: visible characters only, and no longer than MAX_CALLBACK. */
+function plainCallback(target: string) {
+  let at = target;
+  if (!/^[!-~]*$/.test(target)) {
+    try { at = new URL(target).href; } catch { at = target.replace(/[^!-~]+/g, " ").trim(); }
+  }
+  return at.length > MAX_CALLBACK ? `${at.slice(0, MAX_CALLBACK)}…` : at;
+}
+
+/** Text with its percent-escapes read, each run of them on its own, so one that isn't valid leaves the others readable. */
+const unescaped = (s: string) => s.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+  try { return decodeURIComponent(run); } catch { return run.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))); }
+});
+
+/** An app's callback, as the Allow page shows it. The path is the app's own text, so one that reads like a code is left out.
+ * A UUID in it is an id, and nobody takes one for a code. */
 function shownCallback(target: string) {
-  let plain = target;
-  try { plain = decodeURIComponent(target); } catch { /* as it is */ }
-  return looksLikeCode(target) || looksLikeCode(plain) ? `${new URL(target).origin}/…` : target;
+  const read = target.replace(UUIDS, "0");
+  return looksLikeCode(read) || looksLikeCode(unescaped(read)) ? `${new URL(target).origin}/…` : plainCallback(target);
 }
 
 /** The window that asked, while it waits. After an email it shows the code that the link's page asks for. */
@@ -323,15 +342,20 @@ async function standing(email: string, invited = false): Promise<{ fresh: boolea
 }
 
 /** Counts one try before it's made, so tries sent together can't pass a limit. unsent() takes back an email that didn't go
- * out. passed: this person came through sign-up's checks, which a free seat asks for. */
+ * out. passed: this person came through sign-up's checks, which a free seat asks for. installer: it has INSTALLER_SHARE of the
+ * day's emails to new people. */
 async function counted(req: Request, kind: "email" | "provider" | "password" | "check", email: string,
-  o: { fresh?: boolean; passed?: boolean } = {}): Promise<{ unsent: () => Promise<void> } | No> {
+  o: { fresh?: boolean; passed?: boolean; installer?: boolean } = {}): Promise<{ unsent: () => Promise<void> } | No> {
   try {
-    const daily = Number.parseInt(await setting("new_email_daily_max"), 10);
+    const set = Number.parseInt(await setting("new_email_daily_max"), 10), all = set >= 0 ? set : NEW_EMAILS_A_DAY;
+    const daily = o.installer ? Math.ceil(all * INSTALLER_SHARE) : all;
     const [r] = await root`select * from memory.reserve_email(${await clientKey(req)}, ${email}, ${kind}, ${Boolean(o.fresh)}, ${Boolean(o.passed)},
-      ${MAX_PER_EMAIL}, ${kind === "check" ? MAX_CHECKS : MAX_PER_CLIENT}, ${daily >= 0 ? daily : NEW_EMAILS_A_DAY})`;
+      ${MAX_PER_EMAIL}, ${kind === "check" ? MAX_CHECKS : MAX_PER_CLIENT}, ${daily})`;
     if (r.why === "address") return { state: "error", why: "Too many sign-in emails to that address in the last hour. Try again later.", status: 429 };
     if (r.why === "client") return { state: "error", why: "Too many sign-ins from your address in the last hour. Try again later.", status: 429 };
+    if (r.why === "day" && o.installer) {
+      return { state: "error", why: `The installer has sent all the sign-up emails it may send new people in a day. No email was sent. Try again tomorrow, or sign up at ${SITE}/invite and run it again.`, status: 429 };
+    }
     if (r.why === "day") {
       return { state: "error", why: "Clyde has sent all the sign-up emails it sends new people in a day. No email was sent. Try again tomorrow.", status: 429 };
     }
@@ -735,8 +759,8 @@ ${direct ? "" : `<p><label>Code from the window that asked <input name="code" va
 }
 
 const refused = (p: Page, name: string, target: string, headers: Record<string, string> = {}) =>
-  page(p, "refused", `refused ${name}. Its callback, ${target}, isn't one Clyde approves (Claude, ChatGPT, OpenAI, Antigravity, Grok, the Gemini app, or localhost).`, 403,
-    { client: name, callback: target }, headers);
+  page(p, "refused", `refused ${name}. Its callback, ${plainCallback(target)}, isn't one Clyde approves (Claude, ChatGPT, OpenAI, Antigravity, Grok, the Gemini app, or localhost).`, 403,
+    { client: name, callback: plainCallback(target) }, headers);
 
 /** Where a settled app goes when the answer is Deny: its own callback, told no, without the code it would have had. */
 function deniedAt(held: string) {
@@ -818,7 +842,7 @@ async function decide(p: Page, req: Request, id: string): Promise<Response> {
       redirect = out.redirect!;
       if (decision === "allow" && !allowedCallback) {
         await spend(id, token);
-        console.warn(`memory: oauth_deny for ${name}: redirect_uri ${target}`);
+        console.warn(`memory: oauth_deny for ${name}: redirect_uri ${plainCallback(target)}`);
         if (!direct) await sql`update memory.oauth_consent set redirect_url = ${redirect} where authorization_id = ${id}`;
         return refused(p, name, target, clear);
       }
@@ -1106,7 +1130,7 @@ export async function siteOtp(req: Request, url: URL): Promise<Response> {
     const who = await standing(email);
     return "why" in who ? no(who.why, who.status) : no(`No Clyde account uses that address yet. Create one at ${SITE}/invite.`, 404);
   }
-  const go = await counted(req, "email", email, { fresh, passed: claim !== null });
+  const go = await counted(req, "email", email, { fresh, passed: claim !== null, installer: claim !== null });
   if ("why" in go) return no(go.why, go.status);
   const pkce = claim !== null && typeof body?.code_challenge === "string"
     ? { code_challenge: body.code_challenge, code_challenge_method: "s256" } : {};

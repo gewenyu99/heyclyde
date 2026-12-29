@@ -78,7 +78,26 @@ export async function baseOf(req: Request) {
 export async function clientKey(req: Request) {
   const ip = (await viaProxy(req) ? req.headers.get("x-memory-client") : null)
     || (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim();
-  return ip.includes(":") ? ip.split(":").slice(0, 4).join(":") + "::/64" : ip;
+  return networkOf(ip);
+}
+
+/** What an address counts as: an IPv4 address itself, an IPv6 one's /64, however it was written. */
+function networkOf(ip: string) {
+  if (!ip.includes(":")) return ip;
+  // A last part written as IPv4 is two groups, and :: stands for as many zero groups as are missing.
+  const hex = ip.toLowerCase().replace(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/, (_, a, b, c, d) => `${(+a * 256 + +b).toString(16)}:${(+c * 256 + +d).toString(16)}`);
+  const [head, tail] = hex.split("::"), groups = head ? head.split(":") : [];
+  if (tail !== undefined) {
+    const after = tail ? tail.split(":") : [];
+    while (groups.length + after.length < 8) groups.push("0");
+    groups.push(...after);
+  }
+  const parts = groups.map((g) => g.replace(/^0+(?=.)/, ""));
+  // An IPv4 address written as an IPv6 one (::ffff:192.0.2.1).
+  if (parts.length === 8 && parts.slice(0, 6).join(":") === "0:0:0:0:0:ffff") {
+    return parts.slice(6).map((g) => parseInt(g, 16)).map((n) => `${n >> 8}.${n & 255}`).join(".");
+  }
+  return parts.slice(0, 4).join(":") + "::/64";
 }
 
 function same(a: string, b: string) {

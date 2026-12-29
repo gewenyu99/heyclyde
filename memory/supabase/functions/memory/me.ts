@@ -132,13 +132,23 @@ export async function handle(req: Request, path: string, owner: string): Promise
       if (inv.max_uses !== null && Number(inv.uses) >= Number(inv.max_uses)) {
         return { status: 410, body: { error: "That invite link has reached its limit." } };
       }
+      // The invite takes a paid plan's place, so its subscription ends, and only once the person has said so. An owner plan
+      // stays as it is.
+      const [ent] = await tx`select e.plan, coalesce(p.name, e.plan) as name, e.provider <> 'invite' and e.state in ('paid', 'past_due', 'pending')
+          and (not e.cancel_at_period_end or e.current_period_end is null or e.current_period_end > now()) as paid
+        from memory.entitlement e left join memory.plan p on p.id = e.plan where e.owner_id = ${owner}::uuid for update of e`;
+      if (ent && ent.plan !== "owner" && ent.paid && body?.end_paid_plan !== true) {
+        return {
+          status: 409,
+          body: { error: `This invite would end your ${ent.name} plan, so nothing has changed yet. Open the invite link again to choose.`, state: "ends_paid_plan",
+            plan: String(ent.name), label: String(inv.label), invited_by: String(inv.invited_by) },
+        };
+      }
       const [acct] = await tx`select email from memory.account where owner_id = ${owner}::uuid`;
       const email = String(acct?.email || "");
       await tx`insert into memory.invite_redemption (code, owner_id, email)
         values (${code}, ${owner}::uuid, ${email})`;
       await tx`update memory.invite set uses = uses + 1 where code = ${code}`;
-      // The invite takes a paid plan's place, so its subscription ends. An owner plan stays as it is.
-      const [ent] = await tx`select plan from memory.entitlement where owner_id = ${owner}::uuid for update`;
       if (ent && ent.plan !== "owner") ending = await wantCancel(tx, owner);
       await tx`insert into memory.entitlement (owner_id, provider, plan, state, event_at, updated_at)
         values (${owner}::uuid, 'invite', ${String(inv.plan)}, 'comp', now(), now())

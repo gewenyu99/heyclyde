@@ -216,6 +216,7 @@ const APP_CSS = `
 .app-banner--ok{background:var(--cl-ok-wash);color:var(--cl-ok)}
 .app-banner--bad{background:var(--cl-bad-wash);color:var(--cl-bad)}
 .app-banner--warn{background:var(--cl-warn-wash);color:var(--cl-warn)}
+.app-banner--ask{display:grid;gap:10px}
 .is-hidden{display:none}
 .app-qcol{display:grid;gap:12px}
 .app-qcol-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:6px;border-bottom:1px dashed var(--cl-rule-strong)}
@@ -556,19 +557,51 @@ function updateUserBar(s) {
   });
 }
 
-function parseCallbackHash() {
+// The sign-in an emailed link landed here with, taken out of the address bar.
+function sessionInHash() {
   var h = (location.hash || '').replace(/^#/, '');
-  if (!h) return false;
+  if (!h) return null;
   var p = new URLSearchParams(h);
   var tok = p.get('access_token');
-  if (!tok) return false;
-  writeSession({
-    access_token: tok,
-    refresh_token: p.get('refresh_token') || '',
-    expires_in: Number(p.get('expires_in') || 3600)
-  });
+  if (!tok) return null;
   replaceUrl(location.pathname + location.search);
-  return true;
+  return { access_token: tok, refresh_token: p.get('refresh_token') || '', expires_in: Number(p.get('expires_in') || 3600) };
+}
+
+// Keeps that sign-in. When this browser is signed in to another account already, it asks first.
+async function landSession(got) {
+  var cur = readSession();
+  if (!cur) { writeSession(got); return; }
+  var user = null;
+  try {
+    var r = await fetch('/auth/v1/user', { headers: { authorization: 'Bearer ' + got.access_token } });
+    if (r.ok) user = await r.json();
+  } catch (e) {}
+  if (!user || !user.id) {
+    INV_BANNER_KIND = 'bad';
+    INV_BANNER_MSG = "Clyde couldn't check that sign-in link, so you're still signed in as " + (cur.email || 'before') + '. To use another account, sign out first.';
+    return;
+  }
+  got.user = user;
+  if (cur.user_id ? cur.user_id === user.id : Boolean(cur.email) && cur.email === user.email) { writeSession(got); return; }
+  updateUserBar(cur);
+  await new Promise(function(done) {
+    root.innerHTML =
+      '<section class="cl-card signin-box" role="alert">' +
+        '<h2 class="cl-title-2">Switch accounts?</h2>' +
+        '<p>That link signs in to <strong>' + esc(user.email || 'another account') + '</strong>. This browser is signed in as <strong>' + esc(cur.email || 'another account') + '</strong>.</p>' +
+        '<div class="app-actions"><button type="button" class="cl-btn cl-btn--primary" id="btn-keep-account">Stay signed in</button>' +
+        '<button type="button" class="cl-btn" id="btn-switch-account">Switch to ' + esc(user.email || 'that account') + '</button></div>' +
+      '</section>';
+    document.getElementById('btn-keep-account').addEventListener('click', function() {
+      // An invite in that link was for the other account.
+      savePendingInvite('');
+      dropInviteFromUrl();
+      done();
+    });
+    document.getElementById('btn-switch-account').addEventListener('click', function() { writeSession(got); done(); });
+  });
+  root.innerHTML = '';
 }
 
 var refreshInFlight = null;
@@ -693,6 +726,7 @@ var PROV_SKEL = '<div class="sign-prov-skel" aria-hidden="true"><div class="cl-a
 function renderInviteBanner() {
   var el = document.getElementById('app-invite-banner');
   if (!el) return;
+  if (INV_ASK) return renderInviteAsk(el);
   if (!INV_BANNER_MSG) {
     el.className = 'is-hidden';
     if (typeof el.removeAttribute === 'function') {
@@ -711,8 +745,73 @@ function renderInviteBanner() {
   el.textContent = INV_BANNER_MSG;
 }
 
+// An invite takes a paid plan's place, so nothing is redeemed until the person picks.
+function renderInviteAsk(el) {
+  var ask = INV_ASK;
+  el.className = 'app-banner app-banner--warn app-banner--ask';
+  if (typeof el.setAttribute === 'function') {
+    el.setAttribute('role', 'alert');
+    el.setAttribute('aria-live', 'assertive');
+  }
+  el.innerHTML =
+    '<p><strong>This invite would end your ' + esc(ask.plan) + ' plan.</strong> Your subscription would be cancelled and "' + esc(ask.label) + '" from ' + esc(ask.from) + ' would take its place. Nothing has changed yet.</p>' +
+    '<div class="app-actions"><button type="button" class="cl-btn cl-btn--primary cl-btn--sm" id="btn-invite-keep">Keep my plan</button>' +
+    '<button type="button" class="cl-btn cl-btn--sm" id="btn-invite-use">End my plan and use the invite</button></div>';
+  document.getElementById('btn-invite-keep').addEventListener('click', function() {
+    INV_ASK = null;
+    dropInviteFromUrl();
+    renderInviteBanner();
+  });
+  var use = document.getElementById('btn-invite-use');
+  use.addEventListener('click', async function() {
+    if (use.disabled) return;
+    setBusy(use, true, 'Applying…');
+    INV_ASK = null;
+    if (await redeemInvite(ask.code, true)) return start();
+    renderInviteBanner();
+  });
+}
+
+function dropInviteFromUrl() {
+  var sp = new URLSearchParams(location.search);
+  if (!sp.has('invite') && !sp.has('code')) return;
+  sp.delete('invite');
+  sp.delete('code');
+  var qs = sp.toString();
+  replaceUrl(location.pathname + (qs ? '?' + qs : ''));
+}
+
+// Redeems an invite and sets what the banner says. confirmed: the person agreed to end their paid plan for it.
+// True when it was applied, false when it wasn't, and null when the page is asking for a sign-in instead.
+async function redeemInvite(code, confirmed) {
+  try {
+    var red = await api('/me/invite/redeem', { method: 'POST', body: JSON.stringify(confirmed ? { code: code, end_paid_plan: true } : { code: code }) });
+    savePendingInvite('');
+    if (red && red.unlimited) {
+      INV_BANNER_KIND = 'ok';
+      INV_BANNER_MSG = 'Partner pass active (' + (red.label || 'Partner') + '): unlimited notes, files, recalls, and connected agents, plus the quest board.';
+    } else if (confirmed) {
+      INV_BANNER_KIND = 'ok';
+      INV_BANNER_MSG = 'Invite applied' + (red && red.label ? ': ' + red.label : '') + '. It takes the place of your paid plan.';
+    }
+    dropInviteFromUrl();
+    return true;
+  } catch (e) {
+    savePendingInvite('');
+    if (isAuthFlowErr(e)) return null;
+    if (e && e.status === 409 && e.data && e.data.state === 'ends_paid_plan') {
+      INV_ASK = { code: code, plan: e.data.plan || 'paid', label: e.data.label || 'Partner invite', from: e.data.invited_by || 'Clyde' };
+      return false;
+    }
+    INV_BANNER_KIND = 'bad';
+    INV_BANNER_MSG = (e && e.message) ? ("Couldn't apply invite code: " + e.message) : "Couldn't apply invite code. Open your invite link again or contact support.";
+    return false;
+  }
+}
+
 function renderSignIn(msg) {
   INV_BANNER_MSG = '';
+  INV_ASK = null;
   renderInviteBanner();
   var pend = readPendingInvite();
   var nextTarget = afterSignIn || '/memories';
@@ -877,6 +976,7 @@ var INV_CACHE = {};
 var INV_PENDING_KEY = 'clyde_pending_invite_v1';
 var INV_BANNER_MSG = '';
 var INV_BANNER_KIND = 'ok';
+var INV_ASK = null;
 var SEATS_SAY = ${JSON.stringify(SEATS_SAY)};
 var INV_ARROW = '<svg class="inv-scene__arrow" viewBox="0 0 120 36" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 20 C36 14 72 23 108 17"/><path d="M95 8 C102 12 108 15 113 17 C107 21 101 25 96 30"/></svg>';
 
@@ -2948,7 +3048,8 @@ async function renderSettings() {
 
 async function start() {
   if (view === 'callback') return finishProviderSignIn();
-  parseCallbackHash();
+  var got = sessionInHash();
+  if (got) await landSession(got);
   var s = readSession();
   updateUserBar(s);
   if (view === 'invite') return renderInvite();
@@ -2966,27 +3067,7 @@ async function start() {
     } catch (e) {}
   }
   var pendingInvite = urlInvite || readPendingInvite();
-  if (pendingInvite) {
-    try {
-      var red = await api('/me/invite/redeem', { method: 'POST', body: JSON.stringify({ code: pendingInvite }) });
-      savePendingInvite('');
-      if (red && red.unlimited) {
-        INV_BANNER_KIND = 'ok';
-        INV_BANNER_MSG = 'Partner pass active (' + (red.label || 'Partner') + '): unlimited notes, files, recalls, and connected agents, plus the quest board.';
-      }
-      if (sp0.has('invite') || sp0.has('code')) {
-        sp0.delete('invite');
-        sp0.delete('code');
-        var cleanQs = sp0.toString();
-        replaceUrl(location.pathname + (cleanQs ? '?' + cleanQs : ''));
-      }
-    } catch (e) {
-      savePendingInvite('');
-      if (isAuthFlowErr(e)) return;
-      INV_BANNER_KIND = 'bad';
-      INV_BANNER_MSG = (e && e.message) ? ("Couldn't apply invite code: " + e.message) : "Couldn't apply invite code. Open your invite link again or contact support.";
-    }
-  }
+  if (pendingInvite && (await redeemInvite(pendingInvite, false)) === null) return;
   renderInviteBanner();
   if (view === 'entries') return renderEntries();
   if (view === 'entry') return renderEntryDetail();

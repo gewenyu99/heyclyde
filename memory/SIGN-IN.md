@@ -53,6 +53,8 @@ None of these apps signs a person in to Clyde, and Clyde doesn't use any of them
 2. `/auth/callback` takes the code out of the address bar first. It refuses a callback with no pending sign-in in this tab, a stale one, or a state that doesn't match, before any exchange. A cancelled sign-in says so.
 3. It trades the code and the verifier at `/auth/v1/token?grant_type=pkce`, keeps the session as the email sign-in does, and goes back to the workspace page that started it. Only a workspace path on `heyclyde.me` can be that page. Anything else lands on `/memories`.
 
+An emailed link brings its session back to the workspace in the address, which the page clears at once. If this browser is signed in to another account, the page names both and asks before it switches.
+
 ### Existing accounts
 
 Supabase Auth links a Google or GitHub identity to the account that already has the same verified email ([identity linking](https://supabase.com/docs/guides/auth/auth-identity-linking)). The account keeps its id, so its notes, devices, plan, free seat and connected apps stay. Email links, codes and passwords keep working. A provider account with no verified email gets no access.

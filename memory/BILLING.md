@@ -69,6 +69,7 @@ The free plan takes `plan.seats` new people, 10 at launch, one seat each (migrat
 - **A seat stays spent.** Deleting an account keeps the hash and that month's use counts. The same person coming back gets the seat and the counts back.
 - **Who can take one:** a confirmed address that came through Clyde's own sign-up (the site, the installer, or an app, by email, Google or GitHub). An account made straight at Supabase Auth gets none.
 - **Who doesn't count:** accounts from before the migration, paid plans, invites and the allowlist.
+- **An invite and a paid plan:** redeeming an invite ends the paid plan it replaces, so `POST /me/invite/redeem` answers 409 with `state: "ends_paid_plan"` and changes nothing until it's sent again with `end_paid_plan: true`. The workspace asks the person first.
 - With no seat left, a new person hears it before any email goes out, or right after Google or GitHub. If the key, the count or Supabase Auth fails, nobody gets a seat and they hear to try again.
 
 To take more people: `update memory.plan set seats = 20 where id = 'free';`, and change `FREE` in `proxy/plan.js`.
@@ -156,7 +157,7 @@ The country comes from Cloudflare. The Worker at memory.heyclyde.me overwrites `
 
 - **5 emails an hour** to one person, from anywhere, whichever way they come in.
 - **5 sign-ins an hour** from one client address. The installer's question before its email counts apart, up to 20.
-- **30 emails a day** to new people, all together, or what the setting `new_email_daily_max` says. People already in aren't counted.
+- **30 emails a day** to new people, all together, or what the setting `new_email_daily_max` says. People already in aren't counted. The installer may send only while the day's total is under two thirds of that, 20 of the 30, and the rest is for the website and apps.
 - The website's sign-in form and the installer send through `/auth/v1/otp` on heyclyde.me, which the Worker hands to the function, so they share these counts.
 - A sign-up straight to the function, not through memory.heyclyde.me, is refused with 403 unless the email is allowlisted.
 - The website's form (`/invite`, POST `/invite/signup`) has the same limits and takes a Cloudflare Turnstile token too (R93). It answers only the Worker.

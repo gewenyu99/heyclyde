@@ -323,13 +323,45 @@ test('someone back on a free seat is never warned or deleted for an old subscrip
 
 const cancels = (subId: string) => providers.calls.filter((c) => c.method === 'DELETE' && c.path.includes(subId)).length
 const wanted = (subId: string) => sql(`select count(*)::int as n from memory.billing_action where action = 'cancel_wanted' and target = '${subId}'`)[0].n
-const redeem = async (u: User) => {
+const invite = () => {
   const code = `invite-${nonce()}`
   exec(`insert into memory.invite (code) values ('${code}');`)
-  const r = await request('POST', `${memory.url}/me/invite/redeem`, { headers: bearer(u.plain), body: { code }, timeoutMs: 30_000 })
+  return code
+}
+const redeeming = (u: User, body: object) => request('POST', `${memory.url}/me/invite/redeem`, { headers: bearer(u.plain), body, timeoutMs: 30_000 })
+const redeem = async (u: User) => {
+  const r = await redeeming(u, { code: invite(), end_paid_plan: true })
   assert.equal(r.status, 200, r.text)
 }
 const hourly = async () => assert.equal((await request('POST', `${memory.url}/billing/guard`, { headers: bearer(memory.cronSecret), body: {}, timeoutMs: 30_000 })).status, 200)
+
+test('an invite asks before it ends a paid plan, and changes nothing until then', { skip: SKIP }, async () => {
+  const { user: u, subId } = await paid(), code = invite()
+  const state = () => [sql(`select provider, plan, state, subscription_id from memory.entitlement where owner_id = '${u.id}'`)[0],
+    sql(`select uses from memory.invite where code = '${code}'`)[0].uses, sql(`select count(*)::int as n from memory.invite_redemption where code = '${code}'`)[0].n,
+    cancels(subId), wanted(subId)]
+  const was = state()
+  // A page from before the question sends only the code. Anything but a plain yes is no answer either.
+  for (const body of [{ code }, { code, end_paid_plan: 'true' }, { code, end_paid_plan: false }]) {
+    const asked = await redeeming(u, body)
+    assert.equal(asked.status, 409, asked.text)
+    const said = JSON.parse(asked.text)
+    assert.equal(said.state, 'ends_paid_plan')
+    assert.match(said.error, /would end your .+ plan, so nothing has changed yet/)
+    assert.deepEqual(state(), was)
+  }
+  // A plan cancelled for the end of its month is still theirs until then. An invite that can't be used says so first.
+  exec(`update memory.entitlement set cancel_at_period_end = true, current_period_end = now() + interval '9 days' where owner_id = '${u.id}';`)
+  assert.equal((await redeeming(u, { code })).status, 409)
+  exec(`update memory.entitlement set cancel_at_period_end = false where owner_id = '${u.id}';`)
+  assert.equal((await redeeming(u, { code: 'no-such-invite' })).status, 404)
+  const yes = await redeeming(u, { code, end_paid_plan: true })
+  assert.equal(yes.status, 200, yes.text)
+  assert.deepEqual([cancels(subId), wanted(subId), state()[0].provider, state()[1]], [1, 0, 'invite', 1])
+  // Sent again it's done already, and moving from one invite to another ends no paid plan.
+  assert.equal(JSON.parse((await redeeming(u, { code })).text).already, true)
+  assert.equal((await redeeming(u, { code: invite() })).status, 200)
+})
 
 test('redeeming an invite ends the paid subscription, and what the provider says of it later leaves the invite alone', { skip: SKIP }, async () => {
   const { user: u, subId } = await paid()

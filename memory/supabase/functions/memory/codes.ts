@@ -63,13 +63,47 @@ export async function codeAgain(id: string, secret: string, kept: unknown): Prom
 }
 
 const CODE_SHAPED = new RegExp(`(?<![0-9A-Z])(?:[${ALPHABET}]{4}[^0-9A-Z]*[${ALPHABET}]{4}|(?:[${ALPHABET}][^0-9A-Z]+){7}[${ALPHABET}])(?![0-9A-Z])`);
+// Printed the way a code is, with something else joined on. Only with a digit, so words like "Create Agent" stay, and not
+// across a slash, since a path's parts are read apart.
+const CODE_INSIDE = new RegExp(`(?=[A-Z]{0,3}[0-9]|[A-Z]{4}[^0-9A-Z/]+[A-Z]{0,3}[0-9])[${ALPHABET}]{4}[^0-9A-Z/]+[${ALPHABET}]{4}`);
+const CODE_CHARS = new RegExp(`^[${ALPHABET}]+$`);
+// Characters nobody sees: joiners, fillers, direction marks and a blank Braille cell.
+const UNSEEN = /[\p{Default_Ignorable_Code_Point}\p{Cf}\u2800]+/gu;
+// Cyrillic and Greek capitals drawn like the alphabet's own letters and digits.
+const DRAWN = "АAСCЕEҒFԌGНHЈJКKМMРPԚQТTѴVԜWХXУYҮYЗ3Ч4Б6ΑAΕEΗHΚKΜMΝNΡPΤTΧXΥY";
+const LIKE = new Map(Array.from({ length: DRAWN.length / 2 }, (_, i) => [DRAWN[2 * i], DRAWN[2 * i + 1]]));
+
+/** Text as a reader sees it: no accents or unseen characters, in capitals, look-alike letters as the Latin ones. */
+const asRead = (text: string) =>
+  [...text.normalize("NFKD").replace(/\p{M}+/gu, "").replace(UNSEEN, "").toUpperCase()].map((c) => LIKE.get(c) ?? c).join("");
+
+/** Whether some neighbouring groups make up one code's length, such as 3+3+2. Groups longer than three letters are ordinary
+ * words ("Fetch MCP"), so those count only with a digit among them. A slash ends a run. */
+function groupedCode(read: string) {
+  for (const part of read.split("/")) {
+    const groups = part.split(/[^0-9A-Z]+/).filter(Boolean);
+    for (let from = 0; from < groups.length; from++) {
+      let run = "", short = true;
+      for (let i = from; i < groups.length && run.length < LENGTH && CODE_CHARS.test(groups[i]); i++) {
+        run += groups[i];
+        short &&= groups[i].length <= 3;
+        if (run.length === LENGTH && (short || /[0-9]/.test(run))) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Whether text holds something a person could take for a code. */
-export const looksLikeCode = (text: string) => CODE_SHAPED.test(text.toUpperCase());
+export function looksLikeCode(text: string) {
+  const read = asRead(text);
+  return CODE_SHAPED.test(read) || CODE_INSIDE.test(read) || groupedCode(read);
+}
 
 /** A name something gave itself, for a page that asks for a code: anyone's text, so one short line with nothing invisible in it,
  * and never something the page's reader could take for the code. codeLike and none stand in for such a name and for no name. */
 export function shownName(text: unknown, codeLike: string, none: string) {
-  const name = [...String(text ?? "").normalize("NFKC").replace(/[\p{C}\p{Z}]+/gu, " ").trim()].slice(0, 60).join("");
+  const name = [...String(text ?? "").normalize("NFKC").replace(UNSEEN, "").replace(/[\p{C}\p{Z}]+/gu, " ").trim()].slice(0, 60).join("");
   return looksLikeCode(name) ? codeLike : name || none;
 }
 

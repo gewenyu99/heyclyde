@@ -344,6 +344,20 @@ test('30 sign-up emails a day to new people, all doors together, and people alre
   assert.deepEqual([signups.seats_given, signups.new_emails_last_day, signups.daily_email_total_reached], [4, 30, 6])
 })
 
+test("the installer's sign-up emails stop at its share of the day, and the other doors keep theirs", { skip: SKIP }, async () => {
+  taken(0)
+  const member = newEmail()
+  assert.equal(await WAYS['website by GitHub'](member), 'in')
+  exec(`insert into memory.signup_attempt (client, email, person, fresh, sent) select 'c' || n, 'n' || n, 'n' || n, true, true from generate_series(1, 19) n;`)
+  assert.equal(await WAYS.install(newEmail()), 'in', 'the 20th')
+  const mail = emails(), told = await WAYS.install(newEmail())
+  assert.match(told, /installer has sent all .*Try again tomorrow, or sign up at https:\/\/heyclyde\.me\/invite/)
+  assert.equal(emails(), mail, 'no email')
+  assert.equal(await WAYS.install(member), 'in', 'someone already in')
+  assert.equal(await WAYS.website(newEmail()), 'in')
+  assert.equal(await WAYS['app by email'](newEmail()), 'in')
+})
+
 test("the site's sign-in form makes no account and says where to make one", { skip: SKIP }, async () => {
   taken(0)
   const email = newEmail(), r = await call('POST', `${SITE}/auth/v1/otp`, { body: { email, create_user: true, CREATE_USER: true } })
