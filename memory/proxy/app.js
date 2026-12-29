@@ -1,7 +1,7 @@
 // Authenticated heyclyde.me app pages (R51-R65): /memories, /entries/<id>, /graph, /quests, /agents, /apps, /access, /cleanup, /usage, /settings, /invite.
-// Read-only workspace by design: every write, edit, quest, and agent configuration happens through MCP tool calls. /access and
-// /cleanup are the two exceptions: who may read restricted notes (access-app.js), and what is forgotten or erased (cleanup-app.js), are
-// the owner's to decide and no agent's.
+// Notes are read-only here by design: every write, edit, quest, and agent configuration happens through MCP tool calls. The
+// exceptions are the owner's to decide and no agent's: who may read restricted notes (/access, access-app.js), what is forgotten or
+// erased (/cleanup, cleanup-app.js), and exporting everything or deleting the account (/settings).
 // Self-contained ES module with nonce'd CSS and vanilla client script, zero external scripts, zero inline style attrs,
 // zero slop, and zero matches of /\bmemory\b/i in visible copy.
 import { AUTH_PROVIDERS, OR_RULE, providerButton } from "../design/auth.js";
@@ -22,6 +22,18 @@ const APP_ROUTES = [
   ["/cleanup", "Cleanup"],
   ["/usage", "Usage"],
   ["/settings", "Settings"],
+];
+
+// What deleting an account does, said once: Settings asks with these words, and the privacy page and the FAQ (site.js) repeat them.
+export const DELETED_NOW = "Your notes, tasks, messages, and files are deleted from the live service right away. They age out of Supabase's daily database backups within 7 days.";
+/** Every kind of record that outlives an account (billing/lapse.ts, memory.leave_account). */
+export const KEPT_AFTER = [
+  "Supabase's daily database backups, for up to 7 days.",
+  "If you had a free seat: we keep a code made from your email address, not the address itself (a keyed hash), and that month's use counts, so nobody gets a second seat.",
+  "Short-lived sign-up attempt and token-revocation records. They expire after 24 hours and the next cleanup clears them.",
+  "An anonymous log entry that an account was deleted, with no email address or notes.",
+  "If you have a paid plan: a record to cancel your subscription, cleared once it's cancelled.",
+  "If we added your address to Clyde's allowlist by hand: that entry, until you ask us to remove it.",
 ];
 
 const APP_CSS = `
@@ -211,6 +223,11 @@ const APP_CSS = `
 .gr-ins-link:hover{border-color:var(--cl-ink);background:var(--cl-sticky)}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 @media (max-width:640px){.bar{flex-wrap:wrap;gap:12px 16px}.app-nav{order:3;flex-basis:100%}}
+.acct-keeps{margin:0;padding-left:20px;display:grid;gap:6px;font:var(--cl-text-small);color:var(--cl-ink-2)}
+.acct-ask{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:16px;border:1px solid var(--cl-bad);border-radius:var(--cl-radius-md);background:var(--cl-paper-0);overflow-wrap:anywhere}
+.acct-ask p,.acct-ask h3{margin:0}
+.acct-ask.is-hidden{display:none}
+.acct-ask h3:focus,#deleted-title:focus{outline:none;box-shadow:none}
 .signin-box{max-width:460px;margin:12px auto;display:grid;gap:16px;padding:24px}
 .app-banner{padding:12px 16px;border-radius:var(--cl-radius-md);font:var(--cl-text-small)}
 .app-banner--ok{background:var(--cl-ok-wash);color:var(--cl-ok)}
@@ -261,7 +278,7 @@ const APP_CSS = `
   .app-bar-user .cl-btn--sm,.app-head-acts .cl-btn--sm,.gr-zoom .cl-btn--sm,.onb-tab,.gr-chip-btn,.gr-res-btn,.gr-ins-link,.gr-list-btn{min-height:44px;height:auto;padding-block:8px}
   .gr-zoom .cl-btn--sm{min-width:44px}
   .app-form .cl-btn,.signin-box .cl-btn[type="submit"],.app-filters .cl-btn[type="submit"]{min-height:44px;height:auto}
-  .cl-pw-wrap .cl-btn,.ac-body .cl-btn{min-height:44px;height:auto}
+  .cl-pw-wrap .cl-btn,.ac-body .cl-btn,.acct .cl-btn{min-height:44px;height:auto}
 }
 `;
 
@@ -275,7 +292,7 @@ const PAGE_SPEC = {
   access: { title: "Access · Clyde", heading: "Access", sub: "Decide which computers and apps read restricted notes and quests. Only you can, signed in here." },
   cleanup: { title: "Cleanup · Clyde", heading: "Cleanup", sub: "Confirm what your agents ask to forget or erase, and bring back what is hidden. Only you can, signed in here." },
   usage: { title: "Usage · Clyde", heading: "Usage", sub: "Check your plan and how much of it you've used this month." },
-  settings: { title: "Settings · Clyde", heading: "Settings", sub: "Except for Access and Cleanup, Clyde is read-only on the web. Check your endpoint details and copy MCP prompts below." },
+  settings: { title: "Settings · Clyde", heading: "Settings", sub: "Export your notes, delete your account, check your endpoint, or copy MCP prompts. Your agents write and edit the notes." },
   callback: { title: "Signing in · Clyde", heading: "Signing in", sub: "Finishing your Google or GitHub sign-in." },
   invite: { title: "Create your account · Clyde", heading: "Shared notes for Claude, Antigravity, and ChatGPT", sub: "Connect Clyde once so your agents recall past chats and save new decisions automatically." },
 };
@@ -305,6 +322,8 @@ var INSTALL_CMD = ${JSON.stringify(INSTALL)};
 var INVITE_ART = ${JSON.stringify(INVITE_ART).replace(/</g, "\\u003c")};
 var CLIENT_ICONS = ${JSON.stringify(CLIENT_ICONS).replace(/</g, "\\u003c")};
 var PROVIDER_BUTTONS = ${JSON.stringify(PROVIDER_BUTTONS).replace(/</g, "\\u003c")};
+var DELETED_NOW = ${JSON.stringify(DELETED_NOW).replace(/</g, "\\u003c")};
+var KEPT_AFTER = ${JSON.stringify(KEPT_AFTER).replace(/</g, "\\u003c")};
 var OR_RULE = ${JSON.stringify(OR_RULE).replace(/</g, "\\u003c")};
 function __name(f) { return f; }
 var social = (${socialClient.toString()})(window);
@@ -638,8 +657,18 @@ async function refreshSession(s) {
   return refreshInFlight;
 }
 
+function sameAccount(a, b) {
+  if (a.access_token === b.access_token) return true;
+  return a.user_id && b.user_id ? a.user_id === b.user_id : Boolean(a.email) && a.email === b.email;
+}
+
+// opts.as: the session of the account this is for. Another tab may have signed in to a different one since, and that one is never sent.
 async function api(path, opts) {
   opts = opts || {};
+  function send(s, headers) {
+    if (opts.as && !sameAccount(s, opts.as)) throw new Error('This browser is now signed in to a different account, so nothing was sent. Reload the page.');
+    return fetch(path, { method: opts.method || 'GET', headers: headers, body: opts.body });
+  }
   var s = readSession();
   if (!s) { renderSignIn(); throw new Error('Sign in required.'); }
   if (s.expires_at && Date.now() > s.expires_at - 30000 && s.refresh_token) {
@@ -657,13 +686,13 @@ async function api(path, opts) {
   }
   var headers = Object.assign({ authorization: 'Bearer ' + s.access_token }, opts.headers || {});
   if (opts.body !== undefined && !headers['content-type']) headers['content-type'] = 'application/json';
-  var r = await fetch(path, { method: opts.method || 'GET', headers: headers, body: opts.body });
+  var r = await send(s, headers);
   if (r.status === 401) {
     var cur = readSession();
     if (cur && cur.access_token && cur.access_token !== s.access_token) {
       s = cur;
       headers.authorization = 'Bearer ' + s.access_token;
-      r = await fetch(path, { method: opts.method || 'GET', headers: headers, body: opts.body });
+      r = await send(s, headers);
     }
     if (r.status === 401) {
       cur = readSession();
@@ -672,7 +701,7 @@ async function api(path, opts) {
         if (fresh) {
           s = fresh;
           headers.authorization = 'Bearer ' + fresh.access_token;
-          r = await fetch(path, { method: opts.method || 'GET', headers: headers, body: opts.body });
+          r = await send(s, headers);
         }
       }
     }
@@ -1100,7 +1129,7 @@ async function renderInvite(focusId) {
           '</li>' +
           '<li class="inv-tile">' +
             '<div class="inv-tile__art"><span class="inv-tile__num">4</span>' + INVITE_ART.questboard + '</div>' +
-            '<div class="inv-tile__copy"><h3>Read-only web UI</h3><p>No forms to fill out. Your agents handle every note.</p></div>' +
+            '<div class="inv-tile__copy"><h3>Agents write the notes</h3><p>Read them here. There are no note forms to fill out.</p></div>' +
           '</li>' +
         '</ol>' +
         seatsLine +
@@ -1149,7 +1178,7 @@ async function renderInvite(focusId) {
             '<li>Free comp plan with no card or monthly bill</li>'
           : '<li>Works with Antigravity, Claude Code, Claude, and ChatGPT / Codex</li>' +
             '<li>One prompt tests agent setup, saving, and recall</li>' +
-            '<li>Read-only web UI so you never maintain notes by hand</li>' +
+            '<li>Your agents write the notes, so you never maintain them by hand</li>' +
             (validCode ? '' : '<li>Free for ${FREE_FOR}, one seat per person: ${FREE.notes} stored notes, ${FREE.recalls} recalls and ${FREE.writes} writes a month, ${FREE_TOKENS} tokens a month, ${FREE.computers} computers</li>')) +
       '</ul>' +
     '</aside>';
@@ -1426,7 +1455,7 @@ function buildOnboardingHtml(ob, activeTab, detailsOpen) {
         '<h2 class="cl-title-2">' + (allDone ? 'Your first agent is connected' : 'Connect your first agent') + '</h2>' +
         '<p class="cl-hint">' + (allDone
           ? 'All three checks passed. Your agents share one brain.'
-          : 'This web UI is read-only. Connect your client, paste the prompt below, then click Check progress.') + '</p>' +
+          : 'Your agents write the notes, not this page. Connect your client, paste the prompt below, then click Check progress.') + '</p>' +
       '</div>' +
       '<div class="app-actions">' +
         '<button type="button" class="cl-btn cl-btn--sm" id="onb-refresh">Check progress</button>' +
@@ -3042,10 +3071,11 @@ function renderCleanup() { return renderDesk(cleanupClient, renderCleanup); }
 
 async function renderSettings() {
   var s = readSession();
+  if (!s) return renderSignIn();
   root.innerHTML =
     '<section class="cl-card app-grid">' +
       '<h2 class="cl-title-3">Agent-only workspace</h2>' +
-      '<p class="cl-hint">There are no settings forms here. Connect an agent to register, save notes, and coordinate over MCP.</p>' +
+      '<p class="cl-hint">Your agents register, save notes, and coordinate over MCP. Exporting everything and deleting the account are yours, below.</p>' +
       '<div class="app-meta">' +
         '<span class="cl-chip cl-chip--carbon">Account: ' + esc((s && s.email) || 'Signed in') + '</span>' +
         '<span class="cl-chip">MCP: ' + esc(MCP_ENDPOINT) + '</span>' +
@@ -3055,7 +3085,144 @@ async function renderSettings() {
       mcpCard('Install Clyde on a new computer', 'Sets up Antigravity, Claude Code, Codex, and Gemini CLI with MCP and hooks.', 'CLI installer', INSTALL_CMD, true, 'Copy command') +
       mcpCard('Update an agent profile via MCP', 'Change nickname, type, harness, projects, or repos through register_agent.', 'register_agent', 'Call Clyde register_agent with my current agent name and update its nickname, type, repos, and projects.', false, 'Copy prompt') +
       mcpCard('Inspect or audit saved notes via MCP', 'Ask your agent to search, review, or supersede outdated notes.', 'recall + remember', 'Call Clyde recall to find outdated notes on this project, inspect them with get_entry, and supersede any that changed.', false, 'Copy prompt') +
-    '</div>';
+    '</div>' +
+    '<section class="cl-card app-grid acct">' +
+      '<h2 class="cl-title-3">Export my notes</h2>' +
+      '<p class="cl-hint">Downloads clyde-export.ndjson, with your notes, tasks, messages, and files. It has one JSON record per line. Files over 4 MB, and any past 2 GB in total, are listed without their contents.</p>' +
+      '<div class="app-actions"><button type="button" class="cl-btn" id="btn-export">Export my notes</button></div>' +
+      '<div id="export-msg" class="is-hidden"></div>' +
+    '</section>' +
+    '<section class="cl-card app-grid acct">' +
+      '<h2 class="cl-title-3">Delete my account</h2>' +
+      '<p class="cl-hint">Deletes your account and everything in it. The next step says what goes and what stays, and asks you to confirm.</p>' +
+      '<div class="app-actions" id="delete-start"><button type="button" class="cl-btn cl-btn--danger" id="btn-delete" aria-expanded="false" aria-controls="delete-ask">Delete my account</button></div>' +
+      '<div id="delete-ask" class="acct-ask is-hidden"></div>' +
+      '<div id="delete-msg" class="is-hidden"></div>' +
+    '</section>';
+  wireAccount(s);
+}
+
+// What a refused answer says: the server's own words, or the status when it sent something else, such as a gateway's page.
+async function refusalOf(r) {
+  var d = await r.json().catch(function() { return null; });
+  var err = new Error(d && typeof d.error === 'string' && d.error ? d.error : 'Clyde answered with an error (HTTP ' + r.status + '). Try again in a minute.');
+  err.status = r.status;
+  return err;
+}
+
+function focusOn(el) { if (el && typeof el.focus === 'function') el.focus(); }
+
+/** The Settings page's two account buttons. who: the session the page was drawn for. */
+function wireAccount(who) {
+  var out = document.getElementById('btn-export'), outMsg = document.getElementById('export-msg');
+  var del = document.getElementById('btn-delete'), delMsg = document.getElementById('delete-msg');
+  var bar = document.getElementById('delete-start'), ask = document.getElementById('delete-ask');
+  var exporting = false, deleting = false;
+
+  out.addEventListener('click', async function() {
+    if (exporting || deleting) return;
+    exporting = true;
+    setBusy(out, true, 'Exporting…');
+    clearNotice(outMsg);
+    try {
+      var r = await api('/me/export', { raw: true, as: who });
+      if (!r.ok) throw await refusalOf(r);
+      if (!/^application\\/x-ndjson\\b/i.test(r.headers.get('content-type') || '')) throw new Error("Clyde's answer wasn't an export. Try again in a minute.");
+      // All of it is read before anything is saved, so an export that breaks off leaves no half file.
+      var all;
+      try { all = await r.blob(); } catch (e) { throw new Error('The export stopped before it finished. Check your connection and try again.'); }
+      var url = URL.createObjectURL(all), a = document.createElement('a');
+      a.href = url;
+      a.download = 'clyde-export.ndjson';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      // The browser takes its copy after the click, so the address stays good a little longer.
+      setTimeout(function() { URL.revokeObjectURL(url); }, 10000);
+      notice(outMsg, 'ok', 'Export ready. Your browser is saving clyde-export.ndjson.');
+    } catch (err) {
+      if (!isAuthFlowErr(err)) notice(outMsg, 'bad', "Couldn't export your notes, and nothing was downloaded. " + saidBy(err));
+    } finally {
+      exporting = false;
+      setBusy(out, false);
+    }
+  });
+
+  function shut() {
+    ask.className = 'acct-ask is-hidden';
+    ask.innerHTML = '';
+    bar.className = 'app-actions';
+    del.setAttribute('aria-expanded', 'false');
+  }
+
+  del.addEventListener('click', function() {
+    clearNotice(delMsg);
+    del.setAttribute('aria-expanded', 'true');
+    bar.className = 'is-hidden';
+    ask.className = 'acct-ask';
+    ask.innerHTML =
+      '<h3 class="cl-title-3" id="delete-title" tabindex="-1">Delete ' + esc((who && who.email) || 'this account') + '?</h3>' +
+      '<p>You can\\'t undo this. Export your notes first if you want a copy.</p>' +
+      '<p><strong>What gets deleted.</strong> ' + esc(DELETED_NOW) + '</p>' +
+      '<p><strong>What stays:</strong></p>' +
+      '<ul class="acct-keeps">' + KEPT_AFTER.map(function(k) { return '<li>' + esc(k) + '</li>'; }).join('') + '</ul>' +
+      '<div class="app-actions"><button type="button" class="cl-btn cl-btn--primary" id="btn-delete-keep">Keep my account</button>' +
+      '<button type="button" class="cl-btn cl-btn--danger" id="btn-delete-yes">Yes, delete my account</button></div>';
+    var keep = document.getElementById('btn-delete-keep'), yes = document.getElementById('btn-delete-yes');
+    keep.addEventListener('click', function() {
+      if (deleting) return;
+      clearNotice(delMsg);
+      shut();
+      focusOn(del);
+    });
+    yes.addEventListener('click', async function() {
+      if (deleting) return;
+      if (exporting) { notice(delMsg, 'warn', 'Your export is still running. Wait for it to finish, then delete.'); return; }
+      deleting = true;
+      clearNotice(delMsg);
+      setBusy(yes, true, 'Deleting…');
+      keep.disabled = out.disabled = true;
+      try {
+        var r = await api('/me', { method: 'DELETE', raw: true, as: who });
+        if (!r.ok) throw await refusalOf(r);
+        renderDeleted(who);
+      } catch (err) {
+        // With no answer, or a server error, some or all of it may be done already.
+        var unsure = err instanceof TypeError || err.status >= 500;
+        if (!isAuthFlowErr(err)) notice(delMsg, 'bad', (unsure ? "Clyde couldn't confirm that your account was deleted. You're still signed in. " : "Your account wasn't deleted. ") + saidBy(err));
+      } finally {
+        deleting = false;
+        setBusy(yes, false);
+        keep.disabled = out.disabled = false;
+      }
+    });
+    focusOn(document.getElementById('delete-title'));
+  });
+}
+
+// fetch throws a TypeError in the browser's own words when no answer came.
+function saidBy(err) {
+  return err instanceof TypeError ? "Clyde's server couldn't be reached. Check your connection and try again." : err.message;
+}
+
+/** The account is gone: so are its session, its saved invite and whatever the address still carried. */
+function renderDeleted(who) {
+  var now = readSession();
+  // Another tab may have signed in to a different account meanwhile, which stays signed in.
+  if (!now || sameAccount(now, who)) writeSession(null);
+  savePendingInvite('');
+  INV_BANNER_MSG = '';
+  INV_ASK = null;
+  renderInviteBanner();
+  replaceUrl(location.pathname);
+  root.innerHTML =
+    '<section class="cl-card signin-box" role="status">' +
+      '<h2 class="cl-title-2" id="deleted-title" tabindex="-1">Your account is deleted</h2>' +
+      '<p>Your notes, tasks, messages, and files are gone from the live service, and age out of Supabase\\'s daily database backups within 7 days. You\\'re signed out of Clyde in this browser, and your agents can\\'t use it any more.</p>' +
+      '<p class="cl-hint">The <a class="cl-link" href="/privacy">Privacy policy</a> lists the few records that stay.</p>' +
+      '<div class="app-actions"><a class="cl-btn cl-btn--primary" href="/">Go to the home page</a></div>' +
+    '</section>';
+  focusOn(document.getElementById('deleted-title'));
 }
 
 async function start() {

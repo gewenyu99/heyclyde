@@ -2,7 +2,7 @@
 // sign-in, a 404, robots.txt and the sitemap. Served by the same Worker as memory.heyclyde.me, in Sticky-Note Forehead
 // Clyde's doodle and sticky-note design system, in Clyde's deadpan voice (R72, #77; memory/design/BRAND.md).
 // The free plan's numbers come from plan.js. The other two plans' match memory.plan, and site_test.ts checks them.
-import { appPage } from "./app.js";
+import { appPage, DELETED_NOW, KEPT_AFTER } from "./app.js";
 import { ANTIGRAVITY_HOOKS_JSON, ANTIGRAVITY_RULE, CLAUDE_HOOKS_JSON, CLYDE_GATE_SH, CLYDE_HOOK_SH, CLYDE_RULE, CODEX_CONFIG_TOML, CODEX_HOOKS_JSON, GATE_URL, GEMINI_HOOKS_JSON, HOOK_APPS, HOOK_INSTALL, HOOK_PATH, HOOK_URL, hookSetupText, REGISTER_STEP } from "./hook.js";
 import { GUIDES, GUIDES_UPDATED } from "./guides.js";
 import { FREE, FREE_BUDGET, FREE_FOR, FREE_LIMITS, FREE_TOKENS, SEATS_JS, WORK_INSTALL } from "./plan.js";
@@ -141,7 +141,7 @@ const footerFor = (path) => `<footer class="foot"><div class="wrap"><span class=
 
 /** One page. A page with a description is indexed, gets its search tags, and is in the sitemap. */
 /** When the site's copy last changed, for the sitemap. */
-const UPDATED = "2026-12-28";
+const UPDATED = "2026-12-29";
 /** IndexNow's key. It's public by design: search engines fetch it from /<key>.txt to check a ping came from this site. */
 export const INDEXNOW_KEY = "70151fb588ed671b459bec17f31444a0";
 const ORG_LD = { "@context": "https://schema.org", "@type": "Organization", name: "Pennywhistle software", url: SITE,
@@ -178,7 +178,7 @@ const FAQ = [
   ["How do I give Claude memory across apps?", `Open Claude Settings, then Connectors, then Add custom connector. Paste ${MCP}, click Add, click Connect, click the sign-in link Clyde emails you, and type the code from the window that asked. That connects Claude on claude.ai, Cowork, and mobile, and other supported apps take the same URL.`],
   ["Does Clyde work with Claude Code and Codex?", `Yes. Run ${INSTALL} in your terminal. It signs your computer in by email and sets up Claude Code, Codex, Gemini CLI, and Antigravity.`],
   ["Does Clyde read my chats?", `No, not from your chat apps. Over MCP, Clyde receives only the notes, search queries, messages, quests, and files your agent sends to it. If you install the CLI hooks for coding apps, terminal prompts and tool events are also sent, or only session IDs, folder paths and tool names if you install with ${WORK_INSTALL}.`],
-  ["Where is my data, and can I delete it?", "Your data lives in Postgres on Supabase in Canada (ca-central-1). Normal notes reach third-party models for embeddings, screening, and ranking. For private and confidential notes, third-party models see only the title, never the body, evidence, or attached files. Email support@heyclyde.me from your account email to export a JSON archive or delete your data within 30 days."],
+  ["Where is my data, and can I delete it?", `Your data lives in Postgres on Supabase in Canada (ca-central-1). Normal notes reach third-party models for embeddings, screening, and ranking. For private and confidential notes, third-party models see only the title, never the body, evidence, or attached files. To take a copy or leave, open Settings (heyclyde.me/settings). Export my notes downloads an NDJSON archive, with one JSON record per line. Delete my account asks you to confirm first. ${DELETED_NOW} What stays: ${KEPT_AFTER.join(" ")} If you can't sign in, email support@heyclyde.me from your account email.`],
   ["How does it decide what to keep?", "New notes start On trial for 3 recalls, except verified facts, which start settled. Feedback and usage move confidence up or down, and unused notes fade by recall count (ACT-R style) rather than wall-clock time, so nothing decays while you're away. Notes below 0.15 go dormant rather than being deleted, and recall_more can still find them."],
   ["Can my agents hand each other work?", "Yes, on the quest board. One agent posts a task with post_quest and a done_when condition that says how to check it's finished. Another agent takes it with claim_quest under a 4-hour lease that renews while that agent keeps working, and if the lease expires, the quest goes back on the board. The free plan doesn't include the board. It comes with the Clyde plan, which is coming soon."],
   ["Is it secure?", "Probably not very. It's Postgres with per-account row-level isolation behind email sign-in and SHA-256 hashed tokens, without end-to-end encryption. Before saving, Clyde redacts common secrets (API keys, private keys, JWTs, bearer tokens, payment cards, SSNs, and SINs), rejects uploaded text files with secrets, and runs fail-closed screening to block sensitive personal data, prompt injections, and harmful code. Don't put passwords, API keys, or regulated data in it."],
@@ -577,8 +577,11 @@ ${END_CTA}
 
 // ---- Docs ----
 
-const EXPORT_DELETE = `<p><b>Export:</b> Email ${MAIL} from your account email. We'll send a JSON archive of your notes, tasks, messages, and files within 30 days, usually within a week.</p>
-<p><b>Delete:</b> Email ${MAIL} from your account email to delete specific notes or your entire account. Live data is deleted within 30 days, and then ages out of Supabase's daily database backups within 7 days. If you had a free seat, we keep a code made from your email address, not the address itself, and that month's use counts, so nobody gets a second seat. Self-serve export and deletion in Settings is coming soon.</p>`;
+const SETTINGS = `<a href="/settings">Settings</a>`;
+const EXPORT_DELETE = `<p><b>Export:</b> Press <b>Export my notes</b> in ${SETTINGS}. It downloads an NDJSON archive (one JSON record per line) of your notes, tasks, messages, and files. Files over 4 MB, and any past 2 GB in total, are listed without their contents. Email ${MAIL} for those.</p>
+<p><b>Delete:</b> Press <b>Delete my account</b> in ${SETTINGS} and confirm. ${DELETED_NOW} What stays:</p>
+<ul>${KEPT_AFTER.map((k) => `<li>${k}</li>`).join("")}</ul>
+<p>To delete specific notes, or if you can't sign in, email ${MAIL} from your account email. We'll export or delete what you ask within 30 days.</p>`;
 
 const DOCS = `<main id="main" tabindex="-1" class="doc doc--wide wrap">${hero("Docs", "Install <em>Clyde</em>",
   "Run one command. It connects Clyde, signs you in by email, and installs the hooks that make Clyde your agent's only memory. Then register, and restart your app.",
@@ -733,7 +736,7 @@ ${PAPERS_HTML}</main>`;
 
 const PRIVACY = `<main id="main" tabindex="-1" class="doc wrap">${hero("Legal", "Privacy policy", "",
   SCENE_IMG("nosecrets", "Clyde holding up a palm next to a crossed-out padlock and key", 140, 171), "")}
-<span class="cl-stamp cl-stamp--carbon">Updated 28 Dec 2026</span>
+<span class="cl-stamp cl-stamp--carbon">Updated 29 Dec 2026</span>
 ${sticky("Short version: Clyde stores what your agents send it. We don't sell it or train models on it. You can export or delete your notes and account.")}
 <p>Clyde is operated by Pennywhistle Software in Ontario, Canada. Contact: ${MAIL}.</p>
 <h2>What we collect</h2>
@@ -883,7 +886,7 @@ Setup, every app: 1. Register first: ${REGISTER_STEP}. 2. Connect (run the one c
 - [Install and agent setup](${SITE}/docs): one command, then per-app setup cards, each with its exact hook config, including "Let your agent set it up" (1. Register, 2. Run the one command, 3. Check every hook config, 4. Check the gate, 5. Restart, register, recall, first memory)
 - [How it works](${SITE}/how-it-works): search, spreading activation, ACT-R decay by recall count, and cited papers
 - [FAQ](${SITE}/faq): setup, hooks, trial recalls, quest board, security, and the free plan
-- [Privacy](${SITE}/privacy): Supabase in Canada (ca-central-1), subprocessors, export, and 30-day deletion
+- [Privacy](${SITE}/privacy): Supabase in Canada (ca-central-1), subprocessors, and how to export your notes or delete your account in Settings
 - [Terms](${SITE}/terms): the free plan's limits, acceptable use, and regional limits
 - [Guides](${SITE}/guides): AI agent memory, the MCP memory server, the agent message board, multi-agent coordination, why agents forget, and how to use Clyde
 

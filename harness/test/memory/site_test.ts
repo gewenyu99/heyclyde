@@ -733,3 +733,22 @@ Deno.test('R93: the sign-up page draws the check', async () => {
   await submit()
   assert.equal(sent.length, 1)
 })
+
+Deno.test('the privacy page, the FAQ and COPY.md point at the Settings buttons and say what outlives an account', async () => {
+  const unescaped = (t: string) => t.replaceAll('&#39;', "'").replaceAll('&quot;', '"').replaceAll('&amp;', '&')
+  const priv = (await get('https://heyclyde.me/privacy')).html, part = /<h2>Retention, export, and deletion<\/h2>[\s\S]*?<h2>/.exec(priv)![0]
+  const faq = unescaped(text(/<h2[^>]*>Where is my data, and can I delete it\?<\/h2>[\s\S]*?<\/div>/.exec((await get('https://heyclyde.me/faq')).html)![0]))
+  const copy = Deno.readTextFileSync(new URL('../../../memory/listing/COPY.md', import.meta.url)), ours = copy.slice(copy.indexOf('[privacy-24]'), copy.indexOf('[privacy-26]'))
+  assert.ok(part.includes('href="/settings"'), 'the privacy page links Settings')
+  for (const [where, t] of [['/privacy', unescaped(text(part)).replace(/ ([.,])/g, '$1')], ['/faq', faq], ['COPY.md', ours]] as const) {
+    if (where !== '/privacy') assert.ok(t.includes('heyclyde.me/settings'), `${where} names Settings`)
+    for (const w of ['Export my notes', 'Delete my account', 'Settings', 'NDJSON archive', 'one JSON record per line', SUPPORT, "can't sign in",
+      'deleted from the live service right away', 'daily database backups within 7 days',
+      // Each kind of record that outlives an account.
+      "daily database backups, for up to 7 days", 'If you had a free seat: we keep a code made from your email address, not the address itself (a keyed hash)', "that month's use counts",
+      'sign-up attempt and token-revocation records', '24 hours', 'An anonymous log entry', 'no email address or notes', 'If you have a paid plan: a record to cancel your subscription', 'allowlist']) {
+      assert.ok(t.includes(w), `${where} says "${w}"`)
+    }
+    assert.ok(!/coming soon|a JSON archive/i.test(t), `${where} drops the old words`)
+  }
+})

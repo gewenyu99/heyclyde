@@ -1,9 +1,14 @@
 /** The workspace page's own script, run as the Worker serves it, over a small stand-in page: what it asks before it acts. */
 import assert from 'node:assert/strict'
+import * as app from '../../../memory/proxy/app.js'
 import worker from '../../../memory/proxy/worker.js'
 
+const { DELETED_NOW = '(unset)', KEPT_AFTER = [] } = app as unknown as { DELETED_NOW?: string; KEPT_AFTER?: string[] }
+
 type Call = { method: string; path: string; body: any; token: string }
-type Answer = (c: Call) => { status?: number; data?: unknown } | undefined
+// res: the whole answer as it is, a promise for one that is still on its way, or a throw for none at all.
+type Answer = (c: Call) => { status?: number; data?: unknown; res?: () => Response | Promise<Response> } | undefined
+type Saved = { name: string; href: string; blob: Blob; revoked: boolean }
 const html = await (await worker.fetch(new Request('https://heyclyde.me/settings', { headers: { accept: 'text/html' } }), { PROXY_SECRET: 'test' })).text()
 const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(html)![1]
 const INVITE = 'clyde_pending_invite_v1'
@@ -16,7 +21,17 @@ const BEA = { id: 'u-bea', email: 'bea@example.com' }
 async function open(o: { session?: object | null; search?: string; hash?: string; answer?: Answer; store?: Record<string, string> }) {
   const store = o.store ?? {}
   if (o.session) store.clyde_session_v1 = JSON.stringify(o.session)
-  const els: Record<string, any> = {}, calls: Call[] = []
+  const els: Record<string, any> = {}, calls: Call[] = [], saved: Saved[] = [], timers: (() => void)[] = []
+  // The files the page made addresses for, and the ones it had the browser save.
+  const files: { href: string; blob: Blob; revoked: boolean }[] = [], fileAt = (href: string) => files.find((f) => f.href === href)!
+  class PageURL extends URL {
+    static override createObjectURL(blob: Blob) { files.push({ href: `blob:clyde/${files.length}`, blob, revoked: false }); return files.at(-1)!.href }
+    static override revokeObjectURL(href: string) { fileAt(href).revoked = true }
+  }
+  const link = () => ({
+    href: '', download: '', remove() {}, setAttribute() {},
+    click() { const f = fileAt(this.href); assert.ok(!f.revoked, 'the address still works'); saved.push(Object.assign(f, { name: this.download })) },
+  })
   const el = (attrs: Record<string, string> = {}) => ({
     innerHTML: '', textContent: '', className: '', value: '', disabled: false, on: {} as Record<string, () => unknown>,
     addEventListener(ev: string, fn: () => unknown) { this.on[ev] = fn },
@@ -26,22 +41,28 @@ async function open(o: { session?: object | null; search?: string; hash?: string
   els['app-root'] = el({ 'data-view': 'settings', 'data-id': '' })
   const location = { origin: 'https://heyclyde.me', pathname: '/settings', search: o.search ?? '', hash: o.hash ?? '' }
   const storage = () => ({ getItem: (k: string) => store[k] ?? null, setItem: (k: string, v: string) => { store[k] = v }, removeItem: (k: string) => { delete store[k] } })
-  const document = { body: el(), getElementById: (id: string) => (els[id] ??= el()), querySelectorAll: () => [], addEventListener() {} }
+  const document = { body: { ...el(), appendChild() {} }, createElement: link, getElementById: (id: string) => (els[id] ??= el()), querySelectorAll: () => [], addEventListener() {} }
   const history = { replaceState: (_: unknown, __: string, to: string) => { const u = new URL(to, location.origin); location.search = u.search; location.hash = u.hash } }
   const fetch = async (url: string, init: RequestInit = {}) => {
     const call = { method: init.method ?? 'GET', path: url, body: init.body ? JSON.parse(String(init.body)) : null, token: String((init.headers as any)?.authorization ?? '').slice(7) }
     calls.push(call)
-    const { status = 200, data = {} } = o.answer?.(call) ?? {}
+    const { status = 200, data = {}, res } = o.answer?.(call) ?? {}
+    if (res) return await res()
     return new Response(JSON.stringify(data), { status })
   }
-  new Function('document', 'window', 'location', 'localStorage', 'sessionStorage', 'history', 'fetch', script)(document, { location }, location, storage(), storage(), history, fetch)
+  new Function('document', 'window', 'location', 'localStorage', 'sessionStorage', 'history', 'fetch', 'URL', 'setTimeout', script)(document, { location }, location, storage(), storage(), history, fetch,
+    PageURL, (fn: () => void) => timers.push(fn))
   await settle()
   return {
-    location, calls, els, store,
+    location, calls, els, store, files, downloads: saved,
+    later: () => { for (const fn of timers.splice(0)) fn() },
+    sent: (method: string, path: string) => calls.filter((c) => c.method === method && c.path === path),
     saved: () => store[INVITE] ?? '',
     session: () => JSON.parse(store.clyde_session_v1 ?? 'null'),
     redeems: () => calls.filter((c) => c.path === '/me/invite/redeem'),
     press: async (id: string) => { assert.ok(els[id]?.on.click, `#${id} is on the page`); await els[id].on.click(); await settle() },
+    /** A click whose work is still going on afterwards. */
+    tap: async (id: string) => { assert.ok(els[id]?.on.click, `#${id} is on the page`); void els[id].on.click(); await settle() },
   }
 }
 
@@ -152,4 +173,171 @@ Deno.test('a sign-in link signs in without a question when nobody is in, or for 
   assert.deepEqual([fresh.session().access_token, fresh.session().email], ['bea-1', 'bea@example.com'])
   const again = await open({ session: ADA, hash: '#access_token=ada-2&refresh_token=ada-r2', answer: userIs({ id: 'u-ada', email: 'ada@example.com' }) })
   assert.equal(again.session().access_token, 'ada-2')
+})
+
+// ---- Export and delete, on Settings ----
+
+const LINES = ['{"table":"device","row":{"name":"laptop"}}', '{"table":"entry","row":{"title":"Oolong at 90C"}}', '{"table":"message","row":{"text":"tea?"}}'].map((l) => l + '\n')
+const NDJSON = { 'content-type': 'application/x-ndjson; charset=utf-8' }
+/** The export as the function sends it, a piece at a time. breaks: it stops with an error after the first piece. */
+const streamed = (breaks = false) => () => {
+  let n = 0
+  return new Response(new ReadableStream({
+    async pull(c) {
+      await new Promise((r) => setTimeout(r, 1))
+      if (breaks && n === 1) c.error(new TypeError('network error'))
+      else if (n < LINES.length) c.enqueue(new TextEncoder().encode(LINES[n++]))
+      else c.close()
+    },
+  }), { headers: NDJSON })
+}
+const exports = (res: () => Response | Promise<Response>): Answer => (c) => c.path === '/me/export' ? { res } : undefined
+const deletes = (a: ReturnType<Answer>): Answer => (c) => c.path === '/me' && c.method === 'DELETE' ? a : undefined
+const errorIn = (el: any) => { assert.match(el.className, /app-banner--bad/); return String(el.textContent) }
+
+Deno.test('Settings no longer says there is nothing to do here', async () => {
+  const p = await open({ session: ADA }), page = p.els['app-root'].innerHTML
+  assert.ok(page.includes('Export my notes') && page.includes('Delete my account'))
+  assert.ok(!/no settings forms/i.test(html) && !/Clyde is read-only on the web|web UI is read-only|Read-only web UI/i.test(html))
+})
+
+Deno.test('the export is saved once all of it has arrived', async () => {
+  const p = await open({ session: ADA, answer: exports(streamed()) })
+  await p.press('btn-export')
+  assert.deepEqual(p.sent('GET', '/me/export').map((c) => c.token), ['ada-1'])
+  assert.deepEqual(p.downloads.map((d) => d.name), ['clyde-export.ndjson'])
+  assert.equal(await p.downloads[0].blob.text(), LINES.join(''))
+  assert.match(p.els['export-msg'].className, /app-banner--ok/)
+  assert.equal(p.els['btn-export'].disabled, false)
+  p.later()
+  assert.ok(p.files.every((f) => f.revoked), 'the address is given back')
+})
+
+Deno.test('a second click while the export runs asks for nothing more', async () => {
+  let go = () => {}
+  const p = await open({ session: ADA, answer: exports(() => new Promise((r) => { go = () => r(streamed()()) })) })
+  await p.tap('btn-export')
+  assert.equal(p.els['btn-export'].disabled, true)
+  await p.tap('btn-export')
+  assert.equal(p.downloads.length, 0, 'nothing is saved before the answer')
+  go()
+  await settle()
+  assert.deepEqual([p.sent('GET', '/me/export').length, p.downloads.length], [1, 1])
+})
+
+Deno.test('an export that fails says so and saves nothing', async () => {
+  const json = (status: number, error: string) => () => Response.json({ error }, { status })
+  const cases: [string, () => Response | Promise<Response>, RegExp][] = [
+    ['500', json(500, 'The tea <b>spilled</b>.'), /The tea <b>spilled<\/b>\./],
+    ['503', json(503, 'Try the kettle again in a minute.'), /kettle/],
+    ['a gateway page', () => new Response('<html>Bad gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } }), /HTTP 502/],
+    ['a page that says 200', () => new Response('<html>Sign in to the wifi</html>', { headers: { 'content-type': 'text/html' } }), /wasn't an export/],
+    ['a stream that breaks off', streamed(true), /stopped before it finished/],
+    ['no answer', () => { throw new TypeError('Failed to fetch') }, /couldn't be reached/],
+  ]
+  for (const [name, res, says] of cases) {
+    const p = await open({ session: ADA, answer: exports(res) })
+    await p.press('btn-export')
+    const said = errorIn(p.els['export-msg'])
+    assert.match(said, says, name)
+    assert.match(said, /nothing was downloaded/, name)
+    assert.equal(p.els['export-msg'].innerHTML, '', `${name}: it is text`)
+    assert.deepEqual([p.files.length, p.downloads.length], [0, 0], `${name}: no file`)
+    assert.equal(p.session().access_token, 'ada-1', name)
+    assert.equal(p.els['btn-export'].disabled, false, `${name}: it can be tried again`)
+  }
+})
+
+Deno.test('an export whose session has ended asks for a sign-in and saves nothing', async () => {
+  const p = await open({ session: { ...ADA, refresh_token: '' }, answer: exports(() => Response.json({ error: 'no' }, { status: 401 })) })
+  await p.press('btn-export')
+  assert.match(p.els['app-root'].innerHTML, /Your session expired/)
+  assert.deepEqual([p.files.length, p.session()], [0, null])
+})
+
+Deno.test('deleting asks first, says what stays, and keeping the account sends nothing', async () => {
+  const p = await open({ session: { ...ADA, email: 'ada<img src=x>@example.com' }, answer: deletes({ data: { deleted: 'u-ada' } }) })
+  const before = p.calls.length
+  await p.press('btn-delete')
+  const card = p.els['delete-ask'].innerHTML
+  assert.ok(card.includes('ada&lt;img src=x&gt;@example.com') && !card.includes('<img'), 'the address is text')
+  for (const says of [DELETED_NOW, ...KEPT_AFTER]) assert.ok(card.includes(says.replaceAll("'", '&#39;')), says)
+  assert.ok(card.includes('Keep my account') && card.includes('Yes, delete my account'))
+  assert.equal(p.calls.length, before, 'asking sends nothing')
+  await p.press('btn-delete-keep')
+  assert.equal(p.calls.length, before, 'nor does keeping it')
+  assert.match(p.els['delete-ask'].className, /is-hidden/)
+  assert.equal(p.session().access_token, 'ada-1')
+})
+
+Deno.test('what the page says stays covers every kind of record that does', () => {
+  const said = KEPT_AFTER.join('\n')
+  for (const kind of [/database backups, for up to 7 days/, /free seat: we keep a code made from your email address, not the address itself \(a keyed hash\), and that month's use counts/, /sign-up attempt and token-revocation records.*24 hours/,
+    /anonymous log entry.*no email address or notes/, /paid plan: a record to cancel your subscription/, /allowlist/]) assert.match(said, kind)
+})
+
+Deno.test('a yes deletes once, and signs this browser out', async () => {
+  let go = () => {}
+  const p = await open({ session: ADA, search: '?tab=1', answer: deletes({ res: () => new Promise((r) => { go = () => r(Response.json({ deleted: 'u-ada' })) }) }) })
+  await p.press('btn-delete')
+  p.store[INVITE] = 'tea-invite'
+  for (const id of ['btn-delete-yes', 'btn-delete-yes', 'btn-delete-keep', 'btn-export']) await p.tap(id)
+  assert.equal(p.sent('GET', '/me/export').length, 0)
+  assert.equal(p.session().access_token, 'ada-1', 'still signed in until it is done')
+  go()
+  await settle()
+  assert.deepEqual(p.sent('DELETE', '/me').map((c) => c.token), ['ada-1'])
+  assert.deepEqual(p.store, {}, 'nothing of it is left in the browser')
+  assert.equal(p.location.search, '')
+  const page = p.els['app-root'].innerHTML
+  assert.match(page, /Your account is deleted/)
+  assert.ok(!page.includes('btn-delete'))
+  assert.ok(p.els['app-user-bar'].innerHTML.includes('Sign in'), 'the bar is signed out')
+})
+
+Deno.test('an empty 204 is a yes too', async () => {
+  const p = await open({ session: ADA, answer: deletes({ res: () => new Response(null, { status: 204 }) }) })
+  await p.press('btn-delete')
+  await p.press('btn-delete-yes')
+  assert.equal(p.session(), null)
+  assert.match(p.els['app-root'].innerHTML, /Your account is deleted/)
+})
+
+Deno.test("a deletion that is refused or fails keeps the session and says why", async () => {
+  const cases: [string, ReturnType<Answer>, RegExp][] = [
+    ['403', { status: 403, data: { error: 'This <b>account</b> cannot be deleted.' } }, /wasn't deleted\. This <b>account<\/b> cannot be deleted\./],
+    ['500', { status: 500, data: { error: 'The kettle broke.' } }, /couldn't confirm.*The kettle broke\./],
+    ['no answer', { res: () => { throw new TypeError('Failed to fetch') } }, /couldn't confirm.*couldn't be reached/],
+  ]
+  for (const [name, a, says] of cases) {
+    const p = await open({ session: ADA, answer: deletes(a) })
+    await p.press('btn-delete')
+    await p.press('btn-delete-yes')
+    assert.match(errorIn(p.els['delete-msg']), says, name)
+    assert.equal(p.els['delete-msg'].innerHTML, '', `${name}: it is text`)
+    assert.equal(p.session().access_token, 'ada-1', name)
+    assert.ok(!p.els['app-root'].innerHTML.includes('Your account is deleted'), name)
+    assert.deepEqual([p.els['btn-delete-yes'].disabled, p.els['btn-delete-keep'].disabled, p.els['btn-export'].disabled], [false, false, false], name)
+  }
+})
+
+Deno.test('an account this page was not drawn for is never deleted or exported', async () => {
+  const p = await open({ session: ADA, answer: deletes({ data: { deleted: 'u-bea' } }) })
+  await p.press('btn-delete')
+  // Another tab signs in to a different account.
+  p.store.clyde_session_v1 = JSON.stringify({ ...ADA, access_token: 'bea-1', user_id: BEA.id, email: BEA.email })
+  await p.press('btn-delete-yes')
+  await p.press('btn-export')
+  assert.deepEqual([p.sent('DELETE', '/me').length, p.sent('GET', '/me/export').length], [0, 0])
+  assert.match(errorIn(p.els['delete-msg']), /different account/)
+  assert.equal(p.session().access_token, 'bea-1')
+})
+
+Deno.test('a running export holds the deletion back', async () => {
+  const p = await open({ session: ADA, answer: (c) => c.path === '/me/export' ? { res: () => new Promise(() => {}) } : undefined })
+  await p.press('btn-delete')
+  await p.tap('btn-export')
+  await p.press('btn-delete-yes')
+  assert.equal(p.sent('DELETE', '/me').length, 0)
+  assert.match(p.els['delete-msg'].textContent, /export is still running/)
 })

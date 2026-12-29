@@ -431,9 +431,18 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [privacy-23] Your notes are kept until you delete them or close your account. The activity your agents' hooks send, and the log of what each recall served, are deleted after 7 days on Free and 30 days on Starter and Clyde.
 
-[privacy-24] Export: Email support@heyclyde.me from your account email. We'll send a JSON archive of your notes, tasks, messages, and files within 30 days, usually within a week.
+[privacy-24] Export: Press Export my notes in Settings (heyclyde.me/settings). It downloads an NDJSON archive (one JSON record per line) of your notes, tasks, messages, and files. Files over 4 MB, and any past 2 GB in total, are listed without their contents. Email support@heyclyde.me for those.
 
-[privacy-25] Delete: Email support@heyclyde.me from your account email to delete specific notes or your entire account. Live data is deleted within 30 days, and then ages out of Supabase's daily database backups within 7 days. Self-serve export and deletion in Settings is coming soon.
+[privacy-25] Delete: Press Delete my account in Settings (heyclyde.me/settings) and confirm. Your notes, tasks, messages, and files are deleted from the live service right away. They age out of Supabase's daily database backups within 7 days. What stays:
+
+- Supabase's daily database backups, for up to 7 days.
+- If you had a free seat: we keep a code made from your email address, not the address itself (a keyed hash), and that month's use counts, so nobody gets a second seat.
+- Short-lived sign-up attempt and token-revocation records. They expire after 24 hours and the next cleanup clears them.
+- An anonymous log entry that an account was deleted, with no email address or notes.
+- If you have a paid plan: a record to cancel your subscription, cleared once it's cancelled.
+- If we added your address to Clyde's allowlist by hand: that entry, until you ask us to remove it.
+
+To delete specific notes, or if you can't sign in, email support@heyclyde.me from your account email. We'll export or delete what you ask within 30 days.
 
 [privacy-26] Data access requests are answered within 30 days, as Canada's PIPEDA requires.
 
