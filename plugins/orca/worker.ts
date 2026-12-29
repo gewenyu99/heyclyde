@@ -20,6 +20,7 @@ import { type Answer, type Answers, type File, hides, planVersion, readFile } fr
 import { carryOn, findChats, findStarts, MOVED_ON, readBoard, readChats, start } from "./core/start.ts";
 import type { BotsData, SheetData, WallData } from "./core/views.ts";
 import { bare, canCarryOn, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, repoIn, stampOf, wallOf } from "./core/wall.ts";
+import { botHooksUpToDate, guardFolder } from "./core/workspace.ts";
 
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
 export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
@@ -544,6 +545,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   }, 1_000).unref?.();
   orca.commands.register("wall", async () => void await answers["wall.show"]());
   orca.commands.register("chat", async () => void await answers["bot.chat"]());
+  const bot = botOf(home);
+  if (bot && !botHooksUpToDate(home, bot.folder, RUNTIME)) {
+    try {
+      guardFolder(home, bot.folder, RUNTIME, true);
+    } catch (e) {
+      console.error("guardFolder:", e);
+    }
+  }
   // The bar says what went wrong by itself.
   const look = () => void answers["wall.read"]().catch(() => {});
   look();

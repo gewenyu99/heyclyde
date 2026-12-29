@@ -11,6 +11,10 @@ const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 export const guardCommand = (home: Pick<Home, "app" | "dir">, workspace: string, runtime = RUNTIME, bot = false) =>
   `ELECTRON_RUN_AS_NODE=1 ${[runtime, join(home.app, "guard/guard.ts"), workspace, home.dir, ...(bot ? ["bot"] : [])].map(quote).join(" ")} || exit 2`;
 
+/** PostToolUse / PostToolUseFailure concise-output hook command for Clyde's bot (fails open, never blocks). */
+export const conciseCommand = (home: Pick<Home, "app" | "dir">, workspace: string, event: "PostToolUse" | "PostToolUseFailure", runtime = RUNTIME) =>
+  `ELECTRON_RUN_AS_NODE=1 ${[runtime, join(home.app, "guard/concise.ts"), workspace, home.dir, event].map(quote).join(" ")}`;
+
 /** Asks the guard about two calls it must answer differently, so a chat never starts behind a guard that doesn't work. */
 export function tryGuard(command: string, workspace: string) {
   const ask = (run: string) =>
@@ -20,7 +24,42 @@ export function tryGuard(command: string, workspace: string) {
   if (push.status !== 2) throw new Error("Clyde's guard didn't stop a test push, so nothing was started.");
 }
 
-/** Turns the guard on for every Claude chat in a folder. `bot` lets Clyde's bot use its own commands. */
+/** Verifies the concise PostToolUse hook runs cleanly on a small Bash passthrough payload. */
+export function tryConcise(command: string, workspace: string) {
+  const probe = spawnSync("/bin/sh", ["-c", command], {
+    input: JSON.stringify({
+      hook_event_name: "PostToolUse",
+      tool_name: "Bash",
+      tool_input: { command: "echo ok" },
+      tool_response: { stdout: "ok\n", stderr: "", interrupted: false, isImage: false, noOutputExpected: false },
+    }),
+    timeout: 15_000,
+    encoding: "utf8",
+    cwd: workspace,
+  });
+  if (probe.status !== 0) throw new Error(`Clyde's concise hook doesn't work here: ${probe.stderr.trim().slice(0, 300) || `exit ${probe.status}`}`);
+}
+
+/** True when Clyde's bot already has exact current PreToolUse, PostToolUse, and PostToolUseFailure commands configured. */
+export function botHooksUpToDate(home: Pick<Home, "app" | "dir">, path: string, runtime = RUNTIME): boolean {
+  try {
+    const folder = realpathSync(path);
+    const file = join(folder, ".claude/settings.local.json");
+    if (!existsSync(file)) return false;
+    const settings = JSON.parse(readFileSync(file, "utf8"));
+    const hooks = settings?.hooks;
+    if (!hooks || typeof hooks !== "object") return false;
+    const hasCmd = (list: unknown, matcher: string, cmd: string) =>
+      Array.isArray(list) && list.some((entry: any) => entry?.matcher === matcher && Array.isArray(entry?.hooks) && entry.hooks.some((h: any) => h?.command === cmd));
+    return hasCmd(hooks.PreToolUse, "*", guardCommand(home, folder, runtime, true))
+      && hasCmd(hooks.PostToolUse, "Bash|mcp__.*", conciseCommand(home, folder, "PostToolUse", runtime))
+      && hasCmd(hooks.PostToolUseFailure, "Bash|mcp__.*", conciseCommand(home, folder, "PostToolUseFailure", runtime));
+  } catch {
+    return false;
+  }
+}
+
+/** Turns the guard on for every Claude chat in a folder. `bot` lets Clyde's bot use its own commands and enables concise tool output. */
 export function guardFolder(home: Pick<Home, "app" | "dir">, path: string, runtime = RUNTIME, bot = false): void {
   const folder = realpathSync(path), command = guardCommand(home, folder, runtime, bot);
   const file = join(folder, ".claude/settings.local.json");
@@ -28,8 +67,28 @@ export function guardFolder(home: Pick<Home, "app" | "dir">, path: string, runti
   settings.hooks ??= {};
   const others = (settings.hooks.PreToolUse ?? []).filter((h: object) => !JSON.stringify(h).includes("/guard/guard.ts"));
   settings.hooks.PreToolUse = [...others, { matcher: "*", hooks: [{ type: "command", command, timeout: 600 }] }];
-  writeWhole(file, JSON.stringify(settings, null, 2) + "\n");
+  const postCommand = bot ? conciseCommand(home, folder, "PostToolUse", runtime) : "";
+  const postFailCommand = bot ? conciseCommand(home, folder, "PostToolUseFailure", runtime) : "";
+  const stripConcise = (list?: object[]) => (list ?? []).filter((h) => !JSON.stringify(h).includes("/guard/concise.ts"));
+  if (bot) {
+    settings.hooks.PostToolUse = [...stripConcise(settings.hooks.PostToolUse), { matcher: "Bash|mcp__.*", hooks: [{ type: "command", command: postCommand, timeout: 15 }] }];
+    settings.hooks.PostToolUseFailure = [...stripConcise(settings.hooks.PostToolUseFailure), { matcher: "Bash|mcp__.*", hooks: [{ type: "command", command: postFailCommand, timeout: 15 }] }];
+  } else {
+    if (settings.hooks.PostToolUse) {
+      const kept = stripConcise(settings.hooks.PostToolUse);
+      if (kept.length) settings.hooks.PostToolUse = kept;
+      else delete settings.hooks.PostToolUse;
+    }
+    if (settings.hooks.PostToolUseFailure) {
+      const kept = stripConcise(settings.hooks.PostToolUseFailure);
+      if (kept.length) settings.hooks.PostToolUseFailure = kept;
+      else delete settings.hooks.PostToolUseFailure;
+    }
+  }
+  // Verify the guard and concise hooks BEFORE writing settings.local.json so a broken runtime never overwrites good hooks.
   tryGuard(command, folder);
+  if (bot) tryConcise(postCommand, folder);
+  writeWhole(file, JSON.stringify(settings, null, 2) + "\n");
 }
 
 export function guardWorkspace(home: Pick<Home, "app" | "dir">, path: string, runtime = RUNTIME): void {

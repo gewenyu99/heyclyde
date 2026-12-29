@@ -14,6 +14,8 @@ export type Context = {
   finished?: (path: string) => boolean;
   /** Clyde's bot, in its own folder. It may run its desk command and keep its notes in Orca. */
   bot?: boolean;
+  /** Inside `./desk run`: forbids any nested `./desk` invocation regardless of wrapper or quoting. */
+  noDesk?: boolean;
   /** A Codex chat. It can type into a program that's already running, and the guard never sees what it types. */
   codex?: boolean;
 };
@@ -76,11 +78,127 @@ const BOT_NOTES = /^bot (list|chats|asks|item|work|look-around|new-chat|connecto
 const BOT_SETUP_FLAGS = words("--repo --role --agent --model --effort --limits --ask");
 const BOT_HAND_FLAGS = words("--note --done-means");
 const BOT_MOVE_FLAGS = words("--note");
+const EVIDENCE_ID_RE = /^[a-z0-9][a-z0-9_-]{3,63}$/i;
+const shellQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+const tryRealpath = (p: string): string => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+
+/** Blocks `--cwd` targets that enter `.claude`, `.codex`, `.clyde`, the desk folder, or (for Clyde's bot) Orca's disabled `memory/` folder. */
+export function isProtectedDeskCwd(cwd: string, ctx: Pick<Context, "workspace" | "desk" | "bot">): Verdict {
+  const candidates = [...new Set([resolve(cwd), tryRealpath(resolve(cwd))])];
+  const desks = [...new Set([resolve(ctx.desk), tryRealpath(resolve(ctx.desk))])].map((d) => d.toLowerCase());
+  for (const p of candidates) {
+    const low = p.toLowerCase();
+    if (/(?:^|\/)\.claude(?:\/|$)/.test(low)) return "it would enter the folder that holds this guard's settings";
+    if (/(?:^|\/)\.codex(?:\/|$)/.test(low)) return "it would enter Codex's settings folder";
+    if (desks.some((d) => low === d || low.startsWith(d + "/")) || /(?:^|\/)\.clyde(?:\/|$)/.test(low)) {
+      return "it names the guard's own settings or the desk's folder. Only the person changes those";
+    }
+    if (ctx.bot && isBotMemoryPath(p, ctx)) return BOT_MEMORY_MSG;
+  }
+  return null;
+}
+
+/** Validates `./desk run` inner command against the exact same guard rules (zero bypass, no nested `./desk`). */
+function judgeBotDeskRun(args: Word[], run: Run): Verdict {
+  if (run.depth > 4) return "it runs a script that runs a script, too deep to follow";
+  let effectiveCwd = run.cwd;
+  let i = 0;
+  let shScript: string | null = null;
+  let directWords: Word[] | null = null;
+
+  for (; i < args.length; i++) {
+    const w = args[i];
+    if (w.open) return "the guard can't read open shell expansions in ./desk run options";
+    if (w.text === "--") {
+      directWords = args.slice(i + 1);
+      break;
+    }
+    if (w.text === "--json") continue;
+    if (w.text === "--max-chars") {
+      const val = args[++i];
+      if (!val || val.open || !/^\d+$/.test(val.text)) return "./desk run --max-chars needs a plain integer";
+      continue;
+    }
+    if (w.text === "--cwd") {
+      const val = args[++i];
+      if (!val || val.open || !val.text || val.text.startsWith("-") || /^~[^/]/.test(val.text)) return "./desk run --cwd needs a plain path";
+      effectiveCwd = resolve(run.cwd, expandHome(val.text));
+      const cwdWhy = isProtectedDeskCwd(effectiveCwd, run.ctx);
+      if (cwdWhy) return cwdWhy;
+      continue;
+    }
+    if (w.text === "--sh") {
+      const val = args[++i];
+      if (!val || val.open || !val.text.trim() || i !== args.length - 1) return "./desk run --sh needs one plain shell command string";
+      shScript = val.text;
+      break;
+    }
+    return "the bot can only pass --max-chars, --cwd, --json, --sh '<cmd>', or -- <cmd...> to ./desk run";
+  }
+
+  const innerCtx: Context = { ...run.ctx, cwd: effectiveCwd, noDesk: true };
+  if (shScript !== null) {
+    const outerWhy = judgeCommand(shScript, innerCtx);
+    if (outerWhy) return outerWhy;
+    return judgeScript(shScript, { ...run, ctx: innerCtx, cwd: effectiveCwd, depth: run.depth + 1 });
+  }
+  if (!directWords || !directWords.length) return "./desk run needs -- <command...> or --sh '<command>'";
+  if (directWords.some((w) => w.open)) return "the guard can't read open shell expansions inside ./desk run";
+  if (program(directWords[0]) === "desk" || isDeskPath(directWords[0].text, effectiveCwd)) {
+    return "nested ./desk commands inside ./desk run are not allowed";
+  }
+  const reconstructed = directWords.map((w) => shellQuote(w.text)).join(" ");
+  const cmdWhy = judgeCommand(reconstructed, innerCtx);
+  if (cmdWhy) return cmdWhy;
+  return judgeSimple({ words: directWords, writes: [] }, { ...run, ctx: innerCtx, cwd: effectiveCwd, depth: run.depth + 1 });
+}
+
+/** Structurally validates `./desk output` flags with zero open shell expansions. */
+function botDeskOutputAllowed(args: Word[]): boolean {
+  if (!args.length || args.some((w) => w.open)) return false;
+  const t = args.map((w) => w.text);
+  if (t[0] === "list") {
+    for (let i = 1; i < t.length; i++) {
+      if (t[i] === "--json") continue;
+      if (t[i] === "--limit") {
+        const val = t[++i];
+        if (!val || !/^\d+$/.test(val)) return false;
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+  if (!EVIDENCE_ID_RE.test(t[0])) return false;
+  for (let i = 1; i < t.length; i++) {
+    const tok = t[i];
+    if (tok === "--json" || tok === "--full" || tok === "--stderr") continue;
+    if (tok === "--offset" || tok === "--limit" || tok === "--tail") {
+      const val = t[++i];
+      if (!val || !/^\d+$/.test(val)) return false;
+      continue;
+    }
+    if (tok === "--grep") {
+      const val = t[++i];
+      if (!val) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
 
 /** Structurally validates `./desk` commands allowed exclusively to Clyde's bot, with zero open shell expansions. */
 function botDeskAllowed(args: Word[]): boolean {
   if (!args.length || args.some((w) => w.open)) return false;
   const t = args.map((w) => w.text);
+  if (t[0] === "output") return botDeskOutputAllowed(args.slice(1));
   if (t[0] === "todo") return t.length === 1;
   if (t[0] === "offers") return t.length === 1;
   if (t[0] === "brief") return t.length === 1 || (t.length === 2 && t[1] === "daily");
@@ -198,11 +316,17 @@ function botPushes(script: string, ctx: Context): boolean {
   return origins.length === 1 && !/pushurl|insteadof|^\[include|mirror/im.test(config)
     && /^\s*url\s*=\s*https:\/\/github\.com\/gewenyu99\/heyclyde\.git\s*$/m.test(origins[0]) && (origins[0].match(/^\s*url\s*=/gim) ?? []).length === 1;
 }
-const isBotMemoryPath = (full: string, ctx: Context) => {
-  const base = ctx.workspace.toLowerCase(), target = full.toLowerCase();
-  if (!target.startsWith(base + "/")) return false;
-  const rel = target.slice(base.length + 1);
-  return rel === "memory.md" || rel === "memory" || rel.startsWith("memory/");
+const isBotMemoryPath = (full: string, ctx: Pick<Context, "workspace">) => {
+  const bases = [...new Set([resolve(ctx.workspace), tryRealpath(resolve(ctx.workspace))])].map((b) => b.toLowerCase());
+  const targets = [...new Set([resolve(full), tryRealpath(resolve(full))])].map((t) => t.toLowerCase());
+  for (const base of bases) {
+    for (const target of targets) {
+      if (!target.startsWith(base + "/")) continue;
+      const rel = target.slice(base.length + 1);
+      if (rel === "memory.md" || rel === "memory" || rel.startsWith("memory/")) return true;
+    }
+  }
+  return false;
 };
 
 const SENDING_NAME = /(^|[:._/-])(deploy|publish|release|push|ship|upload)([:._/-]|$)/i;
@@ -311,12 +435,14 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   const unclear = (what: string) => (run.file ? null : `the guard can't tell ${what}. Write it out in full`), typed = run.ctx.codex && !run.file;
 
   if (name === "desk" || isDeskPath(head.text, run.cwd)) {
+    if (run.ctx.noDesk) return "nested ./desk commands inside ./desk run are not allowed";
     const full = head.text.includes("/") ? resolve(run.cwd, expandHome(head.text)) : "";
     if (!run.ctx.bot) return "only Clyde's bot can use desk commands";
     if (head.text !== "./desk" || full !== resolve(run.ctx.workspace, "desk") || run.cwd !== run.ctx.workspace) {
       return "the bot can only run ./desk from its own folder";
     }
-    return botDeskAllowed(args) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief, ./desk start <number>, or ./desk bots [setup|hand|move] with allowed flags";
+    if (args[0] && !args[0].open && args[0].text === "run") return judgeBotDeskRun(args.slice(1), run);
+    return botDeskAllowed(args) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief, ./desk start <number>, ./desk bots [setup|hand|move], ./desk run, or ./desk output with allowed flags";
   }
   if (name === "env") {
     const judgeEnv = (envArgs: Word[], curRun: Run): Verdict => {
@@ -395,6 +521,10 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
         break;
       }
       const rest = envArgs.slice(i);
+      if (nextCwd !== curRun.cwd) {
+        const cwdWhy = isProtectedDeskCwd(nextCwd, curRun.ctx);
+        if (cwdWhy) return cwdWhy;
+      }
       if (!rest.length) return null;
       return judgeSimple({ ...c, words: rest }, { ...curRun, cwd: nextCwd, depth: curRun.depth + 1 });
     };
