@@ -6,11 +6,13 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { after, before, beforeEach, test } from 'node:test'
 import { request } from '../../src/request.ts'
 import { jwt } from './auth.ts'
 import { bearer, bedFor } from './bed.ts'
-import { exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { exec, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
 import { countsBy, OWNED_TABLES, seedEveryTable, WEN_ID } from './tenants.ts'
 
 let memory: RealMemory
@@ -353,4 +355,101 @@ test('a sweep Storage fails keeps the id, and stops neither closing free nor its
     await guard()
     for (const id of ids) assert.deepEqual([left(id).marked, files(id)], [0, []])
   }
+})
+
+test('late invite redemptions and billing events are swept, and only those of a deleted account', { skip: SKIP }, async () => {
+  clean()
+  const gone = randomUUID(), live = randomUUID(), code = `late-${randomUUID()}`, sub = `sub-${code}`
+  exec(`insert into memory.account (owner_id, email, email_confirmed) values ('${live}', 'live-${live}@example.com', true);
+    insert into memory.invite (code, label) values ('${code}', 'Late test');
+    insert into memory.entitlement (owner_id, provider, customer_id, subscription_id, plan, state, event_at)
+      values ('${gone}', 'invite', 'cus-late', '${sub}', 'clyde', 'comp', now());`)
+  for (const id of [gone, live, WEN_ID]) {
+    exec(`insert into memory.invite_redemption (code, owner_id, email) values ('${code}', '${id}', 'late-${id}@example.com');
+      insert into memory.billing_event (provider, event_id, type, owner_id) values ('polar', '${code}-${id}', 'late', '${id}');`)
+    deleted(id, FRESH)
+  }
+  await guard()
+  const has = (id: string) => sql(`select (select count(*)::int from memory.invite_redemption where owner_id = '${id}') as redeemed,
+    (select count(*)::int from memory.billing_event where owner_id = '${id}') as events`)[0]
+  assert.deepEqual(has(gone), { redeemed: 0, events: 0 })
+  for (const id of [live, WEN_ID]) assert.deepEqual(has(id), { redeemed: 1, events: 1 })
+  // Only the event says whose subscription an invite wrote over, so it's read before it goes.
+  assert.deepEqual(sql(`select provider, action from memory.billing_action where target = '${sub}'`), [{ provider: 'polar', action: 'cancel_wanted' }])
+  clean()
+})
+
+/** A second server whose Storage is answered by answer, and the lists it was asked for. */
+async function withStorage(answer: (prefix: string, res: http.ServerResponse) => void, work: (run: () => ReturnType<typeof post>, asked: string[]) => Promise<void>) {
+  const asked: string[] = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => body += c)
+    req.on('end', () => {
+      const { prefix } = JSON.parse(body)
+      asked.push(prefix)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      answer(prefix, res)
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const sibling = await startSibling(memory, { SUPABASE_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` })
+  try {
+    await work(() => request('POST', `${sibling.url}/billing/guard`, { headers: bearer(memory.cronSecret), timeoutMs: 60_000 }), asked)
+  } finally {
+    await sibling.close()
+    server.closeAllConnections()
+    await new Promise((r) => server.close(r))
+  }
+}
+
+test('no transaction is open and no lock is held while the sweep waits for Storage', { skip: SKIP }, async () => {
+  clean()
+  const id = randomUUID()
+  strays(id)
+  deleted(id, OLD)
+  const seen: Record<string, any>[] = []
+  await withStorage((_, res) => {
+    seen.push(sql(`select (select count(*)::int from pg_stat_activity where application_name = 'memory' and xact_start is not null) as open,
+      (select count(*)::int from pg_locks l join pg_stat_activity a using (pid) where a.application_name = 'memory' and l.locktype = 'advisory') as locks,
+      pg_try_advisory_xact_lock(hashtextextended('memory.account:${id}', 0)) as free,
+      (select count(*)::int from memory.mcp_client where owner_id = '${id}') as rows`)[0])
+    res.end('[]')
+  }, async (run, asked) => {
+    const r = await run()
+    assert.equal(r.status, 200, r.text)
+    assert.deepEqual(asked, [id, `incoming/${id}`, `cold/${id}`])
+  })
+  for (const s of seen) assert.deepEqual(s, { open: 0, locks: 0, free: true, rows: 0 })
+  assert.equal(left(id).marked, 0)
+})
+
+test('an account back, or deleted again, while Storage answers keeps its id for the next run', { skip: SKIP }, async () => {
+  clean()
+  const back = randomUUID(), again = randomUUID(), plain = randomUUID()
+  for (const id of [back, again, plain]) deleted(id, OLD)
+  await withStorage((prefix, res) => {
+    if (prefix === back) exec(`insert into memory.account (owner_id, email, email_confirmed) values ('${back}', 'back-${back}@example.com', true);`)
+    if (prefix === again) exec(`update memory.deleted_account set at = now() - interval '24 hours 30 seconds' where owner_id = '${again}';`)
+    res.end('[]')
+  }, async (run) => {
+    const r = await run()
+    assert.equal(r.status, 200, r.text)
+  })
+  assert.deepEqual([back, again, plain].map((id) => left(id).marked), [1, 1, 0])
+  assert.equal(sql(`select owner_id from memory.account where owner_id = '${back}'`).length, 1)
+  clean()
+})
+
+test('a Storage answer that stalls halfway is waited for once, and every id stays for the next run', { skip: SKIP }, async () => {
+  clean()
+  const ids = [randomUUID(), randomUUID(), randomUUID()]
+  for (const id of ids) strays(id), deleted(id, OLD)
+  await withStorage((_, res) => void res.write('['), async (run, asked) => {
+    assert.equal((await run()).status, 500)
+    assert.equal(asked.length, 1, `asked for ${asked.length} lists`)
+  })
+  for (const id of ids) assert.deepEqual(left(id), { clients: 0, usage: 0, marked: 1 })
+  await guard()
+  for (const id of ids) assert.equal(left(id).marked, 0)
 })
