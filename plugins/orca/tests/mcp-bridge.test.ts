@@ -273,10 +273,10 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
     const spacedHomeDir = join(dir, "User With Space", "clyde-home", "orca");
     const home = openHome(spacedHomeDir);
     const botsRoot = join(dir, "orca-bots");
-    const bgyyFolder = join(botsRoot, "bgyy-engineer");
-    mkdirSync(bgyyFolder, { recursive: true });
-    writeFileSync(join(bgyyFolder, "bot.json"), JSON.stringify({ id: "f3bb0a4c-test", name: "bgyy Engineer", agent: "codex" }));
-    writeFileSync(join(bgyyFolder, "SOUL.md"), "");
+    const studioFolder = join(botsRoot, "studio-engineer");
+    mkdirSync(studioFolder, { recursive: true });
+    writeFileSync(join(studioFolder, "bot.json"), JSON.stringify({ id: "f3bb0a4c-test", name: "studio Engineer", agent: "codex" }));
+    writeFileSync(join(studioFolder, "SOUL.md"), "");
     const wantSlot = `orca-bot-${sha("f3bb0a4c-test").slice(0, 16)}`;
 
     // Local Clyde config exists on this computer (no extra sign-in required for bots).
@@ -291,7 +291,7 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
     let addedName: string | null = null;
     const fakeOrca = async (args: string[]) => {
       if (args[0] === "bot" && args[1] === "list") {
-        return { ok: true as const, result: { bots: [{ id: "f3bb0a4c-test", name: "bgyy Engineer", agent: "codex" }] } };
+        return { ok: true as const, result: { bots: [{ id: "f3bb0a4c-test", name: "studio Engineer", agent: "codex" }] } };
       }
       if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
         return {
@@ -325,27 +325,27 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
     };
 
     // setupEngineerBot detects inherited-only/non-ready Clyde and automatically attaches slotted clyde-mcp as `orca_clyde`!
-    const res = await setupEngineerBot({ orca: fakeOrca, home }, "bgyy Engineer", { repo: "gewenyu99/bgyy" }, botsRoot);
+    const res = await setupEngineerBot({ orca: fakeOrca, home }, "studio Engineer", { repo: "example-owner/studio-app" }, botsRoot);
     assert.equal(res.clydeReady, true);
     assert.equal(res.clydeAccess.via, "own");
     assert.equal(addedName, "orca_clyde", "must pick orca_clyde when host inherits clyde");
     assert.ok(addedCommand, "expected connectBotClyde to attach bridge");
     assert.equal(addedCommand, `"${join(home.dir, "clyde-mcp")}" --slot ${wantSlot}`);
     assert.match(res.text, /orca_clyde/, "setup summary must name orca_clyde when inherited clyde is also present");
-    assert.match(readFileSync(join(bgyyFolder, "SOUL.md"), "utf8"), /orca_clyde/, "generated SOUL.md must instruct bot to use orca_clyde over inherited host clyde");
+    assert.match(readFileSync(join(studioFolder, "SOUL.md"), "utf8"), /orca_clyde/, "generated SOUL.md must instruct bot to use orca_clyde over inherited host clyde");
 
     // Re-running connectBotClyde now sees the active own clyde-mcp --slot entry under orca_clyde and is a no-op!
-    const again = await connectBotClyde(fakeOrca, home, "bgyy Engineer", "/fake/Orca", botsRoot);
+    const again = await connectBotClyde(fakeOrca, home, "studio Engineer", "/fake/Orca", botsRoot);
     assert.equal(again.attached, false);
     assert.equal(again.alreadyConnected, true);
 
     // When Orca refuses `bot tools add`, setupEngineerBot must surface the error instead of silently reporting ready (inherited)!
-    const failBotDir = join(botsRoot, "paperweight-engineer");
+    const failBotDir = join(botsRoot, "work-engineer");
     mkdirSync(failBotDir, { recursive: true });
-    writeFileSync(join(failBotDir, "bot.json"), JSON.stringify({ id: "a289f9f9-test", name: "Paperweight Engineer", agent: "codex" }));
+    writeFileSync(join(failBotDir, "bot.json"), JSON.stringify({ id: "a289f9f9-test", name: "Work Engineer", agent: "codex" }));
     const failingOrca = async (args: string[]) => {
       if (args[0] === "bot" && args[1] === "list") {
-        return { ok: true as const, result: { bots: [{ id: "a289f9f9-test", name: "Paperweight Engineer", agent: "codex" }] } };
+        return { ok: true as const, result: { bots: [{ id: "a289f9f9-test", name: "Work Engineer", agent: "codex" }] } };
       }
       if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
         return { ok: true as const, result: { agent: "codex", own: [], inherited: [{ name: "clyde" }], hostMcpServers: false, problems: {} } };
@@ -355,7 +355,7 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
       }
       return { ok: false as const, sure: true, error: `unexpected: ${args.join(" ")}` };
     };
-    const failRes = await setupEngineerBot({ orca: failingOrca, home }, "Paperweight Engineer", { repo: "gewenyu99/paperweight" }, botsRoot);
+    const failRes = await setupEngineerBot({ orca: failingOrca, home }, "Work Engineer", { repo: "example-owner/work-app" }, botsRoot);
     assert.equal(failRes.clydeReady, false, "clydeReady must be false when dedicated slot bridge failed");
     assert.match(failRes.connectError ?? "", /read-only/i);
     assert.match(failRes.text, /dedicated slot bridge failed:.*read-only/i, "must surface bridge attach failure instead of silently claiming ready");
@@ -364,7 +364,7 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
     // Broken / needs-signin inherited tool + connectError must report NOT READY (not "shared inherited tool only")!
     const brokenInheritedOrca = async (args: string[]) => {
       if (args[0] === "bot" && args[1] === "list") {
-        return { ok: true as const, result: { bots: [{ id: "a289f9f9-test", name: "Paperweight Engineer", agent: "codex" }] } };
+        return { ok: true as const, result: { bots: [{ id: "a289f9f9-test", name: "Work Engineer", agent: "codex" }] } };
       }
       if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
         return { ok: true as const, result: { agent: "codex", own: [], inherited: [{ name: "clyde", signIn: { state: "signed-out" } }], hostMcpServers: false, problems: {} } };
@@ -374,7 +374,7 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
       }
       return { ok: false as const, sure: true, error: `unexpected: ${args.join(" ")}` };
     };
-    const brokenInheritedRes = await setupEngineerBot({ orca: brokenInheritedOrca, home }, "Paperweight Engineer", { repo: "gewenyu99/paperweight" }, botsRoot);
+    const brokenInheritedRes = await setupEngineerBot({ orca: brokenInheritedOrca, home }, "Work Engineer", { repo: "example-owner/work-app" }, botsRoot);
     assert.equal(brokenInheritedRes.clydeReady, false);
     assert.match(brokenInheritedRes.text, /Clyde connection: NOT READY/);
     assert.doesNotMatch(brokenInheritedRes.text, /shared inherited tool only/);
@@ -420,7 +420,7 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
     // If bot tools add succeeds but re-read still returns via:inherited, never print "own tool clyde ... rather than inherited host clyde"!
     const staleRereadOrca = async (args: string[]) => {
       if (args[0] === "bot" && args[1] === "list") {
-        return { ok: true as const, result: { bots: [{ id: "a289f9f9-test", name: "Paperweight Engineer", agent: "codex" }] } };
+        return { ok: true as const, result: { bots: [{ id: "a289f9f9-test", name: "Work Engineer", agent: "codex" }] } };
       }
       if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
         return { ok: true as const, result: { agent: "codex", own: [], inherited: [{ name: "clyde" }], hostMcpServers: false, problems: {} } };
@@ -430,7 +430,7 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
       }
       return { ok: false as const, sure: true, error: `unexpected: ${args.join(" ")}` };
     };
-    const staleRes = await setupEngineerBot({ orca: staleRereadOrca, home }, "Paperweight Engineer", { repo: "gewenyu99/paperweight" }, botsRoot);
+    const staleRes = await setupEngineerBot({ orca: staleRereadOrca, home }, "Work Engineer", { repo: "example-owner/work-app" }, botsRoot);
     assert.doesNotMatch(staleRes.text, /own tool clyde/i);
     assert.equal(staleRes.clydeTool, undefined);
     assert.equal(staleRes.clydeSlot, undefined);

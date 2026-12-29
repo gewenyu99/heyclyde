@@ -86,7 +86,7 @@ const RULES: Rule[] = [
   ["gitlab-token", /\bglpat-[A-Za-z0-9_-]{20,}/g],
   ["slack-token", /\bxox[abprs]-[A-Za-z0-9-]{10,}/g],
   ["aws-key", /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
-  ["google-key", /\bAIza[0-9A-Za-z_-]{35}\b/g],
+  ["google-key", /\b(?:AIza[0-9A-Za-z_-]{35,}|AQ\.[0-9A-Za-z_-]{30,})/g],
   ["stripe-key", /\b(?:rk|pk|sk)_(?:live|test)_[A-Za-z0-9]{16,}/g],
   ["jwt", /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g],
   ["bearer-token", /\b(Bearer\s{1,9})([A-Za-z0-9._~+/-]{20,}=*)/g],

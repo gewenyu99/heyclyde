@@ -138,3 +138,18 @@ Deno.test('a key Gemini quotes is redacted wherever the alert cuts its words', a
     })
   }
 })
+
+Deno.test('every form of Google key is redacted wherever the alert cuts its words', async () => {
+  for (const key of ['AIza' + 'k'.repeat(34) + '-', 'AQ.' + 'k'.repeat(48), 'AQ.' + 'k'.repeat(47) + '-']) {
+    for (const quote of ['', "'", '"']) {
+      for (const pad of [100, 138, 139, 150, 165, 176, 190]) {
+        await bed({ gemini: { status: 403, body: { error: { message: `${'w'.repeat(pad)} ${quote}${key}${quote} is suspended.` } } } }, async ({ told, deps }) => {
+          await screen('A plain note.', deps)
+          assert.equal(told.length, 1)
+          assert.doesNotMatch(told[0], /AIza|AQ\.|kkk/, `after ${pad} characters: ${told[0]}`)
+          if (pad <= 150) assert.match(told[0], /\[redacted:google-key\]/, `after ${pad} characters`)
+        })
+      }
+    }
+  }
+})

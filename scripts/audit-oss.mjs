@@ -27,7 +27,7 @@ const SECRET_RULES = [
   { id: "gitlab-token", re: /\bglpat-[A-Za-z0-9_-]{16,}/g },
   { id: "slack-token", re: /\bxox[abprs]-[A-Za-z0-9-]{10,}/g },
   { id: "aws-key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
-  { id: "google-key", re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { id: "google-key", re: /\b(?:AIza[0-9A-Za-z_-]{35,}|AQ\.[0-9A-Za-z_-]{30,})/g },
   { id: "stripe-key", re: /\b(?:rk|pk|sk)_(?:live|test)_[A-Za-z0-9]{16,}/g },
   { id: "jwt-token", re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g },
   { id: "db-url-cred", re: /\b(?:postgres(?:ql)?|mysql|mariadb|libsql):\/\/[^:\s/]+:(?!pass(?:word)?@|example@|\$\{)[^@\s]{3,}@/gi },

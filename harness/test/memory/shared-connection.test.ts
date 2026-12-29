@@ -853,47 +853,47 @@ test('Q129-9: two real Orca bot bridge subprocesses share one Clyde connection i
   }
 })
 
-// Item 49 / Clyde #129: a bot sharing a machine's Clyde connection with a host work agent (e.g. bgyy Engineer sharing
+// Item 49 / Clyde #129: a bot sharing a machine's Clyde connection with a host work agent (e.g. studio Engineer sharing
 // mac-studio Codex with work-context codex-studio) must NOT inherit the host work identity, must register as its own
 // personal bot, save its personal result note, and close its own quest via complete_quest WITHOUT loosening read permissions.
 test('Q129-10 (Item 49): personal bot on shared connection closes its own quest without inheriting host work agent or loosening read walls', { skip: SKIP }, async () => {
-  const dev = `q129-bgyy-host-${nonce()}`
+  const dev = `q129-studio-host-${nonce()}`
   const tok = newDevice(dev)
   const hostWorkName = `q129-codex-studio-${nonce()}`
-  const botPersonalName = `q129-bgyy-eng-${nonce()}`
-  const botSlot = `orca-bot-${sha(`bgyy-uuid-${dev}`).slice(0, 16)}`
+  const botPersonalName = `q129-studio-eng-${nonce()}`
+  const botSlot = `orca-bot-${sha(`studio-uuid-${dev}`).slice(0, 16)}`
 
   // 1. Host Codex CLI is already registered as a WORK agent (context: 'work') on (dev, 'codex-mcp-client').
   const hostSess = await registerBot(tok, 'codex-mcp-client', {
     name: hostWorkName, context: 'work', surface: 'Codex desktop', description: 'Host work Codex agent.',
   })
 
-  // 2. bgyy Engineer opens its first chat on the SAME device token & codex-mcp-client with its own X-Clyde-Slot.
+  // 2. studio Engineer opens its first chat on the SAME device token & codex-mcp-client with its own X-Clyde-Slot.
   // Before #129, it silently inherited hostWorkName (work) and hit "Entry ... is outside your permissions." on complete_quest!
   const botFirst = await open(tok, 'codex-mcp-client', { slot: botSlot })
   assert.equal(agentOf(botFirst.id), null, 'personal bot must NOT inherit host work agent codex-studio')
   assert.equal((await botFirst.send('recall', { query: 'oolong' })).blocks.length, 2, 'bot hears NUDGE until it registers')
 
-  // 3. bgyy Engineer registers ONCE as its own personal bot for gewenyu99/bgyy.
+  // 3. studio Engineer registers ONCE as its own personal bot for example-owner/studio-app.
   const reg = await botFirst.send('register_agent', {
-    name: botPersonalName, context: 'personal', surface: 'codex', description: 'bgyy Engineer for gewenyu99/bgyy.',
-    projects: ['gewenyu99/bgyy'],
+    name: botPersonalName, context: 'personal', surface: 'codex', description: 'studio Engineer for example-owner/studio-app.',
+    projects: ['example-owner/studio-app'],
   })
   assert.equal(reg.error, false, reg.text)
 
-  // 4. On a brand-new chat (reconnect), bgyy Engineer auto-binds to botPersonalName (personal), while host keeps hostWorkName (work).
+  // 4. On a brand-new chat (reconnect), studio Engineer auto-binds to botPersonalName (personal), while host keeps hostWorkName (work).
   const botChat = await open(tok, 'codex-mcp-client', { slot: botSlot })
   const hostChat = await open(tok, 'codex-mcp-client')
   assert.equal(agentOf(botChat.id), botPersonalName)
   assert.equal(agentOf(hostChat.id), hostWorkName)
 
-  // 5. Post a personal gewenyu99/bgyy quest; bgyy Engineer claims it, saves its personal result note, and completes it!
+  // 5. Post a personal example-owner/studio-app quest; studio Engineer claims it, saves its personal result note, and completes it!
   const posted = await botChat.send('post_quest', {
-    title: `gewenyu99/bgyy Day 6 choices ${nonce()}`,
+    title: `example-owner/studio-app Day 6 choices ${nonce()}`,
     brief: 'Show winning Day 6 choices during normal play.',
     done_when: 'Verified on main.',
     context: 'personal',
-    project: 'gewenyu99/bgyy',
+    project: 'example-owner/studio-app',
   })
   assert.equal(posted.error, false, posted.text)
   const qid = questIdOf(posted.text)
@@ -901,11 +901,11 @@ test('Q129-10 (Item 49): personal bot on shared connection closes its own quest 
   assert.equal(claimed.error, false, claimed.text)
 
   const secretPersonal = marker()
-  const resultNote = await botChat.send('remember', note(`bgyy Day 6 merged ${nonce()}`, {
+  const resultNote = await botChat.send('remember', note(`studio Day 6 merged ${nonce()}`, {
     body: `Verified Day 6 fix ${secretPersonal}.`,
     context: 'personal',
     transferability: 'project',
-    project_slug: 'gewenyu99/bgyy',
+    project_slug: 'example-owner/studio-app',
   }))
   assert.equal(resultNote.error, false, resultNote.text)
   const resultEntryId = idOf(resultNote.text)
@@ -926,7 +926,7 @@ test('Q129-10 (Item 49): personal bot on shared connection closes its own quest 
   )
 
   // 6. Hard security proof (Item 49): cross-realm read permissions are NOT loosened!
-  // Host work agent STILL cannot read bgyy's personal entry and STILL gets "Entry ... is outside your permissions." if it cites it!
+  // Host work agent STILL cannot read studio's personal entry and STILL gets "Entry ... is outside your permissions." if it cites it!
   const workRead = await hostChat.send('get_entry', { id: resultEntryId })
   assert.ok(!workRead.text.includes(secretPersonal), `work agent must NOT read personal entry: ${workRead.text}`)
   const workRecall = await hostChat.send('recall', { query: secretPersonal })
@@ -956,13 +956,13 @@ test('Q129-11: register_agent receipt echoes scope flags & slot, and tells the t
     context: 'personal',
     surface: 'codex',
     description: 'Scoped bot.',
-    projects: ['gewenyu99/bgyy'],
+    projects: ['example-owner/studio-app'],
     strict_projects: true,
     computer: 'mac-studio',
     type: 'coding',
   })
   assert.equal(rSlotted.error, false, rSlotted.text)
-  assert.match(rSlotted.text, /projects gewenyu99\/bgyy \(strict\)/, rSlotted.text)
+  assert.match(rSlotted.text, /projects example-owner\/studio-app \(strict\)/, rSlotted.text)
   assert.match(rSlotted.text, /type coding/, rSlotted.text)
   assert.match(rSlotted.text, /computer mac-studio/, rSlotted.text)
   assert.match(rSlotted.text, new RegExp(`slot ${slotA}`), rSlotted.text)
@@ -992,7 +992,7 @@ test('Q129-11: register_agent receipt echoes scope flags & slot, and tells the t
     description: 'Updated description only.',
   })
   assert.equal(rSlottedAgain.error, false, rSlottedAgain.text)
-  assert.match(rSlottedAgain.text, /projects gewenyu99\/bgyy \(strict\)/, rSlottedAgain.text)
+  assert.match(rSlottedAgain.text, /projects example-owner\/studio-app \(strict\)/, rSlottedAgain.text)
 
   // 4. Two distinct sessions sharing the SAME explicit slot -> receipt says "This slot is shared" (not "use a dedicated slot").
   const sSlotted2 = await open(tok, 'codex-mcp-client', { slot: slotA })

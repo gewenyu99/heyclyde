@@ -203,3 +203,54 @@ Deno.test('a long text is redacted in linear time', () => {
     assert.ok(ms < 2000, `${JSON.stringify(unit)} took ${Math.round(ms)} ms`)
   }
 })
+
+// Made up, and joined here so no file holds anything shaped like a key.
+const GOOGLE_KEYS = [
+  'AIza' + 'k'.repeat(35),
+  'AIza' + 'k'.repeat(34) + '-',
+  'AIza' + 'k'.repeat(34) + '_',
+  'AIza' + 'k'.repeat(32) + '---',
+  'AQ.' + 'z'.repeat(48),
+  'AQ.' + 'z'.repeat(47) + '-',
+  'AQ.' + 'Ab8_z-'.repeat(8),
+]
+
+Deno.test('a Google key is redacted whole, bare or quoted, whatever character it ends in', () => {
+  const missed: string[] = []
+  for (const key of GOOGLE_KEYS) {
+    const mark = '[redacted:google-key]'
+    for (const [before, after] of [['', ''], ['The key ', ' is suspended.'], ["'", "'"], ['"', '"'], ['`', '`'], ['(', ').'], ['{"error":"', '"}'], ['at-', ''], ['', '\n'], ['', ', then']]) {
+      const [out, kinds] = redactText(before + key + after)
+      if (out !== before + mark + after || kinds.join() !== 'google-key') missed.push(`${before}${key}${after}  ->  ${out}`)
+    }
+    // Text joined on with a hyphen can't be told from the key, so it goes too.
+    if (redactText(`${key}-prod`)[0] !== mark) missed.push(`${key}-prod`)
+    if (redactText(`https://example.com/v1?key=${key}&x=1`)[0] !== `https://example.com/v1?key=${mark}&x=1`) missed.push(`?key=${key}`)
+    // Around the 200 characters an alert quotes.
+    for (const pad of [150, 165, 196, 199, 200, 201]) {
+      const out = redactText(`${'w'.repeat(pad)} '${key}' is suspended.`)[0]
+      if (out !== `${'w'.repeat(pad)} '${mark}' is suspended.`) missed.push(`${key} after ${pad} characters  ->  ${out}`)
+    }
+    assert.deepEqual(redactText(mark), [mark, []])
+  }
+  assert.deepEqual(missed, [])
+})
+
+Deno.test('text that only starts like a Google key stays as it is', () => {
+  const plain = [
+    'A key can start with "AQ." or with "AIza".', 'AQ.', 'AQ.123', 'AQ.short_id', 'See the FAQ.', `FAQ.${'z'.repeat(48)}`, 'AQ. ' + 'word '.repeat(20),
+    `AQ.${'z'.repeat(29)}`, `AIza${'k'.repeat(34)}`, `xAIza${'k'.repeat(35)}`,
+    '7b0e8a52-3f0d-4b8e-9d51-0c2a4f6e8b13', 'P1_MARK_a1b2c3d4e5f6', 'P2_MARK_f6e5d4c3b2a1', 'Rehearsal P1_MARK_a1b2c3d4e5f6, then P2_MARK_f6e5d4c3b2a1.',
+  ]
+  for (const text of plain) assert.deepEqual(redactText(text), [text, []])
+})
+
+Deno.test('a long text that nearly holds Google keys is redacted in linear time', () => {
+  for (const unit of ['AIza', 'AIza ', 'AQ.', '-AQ.', '-AIza', `AQ.${'z'.repeat(29)} `, `AIza${'k'.repeat(34)} `, '-']) {
+    const text = unit.repeat(Math.ceil(1_000_000 / unit.length))
+    const started = performance.now()
+    redactText(text)
+    const ms = performance.now() - started
+    assert.ok(ms < 2000, `${JSON.stringify(unit)} took ${Math.round(ms)} ms`)
+  }
+})
