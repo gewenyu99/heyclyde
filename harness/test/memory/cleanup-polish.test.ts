@@ -56,7 +56,7 @@ async function slowly(first: string, then: string, seconds = 3) {
   return work
 }
 const TABLES = ['redact_tombstone', 'forgotten_entry', 'amnestic_mask', 'source', 'entry', 'link', 'blob', 'entry_blob', 'entry_provenance', 'mcp_session', 'retrieval', 'feedback', 'message', 'quest', 'quest_note', 'quest_blob']
-const backup = async (o: Owner) => (await bed.backup(BACKUP, TABLES)).filter((l) => JSON.parse(l).row.owner_id === o.id)
+const backup = async (o: Owner) => (await bed.backup(memory.adminToken, TABLES)).filter((l) => JSON.parse(l).row.owner_id === o.id)
 const isLedger = (l: string) => /^\{"table":"(redact_tombstone|forgotten_entry|amnestic_mask)"/.test(l)
 /** Empties the owner's memory and loads these backups, each part in calls of its own. */
 async function restore(o: Owner, ...parts: string[][]) {

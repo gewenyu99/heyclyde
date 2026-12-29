@@ -1,7 +1,7 @@
 // R65 (#70): complete account deletion (DELETE /me) and 90-day lapsed-account lifecycle (day 60 + day 83 emails, day 90+ delete).
 import { forgetOwners } from "../auth.ts";
 import { removeOwner as removeOwnerBlobs } from "../blobs.ts";
-import { root, secret, sql, wen } from "../db.ts";
+import { root, type Row, secret, type Sql, sql, wen } from "../db.ts";
 import { sha256 } from "../embed.ts";
 import { forgetGraph } from "../search.ts";
 import { forget } from "./entitlement.ts";
@@ -67,6 +67,37 @@ export const OWNED_DELETE_ORDER = [
 
 export class OwnerProtectedError extends Error {}
 
+/** Marks the subscription an owner's entitlement names as one to end, in the transaction that stops using it. A row an invite
+ * wrote over a subscription no longer says whose it was, so its last webhook does. Returns the subscription, for cancelWanted. */
+export async function wantCancel(tx: Sql, owner: string): Promise<string | null> {
+  const [r] = await tx`insert into memory.billing_action (provider, action, target)
+    select p.name, 'cancel_wanted', e.subscription_id from memory.entitlement e
+    cross join lateral (select case when e.provider <> 'invite' then e.provider else (select b.provider from memory.billing_event b
+      where b.owner_id = e.owner_id order by b.received_at desc limit 1) end as name) p
+    where e.owner_id = ${owner}::uuid and btrim(e.subscription_id) <> '' and p.name = any(${Object.keys(PROVIDERS)}) and not e.cancel_at_period_end
+      and (e.state in ('paid', 'past_due', 'pending') or (e.provider = 'invite' and e.state = 'comp'))
+    on conflict (provider, action, target) do update set target = excluded.target returning target`;
+  return r?.target ?? null;
+}
+
+/** Ends the subscriptions marked so, or the one named. One whose provider doesn't answer, or isn't set up, keeps its mark for the next hour's
+ * run (POST /billing/guard). Never throws: what the person asked for is done already. */
+export async function cancelWanted(only: string | null = null): Promise<void> {
+  const rows = await root`select provider, target from memory.billing_action where action = 'cancel_wanted'
+      and (${only}::text is null or target = ${only}) order by done_at`
+    .catch((e): Row[] => (console.error("subscriptions to end:", e), []));
+  for (const r of rows) {
+    try {
+      const p = PROVIDERS[r.provider];
+      if (!p || !(await p.configured())) continue;
+      await p.cancel(r.target);
+      await root`delete from memory.billing_action where provider = ${r.provider} and action = 'cancel_wanted' and target = ${r.target}`;
+    } catch (e) {
+      console.error(`ending subscription ${r.target}:`, e);
+    }
+  }
+}
+
 async function deleteAuthUser(owner: string) {
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
   if (serviceKey && Deno.env.get("SUPABASE_URL")) {
@@ -90,32 +121,27 @@ export async function deleteOwnerAccount(owner: string, actor = "owner"): Promis
     throw new OwnerProtectedError("The primary system owner account cannot be deleted.");
   }
 
-  // End an active subscription at the merchant before wiping local account and entitlement rows.
-  const [liveEnt] = await root`select provider, subscription_id, state, cancel_at_period_end
-    from memory.entitlement where owner_id = ${owner}::uuid`;
-  const liveSub = typeof liveEnt?.subscription_id === "string" ? liveEnt.subscription_id.trim() : "";
-  if (liveSub && (liveEnt.state === "paid" || liveEnt.state === "past_due") && !liveEnt.cancel_at_period_end) {
-    const p = PROVIDERS[String(liveEnt.provider ?? "")];
-    if (p && await p.configured()) {
-      await p.cancel(liveSub);
-    }
-  }
-
   await removeOwnerBlobs(owner);
   const hashPrefix = (await sha256(owner)).slice(0, 12);
 
-  await root.begin(async (tx) => {
+  const ending = await root.begin(async (tx) => {
     const [acct] = await tx`select email from memory.account where owner_id = ${owner}::uuid`;
     const [ent] = await tx`select subscription_id from memory.entitlement where owner_id = ${owner}::uuid`;
     const email = typeof acct?.email === "string" && acct.email.trim() ? acct.email.trim().toLowerCase() : null;
     const subId = typeof ent?.subscription_id === "string" && ent.subscription_id.trim() ? ent.subscription_id.trim() : null;
+    // The person keeps their free seat and this month's use, by a keyed hash of the address. A request under way can't bring
+    // the account back.
+    await tx`select memory.leave_account(${owner}::uuid)`;
+    // The mark outlives the account, so the subscription ends even if the provider doesn't answer now.
+    const ending = await wantCancel(tx, owner);
     for (const table of OWNED_DELETE_ORDER) {
       await tx`delete from ${tx("memory." + table)} where owner_id = ${owner}::uuid`;
     }
     await tx`delete from memory.billing_event where owner_id = ${owner}::uuid`;
     // A partner invite's redemption holds the owner's id and email. The invite keeps its use count.
     await tx`delete from memory.invite_redemption where owner_id = ${owner}::uuid`;
-    await tx`delete from memory.billing_action where target = ${owner} or target like ${owner + ":%"} or (${subId}::text is not null and target = ${subId})`;
+    await tx`delete from memory.billing_action where action <> 'cancel_wanted'
+      and (target = ${owner} or target like ${owner + ":%"} or (${subId}::text is not null and target = ${subId}))`;
     if (email) {
       // Scrub PII while keeping hourly IP rate-limit rows intact until their 24h TTL expires.
       await tx`update memory.signup_attempt set email = ${"deleted:" + hashPrefix} where lower(email) = ${email}`;
@@ -127,8 +153,10 @@ export async function deleteOwnerAccount(owner: string, actor = "owner"): Promis
       await tx`insert into memory.admin_audit (owner_id, action, target, before, after, actor)
         values (${systemOwner}::uuid, 'account_delete', ${"account:" + hashPrefix}, null, null, ${actor})`;
     }
+    return ending;
   });
 
+  if (ending) await cancelWanted(ending);
   await deleteAuthUser(owner);
   forget(owner);
   forgetOwners();
@@ -142,13 +170,13 @@ async function sendLapseNotice(apiKey: string, email: string, day: 60 | 83) {
   const body = day === 60
     ? [
       "Your Clyde subscription lapsed 60 days ago.",
-      "Your notes and files are still safe to read and export at https://heyclyde.me/settings, or you can resubscribe at https://heyclyde.me/usage.",
+      "Your notes are still there to read at https://heyclyde.me/memories. For a copy of your notes and files, or to ask to keep the account, email support@heyclyde.me from this address.",
       "If nothing changes, Clyde will delete your account and stored data 90 days after lapse.",
     ].join("\n\n")
     : [
       "Final reminder: your Clyde subscription lapsed 83 days ago.",
       "In 7 days, your Clyde account, notes, files, and sign-in record will be permanently deleted.",
-      "Export your data now at https://heyclyde.me/settings or renew at https://heyclyde.me/usage.",
+      "For a copy of your notes and files, or to ask to keep the account, email support@heyclyde.me from this address before then.",
     ].join("\n\n");
   const r = await fetch(`${RESEND_URL()}/emails`, {
     method: "POST",
@@ -160,7 +188,8 @@ async function sendLapseNotice(apiKey: string, email: string, day: 60 | 83) {
   if (!r.ok) throw new Error(`Resend answered ${r.status}`);
 }
 
-/** Daily job (POST /billing/lapse): sends day-60 and day-83 emails for lapsed accounts, and deletes after 90 days. */
+/** Daily job (POST /billing/lapse): sends day-60 and day-83 emails for lapsed accounts, and deletes after 90 days. Someone back
+ * on a free seat still uses Clyde, so neither happens to them. */
 export async function runLapseCleanup(): Promise<{ warned_60: number; warned_83: number; deleted: number; errors: number }> {
   const resendKey = await secret("resend_api_key");
   const rows = await root`select e.owner_id, a.email, e.lapsed_at,
@@ -168,7 +197,7 @@ export async function runLapseCleanup(): Promise<{ warned_60: number; warned_83:
       extract(epoch from (now() - e.lapsed_at)) / 86400.0 as age_days
     from memory.entitlement e
     join memory.account a on a.owner_id = e.owner_id
-    where e.state = 'lapsed' and e.lapsed_at is not null
+    where e.state = 'lapsed' and e.lapsed_at is not null and not a.free_slot
     order by e.lapsed_at asc`;
 
   let warned_60 = 0, warned_83 = 0, deleted = 0, errors = 0;

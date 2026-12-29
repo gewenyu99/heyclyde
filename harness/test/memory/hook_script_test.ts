@@ -270,7 +270,7 @@ Deno.test('changed scope after recall, no save line on prompts, and one Stop che
       assert.match(also, /scope.*information/s)
       assert.doesNotMatch(also, /final reply/)
       const sw = call(submit, { prompt: 'Switch to billing', lastUserInput: 'Switch to billing' })
-      assert.match(sw, /recall comes first/)
+      assert.match(sw, /new task\. Call Clyde recall first/)
       assert.doesNotMatch(sw, /final reply/)
       call(post, { tool_name: 'mcp__clyde__recall' })
       assert.doesNotMatch(call(stop, {}), /remember/, `${client}: a turn that only recalled is not held`)

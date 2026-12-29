@@ -1,6 +1,6 @@
 /** Tier 3 support: the memory Edge Function under deno, on schema memory rebuilt from the migrations and the made-up tea vault. */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, readdirSync } from 'node:fs'
 import http from 'node:http'
 import { randomBytes } from 'node:crypto'
 import net from 'node:net'
@@ -50,8 +50,8 @@ export function apply(file: string): void {
 
 /** Slice 1's hardening of access groups run again, with what the later migrations put over it. */
 export function reapplyHardening(): void {
-  apply('20261229000000_harden_access_groups_slice1.sql')
-  apply('20261229120000_amnestics_forget_redact_v4.sql')
+  const files = readdirSync(join(import.meta.dirname, '../../../memory/supabase/migrations')).filter((f) => f.endsWith('.sql')).sort()
+  for (const file of files.slice(files.indexOf('20261229000000_harden_access_groups_slice1.sql'))) apply(file)
 }
 
 /** One migration from before access groups run again. deliver_legacy's argument in it is called readers, which it can only be while
@@ -72,6 +72,15 @@ export function resetDatabase(until?: string): void {
 /** Several statements in one round trip, as postgres. */
 export function exec(statements: string): void {
   database(['exec', statements])
+}
+
+/** For suites about something else: everyone who turns up counts as having come through Clyde's own sign-up, and there are
+ * seats for all of them. seats.test.ts covers the ten seats and who may take one. */
+export function seatsForAll(seats = 1000): void {
+  exec(`create or replace function memory.test_checked() returns trigger language plpgsql as $$ begin new.checked := true; return new; end $$;
+    drop trigger if exists test_checked on memory.account;
+    create trigger test_checked before insert on memory.account for each row execute function memory.test_checked();
+    update memory.plan set seats = ${seats} where id = 'free';`)
 }
 
 /** The same in a session of its own that this test doesn't wait for, such as one that holds a lock. `done` settles when it ends. */
@@ -101,7 +110,7 @@ export function purge(): { ms: number; result: unknown } {
   return JSON.parse(database(['purge']))
 }
 
-function freePort(): Promise<number> {
+export function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const s = net.createServer()
     s.once('error', reject)
@@ -175,6 +184,8 @@ export async function startRealMemory(extraEnv: Record<string, string> = {}, opt
     ...process.env, SUPABASE_DB_URL: DATABASE_URL, DENO_SERVE_ADDRESS: `tcp:127.0.0.1:${port}`, MEMORY_OPENAI_URL: openai.url, MEMORY_GEMINI_URL: openai.geminiUrl,
     // R88 splits the judge's call on half the recalls. Here none, unless a test asks, so a test can count calls.
     MEMORY_JUDGE_SPLIT_SHARE: '0',
+    // Where the installer signs in: heyclyde.me's own calls, and here the fake, unless a test puts the Worker there.
+    MEMORY_SITE_AUTH_URL: `${auth.url}/auth/v1`,
     SUPABASE_URL: auth.url, SUPABASE_ANON_KEY: 'fake-anon-key', MEMORY_TURNSTILE_URL: turnstile.url, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
     ...(serviceKey ? { SUPABASE_SERVICE_ROLE_KEY: serviceKey, MEMORY_STORAGE_TIMEOUT_MS: '2000' } : {}), ...extraEnv,
   }

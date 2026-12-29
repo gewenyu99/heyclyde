@@ -14,19 +14,28 @@ CFG = Path.home() / ".config/memory"
 
 
 def get(path, token_file):
+    return fetch(path, token_file)[0]
+
+
+def fetch(path, token_file):
     req = urllib.request.Request(URL + path, headers={"Authorization": "Bearer " + (CFG / token_file).read_text().strip()})
     with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read().decode()
+        return r.read().decode(), r.headers
 
 
 def table(name):
-    rows, offset = [], 0
+    rows, passed, at = [], 0, "offset=0"
     while True:
-        page = [json.loads(l)["row"] for l in get(f"/export?table={name}&offset={offset}", "backup-token").splitlines() if l]
+        body, headers = fetch(f"/export?table={name}&{at}", "backup-token")
+        page = [json.loads(l)["row"] for l in body.split("\n") if l]
         rows += page
-        offset += len(page)
-        if len(page) < (20 if name == "blob" else 2000):
+        # Rows a redact left out still count, so a page that is short of them isn't the last.
+        n = int(headers.get("x-rows") or len(page))
+        passed += n
+        # A page is cut by bytes as well as rows, so a short page only ends the table when it wasn't cut.
+        if not n or (n < 2000 and not headers.get("x-truncated")):
             return rows
+        at = f"after={headers['x-next']}" if headers.get("x-next") else f"offset={passed}"
 
 
 def main(out):

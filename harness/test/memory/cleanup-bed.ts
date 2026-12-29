@@ -143,7 +143,7 @@ export function bedOf(memory: RealMemory) {
     return found
   }
 
-  /** One /export table's rows of one owner, with the backup token. */
+  /** Every row of these tables through /export. The admin token gets everybody's, the backup token the owner's own. */
   async function backup(token: string, tables: string[]) {
     const lines: string[] = []
     for (const table of tables) {
@@ -152,8 +152,10 @@ export function bedOf(memory: RealMemory) {
         assert.equal(r.status, 200, r.text)
         const rows = r.text.split('\n').filter(Boolean)
         lines.push(...rows)
-        offset += rows.length
-        if (!rows.length || (!r.headers['x-truncated'] && rows.length < 500)) break
+        // Lines a redact withholds still count, so the next page starts after them.
+        const passed = Number(r.headers['x-rows'])
+        offset += passed
+        if (!passed || (!r.headers['x-truncated'] && passed < 500)) break
       }
     }
     exec(`delete from memory.setting where name = 'export_active_until'`)

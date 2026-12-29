@@ -7,10 +7,10 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
-import { cookiePair, extractAllow, jwt, submitAllow } from './auth.ts'
+import { cookiePair, extractAllow, jwt, startedSignIn, submitAllow } from './auth.ts'
 import { bearer, nonce } from './bed.ts'
 import { putSecret, setSetting, sha } from './billing.ts'
-import { exec, SKIP, sql, startRealMemory, startSibling, TURNSTILE_SECRET, type RealMemory } from './server.ts'
+import { exec, seatsForAll, SKIP, sql, startRealMemory, startSibling, TURNSTILE_SECRET, type RealMemory } from './server.ts'
 
 const PROXY = `proxy-${nonce()}`
 let memory: RealMemory
@@ -20,6 +20,7 @@ before(async () => {
   memory = await startRealMemory()
   setSetting('open_signup', 'on')
   setSetting('proxy_secret_sha256', sha(PROXY))
+  seatsForAll()
 })
 
 after(async () => {
@@ -52,9 +53,11 @@ test('R54: region block', { skip: SKIP }, async () => {
 })
 
 test('R54: slot 1,000 is taken once', { skip: SKIP }, async () => {
-  exec(`update memory.account set free_slot = false;
+  // The count is of people given a seat, not of accounts that hold one.
+  exec(`update memory.account set free_slot = false; delete from memory.free_seat;
     insert into memory.account (owner_id, email, email_confirmed, free_slot)
     select gen_random_uuid(), 'held-' || g || '-${nonce()}@example.com', true, true from generate_series(1, 2) g;
+    insert into memory.free_seat (person, owner_id) select memory.person_of(email), owner_id from memory.account where free_slot;
     update memory.plan set seats = 3 where id = 'free';`)
   try {
     const ids = Array.from({ length: 5 }, () => randomUUID())
@@ -125,10 +128,11 @@ test('R54: store callbacks', { skip: SKIP }, async () => {
     const auth = `auth-${nonce()}`, who = email()
     memory.auth.signIns[`code-${auth}`] = who
     memory.auth.authorizations[auth] = { redirect_uri, client: { id: `client-${nonce()}`, name: 'App' } }
-    exec(`insert into memory.oauth_consent (authorization_id, code_verifier) values ('${auth}', 'verifier-${nonce()}');`)
+    const started = await startedSignIn(auth, `verifier-${nonce()}`)
+    exec(started.row)
     const r = await request('GET', `${memory.url}/oauth/approve?authorization_id=${auth}&code=code-${auth}`, { timeoutMs: 30_000 })
     if (r.status !== 200) return r
-    return await submitAllow(memory.url, r, auth)
+    return await submitAllow(memory.url, r, auth, { code: started.code })
   }
   for (const uri of ['https://claude.ai/api/mcp/auth_callback', 'http://127.0.0.1:53111/callback',
     'https://chatgpt.com/connector_platform_oauth_redirect', 'https://chat.openai.com/connector_platform_oauth_redirect',
@@ -171,13 +175,14 @@ test('R54: a closed door says so', { skip: SKIP }, async () => {
   }
 })
 
-/** The bind and the cookie /oauth/provider gave this browser, read off its 302. */
+/** The bind and the cookies /oauth/provider gave this browser, read off its 302: cookie holds them all, own the binding's. */
 function bound(res: { headers: Record<string, any> }) {
-  const set = ([] as string[]).concat(res.headers['set-cookie'] ?? [])[0] ?? ''
-  const cookie = /^(__Host-clyde_oauth=[^;]+)/.exec(set)?.[1] ?? ''
+  const all = ([] as string[]).concat(res.headers['set-cookie'] ?? [])
+  const set = all.find((c) => c.startsWith('__Host-clyde_oauth_')) ?? ''
+  const own = set.split(';', 1)[0], window = cookiePair(res.headers, '__Host-clyde_start')
   const to = new URL(String(res.headers.location))
   const bind = new URL(String(to.searchParams.get('redirect_to'))).searchParams.get('bind') ?? ''
-  return { bind, cookie, set }
+  return { bind, cookie: `${own}; ${window}`, own, window, set }
 }
 
 test('R54/R55: /oauth/provider and CSP-safe 303 direct wait redirect', { skip: SKIP }, async () => {
@@ -191,25 +196,25 @@ test('R54/R55: /oauth/provider and CSP-safe 303 direct wait redirect', { skip: S
     assert.equal(ok.status, 302, ok.text)
     assert.match(String(ok.headers.location), /\/auth\/v1\/authorize\?provider=google&redirect_to=.*direct%3D1/)
 
+    const { bind, cookie, window } = bound(ok)
     const bad = await request('GET', `${sibling.url}/oauth/provider?authorization_id=${authId}&provider=twitter`, {
-      headers: proxied('US'), timeoutMs: 30_000,
+      headers: { ...proxied('US'), cookie }, timeoutMs: 30_000,
     })
     assert.equal(bad.status, 400, bad.text)
 
     const disabled = await request('GET', `${sibling.url}/oauth/provider?authorization_id=${authId}&provider=github`, {
-      headers: proxied('US'), timeoutMs: 30_000,
+      headers: { ...proxied('US'), cookie }, timeoutMs: 30_000,
     })
     assert.equal(disabled.status, 400, disabled.text)
 
     const blocked = await request('GET', `${sibling.url}/oauth/provider?authorization_id=${authId}&provider=google`, {
-      headers: proxied('DE'), timeoutMs: 30_000,
+      headers: { ...proxied('DE'), cookie }, timeoutMs: 30_000,
     })
     assert.equal(blocked.status, 451, blocked.text)
 
     const who = email()
     memory.auth.signIns[`code-${authId}`] = who
     memory.auth.authorizations[authId] = { redirect_uri: 'https://platform.openai.com/oauth/callback', client: { id: 'openai-test', name: 'ChatGPT' } }
-    const { bind, cookie } = bound(ok)
     const prompt = await request('GET', `${sibling.url}/oauth/approve?authorization_id=${authId}&direct=1&bind=${bind}&code=code-${authId}`, {
       headers: { ...proxied('US'), accept: 'application/json', cookie }, timeoutMs: 30_000,
     })
@@ -219,7 +224,7 @@ test('R54/R55: /oauth/provider and CSP-safe 303 direct wait redirect', { skip: S
     assert.equal(direct.status, 303, direct.text)
     assert.equal(direct.headers.location, `/oauth/wait?authorization_id=${authId}`)
 
-    const waited = await request('GET', `${sibling.url}/oauth/wait?authorization_id=${authId}`, { timeoutMs: 30_000 })
+    const waited = await request('GET', `${sibling.url}/oauth/wait?authorization_id=${authId}`, { headers: { cookie: window }, timeoutMs: 30_000 })
     assert.equal(waited.status, 302, waited.text)
     assert.match(String(waited.headers.location), /^https:\/\/platform\.openai\.com\/oauth\/callback\?code=/)
   } finally {
@@ -243,7 +248,7 @@ test('provider sign-in: bound to the starting browser, with denial, expiry, mism
     headers: { ...proxied('US'), accept: 'application/json', ...(cookie ? { cookie } : {}) }, timeoutMs: 30_000,
   })
   const cleared = (r: { headers: Record<string, any> }) =>
-    ([] as string[]).concat(r.headers['set-cookie'] ?? []).some((c) => /^__Host-clyde_oauth=;.*Max-Age=0/.test(c))
+    ([] as string[]).concat(r.headers['set-cookie'] ?? []).some((c) => /^__Host-clyde_oauth_[^=]+=;.*Max-Age=0/.test(c))
   try {
     // The start: PKCE to Supabase Auth, and a cookie only this host, over https, can read.
     const a = await begin('github')
@@ -252,7 +257,7 @@ test('provider sign-in: bound to the starting browser, with denial, expiry, mism
     assert.equal(to.searchParams.get('code_challenge_method'), 's256')
     assert.ok((to.searchParams.get('code_challenge') ?? '').length >= 43)
     assert.match(a.bind, /^[A-Za-z0-9_-]{16,64}$/)
-    assert.equal(a.cookie, `__Host-clyde_oauth=${a.id}.${a.bind}`)
+    assert.equal(a.own, `__Host-clyde_oauth_${a.id}=${a.id}.${a.bind}`)
     for (const attr of ['Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax', 'Max-Age=900']) assert.ok(a.set.includes(attr), `${attr} in ${a.set}`)
     assert.ok(!a.set.includes('Domain='), 'no Domain, so the cookie stays on this host')
 
@@ -271,7 +276,7 @@ test('provider sign-in: bound to the starting browser, with denial, expiry, mism
     const ok = await submitAllow(sibling.url, allowPrompt, a.id, { headers: { ...proxied('US'), accept: 'application/json' } })
     assert.equal(ok.status, 303, ok.text)
     assert.equal(ok.headers.location, `/oauth/wait?authorization_id=${a.id}`)
-    const went = await request('GET', `${sibling.url}/oauth/wait?authorization_id=${a.id}`, { timeoutMs: 30_000 })
+    const went = await request('GET', `${sibling.url}/oauth/wait?authorization_id=${a.id}`, { headers: { cookie: a.window }, timeoutMs: 30_000 })
     assert.equal(went.status, 302)
     assert.match(String(went.headers.location), /^https:\/\/claude\.ai\/api\/mcp\/auth_callback\?code=/)
 
@@ -285,7 +290,8 @@ test('provider sign-in: bound to the starting browser, with denial, expiry, mism
       [`bind=${b.bind}&code=code-${b.id}`, a.cookie],
       [`bind=${a.bind}&code=code-${b.id}`, b.cookie],
       [`code=code-${b.id}`, b.cookie],
-      [`bind=${b.bind}&code=code-${b.id}`, `__Host-clyde_oauth=${b.id}.${b.bind}x`],
+      [`bind=${b.bind}&code=code-${b.id}`, `__Host-clyde_oauth_${b.id}=${b.id}.${b.bind}x; ${b.window}`],
+      [`bind=${b.bind}&code=code-${b.id}`, b.own],
     ]) {
       const r = await back(b.id, query, cookie)
       assert.equal(r.status, 403, `${query} ${cookie}: ${r.text}`)
@@ -337,7 +343,7 @@ test('provider sign-in: bound to the starting browser, with denial, expiry, mism
     assert.equal(evil.status, 403, evil.text)
     assert.equal(JSON.parse(evil.text).state, 'refused')
     assert.equal(evil.headers.location, undefined)
-    const after = await request('GET', `${sibling.url}/oauth/wait?authorization_id=${e.id}`, { timeoutMs: 30_000 })
+    const after = await request('GET', `${sibling.url}/oauth/wait?authorization_id=${e.id}`, { headers: { cookie: e.window }, timeoutMs: 30_000 })
     assert.ok(!String(after.headers.location ?? '').startsWith('https://evil.example'), String(after.headers.location))
   } finally {
     await sibling.close()
@@ -348,7 +354,7 @@ test('Quest #37: no authorization is approved without an explicit Allow click na
   const consentsFor = (id: string) =>
     memory.auth.calls.filter((c) => c.path === `/auth/v1/oauth/authorizations/${id}/consent`)
   const allowCleared = (r: { headers: Record<string, any> }) =>
-    ([] as string[]).concat(r.headers['set-cookie'] ?? []).some((c) => /^__Host-clyde_allow=;.*Max-Age=0/.test(c))
+    ([] as string[]).concat(r.headers['set-cookie'] ?? []).some((c) => /^__Host-clyde_allow_[^=]+=;.*Max-Age=0/.test(c))
 
   // 1. Email link sign-in with an allowed ChatGPT callback (attacker's connector): stops at Allow, names client & host.
   const mailAuth = `q37-mail-${nonce()}`, who = email()
@@ -358,25 +364,27 @@ test('Quest #37: no authorization is approved without an explicit Allow click na
     redirect_uri: 'https://chatgpt.com/connector/oauth/attacker',
     client: { id: mailClientId, name: 'Evil Phish App' },
   }
-  exec(`insert into memory.oauth_consent (authorization_id, code_verifier) values ('${mailAuth}', 'v-${nonce()}');`)
+  const started = await startedSignIn(mailAuth, `v-${nonce()}`), window = { cookie: started.cookie }
+  exec(started.row)
   const mailPrompt = await request('GET', `${memory.url}/oauth/approve?authorization_id=${mailAuth}&code=code-${mailAuth}`, { timeoutMs: 30_000 })
   assert.equal(mailPrompt.status, 200, mailPrompt.text)
   assert.match(mailPrompt.text, /Allow\s+<strong>Evil Phish App<\/strong>\s+to use your Clyde\?/)
   assert.ok(mailPrompt.text.includes('<code>chatgpt.com</code>'), mailPrompt.text)
   assert.equal(consentsFor(mailAuth).length, 0, 'sign-in alone must never approve the authorization')
-  const stillWaiting = await request('GET', `${memory.url}/oauth/wait?authorization_id=${mailAuth}`, { timeoutMs: 30_000 })
+  const stillWaiting = await request('GET', `${memory.url}/oauth/wait?authorization_id=${mailAuth}`, { headers: window, timeoutMs: 30_000 })
   assert.equal(stillWaiting.status, 200, 'waiting window must stay pending until Allow/Deny')
+  assert.match(String(stillWaiting.headers.refresh), /^3; url=/)
   const parsedMail = extractAllow(mailPrompt)
-  assert.ok(parsedMail.token && parsedMail.cookie.startsWith(`__Host-clyde_allow=${mailAuth}.`), 'Allow cookie and CSRF token issued')
+  assert.ok(parsedMail.token && parsedMail.cookie.startsWith(`__Host-clyde_allow_${mailAuth}=${mailAuth}.`), 'Allow cookie and CSRF token issued')
 
   // 2. Missing/forged cookie or token is rejected 403 WITHOUT consuming the real user's pending token.
   for (const attempt of [
     { token: parsedMail.token, cookie: '' },
-    { token: parsedMail.token, cookie: `__Host-clyde_allow=${mailAuth}.wrong` },
+    { token: parsedMail.token, cookie: `__Host-clyde_allow_${mailAuth}=${mailAuth}.wrong` },
     { token: `${parsedMail.token}x`, cookie: parsedMail.cookie },
-    { token: parsedMail.token, cookie: `__Host-clyde_allow=other-${nonce()}.bind` },
+    { token: parsedMail.token, cookie: `__Host-clyde_allow_${mailAuth}=other-${nonce()}.bind` },
   ]) {
-    const forged = await submitAllow(memory.url, mailPrompt, mailAuth, attempt)
+    const forged = await submitAllow(memory.url, mailPrompt, mailAuth, { ...attempt, code: started.code })
     assert.equal(forged.status, 403, forged.text)
     assert.equal(consentsFor(mailAuth).length, 0, 'forged Allow must not call Auth consent')
   }
@@ -391,9 +399,9 @@ test('Quest #37: no authorization is approved without an explicit Allow click na
   const reloadAfterDeny = await request('GET', `${memory.url}/oauth/approve?authorization_id=${mailAuth}`, { timeoutMs: 30_000 })
   assert.equal(reloadAfterDeny.status, 200)
   assert.match(reloadAfterDeny.text, /denied Evil Phish App/i)
-  const replay = await submitAllow(memory.url, mailPrompt, mailAuth, { decision: 'allow' })
+  const replay = await submitAllow(memory.url, mailPrompt, mailAuth, { decision: 'allow', code: started.code })
   assert.equal(replay.status, 400, 'consumed decision token cannot be replayed')
-  const mailMoved = await request('GET', `${memory.url}/oauth/wait?authorization_id=${mailAuth}`, { timeoutMs: 30_000 })
+  const mailMoved = await request('GET', `${memory.url}/oauth/wait?authorization_id=${mailAuth}`, { headers: window, timeoutMs: 30_000 })
   assert.equal(mailMoved.status, 302)
   assert.match(String(mailMoved.headers.location), /error=access_denied/)
 
@@ -417,7 +425,7 @@ test('Quest #37: no authorization is approved without an explicit Allow click na
   assert.equal(pwAllowed.status, 303, pwAllowed.text)
   assert.ok(allowCleared(pwAllowed))
   assert.deepEqual(consentsFor(pwAuth).map((c) => c.body.action), ['approve'])
-  const pwWaited = await request('GET', `${memory.url}/oauth/wait?authorization_id=${pwAuth}`, { timeoutMs: 30_000 })
+  const pwWaited = await request('GET', `${memory.url}/oauth/wait?authorization_id=${pwAuth}`, { headers: { cookie: cookiePair(pwPrompt.headers, '__Host-clyde_start') }, timeoutMs: 30_000 })
   assert.equal(pwWaited.status, 302)
   assert.match(String(pwWaited.headers.location), /^https:\/\/antigravity\.google\/oauth-callback\?code=/)
 
@@ -436,7 +444,7 @@ test('Quest #37: no authorization is approved without an explicit Allow click na
     const start = await request('GET', `${sibling.url}/oauth/provider?authorization_id=${provAuth}&provider=google`, {
       headers: proxied('US'), timeoutMs: 30_000,
     })
-    const { bind, cookie } = bound(start)
+    const { bind, cookie, window: provWindow } = bound(start)
     memory.auth.signIns[`code-${provAuth}`] = email()
     memory.auth.authorizations[provAuth] = {
       redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
@@ -448,7 +456,7 @@ test('Quest #37: no authorization is approved without an explicit Allow click na
     assert.equal(provPrompt.status, 200, provPrompt.text)
     const provBody = JSON.parse(provPrompt.text)
     assert.deepEqual([provBody.state, provBody.client, provBody.callback_host], ['confirm_allow', 'Claude Desktop', 'claude.ai'])
-    assert.ok(cookiePair(provPrompt.headers, '__Host-clyde_allow').startsWith(`__Host-clyde_allow=${provAuth}.`))
+    assert.ok(cookiePair(provPrompt.headers, '__Host-clyde_allow').startsWith(`__Host-clyde_allow_${provAuth}=${provAuth}.`))
     assert.equal(consentsFor(provAuth).length, 0, 'provider callback must stop at Allow before calling /consent')
     const provDenied = await submitAllow(sibling.url, provPrompt, provAuth, {
       decision: 'deny',
@@ -458,7 +466,7 @@ test('Quest #37: no authorization is approved without an explicit Allow click na
     assert.equal(provDenied.headers.location, `/oauth/wait?authorization_id=${provAuth}`)
     assert.ok(allowCleared(provDenied))
     assert.deepEqual(consentsFor(provAuth).map((c) => c.body.action), ['deny'])
-    const provWaited = await request('GET', `${sibling.url}/oauth/wait?authorization_id=${provAuth}`, { timeoutMs: 30_000 })
+    const provWaited = await request('GET', `${sibling.url}/oauth/wait?authorization_id=${provAuth}`, { headers: { cookie: provWindow }, timeoutMs: 30_000 })
     assert.equal(provWaited.status, 302)
     assert.match(String(provWaited.headers.location), /^https:\/\/claude\.ai\/api\/mcp\/auth_callback\?error=access_denied/)
   } finally {

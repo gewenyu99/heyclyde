@@ -1,5 +1,5 @@
 /**
- * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 18 global ones and the 46 an owner holds, and
+ * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 21 global ones and the 46 an owner holds, and
  * SQL that writes one row into every owned table for whoever memory.owner names. The SQL never names owner_id except on the
  * four billing tables whose key always was the owner, so it runs both before the tenancy migration (to check its backfill)
  * and after it (where each row's owner comes from memory.owner).
@@ -14,6 +14,8 @@ export const GLOBAL_TABLES = [
   'billing_event', 'billing_action', 'signup_attempt', 'oauth_consent', 'install_claim', 'openai_usage', 'embed_usage',
   // Partner invites (20261122020000_partner_invites.sql): service role only, memory_tenant holds no privilege on either.
   'invite', 'invite_redemption',
+  // The free seats by person (20261229220000_free_seats_by_person.sql): service role only too.
+  'free_seat', 'signup_count', 'deleted_account',
 ]
 
 export const OWNED_TABLES = [

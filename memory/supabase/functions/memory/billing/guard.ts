@@ -1,7 +1,7 @@
 // The cost guard (R74). Hourly, from pg_cron (POST /billing/guard), it reads what Supabase Pro bills on and compares each with
 // Pro's included quota (SUPABASE_PRO in cost.ts, the one table). When any metric is past WARN of what Pro includes and this
 // month's paying revenue doesn't cover the overage projected to the month's end, it closes the free tier (setting free_open =
-// off, which memory.claim_free_seat reads) and tells Wen on the message board, once. It never removes a user or a seat, and
+// off, which memory.free_seats_left reads) and tells Wen on the message board, once. It never removes a user or a seat, and
 // it never reopens free: that's Wen's call. Its last reading is setting cost_guard, which GET /api/v1/billing/guard shows.
 import { root } from "../db.ts";
 import { MICRO_USD, type ProMetric, SUPABASE_PRO } from "./cost.ts";
@@ -18,6 +18,8 @@ export type Reading = {
   overage_usd: number;
   free_pool_usd: number;
   free_pool_cap_usd: number | null;
+  /** Free seats given to new people and how many there are, what sign-up refused, and its emails to new people in a day. */
+  seats: { taken: number; cap: number | null } & Record<string, number | null>;
   metrics: Record<ProMetric, { used: number; projected: number; included: number; share: number; overage_usd: number }>;
 };
 
@@ -75,6 +77,7 @@ export async function run(): Promise<Reading> {
   const reading: Reading = {
     at: new Date().toISOString(), decision: close ? "closed" : "open", revenue_usd, overage_usd: overage,
     free_pool_usd, free_pool_cap_usd, metrics, why,
+    seats: { ...(r.signups ?? {}), taken: Number(r.free_seats_taken ?? 0), cap: r.free_seats_cap ?? null },
   };
   await root`insert into memory.setting (name, value) values ('cost_guard', ${JSON.stringify(reading)})
     on conflict (name) do update set value = excluded.value`;

@@ -10,6 +10,7 @@ import { jwt } from './auth.ts'
 import { bearer, idOf, marker, nonce } from './bed.ts'
 import { exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 import { NOT_EXPORTED, OWNED_TABLES, seedEveryTable } from './tenants.ts'
+import { setSetting } from './billing.ts'
 
 let memory: RealMemory
 
@@ -18,6 +19,7 @@ before(async () => {
   exec(`delete from vault.secrets where name in ('polar_api_token', 'paddle_api_key', 'polar_webhook_secret', 'paddle_webhook_secret');`)
   memory = await startRealMemory({}, { storage: true })
   exec(`update memory.allocation set param_set = 'hybrid.v1' where param_set <> 'index.v1'`)
+  setSetting('checkout_open', 'on')
 })
 
 after(async () => {
@@ -638,7 +640,9 @@ test('delete account', { skip: SKIP }, async () => {
     const n = sql(`select count(*)::int as n from memory.${table} where owner_id = '${delId}'`)[0].n
     assert.equal(n, 0, `${table} still has ${n} rows for ${delId}`)
   }
-  assert.equal(sql(`select count(*)::int as n from memory.billing_action where target = 'sub-delacc' or target like '${delId}:%'`)[0].n, 0)
+  // All that stays is the subscription to end: this function has no Polar token, so it can't yet.
+  assert.deepEqual(sql(`select action, target from memory.billing_action where target = 'sub-delacc' or target like '${delId}:%'`),
+    [{ action: 'cancel_wanted', target: 'sub-delacc' }])
   assert.equal(sql(`select count(*)::int as n from memory.signup_attempt where lower(email) = lower('${email}')`)[0].n, 0)
   assert.ok(sql(`select count(*)::int as n from memory.signup_attempt where client = '127.0.0.1' and email like 'deleted:%'`)[0].n >= 1)
   assert.equal(sql(`select count(*)::int as n from memory.oauth_consent where authorization_id = '${delWait}'`)[0].n, 0)

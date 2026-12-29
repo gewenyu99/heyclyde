@@ -1,15 +1,15 @@
 # Billing and entitlement (R38, #42)
 
-Clyde has **two paid plans: `starter` ($2.99/mo, hard monthly caps) and `clyde` ($12.99/mo, included limits plus pay-per-use overage at a fixed 50% gross margin net of Polar's fee)**. There is also a **tight free allocation of 100 seats**, and Wen is on the comp **`owner`** plan with no limits (Wen, 2026-11-15). All user-facing text says Clyde, never "memory".
+Clyde has **two paid plans: `starter` ($2.99/mo, hard monthly caps) and `clyde` ($12.99/mo, included limits plus pay-per-use overage at a fixed 50% gross margin net of Polar's fee)**. **Neither is for sale yet:** the site calls them "Coming soon" with no price, and checkout is off (see [Checkout](#checkout)). There is also a **tight free allocation**, announced as the first 10 accounts, and Wen is on the comp **`owner`** plan with no limits (Wen, 2026-11-15). All user-facing text says Clyde, never "memory".
 
 Clyde sells through a merchant of record: **Polar** first, **Paddle** as the fallback. Polar is the legal seller, so it handles sales tax, VAT, invoices, refunds and chargebacks. It pays out to Wen's Canadian bank through Stripe Connect Express. It charges 5% + 50¢ a sale, 1.5% more on non-US cards, and nothing a month.
 
-Billing is **dormant** until two things are true:
+Two settings in `memory.setting` open things up, and both are off until they say `on`:
 
-1. the provider's secrets are in Vault, and
-2. `memory.setting open_signup = 'on'`.
+1. `open_signup` lets new people make an account.
+2. `checkout_open` lets anyone buy or switch a plan. It also needs the provider's secrets in Vault.
 
-Until then, sign-in works exactly as before: only allowlisted emails get in, and nobody is charged or sees a 402. Turn `open_signup` on only once tenancy (R25, #29) gives each owner their own memory. Without tenancy, a paying stranger would read Wen's.
+While `open_signup` is off, sign-in works exactly as before: only allowlisted emails get in, and nobody is charged or sees a 402. Turn `open_signup` on only once tenancy (R25, #29) gives each owner their own memory. Without tenancy, a paying stranger would read Wen's.
 
 ## The access rule
 
@@ -19,10 +19,10 @@ Every agent and owner request whose credential has an **owner** (a Supabase Auth
 |---|---|
 | a confirmed email on `memory.allowed_email` | that row's `plan`. Wen's is `owner`, which has no limits. Others default to `clyde`, with its limits as hard caps and no overage. |
 | holding an entitlement in state `paid` that hasn't ended | the entitlement's `plan` (`starter` or `clyde`) |
-| holding one of the free plan's seats (`memory.account.free_slot`, taken at sign-up while `plan.seats`, 1,000, lasts) | `free` |
+| holding one of the free plan's seats (`memory.account.free_slot`, see [Free seats](#free-seats)) | `free` |
 | anyone else | none: 402 |
 
-A plan with `open = false` gets nowhere. MCP `tools/call` and every HTTP route answer **402** with a `checkout_url`. MCP `initialize` and `tools/list` still answer 200, so a client like claude.ai can connect and show the link. A request from a blocked country gets **451** with no link, and so does an owner whose billing country was blocked.
+A plan with `open = false` gets nowhere. MCP `tools/call` and every HTTP route answer **402** with what the person can do now. No message has a price or a link to buy. MCP `initialize` and `tools/list` still answer 200, so a client like claude.ai can connect and show the message. A request from a blocked country gets **451**, and so does an owner whose billing country was blocked.
 
 Some credentials have no owner, and the check never runs for them: Wen's runtime, admin, research, backup and cron tokens, and devices claimed before R38.
 
@@ -44,18 +44,42 @@ Each tier is one row of `memory.plan`, and each limit is a column. A null limit 
 | `features` | jsonb, for flags the design adds |
 | `overage` | true (clyde): a limit is what the price includes. Past it, the call goes on and its cost goes to `overage_micro_usd_month`. That cost is invocations at $2/M, OpenAI tokens at the highest price, and storage at $0.0213/GB-month. Only subscribers are billed. An allowlisted owner on clyde gets hard caps. |
 | `overage_ceiling_micro_usd_month` | The most overage a month may run up; then 429. Seeded at $20. |
-| `seats` | How many accounts the plan takes. The free plan's 1,000. |
+| `seats` | How many new people the plan takes, ever |
 | `price_micro_usd_month`, `listed`, `margin_floor` | The cost test holds every listed plan to its margin floor |
 | `product_ids` | `{"polar": "<product id>", "paddle": "<price id>"}` |
 
-On a plan without overage, a paid owner past a cap gets **429**, naming the cap and its reset date, and a free owner gets **402** with the checkout link. Reads such as `get_entry`, `get_blob` and `check_messages` never count.
+On a plan without overage, a paid owner past a cap gets **429**, naming the cap and its reset date, and a free owner gets **402**, saying when the limit resets or what to do instead, such as replacing a note. A message never suggests something the free plan refuses. Reads such as `get_entry`, `get_blob` and `check_messages` never count.
 
 The seeded rows follow memory/CLYDE-DESIGN.md (R50 #55, R59 #64) and migration `20261122010000`:
 
-- **free** has 100 seats (R90), sharing a $5/month API pool. Each account holds up to 25 notes (one that a newer note replaced doesn't count, so a full account can still replace), with 50 recalls, 15 remembers, and 300K tokens a month across 2 computers, no artifacts, no quest board, and no overage.
+- **free** has the seats in `plan.seats`, sharing the monthly API pool in `pool_spend_cap_micro_usd_month`. Each account holds up to 25 notes (one that a newer note replaced doesn't count, so a full account can still replace), with 50 recalls, 15 remembers, and 300K tokens a month across 2 computers, no artifacts, no quest board, and no overage.
 - **starter** costs $2.99 a month and includes hard monthly caps: up to 600 stored notes, 600 recalls, 200 remembers, 500 MB of artifacts (`524288000` bytes), 500K OpenAI tokens, and 3 computers, with 20 calls per 10 s, no quest board, and no overage. It is `listed`, with a `margin_floor` of 0.20 (23.4% net margin under `PLANNED`).
 - **clyde** costs $12.99 and includes unlimited stored notes, 2,000 recalls, 500 remembers, 5 GiB of artifacts, 1.5M OpenAI tokens, the quest board, and 10 computers, with 20 calls per 10 s. Past that, overage is billed up to a ceiling of $20 a month. It is `listed`, with a `margin_floor` of 0.75.
 - **owner** has no limits.
+
+**Changing the free plan takes two edits:** the `free` row, which the server enforces and quotes in its messages, and `FREE` in `proxy/plan.js`, which every page and llms.txt read. `launch_test.ts` fails when the migrations and the site disagree. The pool's size isn't on the site.
+
+`GET /seats` answers `{"seats": "open"}`, `"full"` or, while `open_signup` is off, `"closed"`, never a count (`billing/seats.ts`). On heyclyde.me the Worker asks once a minute at most and answers 503 when it can't tell, and the site says so.
+
+## Free seats
+
+The free plan takes `plan.seats` new people, 10 at launch, one seat each (migration `20261229220000`). `memory.free_seat` is the count, and every seat is given under one lock, by `memory.take_free_seat`.
+
+- **One person** is an address in lower case without its `+tag`, and for Gmail without dots and with `googlemail.com` read as `gmail.com`. The table keeps a keyed hash of that, never the address. The key is the Vault secret `person_hash_key`, which the migration makes. Never replace it: every seat given before would stop matching its person. Restoring the database without it does the same.
+- **A seat stays spent.** Deleting an account keeps the hash and that month's use counts. The same person coming back gets the seat and the counts back.
+- **Who can take one:** a confirmed address that came through Clyde's own sign-up (the site, the installer, or an app, by email, Google or GitHub). An account made straight at Supabase Auth gets none.
+- **Who doesn't count:** accounts from before the migration, paid plans, invites and the allowlist.
+- With no seat left, a new person hears it before any email goes out, or right after Google or GitHub. If the key, the count or Supabase Auth fails, nobody gets a seat and they hear to try again.
+
+To take more people: `update memory.plan set seats = 20 where id = 'free';`, and change `FREE` in `proxy/plan.js`.
+
+To take back a seat after a live test, run this as `postgres` in the SQL editor. No route or token reaches it, and it leaves an audit row without the address. Without it, no seat ever reopens. It says `true` when that person had a seat:
+
+```sql
+select memory.give_seat_back('the-test-address@example.com');
+```
+
+To watch it, `POST /billing/guard` and the console's cost reading carry `seats`: given, refused because full, refused as the same person, new people's emails in the last day, and how often the daily total was reached.
 
 ## Overage and the usage meter
 
@@ -118,9 +142,11 @@ A subscription whose billing country is blocked is cancelled and refunded throug
 `billing/regions.ts` holds the one list: the EU 27, Iceland, Liechtenstein, Norway, the UK and Switzerland, plus Quebec (`CA-QC`). Every check asks `isBlocked()`:
 
 - sign-up on the consent page: 451, with nothing written and no email sent
-- an unpaid tool call: 451 instead of the 402 and its link
+- an unpaid tool call: 451 instead of the 402
 - checkout: 451
 - the webhook's billing country: cancel and refund
+
+A request from a blocked place is refused while it comes from there, and the account works again from anywhere else. `GET /me/export` and `DELETE /me` work from everywhere. Only a blocked billing country closes an account.
 
 The country comes from Cloudflare. The Worker at memory.heyclyde.me overwrites `cf-ipcountry` and `cf-region-code` from `request.cf`, and the function trusts them only on requests that carry the proxy's secret. Unknown (`XX`) and Tor (`T1`) count as blocked. Polar's checkout takes no country restriction, so the webhook is the backstop for a VPN. Paddle's subscription payload has no address, so for Paddle the check stops at sign-up and checkout.
 
@@ -128,29 +154,37 @@ The country comes from Cloudflare. The Worker at memory.heyclyde.me overwrites `
 
 `/oauth/consent` asks for an email, then sends a Supabase OTP link with `create_user: true`. Limits:
 
-- **3 emails an hour** to one address, from anywhere.
-- **5 sign-ins an hour** from one client address.
+- **5 emails an hour** to one person, from anywhere, whichever way they come in.
+- **5 sign-ins an hour** from one client address. The installer's question before its email counts apart, up to 20.
+- **30 emails a day** to new people, all together, or what the setting `new_email_daily_max` says. People already in aren't counted.
+- The website's sign-in form and the installer send through `/auth/v1/otp` on heyclyde.me, which the Worker hands to the function, so they share these counts.
 - A sign-up straight to the function, not through memory.heyclyde.me, is refused with 403 unless the email is allowlisted.
 - The website's form (`/invite`, POST `/invite/signup`) has the same limits and takes a Cloudflare Turnstile token too (R93). It answers only the Worker.
 
 Approving then works for any confirmed user. Turning `open_signup` off stops new people. Allowlisted addresses and everyone who already has a confirmed account still get a sign-in link and keep working (R93).
 
-A person past the last free seat asks for one again at each sign-in check, so a seat that opens goes to the next of them who comes back. Without a seat or a plan they can still read, export and delete what's theirs, and redeem an invite.
+An account without a seat asks for one again at each sign-in check, so raising `seats` reaches them when they come back. Without a seat or a plan they can still read, export and delete what's theirs, and redeem an invite.
 
 Counters (`memory.usage`, `memory.burst`, `memory.openai_usage`) are written outside the request's own transaction, so nobody waits in line behind a row while a model answers (R92). A call that fails after it was counted stays counted.
 
 ## Checkout
 
-The 402's link is the `checkout_url` setting (`https://memory.heyclyde.me/billing/checkout`) plus `?owner=<auth uid>`.
+Checkout is off unless `memory.setting checkout_open` is `on`. Off, `GET /billing/checkout` answers 403 and `POST /me/billing/upgrade` answers 403, both saying paid plans are coming soon, and neither calls the provider. Webhooks, cancels, refunds and usage reports don't read the setting, so paid accounts carry on. Nothing links to checkout now, so opening it also means putting the links and prices back.
 
-`GET /billing/checkout`:
+To open it, once the provider is set up:
+
+```sql
+insert into memory.setting (name, value) values ('checkout_open', 'on') on conflict (name) do update set value = 'on';
+```
+
+`GET /billing/checkout?owner=<auth uid>`, when it's on:
 
 1. checks the country (451).
 2. checks that the owner has an account (404).
 3. creates a Polar checkout with `external_customer_id = <owner>` for the plan's product. The plan is `?plan=`, else the `checkout_plan` setting, which defaults to `clyde`.
 4. answers 302 to it.
 
-While no product id or API token is set, it answers 503 "checkout isn't open yet". `billing_provider = paddle` in `memory.setting` switches checkout to Paddle.
+While no product id or API token is set, it answers the same 403. `billing_provider = paddle` in `memory.setting` switches checkout to Paddle.
 
 ## Tenancy seam (R25)
 

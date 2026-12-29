@@ -6,12 +6,13 @@
  * 80% and revenue doesn't cover the projected overage, and tells Wen. It never removes anyone.
  */
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
-import { jwt, submitAllow } from './auth.ts'
+import { asksNothing } from './asks.ts'
+import { jwt, startedSignIn, submitAllow } from './auth.ts'
 import { bearer, nonce } from './bed.ts'
-import { apply, exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { apply, exec, seatsForAll, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 import { WEN_ID } from './tenants.ts'
 
 const TTL = 1500
@@ -21,6 +22,7 @@ before(async () => {
   if (SKIP) return
   memory = await startRealMemory({ MEMORY_ENTITLEMENT_TTL_MS: String(TTL) })
   exec(`insert into memory.setting (name, value) values ('open_signup', 'on') on conflict (name) do update set value = 'on';`)
+  seatsForAll()
 })
 
 after(async () => {
@@ -45,11 +47,14 @@ async function signIn(id = randomUUID(), email = `u-${nonce()}@example.com`) {
   return { id, email, token }
 }
 
-/** Accounts that already hold a free seat, straight into the table. */
+/** Accounts that already hold a free seat, straight into the tables. */
 function heldSeats(n: number) {
   exec(`insert into memory.account (owner_id, email, email_confirmed, free_slot)
-    select gen_random_uuid(), 'held-' || g || '-${nonce()}@example.com', true, true from generate_series(1, ${n}) g;`)
+      select gen_random_uuid(), 'held-' || g || '-${nonce()}@example.com', true, true from generate_series(1, ${n}) g;
+    insert into memory.free_seat (person, owner_id) select memory.person_of(email), owner_id from memory.account where free_slot on conflict do nothing;`)
 }
+/** Nobody has ever had a seat. */
+const noSeats = () => exec(`update memory.account set free_slot = false; delete from memory.free_seat;`)
 
 const guard = async () => {
   const r = await request('POST', `${memory.url}/billing/guard`, { headers: bearer(memory.cronSecret), timeoutMs: 60_000 })
@@ -59,7 +64,7 @@ const guard = async () => {
 const wenNotes = () => Number(sql(`select count(*)::int as n from memory.message where owner_id = '${WEN_ID}' and sender = 'memory' and recipient = 'wen'`)[0].n)
 
 test('R74: free seats never pass the cap', { skip: SKIP }, async () => {
-  exec(`update memory.account set free_slot = false;`)
+  noSeats()
   sql(`update memory.plan set free_per_paid_n = null where id = 'free'`)
   setFree(1000)
   try {
@@ -74,18 +79,30 @@ test('R74: free seats never pass the cap', { skip: SKIP }, async () => {
   }
 })
 
-test('R74: a full free tier says so, with the plan', { skip: SKIP }, async () => {
+test('R74: a full free tier says so, and asks for no money', { skip: SKIP }, async () => {
   setFree(seats())
   const email = `late-${nonce()}@example.com`, auth = `auth-${nonce()}`
   memory.auth.signIns[`code-${auth}`] = email
   memory.auth.authorizations[auth] = { redirect_uri: 'https://claude.ai/api/mcp/auth_callback', client: { id: 'claude-client', name: 'Claude' } }
-  exec(`insert into memory.oauth_consent (authorization_id, code_verifier) values ('${auth}', 'verifier-${nonce()}');`)
+  const started = await startedSignIn(auth, `verifier-${nonce()}`)
+  exec(started.row)
   const prompt = await request('GET', `${memory.url}/oauth/approve?authorization_id=${auth}&code=code-${auth}`)
-  assert.equal(prompt.status, 200, prompt.text)
-  const r = await submitAllow(memory.url, prompt, auth)
+  // A new person hears it before they're asked to allow the app. Someone whose plan ended connects, and hears it then.
+  assert.equal(prompt.status, 403, prompt.text)
+  assert.match(prompt.text, /no free accounts are open right now/)
+  asksNothing(prompt.text, 'stopped without a seat')
+  const back = `ended-${nonce()}@example.com`, again = `auth-${nonce()}`, h = createHash('sha256').update(back).digest('hex')
+  const backId = `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`
+  memory.auth.signIns[`code-${again}`] = back
+  memory.auth.authorizations[again] = memory.auth.authorizations[auth]
+  const restarted = await startedSignIn(again, `verifier-${nonce()}`)
+  exec(`${restarted.row} insert into memory.account (owner_id, email, email_confirmed) values ('${backId}', '${back}', true);
+    insert into memory.entitlement (owner_id, provider, plan, state, event_at) values ('${backId}', 'polar', 'clyde', 'lapsed', now());`)
+  const r = await submitAllow(memory.url, await request('GET', `${memory.url}/oauth/approve?authorization_id=${again}&code=code-${again}`), again, { code: restarted.code })
   assert.equal(r.status, 200, r.text)
   assert.match(r.text, /connected/)
-  assert.ok(r.text.includes('free tier is full') && r.text.includes('$12.99') && r.text.includes('/billing/checkout'), r.text)
+  assert.match(r.text, /doesn't have a free seat/)
+  asksNothing(r.text, 'connected without a seat')
   const [account] = sql(`select free_slot from memory.account where email = '${email}'`)
   assert.equal(account?.free_slot, false)
   setFree(1000)
@@ -174,13 +191,15 @@ test('R74: the guard runs hourly', { skip: SKIP }, () => {
     apply('20261116050000_free_ratio_and_spend_cap.sql')
     apply('20261117000000_metering_r59.sql')
     apply('20261224000000_bounded_logs_r90.sql')
+    apply('20261229220000_free_seats_by_person.sql')
     sql(`select cron.unschedule('memory-log-retention')`)
     sql(`select cron.unschedule('memory-usage-sample') where exists (select 1 from cron.job where jobname = 'memory-usage-sample')`)
   }
 })
 
 test('R75: free seats scale as N per M paid users (Clyde is 1st paid user) and stop when full', { skip: SKIP }, async () => {
-  exec(`update memory.account set free_slot = false; delete from memory.entitlement where state = 'paid';`)
+  noSeats()
+  exec(`delete from memory.entitlement where state = 'paid';`)
   sql(`update memory.plan set seats = 1000, free_per_paid_n = 3, free_per_paid_m = 1 where id = 'free'`)
   try {
     // 0 external paid rows + Clyde (1st paid) = 1 paid -> 3 free seats open under concurrency.
@@ -209,7 +228,7 @@ test('R75: free seats scale as N per M paid users (Clyde is 1st paid user) and s
 })
 
 test('R75: free monthly spend pool, per-user token cap, and quest-board gate stop free usage', { skip: SKIP }, async () => {
-  exec(`update memory.account set free_slot = false;`)
+  noSeats()
   sql(`update memory.plan set seats = 1000, free_per_paid_n = 10, free_per_paid_m = 1 where id = 'free'`)
   const month = `date_trunc('month', now() at time zone 'utc')::date`
   try {

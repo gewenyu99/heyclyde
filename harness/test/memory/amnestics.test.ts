@@ -479,7 +479,7 @@ test('control 6: an old backup brings nothing back', { skip: SKIP }, async () =>
   for (const t of ['entry_agent_view', 'entry_agent_blob', 'cleanup_request', 'redact_job', 'cold_redact_overlay', 'pending_storage_delete', 'owner_cache_epoch']) assert.ok(!all.includes(t), `${t} is not exported`)
   const mine = (lines: string[]) => lines.filter((l) => JSON.parse(l).row.owner_id === o.id)
   const tables = all.filter((t) => !['device', 'question', 'qrel', 'link_type_weight', 'param_set', 'allocation', 'embed_usage', 'openai_usage'].includes(t))
-  const before = mine(await bed.backup(BACKUP, tables))
+  const before = mine(await bed.backup(memory.adminToken, tables))
   assert.ok(before.some((l) => l.includes(erased)) && before.some((l) => l.includes(scrubbed)))
 
   const run = async (body: Record<string, unknown>) => {
@@ -491,7 +491,7 @@ test('control 6: an old backup brings nothing back', { skip: SKIP }, async () =>
   await run({ mode: 'entry', ids: [E] })
   await run({ mode: 'spans', ids: [S], spans: [scrubbed] })
   ok(await s.send('amnestics', { ids: [M], spans: [masked] }))
-  const ledger = mine(await bed.backup(BACKUP, ['redact_tombstone', 'forgotten_entry', 'amnestic_mask']))
+  const ledger = mine(await bed.backup(memory.adminToken, ['redact_tombstone', 'forgotten_entry', 'amnestic_mask']))
   assert.equal(ledger.length >= 3, true)
 
   // A clean database for this owner, holding only the ledger, then the backup from before all three.
@@ -537,7 +537,7 @@ test('control 6, everything else in a backup: masks, forgotten rows, messages, q
   await confirm(o, requestId(ok(hidden).text))
   const tables = ['redact_tombstone', 'forgotten_entry', 'amnestic_mask', 'source', 'entry', 'link', 'blob', 'entry_blob', 'entry_provenance', 'mcp_session', 'retrieval', 'feedback', 'message', 'quest', 'quest_note', 'quest_blob']
   const mine = (lines: string[]) => lines.filter((l) => JSON.parse(l).row.owner_id === o.id)
-  const old = mine(await bed.backup(BACKUP, tables))
+  const old = mine(await bed.backup(memory.adminToken, tables))
   for (const t of ['forgotten_entry', 'amnestic_mask', 'message', 'quest', 'quest_note', 'feedback', 'entry_blob']) {
     assert.ok(old.some((l) => l.startsWith(`{"table":"${t}"`) && (l.includes(gone) || l.includes(word))), `the old backup has the words in ${t}`)
   }
@@ -554,7 +554,7 @@ test('control 6, everything else in a backup: masks, forgotten rows, messages, q
   const again = await bed.me(o, 'POST', '/me/cleanup', { kind: 'redact', mode: 'spans', ids: [S], spans: ['harvest,'] })
   await confirm(o, again.data.id)
   assert.equal(await bed.sweepUntil(o, again.data.id, ['completed', 'needs_attention']), 'completed')
-  const now = mine(await bed.backup(BACKUP, tables))
+  const now = mine(await bed.backup(memory.adminToken, tables))
   const load = async (lines: string[]) => {
     const wipe = sql(`select c.relname as t from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_attribute a on a.attrelid = c.oid and a.attname = 'owner_id'
       where n.nspname = 'memory' and c.relkind = 'r' and c.relname not in ('account', 'device', 'entitlement', 'usage', 'burst')`).map((r) => r.t)

@@ -5,6 +5,7 @@ It reads E2E_URL (the branch function), E2E_REF and E2E_WORKDIR (for SQL on the 
 E2E_SECRETS (the tokens run.sh seeded). It never prints a token. It writes its exit status to E2E_RC: 0 when every test
 passed, counting an expected failure (XFAIL) as passing. E2E_STRICT=1 counts expected failures as failures.
 """
+import hashlib
 import json
 import os
 import secrets
@@ -109,16 +110,21 @@ def test_r7_mcp_challenge():
 
 
 def test_r7_oauth_wait():
-    """R7: the waiting window refreshes while nobody has clicked, and moves on with a 302 once the click lands."""
+    """R7: the waiting window refreshes while nobody has clicked, and moves on with a 302 once the click lands. Any other
+    browser is told neither."""
     aid = "e2e-" + secrets.token_hex(8)
     target = f"https://claude.ai/api/mcp/auth_callback?code=e2e-{secrets.token_hex(4)}"
-    sql(f"insert into memory.oauth_consent (authorization_id, code_verifier) values ('{aid}', 'e2e-verifier')")
-    status, headers, text = http("GET", f"/oauth/wait?authorization_id={aid}")
+    starter = secrets.token_urlsafe(24)
+    window = {"cookie": f"__Host-clyde_start_{aid}={starter}"}
+    sql(f"insert into memory.oauth_consent (authorization_id, code_verifier, starter) values ('{aid}', 'e2e-verifier', '{hashlib.sha256(starter.encode()).hexdigest()}')")
+    status, headers, text = http("GET", f"/oauth/wait?authorization_id={aid}", headers=window)
     check(status == 200, f"waiting: expected 200, got {status}: {text[:200]}")
     refresh = headers.get("refresh") or ""
     check(refresh.startswith("3;") and f"authorization_id={aid}" in refresh, f"Refresh header was {refresh!r}")
     sql(f"update memory.oauth_consent set redirect_url = '{target}' where authorization_id = '{aid}'")
     status, headers, _ = http("GET", f"/oauth/wait?authorization_id={aid}")
+    check(status == 200 and not headers.get("location"), f"another browser: expected 200 and no Location, got {status}")
+    status, headers, _ = http("GET", f"/oauth/wait?authorization_id={aid}", headers=window)
     check(status == 302, f"after the click: expected 302, got {status}")
     check(headers.get("location") == target, f"Location was {headers.get('location')!r}")
     status, _, _ = http("GET", f"/oauth/wait?authorization_id={aid}")

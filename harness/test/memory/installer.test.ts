@@ -10,7 +10,7 @@ import { request } from '../../src/request.ts'
 import { jwt } from './auth.ts'
 import { bearer, nonce } from './bed.ts'
 import { setSetting, sha } from './billing.ts'
-import { SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
+import { seatsForAll, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
 
 const PROXY = `proxy-${nonce()}`
 let memory: RealMemory
@@ -20,6 +20,8 @@ before(async () => {
   memory = await startRealMemory()
   setSetting('open_signup', 'on')
   setSetting('proxy_secret_sha256', sha(PROXY))
+  // The person here has a sign-in of their own, without the email step. seats.test.ts covers the whole way in.
+  seatsForAll()
 })
 
 after(async () => {
@@ -51,11 +53,12 @@ test('R89: blocked regions', { skip: SKIP }, async () => {
 
 test('R89: rate limit', { skip: SKIP }, async () => {
   const one = email(), got: number[] = []
-  for (let i = 0; i < 4; i++) got.push((await check(one)).status)
-  assert.deepEqual(got, [200, 200, 200, 429])
+  // Asking sends no email, so it never blocks the address, and only one place asking too often is stopped.
+  for (let i = 0; i < 6; i++) got.push((await check(one)).status)
+  assert.deepEqual(got, Array(6).fill(200))
   const from: number[] = []
-  for (let i = 0; i < 6; i++) from.push((await check(email(), 'CA', '203.0.113.9')).status)
-  assert.deepEqual(from, [200, 200, 200, 200, 200, 429])
+  for (let i = 0; i < 21; i++) from.push((await check(email(), 'CA', '203.0.113.9')).status)
+  assert.deepEqual(from, [...Array(20).fill(200), 429])
 })
 
 test("R89: a stranger's computer connects", { skip: SKIP }, async () => {

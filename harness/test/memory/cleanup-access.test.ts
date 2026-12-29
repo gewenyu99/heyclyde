@@ -201,7 +201,7 @@ test('a backup from before an erase brings back the other policies and grants, a
   const w = await world('ba'), word = secretWord()
   const gone = await w.save(`Harbor lamp ${nonce()}`, `${LONG} The key is ${word} until the spring.`), kept = await w.save(`Harbor rope ${nonce()}`, 'The rope is by the door of the shed.', { readers: 'evals' })
   await w.owns('/access/apply', { readers: 'evals', entries: [{ id: gone, expected_policy_version: 1 }], reason: `The key is ${word} until the spring.` })
-  const lines = async () => (await bed.backup(BACKUP, TABLES)).filter((l) => JSON.parse(l).row.owner_id === w.o.id)
+  const lines = async () => (await bed.backup(memory.adminToken, TABLES)).filter((l) => JSON.parse(l).row.owner_id === w.o.id)
   const old = await lines()
   assert.ok(old.some((l) => l.startsWith('{"table":"entry_grant"') && l.includes(gone)))
   const seen = await w.owns('/cleanup', { kind: 'redact', mode: 'entry', ids: [gone] })

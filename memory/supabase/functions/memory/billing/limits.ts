@@ -2,19 +2,18 @@
 // counter every instance shares. The monthly counters (recalls, remembers, OpenAI tokens) reset on the first of the month,
 // UTC; blob_bytes_total is a running total. Reads (get_entry, get_blob, check_messages) never count.
 //
-// On a plan without overage a limit is a hard cap: past it a paid plan gets 429 naming the cap and when it resets, a free
-// plan 402 with the checkout link. On a plan with overage (clyde) a limit is what the price includes: past it the call goes
+// On a plan without overage a limit is a hard cap: past it a paid plan gets 429 and a free plan 402, each saying in plain words
+// what ran out and what to do now (spent). On a plan with overage (clyde) a limit is what the price includes: past it the call goes
 // on and its cost lands on overage_micro_usd_month (invocations, OpenAI tokens, storage), which /billing/usage/report sends
 // to the provider's usage meter, billed at a 50% gross margin (cost.ts). Only overage_ceiling_micro_usd_month stops it.
 // Principals with no owner (Wen's runtime, admin, backup and cron credentials, and devices from before R38) have no limits.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { SITE } from "../auth.ts";
-import { root, sql } from "../db.ts";
+import { root, sql, type Sql } from "../db.ts";
 import {
   chargeFor, EGRESS_MICRO_USD_PER_GB, includedCostMicroUsd, INVOCATION_MICRO_USD, METERED_KINDS, OPENAI_PRICES_MICRO_USD_PER_M,
   STORAGE_MICRO_USD_PER_GB_MONTH, TOKEN_MICRO_USD,
 } from "./cost.ts";
-import { checkoutLink, payment, type Plan, type Verdict } from "./entitlement.ts";
+import { type Plan, stopped, type Verdict } from "./entitlement.ts";
 
 export type Metered = "recalls_month" | "remembers_month" | "openai_tokens_month" | "blob_bytes_total";
 export const FREE_POOL_OWNER = "00000000-0000-0000-0000-00000000f4ee";
@@ -63,14 +62,25 @@ const free = (v: Verdict) => !v.plan.price_micro_usd_month && !v.allowlisted;
  * provider customer to bill, so for them every limit is a hard cap. */
 const billsOverage = (v: Verdict) => v.plan.overage && !v.allowlisted && v.state === "paid";
 
-async function over(v: Verdict, kind: Metered, cap: number) {
-  if (free(v)) return new Limited(await payment(v.owner, `the ${v.plan.name} plan's ${kind} limit (${cap}) is used up.`));
-  const reset = MONTHLY.has(kind) ? ` It resets on ${nextReset()}.` : " Delete artifacts you no longer need to free space.";
-  const upgrade = !v.plan.overage && v.state === "paid" && v.plan.id !== "clyde"
-    ? ` Upgrade to Clyde at ${SITE}/usage for higher limits.`
-    : "";
-  return new Limited(Response.json({ error: `Clyde: you've reached your plan's ${kind} cap of ${cap}.${reset}${upgrade}`, cap: kind, limit: cap },
-    { status: 429 }));
+/** What ran out, when it comes back, and what still works until then. */
+function spent(plan: string, kind: Metered, cap: number): string {
+  const most = cap.toLocaleString("en-US"), on = nextReset();
+  switch (kind) {
+    case "recalls_month":
+      return `you've used all ${most} recalls the ${plan} plan has this month. They start again on ${on}.`;
+    case "remembers_month":
+      return `you've saved notes ${most} times this month, the most the ${plan} plan allows. You can save again on ${on}.`;
+    case "openai_tokens_month":
+      return `you've used all ${most} AI tokens the ${plan} plan has this month. They start again on ${on}. ` +
+        "Until then you can't save notes, and recall still works by matching words.";
+    case "blob_bytes_total":
+      return `your files fill the ${plan} plan's ${Math.floor(cap / 1024 / 1024).toLocaleString("en-US")} MB. Save the note without the file.`;
+  }
+}
+
+function over(v: Verdict, kind: Metered, cap: number) {
+  const why = spent(v.plan.name, kind, cap);
+  return new Limited(free(v) ? stopped(why) : Response.json({ error: `Clyde: ${why}`, cap: kind, limit: cap }, { status: 429 }));
 }
 
 async function isPastIncludedAi(v: Verdict): Promise<boolean> {
@@ -94,7 +104,7 @@ async function assertPastDueAi(v: Verdict) {
   if (v.state !== "past_due") return;
   if (await isPastIncludedAi(v)) {
     throw new Limited(Response.json({
-      error: `Clyde: your payment is past due and your plan's included AI usage for this month is spent. Update your payment method to continue, or wait until ${nextReset()}.`,
+      error: `Clyde: your last payment didn't go through, and this month's included AI use is spent. It starts again on ${nextReset()}. For help with the payment, email support@heyclyde.me.`,
       cap: "ai",
       state: "past_due",
     }, { status: 429 }));
@@ -156,7 +166,8 @@ async function assertPoolSpend(v: Verdict) {
     where owner_id = ${FREE_POOL_OWNER} and kind = 'free_pool_micro_usd_month'
       and period = date_trunc('month', now() at time zone 'utc')::date`;
   if (Number(r?.amount ?? 0) >= cap) {
-    throw new Limited(await payment(v.owner, "Clyde's monthly free-tier budget is spent."));
+    throw new Limited(stopped("free accounts share one monthly AI budget, and it's used up. " +
+      `You can save and recall notes again on ${nextReset()}. The notes you have are safe.`));
   }
 }
 
@@ -185,12 +196,12 @@ export async function charge(v: Verdict | undefined, kind: "recalls_month" | "re
     return;
   }
   await assertPoolSpend(v);
-  if (cap <= 0) throw await over(v, kind, cap);
+  if (cap <= 0) throw over(v, kind, cap);
   const rows = await root`insert into memory.usage as u (owner_id, period, kind, amount)
       values (${v.owner}, ${periodOf(kind)}, ${kind}, 1)
     on conflict (owner_id, period, kind) do update set amount = u.amount + 1 where u.amount < ${cap}
     returning amount`;
-  if (!rows.length) throw await over(v, kind, cap);
+  if (!rows.length) throw over(v, kind, cap);
   await chargeFreePool(v, INVOCATION_MICRO_USD);
 }
 
@@ -202,7 +213,7 @@ export async function assertTokens(v: Verdict | undefined) {
   await assertPoolSpend(v);
   const cap = v.plan.openai_tokens_month;
   if (cap === null) return;
-  if (await used(v.owner, "openai_tokens_month") >= cap) throw await over(v, "openai_tokens_month", cap);
+  if (await used(v.owner, "openai_tokens_month") >= cap) throw over(v, "openai_tokens_month", cap);
 }
 
 /** Whether the owner this request runs for has a token allowance of their own, so what they spend is bounded by it, by the free
@@ -303,10 +314,10 @@ const carries = (payload: Record<string, unknown>) =>
 export async function assertRemember(v: Verdict | undefined, payload: Record<string, unknown>) {
   if (!v) return;
   if (carries(payload)) {
-    await assertArtifacts(v);
+    assertArtifacts(v);
     const cap = v.plan.blob_bytes_total;
     if (cap !== null && !billsOverage(v) && await used(v.owner, "blob_bytes_total") + inlineBytes(payload) > cap) {
-      throw await over(v, "blob_bytes_total", cap);
+      throw over(v, "blob_bytes_total", cap);
     }
   }
   await assertTokens(v);
@@ -314,22 +325,23 @@ export async function assertRemember(v: Verdict | undefined, payload: Record<str
 
 /** Before a remember (R50): why the owner's plan holds no more memories, or null. The plan's entries_total caps the notes the
  * owner holds, counted inside its tenant. A note a newer one replaced doesn't count, nor do the projects entries Clyde makes
- * itself, so an account at its cap can still replace a note (R93). A refusal is the tool's answer, with the way to upgrade. */
-export async function entriesFull(v: Verdict | undefined, payload: Record<string, unknown>): Promise<string | null> {
+ * itself, so an account at its cap can still replace a note (R93). A refusal is the tool's answer and says to do that. With no
+ * writes left this month a replacement would fail too, so then it's null, and charge() says when writes come back.
+ * tx: the write's own transaction, just before its insert. There saves take turns, so notes sent together can't pass the cap,
+ * and this write is already charged. */
+export async function entriesFull(v: Verdict | undefined, payload: Record<string, unknown>, tx?: Sql): Promise<string | null> {
   const cap = v?.plan.entries_total ?? null;
   if (!v || cap === null) return null;
   const replaces = [payload.supersedes].flat().filter((id): id is string => typeof id === "string");
-  const [r] = await sql`select count(*)::int as n, count(*) filter (where e.id = any(${replaces}::text[]))::int as freed
+  if (tx) await tx`select pg_advisory_xact_lock(hashtext(${v.owner}), hashtext('memory-entries-total'))`;
+  const [r] = await (tx ?? sql)`select count(*)::int as n, count(*) filter (where e.id = any(${replaces}::text[]))::int as freed
     from memory.entry e where e.owner_id = ${v.owner} and coalesce(e.pattern, '') <> 'projects'
       and not exists (select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes')`;
   if (r.n - r.freed < cap) return null;
-  const instead = `or replace a note you no longer need by passing its id in supersedes.`;
-  if (v.state === "paid") {
-    return `Not remembered: Clyde's ${v.plan.name} plan holds ${cap} memories, and you have ${r.n}. ` +
-      `Upgrade to Clyde at ${SITE}/usage for unlimited stored memories, ${instead}`;
-  }
-  return `Not remembered: Clyde's ${v.plan.name} plan holds ${cap} memories, and you have ${r.n}. ` +
-    `Upgrade at ${await checkoutLink(v.owner, "starter")} (Starter, $2.99/mo) or ${await checkoutLink(v.owner)} (Clyde, $12.99/mo), ${instead}`;
+  const writes = v.plan.remembers_month;
+  if (!tx && writes !== null && !billsOverage(v) && await used(v.owner, "remembers_month") >= writes) return null;
+  return `Not remembered: the ${v.plan.name} plan holds ${cap} note${cap === 1 ? "" : "s"}, and you have ${r.n}. ` +
+    "Replace one you no longer need: save again with its id in supersedes.";
 }
 
 /** After a remember: count the bytes of the blobs it stored, and a month of storage for any past the included limit. */
@@ -341,21 +353,16 @@ export async function countBlobs(v: Verdict | undefined, blobs: { size: number }
 }
 
 /** The artifacts flag, for remember with artifacts, get_blob, upload_blob and GET /blobs. */
-export async function assertArtifacts(v: Verdict | undefined) {
-  if (v && !v.plan.artifacts) throw new Limited(await payment(v.owner, `artifacts need a paid plan; the ${v.plan.name} plan has none.`));
+export function assertArtifacts(v: Verdict | undefined) {
+  if (v && !v.plan.artifacts) throw new Limited(stopped(`the ${v.plan.name} plan doesn't include files. Put what matters in the note itself.`));
 }
 
 /** The quests flag, for the quest board MCP tools. */
-export async function assertQuests(v: Verdict | undefined) {
-  if (!v || v.plan.quests) return;
-  if (v.state === "paid") {
-    throw new Limited(Response.json({
-      error: `Clyde: the quest board needs the Clyde plan ($12.99/mo); the ${v.plan.name} plan has none. Upgrade at ${SITE}/usage`,
-      upgrade_url: `${SITE}/usage`,
-    }, { status: 402 }));
-  }
-  throw new Limited(await payment(v.owner, `the quest board needs the Clyde plan; the ${v.plan.name} plan has none.`, { clydeOnly: true }));
+export function assertQuests(v: Verdict | undefined) {
+  if (v && !v.plan.quests) throw new Limited(stopped(`${noQuests(v.plan)} To leave something for another agent, use post_message.`));
 }
+
+export const noQuests = (plan: Plan) => `the ${plan.name} plan doesn't include the quest board.`;
 
 /** The burst limit: at most burst_calls in burst_seconds per owner. The window slides, and the row lock makes it exact across
  * instances. Throws Limited with a retry-after of whole seconds until the oldest call leaves the window. */
@@ -390,12 +397,13 @@ export async function takeHookBytes(v: Verdict | undefined, payload: unknown): P
   return rows.length > 0;
 }
 
-/** How many computers this owner has claimed and not revoked, against connected_agents. */
-export async function assertAgentSlot(v: Verdict | undefined, name: string) {
+/** How many computers this owner has claimed and not revoked, against connected_agents. claimDevice asks inside its lock, so
+ * computers joining at once are counted one after another. */
+export async function assertAgentSlot(v: Verdict | undefined, name: string, db: Sql = sql) {
   if (!v || v.plan.connected_agents === null) return;
-  const [r] = await sql`select count(*)::int as n from memory.device where owner_id = ${v.owner} and revoked_at is null and name <> ${name}`;
+  const [r] = await db`select count(*)::int as n from memory.device where owner_id = ${v.owner} and revoked_at is null and name <> ${name}`;
   if (r.n >= v.plan.connected_agents) {
-    throw new Limited(Response.json({ error: `Clyde: your plan connects at most ${v.plan.connected_agents} computers. Revoke one first.`, cap: "connected_agents" }, { status: 429 }));
+    throw new Limited(Response.json({ error: `Clyde: the ${v.plan.name} plan connects at most ${v.plan.connected_agents} computers. To swap one, email support@heyclyde.me with the name of the one to remove.`, cap: "connected_agents" }, { status: 429 }));
   }
 }
 

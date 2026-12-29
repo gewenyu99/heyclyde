@@ -15,7 +15,7 @@ class MarginCheckTest(unittest.TestCase):
         self.assertEqual(quotas["mau"], 100_000)
 
         plan = load_free_plan()
-        self.assertEqual(plan["seats"], 100)
+        self.assertEqual(plan["seats"], 10)
         self.assertEqual(plan["entries_total"], 25)
         self.assertEqual(plan["recalls_month"], 50)
         self.assertEqual(plan["remembers_month"], 15)

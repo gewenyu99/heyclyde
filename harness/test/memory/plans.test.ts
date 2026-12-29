@@ -76,7 +76,8 @@ test('R50: plan rows', { skip: SKIP }, () => {
     [true, false, 0, false, true, true])
   const free = by.free, starter = by.starter, clyde = by.clyde, own = by.owner
   assert.deepEqual([free.seats, free.recalls_month, free.remembers_month, Number(free.blob_bytes_total), Number(free.openai_tokens_month), free.artifacts, free.quests, free.connected_agents, free.overage, free.entries_total],
-    [100, 50, 15, 0, 300000, false, false, 2, false, 25])
+    [10, 50, 15, 0, 300000, false, false, 2, false, 25])
+  assert.equal(Number(free.pool_spend_cap_micro_usd_month), 1_000_000, 'all free accounts share $1 of AI a month')
   assert.deepEqual([Number(starter.price_micro_usd_month), Number(starter.openai_tokens_month), Number(starter.blob_bytes_total), starter.recalls_month,
     starter.remembers_month, starter.overage, Number(starter.margin_floor), starter.entries_total, starter.artifacts, starter.quests, starter.connected_agents],
     [2990000, 500000, 524288000, 600, 200, false, 0.2, 600, true, false, 3])
@@ -129,16 +130,48 @@ test('a chat opened before there was a plan is told to open a new one, not serve
   }
 })
 
-test('R50: free stops at 25 memories', { skip: SKIP }, async () => {
+test('R50: free stops at 25 notes', { skip: SKIP }, async () => {
   const f = owner('free25', { free: true }), c = owner('clyde25', { paid: 'clyde' })
   entries(f, 25)
   entries(c, 25)
   const refused = await remember(f.token)
   assert.equal(refused.error, true, refused.text)
-  assert.ok(refused.text.includes('25') && refused.text.includes('Upgrade'), refused.text)
+  assert.ok(refused.text.includes('25 notes') && refused.text.includes('Replace one'), refused.text)
   assert.equal(count(f), 25)
   const kept = await remember(c.token)
   assert.equal(kept.error, false, kept.text)
+})
+
+test('R50: notes saved at once stop at 25 too, even with the last write of the month', { skip: SKIP }, async () => {
+  // The projects entry Clyde makes for an agent's notes isn't one of the 25.
+  const held = (o: Owner) => Number(sql(`select count(*)::int as n from memory.entry where owner_id = '${o.id}' and pattern <> 'projects'`)[0].n)
+  const f = owner('free24', { free: true })
+  entries(f, 24)
+  const all = await Promise.all(Array.from({ length: 8 }, () => remember(f.token)))
+  assert.equal(held(f), 25)
+  assert.equal(all.filter((r) => !r.error).length, 1, all.map((r) => r.text).join('\n'))
+  for (const r of all.filter((x) => x.error)) assert.match(r.text, /holds 25 notes, and you have 25/)
+
+  const last = owner('free24last', { free: true })
+  entries(last, 24)
+  exec(`insert into memory.usage (owner_id, period, kind, amount) values ('${last.id}', date_trunc('month', now() at time zone 'utc')::date, 'remembers_month', 12);`)
+  await Promise.all(Array.from({ length: 3 }, () => remember(last.token)))
+  assert.equal(held(last), 25)
+})
+
+test('R50: saves with and without files, sent together, never wait on each other for good', { skip: SKIP }, async () => {
+  const s = owner('starter-mix', { paid: 'starter' })
+  const save = (id: number, file: boolean) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'remember', arguments: {
+    pattern: 'observations', title: `Mixed ${marker()}`, body: 'One of a batch.', evidence: 'Tier 3.',
+    ...(file ? { artifacts: [{ name: 'a.txt', kind: 'document', text: marker() }] } : {}),
+  } } })
+  // Each batch is one transaction, and the two take the files' limit and the notes' limit in opposite orders.
+  const batch = (first: boolean) => request('POST', `${memory.url}/mcp`, { headers: bearer(s.token), body: [save(1, first), save(2, !first)], timeoutMs: 60_000 })
+  for (let i = 0; i < 4; i++) {
+    const got = await Promise.all([batch(true), batch(false)])
+    for (const g of got) assert.equal((g.text.match(/Remembered /g) ?? []).length, 2, g.text)
+    await new Promise((d) => setTimeout(d, 5_000))
+  }
 })
 
 test('R50: caps come from memory.plan', { skip: SKIP }, async () => {

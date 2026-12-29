@@ -69,6 +69,8 @@ async function planFor(tx: Sql, p: Provider, productId: string | null) {
   return (d?.value as string) || "clyde";
 }
 
+/** Writes the event to its owner's entitlement. An invite redeemed over a subscription ends it (lapse.ts), so what that
+ * subscription's events say afterwards never touches the invite's plan. */
 async function apply(tx: Sql, p: Provider, e: BillingEvent, owner: string, blocked: boolean, hasLapse: boolean) {
   const s = e.subscription;
   if (s) {
@@ -95,7 +97,7 @@ async function apply(tx: Sql, p: Provider, e: BillingEvent, owner: string, block
           lapse_emails_sent = case when excluded.state in ('paid', 'past_due', 'comp') then '{}'::int[]
                                    else en.lapse_emails_sent end,
           event_at = excluded.event_at, updated_at = now()
-        where en.event_at <= excluded.event_at`;
+        where en.event_at <= excluded.event_at and not (en.provider = 'invite' and en.subscription_id = excluded.subscription_id)`;
     } else {
       await tx`insert into memory.entitlement as en (owner_id, provider, customer_id, subscription_id, plan, state, current_period_end,
           cancel_at_period_end, billing_country, billing_region, event_at)
@@ -112,7 +114,7 @@ async function apply(tx: Sql, p: Provider, e: BillingEvent, owner: string, block
           billing_country = coalesce(excluded.billing_country, en.billing_country),
           billing_region = coalesce(excluded.billing_region, en.billing_region),
           event_at = excluded.event_at, updated_at = now()
-        where en.event_at <= excluded.event_at`;
+        where en.event_at <= excluded.event_at and not (en.provider = 'invite' and en.subscription_id = excluded.subscription_id)`;
     }
     if (blocked) {
       // Nothing of theirs stays: the account is marked with the billing country, and its computers lose their tokens.

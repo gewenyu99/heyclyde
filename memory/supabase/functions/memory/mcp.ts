@@ -998,6 +998,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       profile: c.agent ? `${c.agent.name}, a ${c.agent.context} agent on ${c.agent.surface}` : null,
       computer: c.agent?.computer ?? null, projects: c.agent?.projects ?? [], repo: c.sessionRepo, agentScope: c.scope,
       overflow: !c.entitlement || c.entitlement.plan.artifacts !== false,
+      full: (tx) => limits.entriesFull(c.entitlement, args, tx),
       ...(asked.readers !== undefined ? { readers: asked.readers } : {}),
     });
     await limits.countBlobs(c.entitlement, r.blobs);
@@ -1327,13 +1328,13 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
       await limits.burst(who.entitlement);
       if (name === "recall") await limits.charge(who.entitlement, "recalls_month");
       if (name === "remember") {
+        await limits.assertRemember(who.entitlement, msg.params?.arguments ?? {});
         const full = await limits.entriesFull(who.entitlement, msg.params?.arguments ?? {});
         if (full) return result(id, { content: [{ type: "text", text: full }], isError: true });
-        await limits.assertRemember(who.entitlement, msg.params?.arguments ?? {});
         await limits.charge(who.entitlement, "remembers_month");
       }
-      if (name === "get_blob" || name === "upload_blob") await limits.assertArtifacts(who.entitlement);
-      if (QUEST_TOOLS.has(name)) await limits.assertQuests(who.entitlement);
+      if (name === "get_blob" || name === "upload_blob") limits.assertArtifacts(who.entitlement);
+      if (QUEST_TOOLS.has(name)) limits.assertQuests(who.entitlement);
       const sid = session ?? `anon-${crypto.randomUUID()}`;
       // A recall or remember reply ends with a reminder while a recall in this MCP session that delivered something has no
       // feedback. Each recall is named once and only within 30 minutes, never on a feedback reply or an error (R33, amended
@@ -1468,6 +1469,8 @@ export async function handle(req: Request, who: Principal, archive: cleanup.Arch
     if (reply && msg.id !== undefined) replies.push(reply);
   }
   const headers: Record<string, string> = minted.id ? { "mcp-session-id": minted.id } : {};
+  // A client that sends prompts by itself (the Paseo plugin) learns here that this computer keeps them.
+  if (who.hooks === "metadata") headers["x-clyde-hooks"] = "metadata";
   if (!replies.length) return new Response(null, { status: 202, headers });
   return Response.json(batch ? replies : replies[0], { headers });
 }

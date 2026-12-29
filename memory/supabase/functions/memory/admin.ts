@@ -2,10 +2,12 @@
 // token, so private entries show in full. Every write lands with an admin_audit row in the same transaction. Query
 // strings that don't parse get a 400. Bodies that parse but don't validate get a 422. A body over 1 MiB gets a 413.
 import { allocation, serving, servingArms } from "./allocation.ts";
+import { decodeBase64, encodeBase64 } from "jsr:@std/encoding@1/base64";
 import * as store from "./blobs.ts";
 import { budget, OverBudget } from "./budget.ts";
 import { config } from "./config.ts";
 import { afterCommit, asTenant, currentOwner, forgetSecret, later, root, type Row, type Sql, sql } from "./db.ts";
+import { TABLES } from "./export.ts";
 import { contentSha, entryText, sha256, syncEmbeddings } from "./embed.ts";
 import { forgetParamSet, type Params, ParamError, paramSet, resolveParams } from "./params.ts";
 import { ARMS, forgetGraph, hybridComponents } from "./search.ts";
@@ -909,26 +911,48 @@ async function addDevice(data: Row) {
   });
 }
 
-/** The owner's sign-in from the installer: a token for this computer, shown once. A name the owner already holds gets a
- * fresh token, so reinstalling a computer rotates its token rather than failing. Names are per owner (R48), so a claim
- * only ever replaces one of the owner's own computers. A sign-in with no owner is Wen's. */
-export async function claimDevice(data: Row, owner: string | null = null) {
-  const name = data?.name;
-  const hooks = data?.hooks ?? "full";
-  if (!HOOK_LEVELS.includes(hooks)) return Response.json({ error: "hooks must be full or metadata." }, { status: 422 });
-  if (typeof name !== "string" || !DEVICE.test(name)) {
+const COMPUTER = /^[A-Za-z0-9_-]{16,64}$/;
+
+/** The owner's sign-in from the installer: a token for this computer, shown once. The same computer, known by the id its
+ * installer keeps, gets its own name back with a fresh token. One connected before there were ids is known by the hash of the
+ * token it had, or by its name alone when its installer is as old. Any other computer with a name that's taken gets the next
+ * one, mac-2, so both keep working. Names are per owner (R48), so a claim only ever replaces one of the owner's own computers. A
+ * sign-in with no owner is Wen's. `slot` throws when the plan has no room for this name. */
+export async function claimDevice(data: Row, owner: string | null, slot: (name: string, db: Sql) => Promise<void>) {
+  const asked = data?.name, computer = data?.computer ?? null, previous = data?.previous ?? null;
+  if (data?.hooks !== undefined && !HOOK_LEVELS.includes(data.hooks)) return Response.json({ error: "hooks must be full or metadata." }, { status: 422 });
+  if (typeof asked !== "string" || !DEVICE.test(asked)) {
     return Response.json({ error: "name must be up to 64 lowercase letters, digits, '.', '_' or '-'." }, { status: 422 });
   }
+  if (computer !== null && !(typeof computer === "string" && COMPUTER.test(computer))) {
+    return Response.json({ error: "computer must be 16 to 64 letters, digits, '_' or '-'." }, { status: 422 });
+  }
+  if (previous !== null && !(typeof previous === "string" && /^[0-9a-f]{64}$/.test(previous))) {
+    return Response.json({ error: "previous must be a SHA-256 in hex." }, { status: 422 });
+  }
   const token = newToken();
-  await sql.begin(async (tx) => {
-    await tx`insert into memory.device (name, token_sha256, hooks, owner_id)
-      values (${name}, ${await sha256(token)}, ${hooks}, coalesce(${owner}::uuid, memory.owner_default()))
+  const claimed = await sql.begin(async (tx) => {
+    // One claim at a time per owner, so neither the name nor the plan's limit is decided on what another claim is changing.
+    const [{ id }] = await tx`select coalesce(${owner}::uuid, memory.owner_default()) as id`;
+    await tx`select pg_advisory_xact_lock(hashtextextended(${`memory.device:${id}`}, 0))`;
+    const all = await tx`select name, computer, token_sha256, hooks, revoked_at from memory.device where owner_id = ${id}`;
+    const same = (computer && all.find((d) => d.computer === computer)) ||
+      (previous && all.find((d) => !d.computer && d.token_sha256 === previous)) ||
+      (!computer && all.find((d) => !d.computer && d.name === asked)) || null;
+    const taken = new Set(all.filter((d) => !d.revoked_at).map((d) => d.name));
+    let name = same?.name ?? asked;
+    for (let n = 2; !same && taken.has(name); n++) name = `${asked.slice(0, 63 - String(n).length)}-${n}`;
+    await slot(name, tx);
+    const hooks = data.hooks ?? same?.hooks ?? "full";
+    await tx`insert into memory.device (name, token_sha256, hooks, owner_id, computer)
+      values (${name}, ${await sha256(token)}, ${hooks}, ${id}, ${computer})
       on conflict (owner_id, name) do update set token_sha256 = excluded.token_sha256, hooks = excluded.hooks, revoked_at = null,
-        created_at = now(), last_seen = null`;
+        created_at = now(), last_seen = null, computer = excluded.computer`;
     await audit(tx, "device.claim", `device:${name}`, null, { name, hooks });
     await announce(tx, name, "through the installer's email sign-in");
+    return { name, hooks };
   });
-  return Response.json({ name, token });
+  return Response.json({ name: claimed.name, token, hooks: claimed.hooks });
 }
 
 async function revokeDevice(name: string) {
@@ -1046,14 +1070,15 @@ async function usageOf(owner: string) {
   return { usage: await sql`select period, kind, amount from memory.usage where owner_id = ${owner} order by period desc, kind` };
 }
 
-// Tables /import fills, the same set /export writes, and the serial columns whose sequences follow the rows in.
-const IMPORTABLE = new Set(["redact_tombstone", "forgotten_entry", "amnestic_mask", "source", "entry", "link", "co_use", "question", "qrel", "blob", "entry_blob", "entry_provenance", "agent", "agent_binding", "mcp_session", "mcp_client",
-  "retrieval", "event", "feedback", "message", "message_delivery", "admin_audit", "link_type_weight", "device", "embed_usage", "param_set",
-  "allocation", "openai_usage", "quest", "quest_note", "quest_blob", "access_group", "entry_access_policy", "entry_grant", "principal_policy", "grant_audit"]);
-const SERIAL = ["forgotten_entry", "event", "feedback", "message", "message_delivery", "admin_audit", "device", "quest", "quest_note"];
-// jsonb columns go in through sql.json, or a list of strings would be sent as text[].
-const JSONB = new Set(["payload", "candidates", "delivered", "rejected", "on_trial", "context", "before", "after", "params", "target", "spans", "members", "old_state", "new_state", "slots"]);
+// /import fills the tables /export writes (export.ts), and the serial columns' sequences follow the rows in.
+const SERIAL = ["forgotten_entry", "event", "feedback", "message", "message_delivery", "admin_audit", "device", "quest", "quest_note", "confidence_log",
+  "shadow_retrieval", "signup_attempt"];
+// Tables a new database already has rows in, which the migrations wrote. While it holds no notes, the backup's rows win over those,
+// or a restored Clyde would run on the plans and settings of the day it was made. The new database keeps its own tokens.
+const SEEDED: Record<string, string> = { plan: "id", setting: "name", allocation: "param_set", allowed_email: "email" };
 const MAX_IMPORT = 8 * 1024 * 1024;
+/** Postgres's code for a row that names a parent that isn't there. */
+const MISSING_PARENT = "23503";
 
 /** Parameter sets never change, so a restore can't just overwrite one. A set that's there with the same params is skipped. A set
  * the migration seeded (index.v1 and the like) takes the backup's params, since a restored database is seeded before its backup
@@ -1082,6 +1107,17 @@ async function importParamSets(tx: Sql, rows: Row[]) {
   return written;
 }
 
+/** The bytes of a {base64} in a backup, or null for a file that went out without them. */
+function bytesOf(content: unknown): Uint8Array | null {
+  const text = (content as Row | null)?.base64;
+  if (typeof text !== "string") return null;
+  try {
+    return decodeBase64(text.replace(/\s+/g, ""));
+  } catch {
+    throw new ApiError(422, "A file's content isn't base64.");
+  }
+}
+
 /** A blob row from a backup, as this memory holds it. With Storage on, a Storage blob's bytes go back to Storage and the row
  * keeps none. Without it the bytes stay in Postgres. A row exported without its bytes (too big, or its object was missing)
  * is a Storage row with no object, which get_blob answers as "wasn't in the backup". A backup from before Storage has no
@@ -1100,6 +1136,25 @@ async function placeImportedBlob(tx: Sql, r: Row) {
   }
 }
 
+/** Writes a table's rows and returns how many landed. Postgres reads each value as its column's own type, so times keep their
+ * microseconds. A row whose key is taken is skipped, or replaces what the migrations wrote when `replace` is set. */
+async function importInto(tx: Sql, table: string, rows: Row[], replace: boolean) {
+  const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))], key = SEEDED[table];
+  const list = cols.map((c) => tx`${tx(c)}`).reduce((a, b) => tx`${a}, ${b}`);
+  const values = cols.map((c) => table === "blob" && c === "content" ? tx`decode(j->'content'->>'base64', 'base64')` : tx`r.${tx(c)}`)
+    .reduce((a, b) => tx`${a}, ${b}`);
+  const others = cols.filter((c) => c !== key);
+  const taken = replace && key && others.length
+    ? tx`on conflict (${tx(key)}) do update set ${others.map((c) => tx`${tx(c)} = excluded.${tx(c)}`).reduce((a, b) => tx`${a}, ${b}`)}
+        ${table === "setting" ? tx`where excluded.name not like '%\\_sha256'` : tx``}`
+    : tx`on conflict do nothing`;
+  // A blob's bytes go in as base64, which isn't how Postgres reads them, so they are left out of the record and decoded beside it.
+  if (table === "blob") rows = rows.map((r) => r.content instanceof Uint8Array ? { ...r, content: { base64: encodeBase64(r.content) } } : r);
+  return (await tx`insert into ${tx("memory." + table)} (${list}) select ${values}
+    from jsonb_array_elements(${tx.json(rows)}) j, jsonb_populate_record(null::${tx("memory." + table)}, ${table === "blob" ? tx`j - 'content'` : tx`j`}) r
+    ${taken} returning 1`).length;
+}
+
 /** A backup from before artifacts has no kind on its entry_blob lines. They get the kind their blob's media type and name give. */
 async function fillKinds(tx: Sql, rows: Row[]) {
   const missing = rows.filter((r) => !r.kind);
@@ -1110,7 +1165,9 @@ async function fillKinds(tx: Sql, rows: Row[]) {
 }
 
 /** Load rows in /export's NDJSON shape, {table, row} per line, in one transaction. A row whose key is taken is skipped,
- * so a chunk sent twice lands once. bytea comes as {base64}. Restores a backup without database credentials. */
+ * so a chunk sent twice lands once. bytea comes as {base64}. Restores a backup without database credentials.
+ * The export walks a live database table by table, so a row can name one written after its table went out. Such a row can't
+ * be kept, and is counted in skipped rather than failing the rest. */
 async function importRows(req: Request) {
   const size = req.headers.get("content-length");
   if (size && Number(size) > MAX_IMPORT) throw new ApiError(413, "The body is too large.");
@@ -1126,8 +1183,10 @@ async function importRows(req: Request) {
     } catch {
       throw new ApiError(400, "Every line must be JSON.");
     }
-    if (!IMPORTABLE.has(rec.table) || !rec.row || typeof rec.row !== "object") throw new ApiError(422, `Can't import ${rec.table}.`);
-    const { tsv_en: _, ...row } = redact(rec.row);
+    if (!Object.hasOwn(TABLES, rec.table) || !rec.row || typeof rec.row !== "object") throw new ApiError(422, `Can't import ${rec.table}.`);
+    // Each column is redacted by itself, so a column called decision_token isn't taken for a secret, and a file's bytes aren't text.
+    const { tsv_en: _, ...columns } = rec.row as Row;
+    const row: Row = Object.fromEntries(Object.entries(columns).map(([k, v]) => [k, rec.table === "blob" && k === "content" ? v : redact(v)]));
     // A backup from before the queue carries read_by on its messages and no deliveries. They're made after the load.
     if (rec.table === "message" && "read_by" in row) {
       const readBy = Array.isArray(row.read_by) ? row.read_by.filter((n: unknown) => typeof n === "string") : [];
@@ -1136,16 +1195,14 @@ async function importRows(req: Request) {
     }
     // Nor did groups have ids then, and an agent could confirm one itself, so it waits for the owner again as in the migration.
     if (rec.table === "access_group" && !row.id && row.decided_by === "human") row.decided_by = "proposed";
-    for (const [k, v] of Object.entries(row)) {
-      if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 1 && "base64" in v) {
-        row[k] = Uint8Array.from(atob((v as Row).base64), (c) => c.charCodeAt(0));
-      }
-    }
+    // A file's bytes are read here, so the guard below goes through a batch of the archive whatever shape it came in.
+    if (rec.table === "blob" && "content" in row) row.content = bytesOf(row.content);
     if (groups.at(-1)?.[0] !== rec.table) groups.push([rec.table, []]);
     groups.at(-1)![1].push(row);
     if (rec.export && typeof rec.export === "object") from.set(row, rec.export);
   }
-  const counts: Record<string, number> = {};
+  const [{ fresh }] = await sql`select not exists (select 1 from memory.entry) as fresh`;
+  const counts: Record<string, number> = {}, skipped: Record<string, number> = {};
   let withheld = 0, waiting: string[] = [];
   await sql.begin(async (tx) => {
     // What the owner erased or scrubbed since this backup stays out, so its tombstones load first.
@@ -1162,13 +1219,23 @@ async function importRows(req: Request) {
       }
       if (table === "blob") for (const r of rows.sort((a, b) => String(a.sha256) < String(b.sha256) ? -1 : 1)) await placeImportedBlob(tx, r);
       if (table === "entry_blob") await fillKinds(tx, rows);
-      const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))];
       for (let i = 0; i < rows.length; i += 500) {
-        const chunk = rows.slice(i, i + 500).map((r) =>
-          Object.fromEntries(cols.map((c) => [c, r[c] == null ? null : JSONB.has(c) && (c !== "context" || table === "retrieval") ? tx.json(r[c]) : r[c]]))
-        );
-        const done = await tx`insert into ${tx("memory." + table)} ${tx(chunk, ...cols)} on conflict do nothing returning 1`;
-        counts[table] = (counts[table] ?? 0) + done.length;
+        const chunk = rows.slice(i, i + 500);
+        const write = (some: Row[]) => tx.savepoint((sp) => importInto(sp, table, some, fresh));
+        let done = 0;
+        try {
+          done = await write(chunk);
+        } catch (e) {
+          if ((e as { code?: string }).code !== MISSING_PARENT) throw e;
+          for (const row of chunk) {
+            done += await write([row]).catch((err) => {
+              if (err.code !== MISSING_PARENT) throw err;
+              skipped[table] = (skipped[table] ?? 0) + 1;
+              return 0;
+            });
+          }
+        }
+        counts[table] = (counts[table] ?? 0) + done;
       }
     }
     // memory.deliver_legacy gives each its recipient's delivery, or every agent seen lately for all, acked for the names in
@@ -1184,11 +1251,13 @@ async function importRows(req: Request) {
     }
     waiting = await guard.settle();
     withheld = guard.withheld;
-    // The recall clock carries on from the last imported recall.
-    await tx`select setval('memory.retrieval_seq', greatest(coalesce((select max(seq) from memory.retrieval), 1), 1))`;
+    // The recall clock carries on from the last imported recall, or from what was stamped with it since.
+    await tx`select setval('memory.retrieval_seq', greatest(1, (select max(seq) from memory.retrieval), (select max(seq) from memory.event),
+      (select max(seq) from memory.feedback), (select max(written_seq) from memory.entry)))`;
   });
+  if (fresh) forgetEntitlements();
   for (const owner of waiting) later(() => buildPending(owner));
-  return { imported: counts, ...(withheld ? { withheld } : {}) };
+  return { imported: counts, ...(Object.keys(skipped).length ? { skipped } : {}), ...(withheld ? { withheld } : {}) };
 }
 
 /** The practice queries with their gold and must_not entries, for eval/retrieval_eval.py. */

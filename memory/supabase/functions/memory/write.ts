@@ -109,7 +109,7 @@ export async function validate(
   if (!e.body) errs.push("body is required. It's the summary recall ranks on.");
   for (const [field, cap] of Object.entries(MAX_CHARS)) {
     if (e[field] && e[field].length > cap) {
-      errs.push(`${field} is ${e[field].length} characters. The limit is ${cap}, so put long material in an artifact.`);
+      errs.push(`${field} is ${e[field].length} characters. The limit is ${cap}, so ${overflow ? "put long material in an artifact" : "shorten it"}.`);
     }
   }
   // R42 (amended 2026-12-19): an agent's long body keeps its first 500 characters, cut at a boundary, and the full text,
@@ -123,8 +123,8 @@ export async function validate(
         e.body = trimAtBoundary(full);
       } else e.body = full;
     } else {
-      errs.push(`body is ${e.body.length} characters. Keep a memory under ${BODY_SHORT} characters and put the detail in an artifact ` +
-        `(artifacts: [{name, kind, text}]), or pass long: true.`);
+      errs.push(`body is ${e.body.length} characters, and a note stays under ${BODY_SHORT}. Shorten it, split it into two notes, ` +
+        "or pass long: true to keep it whole.");
     }
   }
   if (!oneOf(e.authority, AUTHORITY)) errs.push("authority must be draft, observed or approved.");
@@ -713,6 +713,8 @@ export type Origin = {
   /** Access groups: who may read the note (a group, @author, or null for all), when the writer said. Left out, the note is
    * open, or keeps the readers of a restricted note it supersedes. */
   readers?: string | null;
+  /** R50: why the owner's plan holds no more notes, or null, asked in the transaction that adds this one. */
+  full?: (tx: Sql) => Promise<string | null>;
   /** The group readers named when it was set, for an item that takes another's readers: the name may be a new group's by now. */
   readersGroup?: string | null;
 };
@@ -858,6 +860,9 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
         if (await landed(tx, e)) return;
         await ensureNotesProject(tx, e);
         await check(tx, e, origin?.agentScope ?? null);
+        // The note limit's lock comes before the files' one in every save, so two saves can't each wait on the other.
+        const full = await origin?.full?.(tx);
+        if (full) throw new Refused(full);
         // One cap for the owner's whole memory: the check and the insert take turns, one owner at a time (R92).
         if (e.blobs.some((b: Row) => !b.existing)) {
           await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext('memory-blob-quota'))`;

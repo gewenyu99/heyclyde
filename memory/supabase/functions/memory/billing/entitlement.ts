@@ -1,11 +1,11 @@
 // Who may use Clyde, and on which plan (R38, R50). The rule, checked on every agent and owner request whose principal has an
 // owner: a comp entitlement gets its plan (an allowlisted, confirmed email holds one on its allowlist plan, Wen's owner, kept
 // in step with the allowlist by triggers); else an active subscription gets its
-// plan (clyde); else the free plan, for an account holding one of its seats (the first 1,000); else none. A plan that isn't open gets 402 with a checkout link, or 451 from a blocked country. The answer is cached
+// plan (clyde); else the free plan, for an account holding one of its seats; else none. A plan that isn't open gets 402 saying so, or 451 from a blocked country. The answer is cached
 // per owner for config.entitlementTtlMs (60 s), so a revoke, a refund or an allowlist removal reaches every instance
 // within a minute, and a burst of calls costs one lookup.
 import { config } from "../config.ts";
-import { root as sql, setting } from "../db.ts";
+import { root as sql } from "../db.ts";
 import { isBlocked, REFUSAL } from "./regions.ts";
 
 export type Plan = {
@@ -31,6 +31,8 @@ export type Verdict = {
   metered: boolean;
   /** The owner's account was refused for its billing country (a VPN at sign-up, caught at the webhook). */
   blockedAccount: boolean;
+  /** Why the account has no free seat (memory.take_free_seat), or null when it has one, a plan or a past. */
+  noSeat: string | null;
   /** Where the answer came from, for the Server-Timing header: db on a lookup, cache on a hit. */
   source: "db" | "cache";
   ms: number;
@@ -60,7 +62,7 @@ export async function entitled(owner: string): Promise<Verdict> {
   const [row] = await sql`
     with o as (select ${owner}::uuid as id),
     who as (
-      select a.country, a.region, a.free_slot, case when e.state = 'comp' then e.plan end as allow_plan, e.state, e.plan as paid_plan,
+      select a.free_slot, case when e.owner_id is null then to_jsonb(a)->>'seat_refused' end as no_seat, case when e.state = 'comp' then e.plan end as allow_plan, e.state, e.plan as paid_plan,
         (to_jsonb(e)->>'spend_limit_cents')::int as spend_limit_cents,
         e.state in ('paid', 'past_due') and (not e.cancel_at_period_end or e.current_period_end is null or e.current_period_end > now()) as paid
       from o
@@ -70,7 +72,7 @@ export async function entitled(owner: string): Promise<Verdict> {
       exists (select 1 from information_schema.columns where table_schema = 'memory' and table_name = 'usage' and column_name = 'cost_micro_usd') as metered
     from who left join memory.plan p
       on p.id = coalesce(who.allow_plan, case when who.paid then who.paid_plan end, case when who.free_slot then 'free' end)`;
-  const blockedAccount = row?.state === "blocked" || isBlocked(row?.country, row?.region);
+  const blockedAccount = row?.state === "blocked";
   const plan = blockedAccount && !row?.allow_plan
     ? CLOSED
     : row?.plan
@@ -85,6 +87,7 @@ export async function entitled(owner: string): Promise<Verdict> {
     spendLimitCents: row?.state === "paid" || row?.state === "past_due" ? num(row?.spend_limit_cents) : null,
     metered: Boolean(row?.metered),
     blockedAccount,
+    noSeat: row?.plan || !row?.no_seat ? null : String(row.no_seat),
   };
   if (cache.size > 10_000) cache.clear();
   cache.set(owner, { at: Date.now(), v });
@@ -112,33 +115,24 @@ export function blockedOrigin(req: Request, proxied: boolean): Geo {
 
 export const refusal451 = () => Response.json({ error: `Clyde: ${REFUSAL}` }, { status: 451 });
 
-/** The link a 402 hands out: the checkout_url setting with the owner's id (and optional plan id). */
-export async function checkoutLink(owner: string, plan?: string) {
-  const base = await setting("checkout_url");
-  const sep = base.includes("?") ? "&" : "?";
-  const planSuffix = plan ? `&plan=${encodeURIComponent(plan)}` : "";
-  return `${base}${sep}owner=${encodeURIComponent(owner)}${planSuffix}`;
-}
+/** What an account with no plan hears: it holds no free seat, and nothing else is on offer yet. */
+export const NO_SEAT = "this account doesn't have a free seat, so Clyde can't save or recall notes for it. " +
+  "Anything you saved before is still there to read.";
+/** The same, by why memory.take_free_seat gave none. */
+export const SEATLESS: Record<string, string> = {
+  full: "no free accounts are open right now, so Clyde can't save or recall notes for this account. Anything you saved before is still there to read.",
+  same_person: "your free seat is on another form of this email address. Sign in with that one.",
+  unchecked: "this account wasn't made on Clyde's own sign-up page, so it has no free seat. Sign up at https://heyclyde.me/invite with the same address.",
+  try_again: "Clyde couldn't check for a free seat just now. Try again in a minute.",
+};
+export const noSeat = (v: Verdict) => (v.noSeat && SEATLESS[v.noSeat]) || NO_SEAT;
 
-/** The answer to a principal whose plan isn't open: 451 from a blocked place, else 402 with the checkout link. */
-export async function refusal(v: Verdict, geo: Geo): Promise<Response> {
+/** The answer to a principal whose plan isn't open: 451 from a blocked place, else 402. */
+export function refusal(v: Verdict, geo: Geo): Response {
   if (v.blockedAccount || geoBlocked(geo)) return refusal451();
-  return payment(v.owner, "Clyde needs a subscription.");
+  return stopped(noSeat(v));
 }
 
-/** 402 with the checkout link, for a closed plan or a free plan that ran out. */
-export async function payment(owner: string, why: string, opts?: { clydeOnly?: boolean }) {
-  const url = await checkoutLink(owner);
-  if (opts?.clydeOnly) {
-    return Response.json({ error: `Clyde: ${why} Subscribe at ${url}`, checkout_url: url }, { status: 402 });
-  }
-  const starterUrl = await checkoutLink(owner, "starter");
-  return Response.json(
-    {
-      error: `Clyde: ${why} Subscribe to Starter ($2.99/mo) at ${starterUrl} or Clyde ($12.99/mo) at ${url}`,
-      checkout_url: url,
-      starter_checkout_url: starterUrl,
-    },
-    { status: 402 },
-  );
-}
+/** 402 for a closed plan, or for what a plan doesn't include or has used up. Paid plans are coming soon, so it says what the
+ * person can do now and never asks for payment. */
+export const stopped = (why: string) => Response.json({ error: `Clyde: ${why}` }, { status: 402 });

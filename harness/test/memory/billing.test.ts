@@ -25,6 +25,7 @@ before(async () => {
   memory = await startRealMemory({ MEMORY_ENTITLEMENT_TTL_MS: String(TTL), POLAR_API_URL: providers.url, RESEND_API_URL: providers.url }, { storage: true })
   POLAR = newPolarSecret()
   setSetting('open_signup', 'on')
+  setSetting('checkout_open', 'on')
   setSetting('embed_budget_tokens', '1000000000')
   setSetting('judge_write_reserve_tokens', '1000000000')
   putSecret('polar_webhook_secret', POLAR)
@@ -304,6 +305,72 @@ test('lapsed accounts after 90 days', { skip: SKIP }, async () => {
   assert.equal(sql(`select count(*)::int as n from memory.entitlement where owner_id = '${old.id}'`)[0].n, 0)
   assert.equal(sql(`select count(*)::int as n from memory.account where owner_id = '${fresh.id}'`)[0].n, 1)
   assert.equal(sql(`select count(*)::int as n from memory.entry where owner_id = '${fresh.id}'`)[0].n, 1)
+})
+
+test('someone back on a free seat is never warned or deleted for an old subscription', { skip: SKIP }, async () => {
+  const { user: u, subId } = await paid()
+  const over = polarSubscription('subscription.revoked', { owner: u.id, id: subId, status: 'canceled' })
+  assert.equal((await deliver(memory.url, '/billing/polar', over, signPolar(POLAR, over))).status, 200)
+  exec(`update memory.account set free_slot = true where owner_id = '${u.id}';`)
+  for (const [days, sent] of [[60, '{}'], [83, '{60}'], [91, '{60,83}']] as const) {
+    exec(`update memory.entitlement set lapsed_at = now() - interval '${days} days', lapse_emails_sent = '${sent}' where owner_id = '${u.id}';`)
+    const r = await request('POST', `${memory.url}/billing/lapse`, { headers: bearer(memory.cronSecret), body: {}, timeoutMs: 30_000 })
+    assert.equal(r.status, 200, r.text)
+  }
+  assert.equal(providers.emails.filter((e) => e.to.includes(u.email)).length, 0)
+  assert.equal(sql(`select count(*)::int as n from memory.account where owner_id = '${u.id}'`)[0].n, 1)
+})
+
+const cancels = (subId: string) => providers.calls.filter((c) => c.method === 'DELETE' && c.path.includes(subId)).length
+const wanted = (subId: string) => sql(`select count(*)::int as n from memory.billing_action where action = 'cancel_wanted' and target = '${subId}'`)[0].n
+const redeem = async (u: User) => {
+  const code = `invite-${nonce()}`
+  exec(`insert into memory.invite (code) values ('${code}');`)
+  const r = await request('POST', `${memory.url}/me/invite/redeem`, { headers: bearer(u.plain), body: { code }, timeoutMs: 30_000 })
+  assert.equal(r.status, 200, r.text)
+}
+const hourly = async () => assert.equal((await request('POST', `${memory.url}/billing/guard`, { headers: bearer(memory.cronSecret), body: {}, timeoutMs: 30_000 })).status, 200)
+
+test('redeeming an invite ends the paid subscription, and what the provider says of it later leaves the invite alone', { skip: SKIP }, async () => {
+  const { user: u, subId } = await paid()
+  await redeem(u)
+  assert.deepEqual([cancels(subId), wanted(subId)], [1, 0])
+  const over = polarSubscription('subscription.revoked', { owner: u.id, id: subId, status: 'canceled' })
+  assert.equal((await deliver(memory.url, '/billing/polar', over, signPolar(POLAR, over))).status, 200)
+  const ent = () => sql(`select provider, plan, state from memory.entitlement where owner_id = '${u.id}'`)[0]
+  assert.deepEqual(ent(), { provider: 'invite', plan: 'partner', state: 'comp' })
+  // A subscription they start afterwards counts as ever.
+  const again = polarSubscription('subscription.active', { owner: u.id, id: `sub_${nonce()}` })
+  assert.equal((await deliver(memory.url, '/billing/polar', again, signPolar(POLAR, again))).status, 200)
+  assert.deepEqual([ent().provider, ent().state], ['polar', 'paid'])
+})
+
+test('a provider that does not answer is asked again until the subscription has ended', { skip: SKIP }, async () => {
+  const { user: invited, subId: a } = await paid()
+  const { user: leaving, subId: b } = await paid()
+  providers.state.failing = true
+  try {
+    await redeem(invited)
+    const gone = await request('DELETE', `${memory.url}/me`, { headers: bearer(leaving.plain), timeoutMs: 30_000 })
+    assert.equal(gone.status, 200, gone.text)
+    assert.equal(sql(`select count(*)::int as n from memory.account where owner_id = '${leaving.id}'`)[0].n, 0)
+    await hourly()
+    assert.deepEqual([wanted(a), wanted(b)], [1, 1])
+  } finally {
+    providers.state.failing = false
+  }
+  await hourly()
+  assert.deepEqual([wanted(a), wanted(b)], [0, 0])
+  const asked = [cancels(a), cancels(b)]
+  await hourly()
+  assert.deepEqual([cancels(a), cancels(b)], asked, 'one that ended is not asked about again')
+})
+
+test('deleting an account ends a subscription an earlier invite left running', { skip: SKIP }, async () => {
+  const { user: u, subId } = await paid()
+  exec(`update memory.entitlement set provider = 'invite', plan = 'partner', state = 'comp' where owner_id = '${u.id}';`)
+  assert.equal((await request('DELETE', `${memory.url}/me`, { headers: bearer(u.plain), timeoutMs: 30_000 })).status, 200)
+  assert.deepEqual([cancels(subId), wanted(subId)], [1, 0])
 })
 
 test('starter upgrades in-place to clyde through POST /me/billing/upgrade', { skip: SKIP }, async () => {

@@ -9,7 +9,7 @@ import { request } from '../../src/request.ts'
 import { jwt } from './auth.ts'
 import { bearer, bedFor, idOf, nonce, note, sha256 } from './bed.ts'
 import { setSetting, sha } from './billing.ts'
-import { exec, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
+import { exec, seatsForAll, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
 
 const PROXY = `proxy-${nonce()}`
 let memory: RealMemory
@@ -19,6 +19,7 @@ before(async () => {
   memory = await startRealMemory({ MEMORY_ENTITLEMENT_TTL_MS: '1' })
   setSetting('open_signup', 'on')
   setSetting('proxy_secret_sha256', sha(PROXY))
+  seatsForAll(100)
 })
 
 after(async () => {
@@ -42,7 +43,7 @@ const works = async (token: string, url = memory.url) => {
   return r.status === 200 && !/"isError":true|"error"/.test(r.text)
 }
 const slot = (p: Person) => sql(`select free_slot from memory.account where owner_id = '${p.id}'`)[0]?.free_slot
-const taken = () => Number(sql('select count(*)::int as n from memory.account where free_slot')[0].n)
+const taken = () => Number(sql('select count(*)::int as n from memory.free_seat where counted')[0].n)
 const otps = () => memory.auth.calls.filter((c) => c.path === '/auth/v1/otp').length
 
 test('R93: a seat that opens goes to someone refused before', { skip: SKIP }, async () => {
@@ -52,7 +53,10 @@ test('R93: a seat that opens goes to someone refused before', { skip: SKIP }, as
   try {
     assert.equal(await works(app(second)), false)
     assert.equal(slot(second), false)
+    // Someone leaving opens nothing: a seat stays used once it's given. Taking a test seat back does.
     exec(`update memory.account set free_slot = false where owner_id = '${first.id}';`)
+    assert.equal(await works(app(second)), false)
+    sql(`select memory.give_seat_back('${first.email}')`)
     assert.equal(await works(app(second)), true)
     assert.equal(slot(second), true)
   } finally {
@@ -143,7 +147,7 @@ test('R93: a full free account can still replace a note', { skip: SKIP }, async 
     assert.ok(Number(sql(`select count(*)::int as n from memory.entry where owner_id = '${p.id}' and pattern = 'projects'`)[0].n) >= 1)
     const full = await s.tool('remember', note(`One too many ${nonce()}`))
     assert.ok(full.error)
-    assert.match(full.text, /holds 25 memories, and you have 25/)
+    assert.match(full.text, /holds 25 notes, and you have 25/)
     assert.match(full.text, /supersedes/)
     assert.doesNotMatch(full.text, /delete/i)
     for (const old of [ids[0], ids[1]]) {

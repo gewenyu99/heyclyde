@@ -69,7 +69,7 @@ async function world(tag: string) {
     return seen.id as string
   }
   const finish = async (id: string) => assert.equal(await bed.sweepUntil(o, id, ['completed', 'needs_attention']), 'completed')
-  const lines = async () => (await bed.backup(BACKUP, TABLES)).filter((l) => JSON.parse(l).row.owner_id === o.id)
+  const lines = async () => (await bed.backup(memory.adminToken, TABLES)).filter((l) => JSON.parse(l).row.owner_id === o.id)
   /** Empties the owner's rows and loads an older backup, after the tombstones there are now. */
   const restore = async (old: string[]) => {
     const ledger = (await lines()).filter((l) => l.startsWith('{"table":"redact_tombstone"'))

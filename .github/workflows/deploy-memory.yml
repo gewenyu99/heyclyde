@@ -152,9 +152,10 @@ jobs:
             fi
           fi
           supabase functions deploy memory --project-ref wlhlncmgjqyidosunugv --no-verify-jwt --use-api --yes
-          expected=$(python3 -c 'import re, pathlib; print(re.search(r"SERVER_VERSION = \"(\d{8}\.\d+)\"", pathlib.Path("supabase/functions/memory/version.ts").read_text()).group(1))')
+          # Both versions, since a release may change only one of them.
+          expected=$(python3 -c 'import re, pathlib; t = pathlib.Path("supabase/functions/memory/version.ts").read_text(); print(*(re.search(n + r"_VERSION = \"(\d{8}\.\d+)\"", t).group(1) for n in ("SERVER", "CLIENT")))')
           for _ in $(seq 12); do
-            live=$(curl -fsS -m 10 https://memory.heyclyde.me/healthz | python3 -c 'import json, sys; print(json.load(sys.stdin).get("version", ""))' || true)
+            live=$(curl -fsS -m 10 https://memory.heyclyde.me/healthz | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("version", ""), d.get("client_version", ""))' || true)
             if [ "$live" = "$expected" ]; then
               echo "Live: $live"
               exit 0

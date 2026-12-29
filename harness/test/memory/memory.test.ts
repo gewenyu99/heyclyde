@@ -15,7 +15,7 @@ import { request } from '../../src/request.ts'
 import { CLIENT_VERSION, SERVER_VERSION } from '../../../memory/supabase/functions/memory/version.ts'
 import { tempDir, waitFor } from '../helpers.ts'
 import { repoRoot } from '../../src/config.ts'
-import { extractAllow, jwt, submitAllow } from './auth.ts'
+import { cookiePair, extractAllow, jwt, startedSignIn, submitAllow } from './auth.ts'
 import { FAKE_DOWN, FAKE_REFUSE } from './openai.ts'
 import { apply, applyOld, exec, purge, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 import { verifies } from './signing.ts'
@@ -190,21 +190,28 @@ test('11 wrong tokens lock an address out: the 12th call gets 429 with retry-aft
   const locked = await from('203.0.113.7', 'not-a-token')
   assert.equal(locked.status, 429, locked.text)
   assert.ok(Number(locked.headers['retry-after']) >= 1, `retry-after: ${locked.headers['retry-after']}`)
-  // The lock holds the address, so even the right token waits it out, while another address goes on as before.
-  assert.equal((await from('203.0.113.7', memory.token)).status, 429)
+  // A good token gets in from a locked address, since computers on one network share one. A wrong one still waits it out.
+  assert.equal((await from('203.0.113.7', memory.token)).status, 200)
+  assert.equal((await from('203.0.113.7', jwt({ email: ownerEmail(), client_id: 'claude-ai-client', jti: randomUUID() }))).status, 200)
+  assert.equal((await from('203.0.113.7', 'not-a-token')).status, 429)
   assert.equal((await from('198.51.100.9', memory.token)).status, 200)
 })
 
 // R7 (#10): /oauth/wait follows a stored redirect via the Refresh header.
 test('/oauth/wait refreshes itself until a redirect is stored, then sends the window there with a 302, once', { skip: SKIP }, async () => {
   const id = 'wait-test-0001'
-  sql(`insert into memory.oauth_consent (authorization_id, code_verifier) values ('${id}', 'test-verifier')`)
-  const waiting = await call('GET', `/oauth/wait?authorization_id=${id}`)
+  const started = await startedSignIn(id, 'test-verifier')
+  sql(started.row)
+  const window = { cookie: started.cookie }
+  const waiting = await call('GET', `/oauth/wait?authorization_id=${id}`, window)
   assert.equal(waiting.status, 200, waiting.text)
   assert.match(String(waiting.headers.refresh), new RegExp(`^3; url=http://\\S+/functions/v1/memory/oauth/wait\\?authorization_id=${id}$`))
   const target = 'https://claude.ai/api/mcp/auth_callback?code=test-code&state=test-state'
   sql(`update memory.oauth_consent set redirect_url = '${target}' where authorization_id = '${id}'`)
-  const moved = await call('GET', `/oauth/wait?authorization_id=${id}`)
+  const other = await call('GET', `/oauth/wait?authorization_id=${id}`)
+  assert.equal(other.status, 200, other.text)
+  assert.deepEqual([other.headers.refresh, other.headers.location], [undefined, undefined], 'any other browser is told nothing')
+  const moved = await call('GET', `/oauth/wait?authorization_id=${id}`, window)
   assert.equal(moved.status, 302, moved.text)
   assert.equal(moved.headers.location, target)
   assert.equal((await call('GET', `/oauth/wait?authorization_id=${id}`)).status, 410, 'the code goes to the client once')
@@ -215,13 +222,17 @@ test('/oauth/consent sends at most 3 sign-in emails in 15 minutes, all to the ow
   sql('delete from memory.oauth_consent')
   const otp = () => memory.auth.calls.filter((c) => c.path === '/auth/v1/otp')
   const before = otp().length
+  let first = ''
   for (let i = 1; i <= 3; i++) {
     const r = await call('GET', `/oauth/consent?authorization_id=cap-test-000${i}`)
+    first ||= cookiePair(r.headers, '__Host-clyde_start')
     assert.equal(r.status, 200, r.text)
     assert.match(String(r.headers.refresh), new RegExp(`/oauth/wait\\?authorization_id=cap-test-000${i}$`))
   }
   // A request already emailed only waits, and costs nothing.
-  assert.equal((await call('GET', '/oauth/consent?authorization_id=cap-test-0001')).status, 200)
+  const again = await call('GET', '/oauth/consent?authorization_id=cap-test-0001', { cookie: first })
+  assert.equal(again.status, 200)
+  assert.match(String(again.headers.refresh), /authorization_id=cap-test-0001$/)
   const capped = await call('GET', '/oauth/consent?authorization_id=cap-test-0004')
   assert.equal(capped.status, 429, capped.text)
   const emails = otp().slice(before)
@@ -244,14 +255,15 @@ test('oauth: agent app callbacks allowed, others denied and logged', { skip: SKI
   ]
   for (const [name, target, want] of cases) {
     const id = `agent-app-${name}-0001`, code = `pkce-${name}`
-    sql(`insert into memory.oauth_consent (authorization_id, code_verifier) values ('${id}', 'verifier-${name}')`)
+    const started = await startedSignIn(id, `verifier-${name}`)
+    sql(started.row)
     memory.auth.signIns[code] = ownerEmail()
     memory.auth.authorizations[id] = { redirect_uri: target, client: { id: `client-${name}`, name: `App ${name}` } }
     let r = await call('GET', `/oauth/approve?authorization_id=${id}&code=${code}`)
     if (want === 'approve') {
       assert.equal(r.status, 200, `${name}: ${r.text}`)
       assert.equal(memory.auth.calls.filter((c) => c.path === `/auth/v1/oauth/authorizations/${id}/consent`).length, 0, `${name}: no consent before Allow`)
-      r = await submitAllow(memory.url, r, id)
+      r = await submitAllow(memory.url, r, id, { code: started.code })
     }
     assert.equal(r.status, want === 'approve' ? 200 : 403, `${name}: ${r.text}`)
     const consent = memory.auth.calls.filter((c) => c.path === `/auth/v1/oauth/authorizations/${id}/consent`)
@@ -259,7 +271,7 @@ test('oauth: agent app callbacks allowed, others denied and logged', { skip: SKI
     const audit = sql(`select action, after->>'redirect_uri' as redirect_uri from memory.admin_audit where target = 'client:client-${name}'`)
     assert.deepEqual(audit, [{ action: `oauth_${want}`, redirect_uri: target }], name)
     // The waiting window goes on to the client: with a code when approved, with the error when not.
-    const moved = await call('GET', `/oauth/wait?authorization_id=${id}`)
+    const moved = await call('GET', `/oauth/wait?authorization_id=${id}`, { cookie: started.cookie })
     assert.equal(moved.status, 302, name)
     assert.match(String(moved.headers.location), want === 'approve' ? new RegExp(`code=code-${id}`) : /error=access_denied/, name)
   }
@@ -287,11 +299,15 @@ test('oauth JSON mode: each sign-in state comes back as JSON through the Worker'
     assert.equal(sent.body?.state, 'check_email', sent.text)
     assert.match(sent.body.email, /•/)
     assert.ok(!sent.text.includes(owner), 'the owner\'s address stays masked')
-    const again = await get('/oauth/consent?authorization_id=json-test-0001')
+    assert.match(sent.body.code, /^[2-9A-Z]{4}-[2-9A-Z]{4}$/)
+    const window = { ...worker, cookie: cookiePair(sent.headers, '__Host-clyde_start') }
+    const elsewhere = await get('/oauth/consent?authorization_id=json-test-0001')
+    assert.deepEqual([elsewhere.body?.state, elsewhere.body?.code], ['elsewhere', undefined], elsewhere.text)
+    const again = await get('/oauth/consent?authorization_id=json-test-0001', window)
     assert.equal(again.body?.state, 'check_email', again.text)
     assert.equal(emails(), before + 1, 'a request already emailed sends nothing more')
 
-    const waiting = await get('/oauth/wait?authorization_id=json-test-0001')
+    const waiting = await get('/oauth/wait?authorization_id=json-test-0001', window)
     assert.equal(waiting.status, 200, waiting.text)
     assert.equal(waiting.body?.state, 'waiting', waiting.text)
 
@@ -302,11 +318,11 @@ test('oauth JSON mode: each sign-in state comes back as JSON through the Worker'
     assert.deepEqual([allowPrompt.body?.state, allowPrompt.body?.client, allowPrompt.body?.callback_host], ['confirm_allow', 'Claude', 'claude.ai'], allowPrompt.text)
     const allow = extractAllow(allowPrompt)
     assert.ok(allow.token && allow.cookie, 'Allow prompt returns token and __Host-clyde_allow cookie')
-    const connectedRes = await submitAllow(memory.url, allowPrompt, 'json-test-0001', { headers: worker })
+    const connectedRes = await submitAllow(memory.url, allowPrompt, 'json-test-0001', { headers: worker, code: sent.body.code })
     const connectedBody = JSON.parse(connectedRes.text)
     assert.equal(connectedRes.status, 200, connectedRes.text)
     assert.deepEqual([connectedBody?.state, connectedBody?.client], ['connected', 'Claude'], connectedRes.text)
-    const moved = await get('/oauth/wait?authorization_id=json-test-0001')
+    const moved = await get('/oauth/wait?authorization_id=json-test-0001', window)
     assert.equal(moved.status, 302, moved.text)
     assert.match(String(moved.headers.location), /^https:\/\/claude\.ai\/api\/mcp\/auth_callback\?code=code-json-test-0001/)
     const gone = await get('/oauth/wait?authorization_id=json-test-0001')

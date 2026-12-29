@@ -672,6 +672,14 @@ function scrubJson(v: unknown, r: JobRules, key = "", foreign = false): unknown 
 const scrubPayload = (v: Row, r: JobRules) =>
   v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubJson(x, r, k, true)])) : scrubJson(v, r, "", true);
 
+/** The notes a line of confidence_log is about: entry:<id>, or link:<src>|<type>|<dst>. */
+export function targetsOf(target: unknown): string[] {
+  if (typeof target !== "string") return [];
+  if (target.startsWith("entry:")) return [target.slice(6)];
+  const link = /^link:(.*)\|[^|]*\|(.*)$/s.exec(target);
+  return link ? [link[1], link[2]] : [];
+}
+
 /** What to change in one log row: the new values of its columns, {} for nothing, or null when the whole row goes. */
 export function scrubRow(table: string, row: Row, r: JobRules): Row | null {
   const t = LOGS[table], patch: Row = {};
@@ -679,7 +687,7 @@ export function scrubRow(table: string, row: Row, r: JobRules): Row | null {
   const target = typeof row.target === "string" && row.target.startsWith("entry:") ? row.target.slice(6) : null;
   if (r.mode === "entry") {
     if (table === "feedback" && r.ids.has(row.entry_id)) return null;
-    if (table === "confidence_log" && target !== null && r.ids.has(target)) return null;
+    if (table === "confidence_log" && targetsOf(row.target).some((id) => r.ids.has(id))) return null;
     if (table === "admin_audit" && target !== null && r.ids.has(target)) return { target: `entry:${REPLACEMENT}`, before: null, after: null };
     if (table === "message" && r.ids.has(row.about)) patch.about = null;
     if (table === "grant_audit" && row.target_type === "entry" && r.ids.has(row.target_id)) patch.target_id = REPLACEMENT;
@@ -722,7 +730,7 @@ async function save(db: Sql, job: Row, set: Row) {
 const MAX_FIND = 400;
 export const findIn = (r: JobRules): string[] | null =>
   r.pieces.length > MAX_FIND ? null : [...new Set([
-    ...[...r.words, ...r.secrets, ...r.names].flatMap(variants), ...r.pieces.flatMap(variants).flatMap(variants), ...[...r.whole].map((w) => JSON.stringify(w)), ...[...r.ids].map((i) => escaped(`entry:${i}`)),
+    ...[...r.words, ...r.secrets, ...r.names].flatMap(variants), ...r.pieces.flatMap(variants).flatMap(variants), ...[...r.whole].map((w) => JSON.stringify(w)), ...[...r.ids].map(escaped).flatMap((i) => [`entry:${i}`, `link:${i}|`, `|${i}"`]),
   ])];
 async function logPage(db: Sql, name: string, owner: string, find: string[] | null, after: string | number | null): Promise<{ rows: Row[]; last: boolean }> {
   const limit = find ? LOG_PAGE : LOG_PAGE / 5, key = keyOf(name);
@@ -1136,7 +1144,8 @@ export async function exportRules(db: Sql, owner: string): Promise<ExportRules |
 }
 
 /** The tables whose rows may quote a note, which a restore blanks unless the export was made after the last redact. */
-const MAY_QUOTE = new Set(["message", "quest", "quest_note", "feedback", "retrieval", "event", "admin_audit", "grant_audit", "access_group", "principal_policy"]);
+export const MAY_QUOTE = new Set(["message", "quest", "quest_note", "feedback", "retrieval", "shadow_retrieval", "event", "admin_audit", "confidence_log", "grant_audit",
+  "access_group", "principal_policy"]);
 /** One line of an export. The mark goes on each line that needs it, since a restore may load a backup in pieces and in several calls. */
 export const exportLine = (table: string, row: Row, rules: ExportRules | null) =>
   JSON.stringify({ table, row, ...(rules && MAY_QUOTE.has(table) ? { export: rules.mark } : {}) }) + "\n";
@@ -1287,6 +1296,10 @@ export class RestoreGuard {
       return marks.entry.has(nameSha(kind, String(holder), r.name)) ? { ...r, name: `${REPLACEMENT}-${r.sha256.slice(0, 8)}` } : r;
     }
     if (table === "qrel" && erased(r.entry_id)) return null;
+    // What a note meant before a scrub, as numbers. Clyde makes them again from what is left.
+    if (["entry_embedding", "judge_cache"].includes(table) && (erased(r.entry_id) || marks.spans.has(idSha(r.entry_id)))) return null;
+    if (table === "upload" && marks.entry.has(fileSha(r.sha256))) return null;
+    if (table === "confidence_log") return targetsOf(r.target).some(erased) ? null : old(r.at) ? { ...r, ...blank(r, ["reason"]) } : r;
     if (table === "quest") {
       const out = { ...r };
       for (const col of ["result_entry", "history_entry"]) if (out[col] && !await there(out[col])) out[col] = null;
@@ -1300,6 +1313,10 @@ export class RestoreGuard {
       const ids = (v: unknown) => Array.isArray(v) ? v.filter((x) => typeof x === "string" && !erased(x)) : [];
       return { ...r, query: REPLACEMENT, task: r.task ? REPLACEMENT : r.task, packet: null, candidates: [], reaction: null, context: null,
         delivered: ids(r.delivered), rejected: ids(r.rejected), on_trial: ids(r.on_trial) };
+    }
+    // Its rankings name notes and nothing else, unless something went wrong in them.
+    if (table === "shadow_retrieval" && old(r.created_at)) {
+      return { ...r, ranking: [], delivered: Array.isArray(r.delivered) ? r.delivered.filter((x: unknown) => typeof x === "string" && !erased(x)) : [] };
     }
     if (table === "event" && old(r.received_at)) return { ...r, payload: {} };
     if (table === "admin_audit") {
