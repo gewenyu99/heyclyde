@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
-  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -504,4 +504,182 @@ test("an extension Gemini CLI itself installed keeps its files and loses only Cl
   assert.ok(existsSync(join(c.h, '.gemini/extensions/clyde/gemini-extension.json')))
   assert.doesNotMatch(Object.entries(tree(join(c.h, '.gemini/extensions/clyde/hooks'))).join(), /clyde-hook/)
   assert.match(r.stdout, /gemini extensions uninstall clyde/)
+})
+
+/** Something of the person's own whose name only sounds like a script of Clyde's. */
+const LOOKALIKES = ['python3 ~/bin/my-memory-hook.py', '~/tools/memory-hook-lint', '/opt/tools/team-memory-hook', '~/tools/clyde-hook.sh Stop', '~/.config/memory/clyde-hook.sh.mine', 'echo clyde-guard gemini-hook kb-hook']
+const lookalike = { hooks: LOOKALIKES.map((command) => ({ type: 'command', command })) }
+test("breaker P2-2: hooks and an extension of the person's own that sound like Clyde's are untouched, with Clyde and without", async () => {
+  const OWN = {
+    '.claude/settings.json': { autoMemoryEnabled: false, hooks: { Stop: [lookalike] } },
+    '.codex/hooks.json': { hooks: { Stop: [lookalike] } },
+    '.codex/config.toml': '[features]\nmemories = false\n',
+    '.gemini/settings.json': { hooks: { AfterAgent: [lookalike] } },
+    '.gemini/config/hooks.json': { mine: { Stop: lookalike.hooks } },
+    '.gemini/extensions/memory/gemini-extension.json': { name: 'memory', version: '3.0.0', mcpServers: { memory: { command: 'my-memory' } } },
+    '.gemini/extensions/memory/hooks/hooks.json': { hooks: { AfterAgent: [lookalike] } },
+  }
+  const never = home(OWN)
+  const was = tree(never.h)
+  const r = await uninstall(never)
+  assert.deepEqual(tree(never.h), was)
+  assert.match(r.stdout, /^Nothing of Clyde's installer was found/)
+
+  // The installer itself still goes by the name alone, so on a computer with Clyde these were added after it ran.
+  const c = home()
+  await install(c)
+  const claude = json(c.h, '.claude/settings.json'), codex = json(c.h, '.codex/hooks.json'), agy = json(c.h, '.gemini/config/hooks.json')
+  claude.hooks.Stop.push(lookalike)
+  codex.hooks.Stop.push(lookalike)
+  put(c.h, '.claude/settings.json', claude)
+  put(c.h, '.codex/hooks.json', codex)
+  put(c.h, '.gemini/config/hooks.json', { ...agy, mine: { Stop: lookalike.hooks } })
+  for (const f of ['.gemini/settings.json', '.gemini/extensions/memory/gemini-extension.json', '.gemini/extensions/memory/hooks/hooks.json'] as const) put(c.h, f, OWN[f])
+  await uninstall(c)
+  assert.deepEqual(json(c.h, '.claude/settings.json'), { hooks: { Stop: [lookalike] } })
+  assert.deepEqual(json(c.h, '.codex/hooks.json'), { hooks: { Stop: [lookalike] } })
+  assert.deepEqual(json(c.h, '.gemini/config/hooks.json'), { mine: { Stop: lookalike.hooks } })
+  for (const f of ['.gemini/settings.json', '.gemini/extensions/memory/gemini-extension.json', '.gemini/extensions/memory/hooks/hooks.json'] as const) assert.deepEqual(json(c.h, f), OWN[f])
+})
+
+test("breaker P2-2: every form Clyde's own hooks have had goes, and one in someone else's extension goes alone", async () => {
+  const c = home()
+  const forms = ['~/.config/memory/clyde-hook.sh claude Stop', 'MEMORY_AGENT=codex ~/.config/memory/memory-hook Stop', '~/.config/memory/clyde-gate.sh pre', '~/.config/memory/clyde-guard.sh', '~/.config/memory/gemini-hook AfterAgent',
+    '~/.config/kb/kb-hook Stop', 'sh "$HOME/.config/memory/clyde-hook.sh" claude Stop', '"$HOME"/.config/memory/memory-hook Stop', `${c.h}/.config/memory/clyde-hook.sh claude Stop`, 'curl -fsS https://memory.heyclyde.me/messages/codex']
+  put(c.h, '.claude/settings.json', { hooks: { Stop: [...forms.map((command) => ({ hooks: [{ type: 'command', command }] })), userHook('mine')] } })
+  const manifest = { name: 'memory', version: '3.0.0', mcpServers: { memory: { command: 'my-memory' } } }
+  put(c.h, '.gemini/extensions/memory/gemini-extension.json', manifest)
+  put(c.h, '.gemini/extensions/memory/hooks/hooks.json', { hooks: { AfterAgent: [{ hooks: [{ type: 'command', command: '~/.config/memory/gemini-hook AfterAgent' }] }, userHook('mine')] } })
+  await uninstall(c)
+  assert.deepEqual(json(c.h, '.claude/settings.json'), { hooks: { Stop: [userHook('mine')] } })
+  assert.deepEqual(json(c.h, '.gemini/extensions/memory/gemini-extension.json'), manifest)
+  assert.deepEqual(json(c.h, '.gemini/extensions/memory/hooks/hooks.json'), { hooks: { AfterAgent: [userHook('mine')] } })
+})
+
+test("breaker P2-1: Codex hooks that can't be edited keep the saved setting, so the next run leaves the person's own false", async () => {
+  for (const how of ['broken', 'unwritable'] as const) {
+    const c = home({ ...OFF, 'locked/hooks.json': { hooks: { Stop: [userHook('mine')] } } })
+    mkdirSync(join(c.h, '.codex'), { recursive: true })
+    symlinkSync('../locked/hooks.json', join(c.h, '.codex/hooks.json'))
+    await install(c)
+    const good = text(c.h, '.codex/hooks.json')
+    if (how === 'broken') writeFileSync(join(c.h, '.codex/hooks.json'), good.replace(/\}\s*$/, ''))
+    else chmodSync(join(c.h, 'locked'), 0o555)
+    const r = await run('sh', [], c, {}, UNINSTALL_SH)
+    chmodSync(join(c.h, 'locked'), 0o755)
+    assert.equal(r.status, how === 'broken' ? 0 : 1, r.stderr)
+    assert.match(r.stdout, /~\/\.codex\/hooks\.json (is not valid JSON|could not be changed)/)
+    assert.deepEqual(Object.keys(json(c.h, PRIOR)).sort(), ['codex', 'created'])
+    assert.equal(text(c.h, '.codex/config.toml'), OFF['.codex/config.toml'])
+    writeFileSync(join(c.h, '.codex/hooks.json'), good)
+    await uninstall(c)
+    assert.equal(text(c.h, '.codex/config.toml'), OFF['.codex/config.toml'], `${how}: their false stays`)
+    assert.deepEqual(json(c.h, '.codex/hooks.json'), { hooks: { Stop: [userHook('mine')] } })
+    assert.ok(!existsSync(join(c.h, '.config/memory')))
+  }
+})
+
+test("breaker P3-1, P3-2: a config that can't be written keeps a clyde-hook.sh that does nothing, and a rule file is named once, for the right reason", async () => {
+  const c = home({ '.claude/CLAUDE.md': '# Mine\n' })
+  await install(c)
+  chmodSync(join(c.h, '.claude'), 0o555)
+  const hook = join(c.h, '.config/memory/clyde-hook.sh')
+  const call = async (client: string, event: string) => (await run('sh', ['-c', `~/.config/memory/clyde-hook.sh ${client} ${event}`], c, {}, '{"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}'))
+  const r = await run('sh', [], c, {}, UNINSTALL_SH)
+  try {
+    assert.equal(r.status, 1)
+    assert.match(text(c.h, '.claude/settings.json'), /clyde-hook/)
+    assert.ok(existsSync(hook), 'the script the hooks still call is there')
+    assert.match(r.stdout, /clyde-hook\.sh stays, but does nothing now, since ~\/\.claude\/settings\.json may still run it/)
+    // With its server gone the real script would refuse every tool until the agent registers.
+    for (const event of ['SessionStart', 'PreToolUse', 'Stop']) {
+      const { status, stdout, stderr } = await call('claude', event)
+      assert.deepEqual([status, stdout, stderr], [0, '', ''], event)
+    }
+    assert.deepEqual([(await call('antigravity', 'PreToolUse')).stdout, (await call('gemini', 'BeforeTool')).stdout], ['{"decision":"allow"}\n', '{}\n'])
+    assert.ok(!existsSync(join(c.h, '.config/memory/token')))
+    assert.match(r.stdout, /CLAUDE\.md could not be changed/)
+    assert.doesNotMatch(r.stdout, /only one of the two Clyde markers|outside the installer's markers/)
+  } finally {
+    chmodSync(join(c.h, '.claude'), 0o755)
+  }
+  await uninstall(c)
+  assert.deepEqual(tree(c.h, false), { '.claude': 'dir ', '.claude/CLAUDE.md': 'file  # Mine\n' })
+})
+
+test('breaker P3-3: the markers count only at the start of a line, not in a sentence about them', async () => {
+  const prose = '# Notes\n\nClyde writes between <!-- clyde:begin --> and <!-- clyde:end --> in this file.\n<!-- clyde:begin --> to <!-- clyde:end --> is its part.\n'
+  const c = home({ '.claude/CLAUDE.md': prose })
+  const r = await uninstall(c)
+  assert.equal(text(c.h, '.claude/CLAUDE.md'), prose)
+  assert.doesNotMatch(r.stdout, /markers/)
+  const rule = '<!-- clyde:begin -->\n## Clyde\n\nthe rule\n<!-- clyde:end -->\n'
+  for (const eol of ['\n', '\r\n']) {
+    put(c.h, '.claude/CLAUDE.md', `${prose}\n${rule}\n# After\n`.replaceAll('\n', eol))
+    await uninstall(c)
+    assert.equal(text(c.h, '.claude/CLAUDE.md'), `${prose}\n# After\n`.replaceAll('\n', eol))
+  }
+})
+
+/** Runs the uninstaller up to where it reads this file, and calls back while it waits there. The file is a pipe with nothing in
+ * it, so the script holds its lock and can't go on. */
+async function heldAt(c: Home, file: string, then: (pid: number) => void | Promise<void>): Promise<Ran & { signal: string | null }> {
+  rmSync(join(c.h, file))
+  assert.equal(spawnSync('mkfifo', [join(c.h, file)]).status, 0)
+  const child = spawn('sh', [], { cwd: c.h, env: { PATH, HOME: c.h, TMPDIR: c.tmp, LANG: 'C' }, stdio: ['pipe', 'pipe', 'pipe'], detached: true })
+  let stdout = '', stderr = '', writer = -1
+  child.stdout.on('data', (d) => (stdout += d))
+  child.stderr.on('data', (d) => (stderr += d))
+  const exited = new Promise<{ status: number | null; signal: string | null }>((r) => child.once('exit', (status, signal) => r({ status, signal })))
+  child.stdin.end(UNINSTALL_SH)
+  try {
+    // A pipe opens for writing without waiting only once someone is reading it.
+    await waitFor(() => {
+      try { writer = openSync(join(c.h, file), constants.O_WRONLY | constants.O_NONBLOCK); return true } catch { return false }
+    }, 20_000, `the uninstaller to read ${file}`)
+    await then(child.pid!)
+    const end = await Promise.race([exited, new Promise<never>((_, no) => setTimeout(() => no(new Error('the uninstaller did not stop')), 10_000).unref())])
+    return { ...end, stdout, stderr }
+  } finally {
+    // Whatever it left running in the background goes too.
+    try { process.kill(-child.pid!, 'SIGKILL') } catch { /* nothing did */ }
+    if (writer >= 0) closeSync(writer)
+  }
+}
+
+for (const [name, group, code] of [['SIGTERM', false, 143], ['SIGHUP', true, 129], ['SIGINT', true, 130]] as const) {
+  test(`prover: ${name} in the middle leaves no update.lock, and a rerun finishes at once`, async () => {
+    const c = home()
+    await install(c)
+    const lock = join(c.h, '.config/memory/update.lock')
+    // A closed terminal and Ctrl-C reach the whole group. A kill reaches the one process it names.
+    const r = await heldAt(c, '.claude.json', (pid) => {
+      assert.ok(existsSync(lock), 'it holds the lock')
+      process.kill(group ? -pid : pid, name)
+    })
+    assert.ok(!existsSync(lock), 'the lock is gone')
+    assert.equal(r.status, code)
+    assert.match(r.stderr, /Stopped\. Run this again to finish/)
+    rmSync(join(c.h, '.claude.json'))
+    await uninstall(c, { CLYDE_UNINSTALL_WAIT: '0' })
+    assert.deepEqual(tree(c.h), {})
+  })
+}
+
+test("prover M4: every app has let go of clyde-hook.sh before the script is deleted", async () => {
+  const c = home()
+  await install(c)
+  const hook = join(c.h, '.config/memory/clyde-hook.sh')
+  // Before the first app, then at the last hook config, when the others are done.
+  await heldAt(c, '.claude.json', (pid) => {
+    assert.ok(existsSync(hook), 'there while no app is done')
+    process.kill(-pid, 'SIGKILL')
+  })
+  rmSync(join(c.h, '.claude.json'))
+  rmSync(join(c.h, '.config/memory/update.lock'), { recursive: true, force: true })
+  await heldAt(c, '.gemini/config/hooks.json', (pid) => {
+    for (const f of ['.claude/settings.json', '.codex/hooks.json', '.gemini/extensions/clyde']) assert.ok(!existsSync(join(c.h, f)), `${f} is done`)
+    assert.ok(existsSync(hook), 'there while Antigravity still runs it')
+    process.kill(-pid, 'SIGKILL')
+  })
 })

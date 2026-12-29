@@ -27,9 +27,10 @@ if [ "$(command -v python3)" = /usr/bin/python3 ] && [ "$(uname)" = Darwin ] && 
 fi
 python3 -IB -c 'import json' >/dev/null 2>&1 </dev/null || die "This needs python3, and the python3 on this computer doesn't start. Fix it, then run this again."
 
-# -I: nothing in the folder this runs from, or in PYTHONPATH, is loaded. -B: Python leaves no cache of its own behind.
-python3 -IB - <<'PY'
-import fcntl, json, os, re, stat, sys, tempfile, time
+# -I: nothing in the folder this runs from, or in PYTHONPATH, is loaded. -B: Python leaves no cache of its own behind. exec: the
+# shell becomes Python, so a closed terminal or a kill reaches the one process that holds the lock.
+exec python3 -IB - <<'PY'
+import errno, fcntl, json, os, re, signal, stat, sys, tempfile, time
 from pathlib import Path
 
 HOME = Path(os.environ["HOME"])
@@ -37,16 +38,32 @@ DIR = HOME / ".config/memory"
 sys.stdout.reconfigure(errors="backslashreplace")
 sys.stderr.reconfigure(errors="backslashreplace")
 
-# The installer's own test for its entries, so this removes what a rerun of the installer would replace.
-OURS = re.compile(r"memory-hook|kb-hook|gemini-hook|clyde-hook|clyde-gate|clyde-guard|curl[^\\n]*/messages/codex")
+# A hook is Clyde's when it runs one of Clyde's scripts from where the installer puts them, now or before, in this home folder.
+# A script of the user's own can have a name like memory-hook too, so a name alone says nothing.
+OURS = re.compile(r"(?:~|\\$HOME|\\$\\{HOME\\}|" + "|".join(re.escape(h) for h in {str(HOME), os.path.realpath(HOME)}) + r""")["']?/+\\.config/+"""
+    r"(?:memory/+(?:memory-hook|gemini-hook|clyde-hook\\.sh|clyde-gate\\.sh|clyde-guard\\.sh)|kb/+kb-hook)(?![\\w.-])"
+    r"|curl[^\\n]*https?://(?:[\\w-]+\\.)*heyclyde\\.me/messages/codex")
 CLYDE = re.compile(r"https?://([\\w-]+\\.)*heyclyde\\.me(?![\\w.-])|/functions/v1/memory(?![\\w-])")
 NAMES = ("clyde", "memory", "kb")  # what the installer has named Clyde's MCP server, now and before
 BEGIN, END = "<!-- clyde:begin -->", "<!-- clyde:end -->"
 
 done, left, told, failed = [], [], [], []
+stuck = []  # the hook configs that may still run clyde-hook.sh, since they couldn't be changed
 
 class Leave(Exception):
     """Why a file stays exactly as it is."""
+
+class Stopped(BaseException):
+    """Ctrl-C, a kill, or a closed terminal."""
+
+SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+def on_signal(number, frame):
+    for s in SIGNALS:
+        signal.signal(s, signal.SIG_IGN)  # one is enough, and the lock still has to go
+    raise Stopped(number)
+for s in SIGNALS:
+    if signal.getsignal(s) != signal.SIG_IGN:  # nohup, for one, asks for that
+        signal.signal(s, on_signal)
 
 def show(path):
     text = str(path)
@@ -54,11 +71,13 @@ def show(path):
 
 # The lock that memory-hook --update takes: the kernel's on the folder, and the folder update.lock for updaters that know only
 # that one, which is dead after 10 minutes. An update that has it is waited for.
+LOCKED = False
 def take_lock():
+    global LOCKED
     try:
         fd = os.open(DIR, os.O_RDONLY)
     except (FileNotFoundError, NotADirectoryError):
-        return None  # no folder, so no updater
+        return  # no folder, so no updater
     except OSError as e:
         sys.exit(f"{show(DIR)} could not be opened ({e.strerror}). Nothing was changed.")
     lock = DIR / "update.lock"
@@ -82,8 +101,14 @@ def take_lock():
                     os.rmdir(lock)
             except OSError:
                 pass
-            os.mkdir(lock)
-            return fd
+            # A signal waits until it is written down that the folder is ours to remove.
+            signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+            try:
+                os.mkdir(lock)
+                LOCKED = True
+            finally:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+            return
         except FileExistsError:
             pass
         except OSError as e:
@@ -94,6 +119,18 @@ def take_lock():
             print("Clyde is updating itself. Waiting for that to finish...", flush=True)
             said = True
         time.sleep(0.2)
+
+def drop_lock():
+    global LOCKED
+    signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        if LOCKED:
+            os.rmdir(DIR / "update.lock")
+        LOCKED = False
+    except OSError:
+        pass
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
 
 # --- Reading and writing the apps' files ---
 
@@ -145,7 +182,7 @@ def edit(path, change):
         elif swap(path, text, new):
             return True
         time.sleep(0.05)
-    raise Leave("kept changing while this ran")
+    raise OSError(errno.EBUSY, "it kept changing while this ran")
 
 def edit_json(path, change):
     """change(doc) edits the parsed file and says whether it did."""
@@ -166,17 +203,22 @@ def edit_json(path, change):
         return out
     return edit(path, text_change)
 
-def step(path, what, run):
-    """One file on its own, so one that can't be edited stops nothing else. True when it is as it should be."""
+def step(path, what, run, hooks=False, comments=False):
+    """One file on its own, so one that can't be edited stops nothing else. True when it is as it should be. hooks: it is a
+    hook config. comments: its app reads it with comments in it, which this can't."""
     try:
         if run():
             done.append(f"{show(path)}: {what}")
         return True
     except Leave as e:
         left.append(f"{show(path)} {e}.")
+        if comments:
+            stuck.append(path)
     except OSError as e:
         left.append(f"{show(path)} could not be changed ({e.strerror}).")
         failed.append(path)
+        if hooks:
+            stuck.append(path)
     return False
 
 # --- What the installer saved ---
@@ -307,7 +349,7 @@ def claude():
                     f"Claude Code's own memory is back to its default, which is on. There is no record of what {key} was before Clyde, so if you had it off yourself, turn it off again.")
                 return True
         return found
-    ok = step(path, "removed Clyde's hooks", lambda: edit_json(path, settings))
+    ok = step(path, "removed Clyde's hooks", lambda: edit_json(path, settings), hooks=True)
     if ok:
         told.extend(said)
     return ok
@@ -396,10 +438,18 @@ def check_toml(text):
     except ValueError:
         raise Leave("is not valid TOML")
 
+def runs_clyde(text):
+    """Whether a hook config's text has a hook of ours, as well as can be told when it isn't valid JSON."""
+    try:
+        text = json.dumps(json.loads(text), ensure_ascii=False)
+    except (ValueError, RecursionError):
+        pass
+    return bool(OURS.search(text))
+
 def codex():
     config, hooks = HOME / ".codex/config.toml", HOME / ".codex/hooks.json"
     try:
-        hooked = hooks.exists() and bool(OURS.search(read(hooks)))
+        hooked = hooks.exists() and runs_clyde(read(hooks))
     except (Leave, OSError):
         hooked = False
     said = []
@@ -474,8 +524,8 @@ def codex():
     ok = step(config, "removed Clyde's MCP server and its memory settings", lambda: edit(config, change))
     if ok:
         told.extend(said)
-    step(hooks, "removed Clyde's hooks", lambda: edit_json(hooks, unhook))
-    return ok
+    # Hooks that stay would make the next run take a false in config.toml for Clyde's, so what was saved has to stay too.
+    return step(hooks, "removed Clyde's hooks", lambda: edit_json(hooks, unhook), hooks=True) and ok
 
 # --- Gemini CLI and Antigravity ---
 
@@ -491,8 +541,10 @@ def gemini_extension(ext, name):
     was, runs = doc(manifest), doc(hooks)
     servers = was.get("mcpServers")
     server = servers.get(name) if isinstance(servers, dict) else None
-    hooked = bool(OURS.search(json.dumps(runs)))
-    if was.get("name") != name or not (hooked or server and own(json.dumps(server))):
+    hooked = runs_clyde(json.dumps(runs))
+    # Only an extension of that name with Clyde's own server in it is the installer's. A hook of Clyde's in someone else's goes
+    # alone.
+    if was.get("name") != name or not (server and own(json.dumps(server))):
         if hooked:
             return edit_json(hooks, unhook)
         if name == "clyde" and (manifest.exists() or hooks.exists()):
@@ -519,25 +571,27 @@ def gemini_extension(ext, name):
 def gemini():
     for name in ("clyde", "memory"):
         ext = HOME / ".gemini/extensions" / name
-        step(ext, "removed Clyde's extension", lambda: gemini_extension(ext, name))
+        step(ext, "removed Clyde's extension or its hooks", lambda: gemini_extension(ext, name), hooks=True)
     # Gemini CLI allows comments in this file, and the installer only ever removed old entries from it.
     path = HOME / ".gemini/settings.json"
     def run():
         text = read(path) if path.exists() else ""
-        if not (OURS.search(text) or own(text)):
+        if not (runs_clyde(text) or own(text)):
             return False
         return edit_json(path, lambda doc: bool(unhook(doc) | unserve(doc)))
-    step(path, "removed Clyde's old entries", run)
+    step(path, "removed Clyde's old entries", run, hooks=True, comments=True)
 
 def antigravity():
     path = HOME / ".gemini/config/mcp_config.json"
     step(path, "removed Clyde's MCP server", lambda: edit_json(path, unserve))
     path = HOME / ".gemini/config/hooks.json"
-    step(path, "removed Clyde's hooks", lambda: edit_json(path, unhook_antigravity))
+    step(path, "removed Clyde's hooks", lambda: edit_json(path, unhook_antigravity), hooks=True)
 
 # --- The Clyde rule ---
 
-BLOCK = re.compile(re.escape(BEGIN) + "(?:(?!" + re.escape(BEGIN) + ").)*?" + re.escape(END) + r"(?:\\r?\\n)?", re.S)
+# The installer writes each marker at the start of a line of its own. One inside a sentence is someone writing about them.
+OPEN, CLOSE = "^" + re.escape(BEGIN) + r"[ \\t]*\\r?$", "^" + re.escape(END)
+BLOCK = re.compile(OPEN + "(?:(?!" + OPEN + ").)*?" + CLOSE + r"(?:\\r?\\n)?", re.S | re.M)
 
 def unrule(text):
     m = BLOCK.search(text)
@@ -559,12 +613,13 @@ def unrule(text):
 def rules():
     for name in (".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"):
         path = HOME / name
-        step(path, "removed the Clyde rule", lambda: edit(path, unrule))
+        if not step(path, "removed the Clyde rule", lambda: edit(path, unrule)):
+            continue  # it is named already, with why
         try:
             text = read(path) if path.exists() else ""
         except (Leave, OSError):
             continue
-        if BEGIN in text or END in text:
+        if re.search(OPEN + "|" + CLOSE, text, re.M):
             told.append(f"{show(path)} has only one of the two Clyde markers, so nobody can say where the rule ends. Remove it by hand.")
         elif re.search(r"(?m)^## Clyde[ \\t]*\\r?$|Clyde is your only memory|Clyde MCP tools", text):
             told.append(f"{show(path)} still has instructions about Clyde outside the installer's markers. They stay, since they may be yours. Remove them by hand if you don't want them.")
@@ -609,11 +664,39 @@ def empty(folder, mine):
     except OSError:
         return False
 
+# What stays at clyde-hook.sh while an app's config still runs it. The real one, with its token and server gone, would refuse
+# every tool the app calls until the agent registers, which it no longer can.
+QUIET = """#!/bin/sh
+# Clyde is uninstalled. An app's hook config that couldn't be changed still runs this file, so it stays and does nothing.
+cat >/dev/null 2>&1
+case \${1:-}:\${2:-} in
+  antigravity:Stop|antigravity:PreToolUse) echo '{"decision":"allow"}' ;;
+  antigravity:*|gemini:*|codex:Stop) echo '{}' ;;
+esac
+exit 0
+"""
+
+def quiet_hook():
+    """clyde-hook.sh made to do nothing, when there is one and an app may still run it. True when it stays."""
+    path = DIR / "clyde-hook.sh"
+    if not stuck or not path.exists():
+        return False
+    try:
+        was = read(path)
+        if was != QUIET and not swap(path, was, QUIET):
+            raise OSError(errno.EBUSY, "it kept changing while this ran")
+        told.append(f"{show(path)} stays, but does nothing now, since {', '.join(map(show, stuck))} may still run it. The next run deletes it, once that file can be changed.")
+    except (Leave, OSError):
+        told.append(f"{show(path)} stays as it is, since {', '.join(map(show, stuck))} may still run it.")
+    return True
+
 def own_files(keep_prior):
     token = os.path.lexists(DIR / "token")
     gone = 0
+    kept = quiet_hook()
     for name in FILES:
-        gone += remove(DIR / name)
+        if not (kept and name == "clyde-hook.sh"):
+            gone += remove(DIR / name)
     try:
         here = sorted(os.listdir(DIR))
     except OSError:
@@ -649,8 +732,8 @@ def keep_only(apps):
 
 def main():
     global PRIOR, CREATED, MINE
-    lock = take_lock()
     try:
+        take_lock()
         PRIOR = load_prior()
         made = PRIOR.get("created")
         CREATED = set(map(str, made)) if isinstance(made, list) else None
@@ -665,17 +748,15 @@ def main():
             told.append(f"{show(DIR / 'install-prior.json')} stays, since it says what your memory settings were before Clyde. The next run needs it.")
         own_files(bool(again))
     finally:
-        if lock is not None:
-            try:
-                os.rmdir(DIR / "update.lock")
-            except OSError:
-                pass
+        drop_lock()
     try:
         rest = sorted(os.listdir(DIR))
         if not rest:
             os.rmdir(DIR)
-        elif set(rest) - {"install-prior.json"}:
-            told.append(f"{show(DIR)} stays, with the files in it that aren't the installer's: {', '.join(n for n in rest if n != 'install-prior.json')}.")
+        else:
+            theirs = [n for n in rest if n != "install-prior.json" and not (stuck and n == "clyde-hook.sh")]
+            if theirs:
+                told.append(f"{show(DIR)} stays, with the files in it that aren't the installer's: {', '.join(theirs)}.")
     except OSError:
         pass
     # The folders the installer made, deepest first, when nothing else has moved in.
@@ -714,9 +795,12 @@ Not touched, if you have them:
 
 try:
     sys.exit(main())
-except KeyboardInterrupt:
-    print("\\nStopped partway. Run this again to finish.", file=sys.stderr)
-    sys.exit(130)
+except Stopped as e:
+    try:
+        print("\\nStopped. Run this again to finish.", file=sys.stderr, flush=True)
+    except OSError:
+        pass  # the terminal is gone
+    sys.exit(128 + e.args[0])
 PY
 }
 main "$@"
