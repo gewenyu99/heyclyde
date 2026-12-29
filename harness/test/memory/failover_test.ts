@@ -125,3 +125,16 @@ Deno.test('R91: Wen hears of what only he can fix', async () => {
     assert.deepEqual(told, [])
   })
 })
+
+Deno.test('a key Gemini quotes is redacted wherever the alert cuts its words', async () => {
+  const key = 'AIza' + 'k'.repeat(35)
+  // The cut is at 200 characters. The key ends before it, on it, runs over it by more and more, and starts after it.
+  for (const pad of [100, 138, 139, 150, 165, 176, 190]) {
+    await bed({ gemini: { status: 403, body: { error: { message: `${'w'.repeat(pad)} '${key}' is suspended.` } } } }, async ({ told, deps }) => {
+      await screen('A plain note.', deps)
+      assert.equal(told.length, 1)
+      assert.doesNotMatch(told[0], /AIza|kkk/, `after ${pad} characters: ${told[0]}`)
+      if (pad <= 150) assert.match(told[0], /\[redacted:google-key\]/, `after ${pad} characters`)
+    })
+  }
+})

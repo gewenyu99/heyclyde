@@ -1,7 +1,8 @@
 /**
  * Tier 3: what the hourly guard (POST /billing/guard) tells Wen's agent clyde, read the way clyde reads it, with
  * check_messages: free seats taken, the last one gone, the day's sign-up emails run out, and free closed over cost. Each is
- * told once, with counts and no addresses. The guard also clears deleted_account rows over a day old.
+ * told once, with counts and no addresses. No alert that fails keeps free open. The guard also clears deleted_account rows
+ * over a day old.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -29,7 +30,7 @@ after(async () => {
 beforeEach(async () => {
   if (SKIP) return
   exec(`delete from memory.free_seat; delete from memory.signup_attempt; delete from memory.signup_count;
-    delete from memory.setting where name in ('cost_guard', 'cost_guard_quotas', 'free_open', 'new_email_daily_max');
+    delete from memory.setting where name in ('cost_guard', 'cost_guard_closure', 'cost_guard_quotas', 'free_open', 'new_email_daily_max');
     update memory.plan set seats = 10, free_per_paid_n = null, free_per_paid_m = null where id = 'free';`)
   give(3)
   await guard()
@@ -88,7 +89,7 @@ test("the installer's share of the day's emails running out isn't all of them ru
   await guard()
   const [said, ...more] = await inbox()
   assert.deepEqual(more, [])
-  assert.match(said, /^Installer sign-up emails hit their daily share \(20\/30\)\..* still have 10 left\.$/)
+  assert.match(said, /^New-user sign-up emails hit the installer share \(20\/30 in the last 24 hours\)\. The website and apps still have 10 left\.$/)
   await guard()
   assert.deepEqual(await inbox(), [])
   send(10, 30)
@@ -116,14 +117,14 @@ test('a refusal between two checks is told even once older emails stop counting'
   send(21, 20)
   exec(`delete from memory.signup_attempt where id in (select id from memory.signup_attempt order by id limit 8);`)
   await guard()
-  assert.match((await inbox()).join('\n'), /^Installer sign-up emails [^\n]* sent 12 in the last 24 hours, [^\n]* 18 left\.$/)
+  assert.match((await inbox()).join('\n'), /^New-user sign-up emails hit the installer share \(20\/30\) earlier today, and are at 12 in the last 24 hours\. [^\n]* 18 left\.$/)
 })
 
 test('the email limits follow the setting', { skip: SKIP }, async () => {
   exec(`insert into memory.setting (name, value) values ('new_email_daily_max', '6');`)
   send(4, 6)
   await guard()
-  assert.match((await inbox()).join('\n'), /^Installer sign-up emails hit their daily share \(4\/6\)[^\n]* 2 left\.$/)
+  assert.match((await inbox()).join('\n'), /^New-user sign-up emails hit the installer share \(4\/6 in [^\n]* 2 left\.$/)
 })
 
 test('clyde hears once that cost closed free', { skip: SKIP }, async () => {
@@ -137,25 +138,75 @@ test('clyde hears once that cost closed free', { skip: SKIP }, async () => {
   assert.deepEqual(await inbox(), [])
 })
 
-test('an alert that fails to send changes nothing, and the next run sends it once', { skip: SKIP }, async () => {
-  give(1)
-  const state = () => sql(`select (select value from memory.setting where name = 'cost_guard') as told,
-    (select value from memory.setting where name = 'free_open') as open, (select count(*)::int from memory.message) as messages`)[0]
-  const was = state()
-  exec(`insert into memory.setting (name, value) values ('cost_guard_quotas', '{"db_bytes": 1000000}');
-    create function memory.test_no_delivery() returns trigger language plpgsql as $$ begin raise exception 'no delivery'; end $$;
+/** Usage far past a quota, with nobody paying. */
+const overCost = () => exec(`insert into memory.setting (name, value) values ('cost_guard_quotas', '{"db_bytes": 1000000}');`)
+const setting = (name: string) => sql(`select value from memory.setting where name = '${name}'`)[0]?.value ?? null
+const messages = () => Number(sql('select count(*)::int as n from memory.message')[0].n)
+/** One guard run while no message can be delivered. */
+async function failing() {
+  exec(`create function memory.test_no_delivery() returns trigger language plpgsql as $$ begin raise exception 'no delivery'; end $$;
     create trigger test_no_delivery before insert on memory.message_delivery for each row execute function memory.test_no_delivery();`)
   try {
     assert.equal((await post()).status, 500)
-    assert.deepEqual(state(), was)
   } finally {
     exec(`drop trigger test_no_delivery on memory.message_delivery; drop function memory.test_no_delivery();`)
   }
+}
+
+test('cost closes free even when clyde cannot be told, and the next run tells it once', { skip: SKIP }, async () => {
+  overCost()
+  // Again after Wen reopens free, so having told the first closure doesn't hide the second.
+  for (let i = 0; i < 2; i++) {
+    const was = setting('cost_guard'), sent = messages()
+    await failing()
+    assert.equal(setting('free_open'), 'off')
+    assert.equal(setting('cost_guard'), was, 'nothing counts as told')
+    assert.equal(messages(), sent)
+    await guard()
+    const said = await inbox()
+    assert.equal(said.length, 1, JSON.stringify(said))
+    assert.match(said[0], /^Clyde's cost guard closed the free tier: db_bytes at \d+% of Supabase Pro/)
+    await guard()
+    assert.deepEqual(await inbox(), [])
+    exec(`update memory.setting set value = 'on' where name = 'free_open';`)
+  }
+})
+
+test('a closure is still told when usage is back under by the next run', { skip: SKIP }, async () => {
+  overCost()
+  await failing()
+  exec(`delete from memory.setting where name = 'cost_guard_quotas';`)
+  assert.equal((await guard()).decision, 'open')
+  assert.match((await inbox()).join('\n'), /^Clyde's cost guard closed the free tier: db_bytes at [^\n]*$/)
+  assert.equal(setting('free_open'), 'off', 'only Wen reopens free')
+})
+
+test('a last reading that is not JSON stops neither the cost guard nor its alert', { skip: SKIP }, async () => {
+  overCost()
+  exec(`update memory.setting set value = '{"seats": {"taken"' where name = 'cost_guard';`)
+  assert.equal((await guard()).decision, 'closed')
+  assert.equal(setting('free_open'), 'off')
+  assert.equal((await inbox()).filter((m) => m.startsWith("Clyde's cost guard closed the free tier: ")).length, 1)
+  await guard()
+  assert.deepEqual(await inbox(), [])
+})
+
+test('a seat or email alert that fails is told once by the next run, and old deleted accounts still go', { skip: SKIP }, async () => {
+  give(1)
+  send(21, 20)
+  exec(`insert into memory.deleted_account (owner_id, at) values (gen_random_uuid(), now() - interval '2 days');`)
+  const was = setting('cost_guard'), sent = messages()
+  await failing()
+  assert.equal(setting('cost_guard'), was)
+  assert.equal(messages(), sent)
+  assert.deepEqual(sql('select owner_id from memory.deleted_account'), [])
   await guard()
   const said = await inbox()
   assert.equal(said.length, 2, JSON.stringify(said))
   assert.equal(said[0], '4 of 10 free seats taken (+1 since the last check).')
-  assert.match(said[1], /^Clyde's cost guard closed/)
+  assert.match(said[1], /^New-user sign-up emails hit the installer share/)
+  await guard()
+  assert.deepEqual(await inbox(), [])
 })
 
 test('runs that meet tell clyde once', { skip: SKIP }, async () => {

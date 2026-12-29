@@ -26,11 +26,11 @@ export type FakeCall = {
 export type FakeOpenAI = { url: string; geminiUrl: string; calls: FakeCall[]; options: FakeOptions; close: () => Promise<void> }
 /** embedTokens, when set, is the usage every embedding answer reports (tokens covers the rest).
  * delayMs holds every /decisions answer that long, shadowDelayMs only the shadow runner's, and embedDelayMs every embedding answer. failShadow answers 500 to every
- * call the shadow runner tags with x-memory-purpose: shadow. geminiStatus answers every Gemini call with that error. All are
+ * call the shadow runner tags with x-memory-purpose: shadow. geminiStatus answers every Gemini call with that error, in geminiSays's words when set. All are
  * the fake's options, so the function itself has no fault switch, and a test may change them on the running fake through its
  * `options`. */
 export type FakeOptions = {
-  delayMs?: number; shadowDelayMs?: number; embedDelayMs?: number; failShadow?: boolean; geminiStatus?: number; tokens?: number; embedTokens?: number
+  delayMs?: number; shadowDelayMs?: number; embedDelayMs?: number; failShadow?: boolean; geminiStatus?: number; geminiSays?: string; tokens?: number; embedTokens?: number
 }
 
 function vector(text: string): number[] {
@@ -120,7 +120,7 @@ export async function startFakeOpenAI(options: FakeOptions = {}): Promise<FakeOp
       const send = () => {
         if (down) {
           res.writeHead((gemini && options.geminiStatus) || 500, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ error: { message: 'fake OpenAI is down' } }))
+          res.end(JSON.stringify({ error: { message: (gemini && options.geminiSays) || 'fake OpenAI is down' } }))
           return
         }
         if (safety) {

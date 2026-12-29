@@ -125,20 +125,20 @@ async function noteFailure(e: unknown, deps?: JudgeDeps) {
   if (outage) geminiRestsUntil = Date.now() + REST_MS;
   console.warn("judge: Gemini failed, asking OpenAI.", (e as Error).message);
   if (status === null || ![401, 402, 403].includes(status)) return;
-  const note = `Gemini answers ${status}, so Clyde asks OpenAI instead: ${(e as Error).message.slice(0, 200)}. New notes can't be ` +
+  const note = `Gemini answers ${status}, so Clyde asks OpenAI instead: ${(e as Error).message}. New notes can't be ` +
     "embedded until it's fixed, so recall finds them by keyword. Check the Gemini project's billing.";
   await (deps?.tellWen ?? tellWenOnceADay)(note).catch((err) => console.error("judge: couldn't tell Wen.", err));
 }
 
 /** One message to Wen about Gemini a day, however many instances see it fail. His agent clyde gets it: a message with no
- * delivery reaches nobody. Gemini's own words are in it, and those can name the key, so it's redacted like any message. */
+ * delivery reaches nobody. */
 async function tellWenOnceADay(note: string) {
   await root`with claimed as (
       insert into memory.setting as s (name, value) values ('gemini_alert_at', now()::text)
       on conflict (name) do update set value = excluded.value where s.value::timestamptz < now() - interval '1 day'
       returning 1),
     m as (insert into memory.message (owner_id, sender, recipient, body)
-      select memory.wen(), 'memory', 'wen', ${redactText(note)[0]} from claimed returning owner_id, id)
+      select memory.wen(), 'memory', 'wen', ${note} from claimed returning owner_id, id)
     insert into memory.message_delivery (owner_id, message_id, recipient) select owner_id, id, 'clyde' from m`;
 }
 
@@ -160,7 +160,8 @@ async function postDecisions(
   });
   if (r.ok) return await r.json();
   const raw = await r.text(), gemini = backend.provider === "gemini";
-  throw new ProviderError(`${gemini ? "Gemini" : "OpenAI"} Decisions ${r.status}: ${raw.slice(0, 200)}`, r.status,
+  // The provider's words can quote the key, and they reach the log and clyde's inbox. Cut first, half a key would pass redaction.
+  throw new ProviderError(`${gemini ? "Gemini" : "OpenAI"} Decisions ${r.status}: ${redactText(raw)[0].slice(0, 200)}`, r.status,
     gemini ? geminiSafetyBlock(r.status, raw) : null);
 }
 

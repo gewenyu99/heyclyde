@@ -67,3 +67,25 @@ test("the Gemini alert reaches clyde's inbox", { skip: SKIP }, async () => {
   assert.ok(alerts > 0)
   assert.equal(got.text.match(/^- #\d+ from memory .*: Gemini answers 402/gm)?.length, alerts, got.text)
 })
+
+test('a key Gemini quotes never reaches the alert, whole or cut', { skip: SKIP }, async () => {
+  const key = 'AIza' + 'k'.repeat(35)
+  sql(`update memory.setting set value = (now() - interval '25 hours')::text where name = 'gemini_alert_at'`)
+  // The alert quotes 200 characters of the answer, and the key starts inside them and ends past them.
+  memory.openai.options.geminiSays = `${'w'.repeat(140)} The key '${key}' has no credit.`
+  const other = await startSibling(memory), had = told().length
+  try {
+    const s = await bedFor({ ...memory, url: other.url }).mcp()
+    await s.tool('remember', note(`Quoted key ${marker()}`))
+    const alerts = told()
+    assert.equal(alerts.length, had + 1)
+    const said = alerts.filter((a) => a.body.includes('www'))
+    assert.equal(said.length, 1)
+    assert.match(said[0].body, /\[redacted:google-key\]/)
+    assert.doesNotMatch(said[0].body, /AIza|kkk/)
+    assert.doesNotMatch(other.log(), /AIza|kkk/)
+  } finally {
+    delete memory.openai.options.geminiSays
+    await other.close()
+  }
+})
