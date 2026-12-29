@@ -276,6 +276,16 @@ Deno.test('what the page says stays covers every kind of record that does', () =
     /anonymous log entry.*no email address or notes/, /paid plan: a record to cancel your subscription/, /allowlist/]) assert.match(said, kind)
 })
 
+Deno.test('what the page says stays names the network address, failed sign-ins, returned seats and OAuth apps', async () => {
+  const short = KEPT_AFTER.find((k) => k.includes('token-revocation')) ?? '', log = KEPT_AFTER.find((k) => k.includes('log entry')) ?? ''
+  for (const w of [/failed sign-in/i, /network \(IP\) address/, /one-way code replaces your email address/, /24 hours and the next cleanup/]) assert.match(short, w)
+  for (const w of [/your account was deleted/, /free seat was returned/, /one-way code/, /no email address or notes/, /name, ID, and callback address of any app you approved or denied through OAuth/,
+    /not who did it/, /don't expire/]) assert.match(log, w)
+  const p = await open({ session: ADA })
+  await p.press('btn-delete')
+  for (const says of [short, log]) assert.ok(p.els['delete-ask'].innerHTML.includes(says.replaceAll("'", '&#39;')), says)
+})
+
 Deno.test('a yes deletes once, and signs this browser out', async () => {
   let go = () => {}
   const p = await open({ session: ADA, search: '?tab=1', answer: deletes({ res: () => new Promise((r) => { go = () => r(Response.json({ deleted: 'u-ada' })) }) }) })

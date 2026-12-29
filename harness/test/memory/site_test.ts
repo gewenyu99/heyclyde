@@ -3,6 +3,7 @@
  * www redirecting to it. None of it calls the function. globalThis.fetch records any call the Worker makes.
  */
 import assert from 'node:assert/strict'
+import { KEPT_AFTER } from '../../../memory/proxy/app.js'
 import worker from '../../../memory/proxy/worker.js'
 import { CLYDE_HOOK_SH } from '../../../memory/proxy/hook.js'
 import { APP_LOGO, appCards, appSteps, DESIGN_URL, homePage, SOON, statePage } from '../../../memory/proxy/pages.js'
@@ -752,6 +753,12 @@ Deno.test('the privacy page, the FAQ, the private notes guide and COPY.md point 
       'sign-up attempt and token-revocation records', '24 hours', 'An anonymous log entry', 'no email address or notes', 'If you have a paid plan: a record to cancel your subscription', 'allowlist']) {
       assert.ok(t.includes(w), `${where} says "${w}"`)
     }
+    // What those records hold: a network address, failed sign-ins, returned seats and OAuth apps.
+    for (const w of ['failed sign-in', 'network (IP) address', 'one-way code replaces your email address', 'free seat was returned', 'short one-way code',
+      'name, ID, and callback address of any app you approved or denied through OAuth', 'not who did it', "don't expire"]) {
+      assert.ok(t.includes(w), `${where} says "${w}"`)
+    }
+    for (const k of KEPT_AFTER) assert.ok(t.includes(k), `${where} says "${k}"`)
     assert.ok(!/coming soon|a JSON archive|done within 30 days/i.test(t), `${where} drops the old words`)
   }
 })

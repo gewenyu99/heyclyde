@@ -437,8 +437,8 @@ Keep the [ids]. Leave a line empty to cut it.
 
 - Supabase's daily database backups, for up to 7 days.
 - If you had a free seat: we keep a code made from your email address, not the address itself (a keyed hash), and that month's use counts, so nobody gets a second seat.
-- Short-lived sign-up attempt and token-revocation records. They expire after 24 hours and the next cleanup clears them.
-- An anonymous log entry that an account was deleted, with no email address or notes.
+- Short-lived failed sign-in records, plus sign-up attempt and token-revocation records. Failed sign-ins and sign-up attempts keep the network (IP) address they came from, to limit repeated tries. In sign-up attempts, a one-way code replaces your email address. All of these expire after 24 hours and the next cleanup clears them.
+- An anonymous log entry that your account was deleted, or that a free seat was returned. It holds a short one-way code, with no email address or notes. The log also keeps the name, ID, and callback address of any app you approved or denied through OAuth, but not who did it. Log entries don't expire.
 - If you have a paid plan: a record to cancel your subscription, cleared once it's cancelled.
 - If we added your address to Clyde's allowlist by hand: that entry, until you ask us to remove it.
 
