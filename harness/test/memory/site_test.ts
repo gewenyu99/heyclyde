@@ -825,3 +825,33 @@ Deno.test('the privacy page and everywhere that repeats it cover sign-in records
     for (const w of ['never open your sign-in link, or open it after sign-ups closed, no Clyde account is created', 'if you opened it, the sign-in record', 'Sign-ins that were started and never finished, by email link, Google, or GitHub. Supabase Auth may keep a record of these, which can include a user ID and, if Google or GitHub had already answered, their token.', 'network (IP) address and your browser or app name with each sign-in, until your account is deleted', 'name, callback address, and dates of every app that registers']) assert.ok(t.includes(w), `${where} collects "${w}"`)
   }
 })
+
+Deno.test('the privacy page and everywhere that repeats it say what a new person leaves when sign-ups are closed or the seats are full', async () => {
+  const page = async (path: string) => text((await get(`https://heyclyde.me${path}`)).html).replaceAll('&#39;', "'").replace(/ ([.,])/g, '$1')
+  const copy = Deno.readTextFileSync(new URL('../../../memory/listing/COPY.md', import.meta.url)), priv = await page('/privacy')
+  const ours = copy.slice(copy.indexOf('[privacy-08]'), copy.indexOf('[privacy-26]'))
+  for (const [where, t] of [['/privacy', priv], ['/faq', await page('/faq')], ['/guides/private-notes', await page('/guides/private-notes')], ['COPY.md', ours]]) {
+    for (const w of [
+      // Google or GitHub, with an account.
+      'The name, picture, account ID, and GitHub username that Google or GitHub sent are deleted then too',
+      // Closed: Supabase Auth has the person before Clyde refuses them.
+      "If you're new and sign in with Google or GitHub while sign-ups are closed: no Clyde account is made, so there is none to delete",
+      'Supabase Auth still keeps your email address, name, profile picture, and Google or GitHub account ID, your username if you used GitHub, and the sign-in record with its network (IP) address and browser or app name, until you email ' + SUPPORT,
+      "a sign-up attempt with that network (IP) address and the name Google or GitHub, and a record of the app's request. Neither has your email address. Both expire after 24 hours",
+      // Full: what each door leaves.
+      "Google or GitHub, or an emailed link sent while a seat was free and opened after the last one was taken: a Clyde account with your email address and no seat, plus Supabase Auth's sign-in record",
+      'You can still sign in to Settings (heyclyde.me/settings) to export or delete that account',
+      'The installer: a sign-up attempt with your network (IP) address, your email address, and a one-way code made from it. It expires after 24 hours and the next cleanup clears it. No email is sent, and Supabase Auth keeps nothing',
+      'The sign-in form on heyclyde.me leaves the same attempt for an address with no account, also while sign-ups are closed',
+      "The sign-up form at heyclyde.me/invite, or an app's email form: only a daily count, with nothing tied to you",
+      // The address itself is in a sign-up attempt until the account goes.
+      'Once your account is deleted, a one-way code replaces your email address in sign-up attempts']) assert.ok(t.includes(w), `${where} says "${w}"`)
+  }
+  for (const [where, t] of [['/privacy', priv.slice(priv.indexOf('What we collect'), priv.indexOf('Subprocessors'))], ['COPY.md', ours.slice(0, ours.indexOf('Subprocessors'))]]) {
+    for (const w of ['If you sign in with Google or GitHub: the name, profile picture, and account ID they send, and your username from GitHub. Supabase Auth keeps these with your email address until your account is deleted',
+      "If you're new and sign-ups are closed, no Clyde account is made, but Supabase Auth still keeps them, with your email address and the sign-in record, until you email " + SUPPORT,
+      "If you're new and no free seat is left: signing in with Google or GitHub, or opening an emailed link sent while a seat was free, still makes a Clyde account with your email address and no seat",
+      'The installer, and the sign-in form on heyclyde.me for an address with no account, keep your network (IP) address, your email address, and a one-way code made from it',
+      "an app's email form keep only a daily count, with nothing tied to you"]) assert.ok(t.includes(w), `${where} collects "${w}"`)
+  }
+})

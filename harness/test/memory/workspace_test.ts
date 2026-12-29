@@ -484,3 +484,16 @@ Deno.test('what the page says stays covers sign-in records, app registrations an
     /nobody opened it, or it was opened after sign-ups closed: no Clyde account was created.*if it was opened, the sign-in record.*until you email support@heyclyde\.me.*24 hours and the next cleanup/]) assert.match(card, w)
   assert.doesNotMatch(card, /\bmemory\b|\u2014/i)
 })
+
+Deno.test('what the page says stays covers a new person refused while closed, and one who came when the seats were full', async () => {
+  const p = await open({ session: ADA })
+  await p.press('btn-delete')
+  const card = p.els['delete-ask'].innerHTML
+  for (const w of [/GitHub username that Google or GitHub sent are deleted then too/,
+    /sign in with Google or GitHub while sign-ups are closed: no Clyde account is made.*name, profile picture, and Google or GitHub account ID.*network \(IP\) address and browser or app name, until you email support@heyclyde\.me.*Neither has your email address\. Both expire after 24 hours/,
+    /no free seat is left.*opened after the last one was taken: a Clyde account with your email address and no seat.*sign in to Settings \(heyclyde\.me\/settings\) to export or delete.*The installer: a sign-up attempt.*No email is sent.*only a daily count, with nothing tied to you/,
+    /Once your account is deleted, a one-way code replaces your email address in sign-up attempts/]) assert.match(card, w)
+  // Plain text, so the card and /privacy hold the same words.
+  assert.ok(KEPT_AFTER.every((k) => !/[<>&]/.test(k)))
+  assert.doesNotMatch(card, /\bmemory\b|\u2014/i)
+})
