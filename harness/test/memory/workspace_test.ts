@@ -490,10 +490,10 @@ Deno.test('what the page says stays covers a new person refused while closed, an
   await p.press('btn-delete')
   const card = p.els['delete-ask'].innerHTML
   for (const w of [/GitHub username that Google or GitHub sent are deleted then too/,
-    /sign in with Google or GitHub while sign-ups are closed: no Clyde account is made.*name, profile picture, and Google or GitHub account ID.*network \(IP\) address and browser or app name, until you email support@heyclyde\.me.*Neither has your email address\. Both expire after 24 hours/,
-    /no free seat is left.*opened after the last one was taken: a Clyde account with your email address and no seat.*sign in to Settings \(heyclyde\.me\/settings\) to export or delete.*The installer: a sign-up attempt.*No email is sent.*only a daily count, with nothing tied to you/,
+    /sign in with Google or GitHub while sign-ups are closed: no Clyde account is made.*name, profile picture, and Google or GitHub account ID.*network \(IP\) address and browser or app name, until you email support@heyclyde\.me.*Neither has your email address\. Both expire after 24 hours\. The next cleanup clears the sign-up attempt, and the next app sign-in request from anyone clears/,
+    /no free seat is left.*opened after the last one was taken: a Clyde account with your email address and no seat.*sign in to Settings \(heyclyde\.me\/settings\) to export or delete.*masked version of your email address.*the terminal finishes connecting.*The installer, when it&#39;s refused before a link is sent: a sign-up attempt.*No email is sent.*email form with a password, leaves the same attempt.*email form without a password: only a daily count, with nothing tied to you/,
     /Once your account is deleted, a one-way code replaces your email address in sign-up attempts/]) assert.match(card, w)
   // Plain text, so the card and /privacy hold the same words.
-  assert.ok(KEPT_AFTER.every((k) => !/[<>&]/.test(k)))
+  assert.ok(KEPT_AFTER.every((k) => !/[<>&\u2014]/.test(k)))
   assert.doesNotMatch(card, /\bmemory\b|\u2014/i)
 })

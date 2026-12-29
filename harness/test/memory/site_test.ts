@@ -837,21 +837,26 @@ Deno.test('the privacy page and everywhere that repeats it say what a new person
       // Closed: Supabase Auth has the person before Clyde refuses them.
       "If you're new and sign in with Google or GitHub while sign-ups are closed: no Clyde account is made, so there is none to delete",
       'Supabase Auth still keeps your email address, name, profile picture, and Google or GitHub account ID, your username if you used GitHub, and the sign-in record with its network (IP) address and browser or app name, until you email ' + SUPPORT,
-      "a sign-up attempt with that network (IP) address and the name Google or GitHub, and a record of the app's request. Neither has your email address. Both expire after 24 hours",
+      "a sign-up attempt with that network (IP) address and the name Google or GitHub, and a record of the app's request. Neither has your email address. Both expire after 24 hours. The next cleanup clears the sign-up attempt, and the next app sign-in request from anyone clears the record of the app's request.",
       // Full: what each door leaves.
-      "Google or GitHub, or an emailed link sent while a seat was free and opened after the last one was taken: a Clyde account with your email address and no seat, plus Supabase Auth's sign-in record",
+      "Google or GitHub, or an emailed website or app link sent while a seat was free and opened after the last one was taken: a Clyde account with your email address and no seat, plus Supabase Auth's sign-in record",
       'You can still sign in to Settings (heyclyde.me/settings) to export or delete that account',
-      'The installer: a sign-up attempt with your network (IP) address, your email address, and a one-way code made from it. It expires after 24 hours and the next cleanup clears it. No email is sent, and Supabase Auth keeps nothing',
-      'The sign-in form on heyclyde.me leaves the same attempt for an address with no account, also while sign-ups are closed',
-      "The sign-up form at heyclyde.me/invite, or an app's email form: only a daily count, with nothing tied to you",
+      "If the link came from an app, a record of the app's request stays even after you delete the account. It has a masked version of your email address (the first letter, dots, and the domain), expires after 24 hours, and is cleared by the next app sign-in request from anyone.",
+      `An installer's link makes that account only if the terminal finishes connecting. If it doesn't, Supabase Auth keeps your email address until you email ${SUPPORT} to have it removed.`,
+      "The installer, when it's refused before a link is sent: a sign-up attempt with your network (IP) address, your email address, and a one-way code made from it. It expires after 24 hours and the next cleanup clears it. No email is sent, and Supabase Auth keeps nothing",
+      "The sign-in form on heyclyde.me, or an app's email form with a password, leaves the same attempt for an address with no account, also while sign-ups are closed",
+      "The sign-up form at heyclyde.me/invite, or an app's email form without a password: only a daily count, with nothing tied to you",
       // The address itself is in a sign-up attempt until the account goes.
       'Once your account is deleted, a one-way code replaces your email address in sign-up attempts']) assert.ok(t.includes(w), `${where} says "${w}"`)
   }
   for (const [where, t] of [['/privacy', priv.slice(priv.indexOf('What we collect'), priv.indexOf('Subprocessors'))], ['COPY.md', ours.slice(0, ours.indexOf('Subprocessors'))]]) {
     for (const w of ['If you sign in with Google or GitHub: the name, profile picture, and account ID they send, and your username from GitHub. Supabase Auth keeps these with your email address until your account is deleted',
       "If you're new and sign-ups are closed, no Clyde account is made, but Supabase Auth still keeps them, with your email address and the sign-in record, until you email " + SUPPORT,
-      "If you're new and no free seat is left: signing in with Google or GitHub, or opening an emailed link sent while a seat was free, still makes a Clyde account with your email address and no seat",
-      'The installer, and the sign-in form on heyclyde.me for an address with no account, keep your network (IP) address, your email address, and a one-way code made from it',
-      "an app's email form keep only a daily count, with nothing tied to you"]) assert.ok(t.includes(w), `${where} collects "${w}"`)
+      "If you're new and no free seat is left: signing in with Google or GitHub, or opening an emailed website or app link sent while a seat was free, still makes a Clyde account with your email address and no seat",
+      'You can sign in to Settings to export or delete it yourself.',
+      "If the link came from an app, a record of the app's request also keeps a masked version of your email address (the first letter, dots, and the domain). It expires after 24 hours and the next app sign-in request from anyone clears it.",
+      `An installer's link makes the account only if the terminal finishes connecting. If it doesn't, Supabase Auth keeps your email address until you email ${SUPPORT} to have it removed.`,
+      "If you have no account, the installer, the sign-in form on heyclyde.me, and an app's email form with a password keep your network (IP) address, your email address, and a one-way code made from it. Those expire after 24 hours and the next cleanup clears them. The two forms do this while sign-ups are closed too.",
+      "The sign-up form at heyclyde.me/invite and an app's email form without a password keep only a daily count, with nothing tied to you"]) assert.ok(t.includes(w), `${where} collects "${w}"`)
   }
 })
