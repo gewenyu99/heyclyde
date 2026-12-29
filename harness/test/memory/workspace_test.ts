@@ -470,6 +470,7 @@ Deno.test("the page after a deletion has the one line that takes Clyde off a com
     assert.equal(/signed in to a different account/.test(page), other)
     assert.ok(page.includes(`<code>${LINE}</code>`) && page.includes(`data-copy="${LINE}"`), 'the line, with a Copy button')
     assert.match(page, /removes only what the installer added and restores your apps' own settings/)
+    assert.ok(page.includes("If an older installer kept no record of a setting, it goes back to the app's default."), 'what an older install gets')
     assert.doesNotMatch(page.replaceAll(LINE, ''), /\bmemory\b/i)
   }
 })
@@ -478,8 +479,8 @@ Deno.test('what the page says stays covers sign-in records, app registrations an
   const p = await open({ session: ADA })
   await p.press('btn-delete')
   const card = p.els['delete-ask'].innerHTML
-  for (const w of [/Google or GitHub that were started and never finished.*without a user ID or any Google or GitHub token/, /network \(IP\) address and your browser or app name with each one, and deletes those when your account is deleted/,
+  for (const w of [/started and never finished, by email link, Google, or GitHub\. Supabase Auth may keep a record of these, which can include a user ID and, if Google or GitHub had already answered, their token\./, /network \(IP\) address and your browser or app name with each one, and deletes those when your account is deleted/,
     /registration of every app.*name, its callback address, and the dates, with no person or email address attached.*don&#39;t expire/,
-    /nobody opened it: no Clyde account was created.*when the link was sent until you email support@heyclyde\.me.*24 hours and the next cleanup/]) assert.match(card, w)
+    /nobody opened it, or it was opened after sign-ups closed: no Clyde account was created.*if it was opened, the sign-in record.*until you email support@heyclyde\.me.*24 hours and the next cleanup/]) assert.match(card, w)
   assert.doesNotMatch(card, /\bmemory\b|\u2014/i)
 })

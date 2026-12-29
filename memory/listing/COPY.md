@@ -409,9 +409,9 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [privacy-08] What we collect
 
-[privacy-09] Your email address for authentication. If you ask for a sign-in link and never open it, no Clyde account is created, but Supabase Auth keeps your email address and when the link was sent. Email support@heyclyde.me to have them removed.
+[privacy-09] Your email address for authentication. If you're new and never open your sign-in link, or open it after sign-ups closed, no Clyde account is created, but Supabase Auth keeps your email address, when the link was sent, and, if you opened it, the sign-in record. Email support@heyclyde.me to have them removed.
 
-[privacy-09a] Sign-in records. Supabase Auth may keep your network (IP) address and your browser or app name with each sign-in, until your account is deleted. If you start a Google or GitHub sign-in and don't finish it, Supabase Auth keeps a record of that without a user ID or any Google or GitHub token.
+[privacy-09a] Sign-in records. Supabase Auth may keep your network (IP) address and your browser or app name with each sign-in, until your account is deleted. Sign-ins that were started and never finished, by email link, Google, or GitHub. Supabase Auth may keep a record of these, which can include a user ID and, if Google or GitHub had already answered, their token.
 
 [privacy-09b] The name, callback address, and dates of every app that registers to connect to Clyde. Supabase Auth keeps these with no person or email address attached, and they don't expire.
 
@@ -449,9 +449,9 @@ Keep the [ids]. Leave a line empty to cut it.
 - If you had a free seat: we keep a code made from your email address, not the address itself (a keyed hash), and that month's use counts, so nobody gets a second seat.
 - Short-lived failed sign-in records, plus sign-up attempt and token-revocation records. Failed sign-ins and sign-up attempts keep the network (IP) address they came from, to limit repeated tries. In sign-up attempts, a one-way code replaces your email address. All of these expire after 24 hours and the next cleanup clears them.
 - An anonymous log entry that your account was deleted, or that a free seat was returned. It holds a short one-way code, with no email address or notes. The log also keeps the name, ID, and callback address of any app you approved or denied through OAuth, but not who did it. Log entries don't expire.
-- Sign-ins with Google or GitHub that were started and never finished. Supabase Auth keeps these without a user ID or any Google or GitHub token. Finished sign-ins are different: Supabase Auth may keep your network (IP) address and your browser or app name with each one, and deletes those when your account is deleted.
+- Sign-ins that were started and never finished, by email link, Google, or GitHub. Supabase Auth may keep a record of these, which can include a user ID and, if Google or GitHub had already answered, their token. Finished sign-ins are different: Supabase Auth may keep your network (IP) address and your browser or app name with each one, and deletes those when your account is deleted.
 - The registration of every app that asked to connect to Clyde. Supabase Auth keeps the app's name, its callback address, and the dates, with no person or email address attached. Registrations don't expire.
-- If a new email address asked for a sign-in link and nobody opened it: no Clyde account was created, so there is none to delete. Supabase Auth keeps that address and when the link was sent until you email support@heyclyde.me to have them removed. Our own record of the sign-up attempt, which has the address too, expires after 24 hours and the next cleanup clears it.
+- If a new email address asked for a sign-in link and nobody opened it, or it was opened after sign-ups closed: no Clyde account was created, so there is none to delete. Supabase Auth keeps that address, when the link was sent, and, if it was opened, the sign-in record with its network (IP) address and browser or app name, until you email support@heyclyde.me to have them removed. Our own record of the sign-up attempt, which has the address too, expires after 24 hours and the next cleanup clears it.
 - If you have a paid plan: a record to cancel your subscription, cleared once it's cancelled.
 - If we added your address to Clyde's allowlist by hand: that entry, until you ask us to remove it.
 

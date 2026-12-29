@@ -771,10 +771,11 @@ Deno.test('/uninstall is the uninstaller, as text and never cached, and only on 
     assert.equal(r.status, 200)
     assert.equal(r.headers.get('content-type'), 'text/plain; charset=utf-8')
     assert.equal(r.headers.get('cache-control'), 'no-store')
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff')
     assert.equal(await r.text(), UNINSTALL_SH)
   }
   const head = await worker.fetch(new Request('https://heyclyde.me/uninstall', { method: 'HEAD' }), ENV)
-  assert.deepEqual([head.status, head.headers.get('content-type'), head.headers.get('cache-control')], [200, 'text/plain; charset=utf-8', 'no-store'])
+  assert.deepEqual([head.status, head.headers.get('content-type'), head.headers.get('cache-control'), head.headers.get('x-content-type-options')], [200, 'text/plain; charset=utf-8', 'no-store', 'nosniff'])
   assert.equal((await worker.fetch(new Request('https://heyclyde.me/uninstall', { method: 'POST' }), ENV)).status, 405)
   assert.equal(calls, 0, 'it never reaches the function')
   const hook = await worker.fetch(new Request('https://heyclyde.me/clyde-hook.sh'), ENV)
@@ -791,6 +792,18 @@ Deno.test('the docs, the FAQ and the private notes guide name the line that take
     assert.ok(t.includes(LINE), `${path} names it`)
     assert.match(t, /removes only what the installer added[^.]* and restores (?:your|those) apps' own memory settings/, path)
   }
+  // Each answer that has the line says what an older install gets, and the FAQ answers the question by name.
+  const CAVEAT = "If an older installer kept no record of a setting, it goes back to the app's default."
+  const answer = async (path: string, q: string) => {
+    const { html } = await get(`https://heyclyde.me${path}`), at = html.indexOf(`>${q}</h`)
+    assert.ok(at > 0, `${path} asks "${q}"`)
+    return text(html.slice(at + 1, html.indexOf('</div>', at))).replaceAll('&#39;', "'")
+  }
+  for (const [where, t] of [['/faq uninstall', await answer('/faq', 'How do I uninstall Clyde?')], ['/faq data', await answer('/faq', 'Where is my data, and can I delete it?')],
+    ['/guides/private-notes', await answer('/guides/private-notes', 'Can I export or delete everything?')], ['/docs', text(/<h2 id="uninstall">[\s\S]*?<h2/.exec((await get('https://heyclyde.me/docs')).html)![0])]]) {
+    assert.ok(t.includes(LINE), `${where} has the line`)
+    assert.ok(t.includes(CAVEAT), `${where} says what an older install gets`)
+  }
   const { html } = await get('https://heyclyde.me/docs')
   assert.ok(html.includes('<a href="#uninstall">') && html.includes('<h2 id="uninstall">') && html.includes(`data-copy="${LINE}"`), 'the docs have a section with a Copy button')
   assert.ok(Deno.readTextFileSync(new URL('../../../memory/listing/COPY.md', import.meta.url)).includes(LINE), 'COPY.md too')
@@ -801,12 +814,14 @@ Deno.test('the privacy page and everywhere that repeats it cover sign-in records
   const copy = Deno.readTextFileSync(new URL('../../../memory/listing/COPY.md', import.meta.url)), priv = await page('/privacy')
   const ours = copy.slice(copy.indexOf('[privacy-08]'), copy.indexOf('[privacy-26]'))
   for (const [where, t] of [['/privacy', priv], ['/faq', await page('/faq')], ['/guides/private-notes', await page('/guides/private-notes')], ['COPY.md', ours]]) {
-    for (const w of ['started and never finished', 'without a user ID or any Google or GitHub token', 'network (IP) address and your browser or app name', 'deletes those when your account is deleted',
+    for (const w of ['Sign-ins that were started and never finished, by email link, Google, or GitHub. Supabase Auth may keep a record of these, which can include a user ID and, if Google or GitHub had already answered, their token.', 'network (IP) address and your browser or app name', 'deletes those when your account is deleted',
       'The registration of every app', "the app's name, its callback address, and the dates, with no person or email address attached", "Registrations don't expire",
-      'nobody opened it: no Clyde account was created', `when the link was sent until you email ${SUPPORT}`, 'expires after 24 hours and the next cleanup clears it']) assert.ok(t.includes(w), `${where} says "${w}"`)
+      'nobody opened it, or it was opened after sign-ups closed: no Clyde account was created, so there is none to delete',
+      `when the link was sent, and, if it was opened, the sign-in record with its network (IP) address and browser or app name, until you email ${SUPPORT} to have them removed`, 'expires after 24 hours and the next cleanup clears it']) assert.ok(t.includes(w), `${where} says "${w}"`)
   }
   // The list of what is collected says it too, and not only the list of what stays.
+  assert.doesNotMatch(priv + ours, /without a user ID/)
   for (const [where, t] of [['/privacy', priv.slice(priv.indexOf('What we collect'), priv.indexOf('Subprocessors'))], ['COPY.md', ours.slice(0, ours.indexOf('Subprocessors'))]]) {
-    for (const w of ['never open it, no Clyde account is created', 'network (IP) address and your browser or app name with each sign-in, until your account is deleted', 'name, callback address, and dates of every app that registers']) assert.ok(t.includes(w), `${where} collects "${w}"`)
+    for (const w of ['never open your sign-in link, or open it after sign-ups closed, no Clyde account is created', 'if you opened it, the sign-in record', 'Sign-ins that were started and never finished, by email link, Google, or GitHub. Supabase Auth may keep a record of these, which can include a user ID and, if Google or GitHub had already answered, their token.', 'network (IP) address and your browser or app name with each sign-in, until your account is deleted', 'name, callback address, and dates of every app that registers']) assert.ok(t.includes(w), `${where} collects "${w}"`)
   }
 })

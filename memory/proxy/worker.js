@@ -314,7 +314,7 @@ export default {
     if (url.hostname === "www.heyclyde.me") return Response.redirect(`https://heyclyde.me${url.pathname}${url.search}`, 301);
     // robots.txt on both hosts and heyclyde.me's sitemap (R72). They never reach the function.
     const file = (req.method === "GET" || req.method === "HEAD") && siteFile(url.hostname, url.pathname);
-    if (file) return new Response(file.body, { headers: { "content-type": file.type, "cache-control": file.cache ?? "public, max-age=3600" } });
+    if (file) return new Response(file.body, { headers: { "content-type": file.type, "cache-control": "public, max-age=3600", ...file.headers } });
     // The owner's Access and Cleanup pages have the other pages' kind of address, and /me/access and /me/cleanup, where their data is, lead a
     // browser to them.
     const owners = url.hostname === "heyclyde.me" && /^\/me(\/(?:access|cleanup))\/?$/.exec(url.pathname);
@@ -322,7 +322,7 @@ export default {
       return new Response(null, { status: 302, headers: { location: owners[1], "cache-control": "no-store" } });
     }
     if (url.hostname === "heyclyde.me" && SITE_API(url.pathname)) return pass(req, url, env, { "x-memory-host": "heyclyde.me" });
-    // R76 (#81): sign-in email links live on Clyde's host. The workspace's own calls to verify an emailed code send JSON.
+    // R76 (#81): sign-in email links live on Clyde's host. A POST with JSON goes on to Supabase Auth below.
     const verify = url.pathname === "/auth/v1/verify" && (url.hostname === "heyclyde.me" || url.hostname === "memory.heyclyde.me");
     if (verify && (req.method === "GET" || (req.method === "POST" && (req.headers.get("content-type") ?? "").startsWith("application/x-www-form-urlencoded")))) {
       return emailedLink(req, url, env);

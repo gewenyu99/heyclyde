@@ -27,23 +27,24 @@ const APP_ROUTES = [
 // What deleting an account does, said once: Settings asks with these words, and the privacy page and the FAQ (site.js) repeat them.
 export const DELETED_NOW = "Your notes, tasks, messages, and files are deleted from the live service right away. They age out of Supabase's daily database backups within 7 days.";
 /** Every kind of record that outlives an account (billing/lapse.ts, memory.leave_account), or that no account's deletion reaches:
- * Supabase Auth's own tables auth.flow_state, auth.oauth_clients, and auth.users for a link nobody opened. auth.sessions goes
- * with the account, and the first of those says so. */
+ * Supabase Auth's own tables auth.flow_state (its user_id has no foreign key), auth.oauth_clients, and auth.users for a link
+ * nobody opened, or one opened after a close, which has an auth.sessions row too. An account's own auth.sessions rows go with it,
+ * and the first of those says so. Plain text only: the pages escape it, and /privacy is compared with it word for word. */
 export const KEPT_AFTER = [
   "Supabase's daily database backups, for up to 7 days.",
   "If you had a free seat: we keep a code made from your email address, not the address itself (a keyed hash), and that month's use counts, so nobody gets a second seat.",
   "Short-lived failed sign-in records, plus sign-up attempt and token-revocation records. Failed sign-ins and sign-up attempts keep the network (IP) address they came from, to limit repeated tries. In sign-up attempts, a one-way code replaces your email address. All of these expire after 24 hours and the next cleanup clears them.",
   "An anonymous log entry that your account was deleted, or that a free seat was returned. It holds a short one-way code, with no email address or notes. The log also keeps the name, ID, and callback address of any app you approved or denied through OAuth, but not who did it. Log entries don't expire.",
-  "Sign-ins with Google or GitHub that were started and never finished. Supabase Auth keeps these without a user ID or any Google or GitHub token. Finished sign-ins are different: Supabase Auth may keep your network (IP) address and your browser or app name with each one, and deletes those when your account is deleted.",
+  "Sign-ins that were started and never finished, by email link, Google, or GitHub. Supabase Auth may keep a record of these, which can include a user ID and, if Google or GitHub had already answered, their token. Finished sign-ins are different: Supabase Auth may keep your network (IP) address and your browser or app name with each one, and deletes those when your account is deleted.",
   "The registration of every app that asked to connect to Clyde. Supabase Auth keeps the app's name, its callback address, and the dates, with no person or email address attached. Registrations don't expire.",
-  "If a new email address asked for a sign-in link and nobody opened it: no Clyde account was created, so there is none to delete. Supabase Auth keeps that address and when the link was sent until you email support@heyclyde.me to have them removed. Our own record of the sign-up attempt, which has the address too, expires after 24 hours and the next cleanup clears it.",
+  "If a new email address asked for a sign-in link and nobody opened it, or it was opened after sign-ups closed: no Clyde account was created, so there is none to delete. Supabase Auth keeps that address, when the link was sent, and, if it was opened, the sign-in record with its network (IP) address and browser or app name, until you email support@heyclyde.me to have them removed. Our own record of the sign-up attempt, which has the address too, expires after 24 hours and the next cleanup clears it.",
   "If you have a paid plan: a record to cancel your subscription, cleared once it's cancelled.",
   "If we added your address to Clyde's allowlist by hand: that entry, until you ask us to remove it.",
 ];
 /** How to take a copy or leave, as the FAQ (site.js) and the private notes guide (guides.js) answer it. */
 export const EXPORT_OR_DELETE = "To take a copy or leave, open Settings (heyclyde.me/settings). Export my notes downloads an NDJSON archive, with one JSON record per line. " +
   `Delete my account asks you to confirm first. ${DELETED_NOW} What stays: ${KEPT_AFTER.join(" ")} ` +
-  `To take Clyde off a computer too, run ${UNINSTALL} in its terminal. It removes only what the installer added and restores your apps' own memory settings. ` +
+  `To take Clyde off a computer too, run ${UNINSTALL} in its terminal. It removes only what the installer added and restores your apps' own memory settings. If an older installer kept no record of a setting, it goes back to the app's default. ` +
   "Files over 4 MB, and any past 2 GB in total, are listed in the export without their contents. For those, or if you can't sign in, email support@heyclyde.me from your account email.";
 
 const APP_CSS = `
@@ -3175,7 +3176,7 @@ function renderDeleted(who) {
       '<h2 class="cl-title-2" id="deleted-title" tabindex="-1">Your account is deleted</h2>' +
       '<p>Your notes, tasks, messages, and files are gone from the live service, and age out of Supabase\\'s daily database backups within 7 days. The agents you connected to it can\\'t use it any more.</p>' +
       '<p>' + (other ? 'This browser is now signed in to a different account, <strong>' + esc(other.email || 'with no address shown') + '</strong>. Nothing in that one changed.' : 'You\\'re signed out of Clyde in this browser.') + '</p>' +
-      '<p>If you set up a computer with the deleted account, Clyde\\'s hooks and settings are still on it. To take them off, run this in that computer\\'s terminal. It removes only what the installer added and restores your apps\\' own settings for saving notes.</p>' +
+      '<p>If you set up a computer with the deleted account, Clyde\\'s hooks and settings are still on it. To take them off, run this in that computer\\'s terminal. It removes only what the installer added and restores your apps\\' own settings for saving notes. If an older installer kept no record of a setting, it goes back to the app\\'s default.</p>' +
       UNINSTALL_BOX +
       '<p class="cl-hint">The <a class="cl-link" href="/privacy">Privacy policy</a> lists the few records that stay.</p>' +
       '<div class="app-actions">' + (other ? '<a class="cl-btn cl-btn--primary" href="/settings">Open Settings for that account</a>' : '<a class="cl-btn cl-btn--primary" href="/">Go to the home page</a>') + '</div>' +
