@@ -1087,6 +1087,8 @@ const expire = async () => {
     where state = 'pending_confirmation' and expires_at < now()`;
   await root`update memory.redact_job set state = 'canceled', target_ids_temp = null, spans_temp = null, candidate_blob_shas_temp = null, finished_at = now()
     where state = 'pending_confirmation' and expires_at < now()`;
+  // A used receipt is refused for its age from here on, so its nonce has done its work (approvals.ts).
+  await root`delete from memory.card_approval_use where expires_at < now()`.catch((e) => console.error("used receipts:", e));
 };
 
 /** Everything that waits, for every owner: confirmed redacts, masked copies to make, files to delete. One owner's failure never stops the

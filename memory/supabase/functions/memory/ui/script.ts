@@ -708,6 +708,228 @@ function agentCard(d) {
   s.appendChild(dk);
   return s;
 }
+// ---------- answers: who may read what, and what agents asked to forget or erase ----------
+// Every button carries the receipt the server signed for it (approvals.ts). It goes back with the press, and the answer brings the card as
+// it is now, so nothing here decides what happened. What can't be undone asks twice, in place.
+var DANGER = SM + "c-danger ";
+function many(n, one, more) { n = Number(n) || 0; return n + " " + (n === 1 ? one : more || one + "s"); }
+function refreshCard(name, id) {
+  if (st.busy) return;
+  hold(true);
+  callTool("card_view", id ? { card: name, id: id } : { card: name }).then(function (r) { hold(false); drawn(r); }, lost);
+}
+function hold(on) {
+  st.busy = on;
+  var all = root.querySelectorAll("button, select, input");
+  for (var i = 0; i < all.length; i++) {
+    if (on) { all[i].setAttribute("data-was", all[i].disabled ? "1" : "0"); all[i].disabled = true; }
+    else if (all[i].hasAttribute("data-was")) { all[i].disabled = all[i].getAttribute("data-was") === "1"; all[i].removeAttribute("data-was"); }
+  }
+}
+function tell(text, tone) { var el = root.querySelector(".c-answer"); if (el) { say(el, text, tone); el.className += " c-answer"; if (el.scrollIntoView) el.scrollIntoView({ block: "nearest" }); } }
+function drawn(r) {
+  var d = cardOf(r);
+  if (!d || d.error || d.unread) { tell(textOf(r).split("\n")[0] || "Couldn't read the card again. Try again.", !!(d && d.answer && d.answer.ok)); return; }
+  show(r);
+  if (d.answer) tell(d.answer.text, d.answer.ok);
+}
+function lost(e) {
+  hold(false);
+  if (isNoIpc(e)) { noIpc = true; tell("Buttons can't send from this card right now. Ask your agent to show it again, or use the link below.", "muted"); return; }
+  tell("No clear answer came back, so this may have gone through or not. Press Refresh to see what is there now.", false);
+}
+function press(card, action, more) {
+  if (st.busy || !action) return;
+  var args = { card: card, approval_receipt: action.approval_receipt }, k;
+  for (k in more || {}) args[k] = more[k];
+  hold(true); tell("Sending…", "muted");
+  callTool("card_approval", args).then(function (r) { hold(false); drawn(r); }, lost);
+}
+function btn(label, cls, onclick, aria) { return h("button", { class: cls.trim(), type: "button", "aria-label": aria || null, onclick: onclick }, label); }
+// The second press is a button of its own, in place of the first.
+function twice(label, question, yes, onyes, aria) {
+  var box = h("span", { class: "c-twice" });
+  function first(focus) { box.textContent = ""; box.className = "c-twice"; var b = btn(label, DANGER, second, aria); box.appendChild(b); if (focus) b.focus(); resized(); }
+  function second() {
+    box.textContent = ""; box.className = "c-twice is-sure";
+    var back = btn("Go back", GH, function () { first(true); });
+    add(box, [h("span", { class: "c-sure", role: "alert", text: question }), btn(yes, DANGER + "c-danger--go", onyes), back]);
+    back.focus(); resized();
+  }
+  first(false); return box;
+}
+function fact(label, body) { return body ? h("div", { class: "c-fact" }, h("span", { class: "cl-label", text: label }), h("div", { class: "c-row" }, body)) : null; }
+function pill(text, note, off) { return h("span", { class: "c-pill" + (off ? " is-off" : ""), title: note ? text + ": " + note : null }, h("span", { text: text }), note ? h("small", { text: note }) : null); }
+function fold(label, build) {
+  var box = h("div", { class: "c-desk", hidden: true }), made = false;
+  var b = h("button", { class: GH + "c-more", type: "button", "aria-expanded": "false", onclick: function () {
+    if (!made) { add(box, build()); made = true; }
+    box.hidden = !box.hidden; b.setAttribute("aria-expanded", String(!box.hidden)); resized();
+  } }, label, icon("more"));
+  return [b, box];
+}
+function pageFoot(d) {
+  return h("div", { class: "c-foot" }, d.can_answer ? btn("Refresh", GH, function () { refreshCard(d.card); }) : null,
+    h("button", { class: GH + "c-ext", type: "button", onclick: function () { openLink(d.page); } }, "Open on heyclyde.me", icon("open")));
+}
+function answerSheet(what, d) {
+  var s = sheet(what, null);
+  s.appendChild(h("p", { class: "c-say c-answer", role: "status", "aria-live": "polite", hidden: true }));
+  if (!d.can_answer) {
+    s.appendChild(h("div", { class: "cl-empty" }, h("p", { class: "cl-empty__title", text: "This is yours to decide." }),
+      h("p", { class: "cl-empty__text", text: "This connection can show the request but can't take your answer. In Claude or ChatGPT you can answer in the chat itself." })));
+    s.appendChild(pageFoot(d));
+  }
+  return s;
+}
+
+function groupItem(g, d) {
+  var el = h("article", { class: "c-ask" + (g.waiting ? " is-waiting" : ""), "data-group": g.id });
+  function draw() {
+    el.textContent = "";
+    add(el, [h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: g.name }), h("span", { class: "cl-chip " + (g.waiting ? "cl-chip--warn" : "cl-chip--ok"), text: g.waiting ? "Waiting for you" : "Active" })),
+      g.waiting ? h("p", { class: "c-warn" }, h("strong", { text: "Paused until you approve." }), " Its agents can't read these notes yet.") : null,
+      fact("Notes", h("span", { text: g.about && g.about.length ? "About " + g.about.join(", ") : "Anything your agents save to this group" })),
+      fact("Members", g.members.length ? g.members.map(function (m) { return pill(m.text, m.note, m.off); }) : h("span", { text: "No one yet" })),
+      g.dropped ? h("p", { class: "c-text", text: "No longer works and has to be replaced: " + g.dropped }) : null,
+      g.why ? fact("Why", h("span", { text: g.why })) : null,
+      fact("Asked by", h("span", { text: g.by + (g.created_at ? ", " + when(g.created_at) : "") })),
+      h("div", { class: "c-row c-acts" },
+        g.can_approve ? btn("Approve group", PR + "c-approve", function () { press("access", g.save); }, "Approve group " + g.name) : null,
+        btn(g.dropped ? "Choose members" : "Edit members", SM, edit, "Edit members of " + g.name),
+        twice("Delete group", "Delete " + g.name + " for good? Its members can't read the notes saved to it any more.", "Delete for good", function () { press("access", g.remove, { permanent: true }); }, "Delete group " + g.name))]);
+    resized();
+  }
+  function edit() {
+    var picked = g.members.map(function (m) { return m; }), list = h("ul", { class: "c-picks" }), pick = h("select", { class: "cl-select", id: "pick-" + g.id });
+    var save = btn(g.waiting ? "Approve group" : "Save members", PR + "c-save", function () { press("access", g.save, { members: picked.map(function (m) { return m.id; }) }); });
+    function paint() {
+      list.textContent = ""; pick.textContent = ""; pick.appendChild(h("option", { value: "", text: "Choose…" }));
+      picked.forEach(function (m) {
+        list.appendChild(h("li", null, h("span", { text: m.text + (m.note ? " · " + m.note : "") }), btn("Remove", GH, function () { picked = picked.filter(function (x) { return x !== m; }); paint(); pick.focus(); }, "Remove " + m.text)));
+      });
+      if (!picked.length) list.appendChild(h("li", null, h("span", { text: "No one yet. Add at least one." })));
+      d.choices.forEach(function (c) { if (!picked.some(function (m) { return m.id === c.id; })) pick.appendChild(h("option", { value: c.id, text: c.text + (c.note ? ": " + c.note : "") })); });
+      save.disabled = !picked.length; resized();
+    }
+    pick.addEventListener("change", function () {
+      var c = d.choices.filter(function (x) { return x.id === pick.value; })[0];
+      if (c) { picked.push(c); paint(); pick.focus(); }
+    });
+    el.textContent = "";
+    add(el, [h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: "Who can read " + g.name })), list,
+      h("div", { class: "cl-field" }, h("label", { for: "pick-" + g.id, text: "Add a computer, app or group tag" }), pick),
+      h("p", { class: "c-text", text: "Adding a computer or app lets in every agent on it." }),
+      h("div", { class: "c-row c-acts" }, save, btn("Cancel", GH, draw))]);
+    paint(); pick.focus();
+  }
+  draw();
+  return { el: el };
+}
+function personItem(p) {
+  var state = !p.connected ? "Not connected" : p.blocked ? "Blocked: open notes only" : "Open notes" + (p.groups.length ? " + " + p.groups.join(", ") : "");
+  var id = "tag-" + (++seq), field = h("input", { class: "cl-input", id: id, maxlength: "40", autocapitalize: "none", autocomplete: "off", spellcheck: "false", placeholder: "reviewer" });
+  function tags(list) { press("access", p.save_tags, { role_tags: list }); }
+  function addTag() {
+    var t = field.value.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(t)) { tell("A tag is up to 40 lowercase letters, digits and dashes, like reviewer.", false); field.focus(); return; }
+    tags(p.tags.filter(function (x) { return x !== t; }).concat([t]));
+  }
+  var form = h("div", { class: "c-tags", hidden: true }, h("div", { class: "cl-field" }, h("label", { for: id, text: "New group tag for " + p.name }), field), btn("Add tag", SM, addTag));
+  return h("article", { class: "c-ask" }, h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: p.name }), h("span", { class: "cl-chip " + (p.blocked ? "cl-chip--bad" : ""), text: p.blocked ? "Blocked" : p.kind === "app" ? "App" : "Computer" })),
+    h("p", { class: "c-text", text: state + (p.agents ? ". Agents: " + p.agents : "") }),
+    p.tags.length ? fact("Group tags", p.tags.map(function (t) { return h("span", { class: "c-pill" }, h("span", { text: t }), btn("×", "c-x", function () { tags(p.tags.filter(function (x) { return x !== t; })); }, "Remove tag " + t + " from " + p.name)); })) : null,
+    h("div", { class: "c-row c-acts" },
+      p.blocked ? btn("Unblock", SM, function () { press("access", p.block); }, "Unblock " + p.name)
+        : twice("Block", "Block " + p.name + " from restricted notes?" + (p.this_app ? " This is the app you are in, so its cards stop taking your answers." : ""), "Block now", function () { press("access", p.block); }, "Block " + p.name + " from restricted notes"),
+      btn("Edit tags", GH, function () { form.hidden = !form.hidden; if (!form.hidden) field.focus(); resized(); }, "Edit the group tags of " + p.name)), form);
+}
+function accessCard(d) {
+  var s = answerSheet("access groups", d);
+  if (!d.can_answer) return s;
+  var dk = desk(), waiting = d.groups.filter(function (g) { return g.waiting; }), active = d.groups.filter(function (g) { return !g.waiting; });
+  waiting.forEach(function (g) { dk.appendChild(groupItem(g, d).el); });
+  if (!d.groups.length) dk.appendChild(h("div", { class: "cl-empty" }, h("p", { class: "cl-empty__title", text: "No access groups" }), h("p", { class: "cl-empty__text", text: "Your notes are open to everything you connect. To keep some to a few computers or apps, ask your agent to set up an access group." })));
+  s.appendChild(dk);
+  var first = active.length && !waiting.length, act = function () { return active.map(function (g) { return groupItem(g, d).el; }); };
+  if (first) add(dk, act()); else if (active.length) add(s, fold(many(active.length, "active group"), act));
+  if (d.people.length) add(s, fold(many(d.people.length, "computer or app", "computers and apps"), function () { return d.people.map(personItem); }));
+  if (d.more.groups || d.more.people) s.appendChild(h("p", { class: "c-say is-muted", text: many(d.more.groups + d.more.people, "more", "more") + ". Ask your agent about one by name to see it here." }));
+  s.appendChild(pageFoot(d));
+  return s;
+}
+
+function requestTitle(r) {
+  var some = many(r.notes, "note");
+  return r.kind === "forget" ? "Forget " + some : r.mode === "entry" ? "Erase " + some : "Erase words from " + some;
+}
+function noteLine(n) { return h("li", null, h("span", { text: n.title || (n.private ? "A private note" : n.archived ? "An archived note" : "A note this app can't read") }), n.archived && n.title ? h("small", { text: "archived" }) : null); }
+function requestItem(r, d) {
+  var forget = r.kind === "forget", title = requestTitle(r), c = r.counts || {}, them = r.notes === 1 ? "it" : "them";
+  var el = h("article", { class: "c-ask is-waiting" + (forget ? "" : " is-permanent"), "data-request": r.id });
+  add(el, [h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: title }), h("span", { class: "cl-chip " + (forget ? "cl-chip--ok" : "cl-chip--bad"), text: forget ? "Can be undone" : "Permanent" })),
+    h("p", { class: "c-text", text: "Asked for by " + r.by + ", " + when(r.created_at) + (r.reason ? ". Reason: " + r.reason : "") + (r.expires_at ? ". Ends by itself " + when(r.expires_at) : "") + "." })]);
+  if (r.closed) { el.appendChild(h("div", { class: "c-row c-acts" }, btn("Look at it", SM, function () { refreshCard("cleanup", r.id); }, "Look at: " + title))); return el; }
+  var reject = r.cancel ? btn("Reject", SM + "c-reject", function () { press("cleanup", r.cancel); }, "Reject: " + title) : null;
+  if (r.failed) { add(el, [h("p", { class: "c-warn is-bad", text: r.failed }), h("div", { class: "c-row c-acts" }, reject)]); return el; }
+  var counts = [many(c.notes, "note"), c.archived ? c.archived + " archived" : "", c.files ? many(c.files, "file") : "", c.messages ? many(c.messages, "message") : "", c.quests ? many(c.quests, "quest") : "", c.quest_files ? many(c.quest_files, "quest file") : ""].filter(Boolean);
+  add(el, [h("p", { class: "c-does", text: forget ? "Your agents stop seeing " + (r.notes === 1 ? "this note" : "these notes") + ". You can bring " + them + " back here."
+      : r.mode === "spans" ? "These words are replaced with [redacted] in every copy Clyde keeps."
+      : (r.notes === 1 ? "This note is" : "These notes are") + " deleted from Clyde with " + (r.notes === 1 ? "its" : "their") + " files, and what quotes " + them + " is cleaned up." }),
+    fact("Changes", h("span", { text: counts.join(" · ") })),
+    r.word_count ? fact("Words", r.words ? r.words.map(function (w) { return pill(w); }) : h("span", { text: many(r.word_count, "word or phrase", "words or phrases") + ". Another app asked, so they aren't shown in this chat." })) : null,
+    r.fields ? fact("In", h("span", { text: r.fields })) : null]);
+  var list = r.list || [], top = list.slice(0, 5), rest = list.slice(5), left = r.notes - list.length;
+  if (top.length) el.appendChild(h("ul", { class: "c-notes" }, top.map(noteLine)));
+  if (rest.length) add(el, fold("Show " + rest.length + " more", function () { return h("ul", { class: "c-notes" }, rest.map(noteLine), left > 0 ? h("li", { text: "and " + left + " more" }) : null); }));
+  if (r.warnings && r.warnings.length) add(el, fold(many(r.warnings.length, "thing") + " to know", function () { return h("ul", { class: "c-notes" }, r.warnings.map(function (w) { return h("li", { text: w }); })); }));
+  if (!forget) el.appendChild(h("p", { class: "c-warn is-bad" }, h("strong", { text: "Permanent." }), " Nobody can bring this back, and neither can a backup restored into Clyde."));
+  el.appendChild(h("div", { class: "c-row c-acts" },
+    forget ? btn(title, PR + "c-approve", function () { press("cleanup", r.confirm); }, "Confirm: " + title)
+      : twice(title, "This can't be undone.", "Confirm permanent erase", function () { press("cleanup", r.confirm, { permanent: true }); }, "Confirm: " + title), reject));
+  return el;
+}
+function jobItem(r) {
+  return h("article", { class: "c-ask" + (r.stopped ? " is-waiting" : "") }, h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: requestTitle(r) }), h("span", { class: "cl-chip " + (r.stopped ? "cl-chip--bad" : "cl-chip--carbon"), text: r.stopped ? "Stopped" : "Running" })),
+    h("p", { class: "c-text", text: r.stopped ? "It doesn't go on by itself." : "The notes are done. Messages, logs and archived copies follow in the background." }),
+    r.problem ? h("p", { class: "c-warn" + (r.stopped ? " is-bad" : ""), text: r.problem }) : null,
+    r.retry ? h("div", { class: "c-row c-acts" }, btn(r.stopped ? "Try again" : "Retry now", SM, function () { press("cleanup", r.retry); })) : null);
+}
+function archiveItem(a) {
+  if (!a.lost) return h("p", { class: "c-warn", text: "File storage isn't answering, so archived notes can't be read now. Press Refresh in a few minutes." });
+  var these = many(a.lost, "archived batch", "archived batches"), it = a.lost === 1 ? "it" : "them";
+  return h("article", { class: "c-ask is-waiting is-permanent" }, h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: these + " can't be read" })),
+    h("p", { class: "c-does", text: "Each is a file holding many of your older notes. Nothing can be forgotten or erased until " + (a.lost === 1 ? "it is" : "they are") + " readable again or deleted. If you have a backup, put " + it + " back from there first." }),
+    fold("Show which", function () { return h("ul", { class: "c-notes" }, a.batches.map(function (b) { return h("li", null, h("code", { class: "c-code", text: b })); })); }),
+    h("div", { class: "c-row c-acts" }, twice("Delete what can't be read", "Whatever notes " + (a.lost === 1 ? "it holds" : "they hold") + " are lost.", "Delete for good", function () { press("cleanup", a.remove, { permanent: true }); })));
+}
+function cleanupCard(d) {
+  var s = answerSheet("cleanup", d);
+  if (!d.can_answer) return s;
+  var dk = desk(), stopped = d.jobs.filter(function (j) { return j.stopped; }), running = d.jobs.filter(function (j) { return !j.stopped; });
+  if (d.archive) dk.appendChild(archiveItem(d.archive));
+  stopped.forEach(function (j) { dk.appendChild(jobItem(j)); });
+  d.requests.forEach(function (r) { dk.appendChild(requestItem(r, d)); });
+  running.forEach(function (j) { dk.appendChild(jobItem(j)); });
+  if (!dk.childNodes.length) dk.appendChild(h("div", { class: "cl-empty" }, h("p", { class: "cl-empty__title", text: "Nothing waits for you." }), h("p", { class: "cl-empty__text", text: "When an agent asks to forget or erase notes, you decide it here." })));
+  s.appendChild(dk);
+  function masks() {
+    return [h("p", { class: "c-text c-pad", text: "Agents read [redacted] in place of these words. Revert shows them the words again." })].concat(d.masks.map(function (m) {
+      return h("article", { class: "c-line" }, h("div", null, h("strong", { text: m.title || "A note this app can't show" }), h("small", { text: many(m.words, "word or phrase", "words or phrases") + " hidden in " + m.where + ", by " + m.by + ", " + when(m.created_at) })),
+        btn("Revert", SM, function () { press("cleanup", m.revert); }, "Revert what is hidden in " + (m.title || "this note")));
+    })).concat(d.more.masks ? [h("p", { class: "c-text c-pad", text: d.more.masks + " more. They show up here as you revert these." })] : []);
+  }
+  function gone() {
+    return [h("p", { class: "c-text c-pad", text: "Agents don't see these. Restore gives them back." })].concat(d.forgotten.map(function (g) {
+      return h("article", { class: "c-line" }, h("div", null, h("strong", { text: g.titles[0] || many(g.notes, "note") }), h("small", { text: (g.titles.length && g.notes > 1 ? "and " + (g.notes - 1) + " more, " : "") + "forgotten " + when(g.at) + ", asked for by " + g.by })),
+        btn("Restore", SM, function () { press("cleanup", g.restore); }, "Restore " + (g.titles[0] || many(g.notes, "note"))));
+    })).concat(d.more.forgotten ? [h("p", { class: "c-text c-pad", text: d.more.forgotten + " more. They show up here as you restore these." })] : []);
+  }
+  if (d.masks.length) add(s, fold("Hidden words in " + many(d.masks.length, "place"), masks));
+  if (d.forgotten.length) add(s, fold("Forgotten notes", gone));
+  s.appendChild(pageFoot(d));
+  return s;
+}
 function errorCard(d) {
   var s = sheet("", null);
   var lbl = d.label || (/^Error:/i.test(String(d.error || "")) ? "Error" : "Refused");
@@ -724,7 +946,7 @@ function show(result) {
   if (!d) { var s = sheet("", null); s.appendChild(h("div", { class: "c-desk" }, h("p", { class: "c-text", text: textOf(result) }))); root.appendChild(s); resized(); return; }
   var el = d.error ? errorCard(d) : d.card === "recall" ? recallCard(d) : d.card === "entry" ? entryCard(d, false)
     : d.card === "remembered" ? entryCard(d, true) : d.card === "artifact" ? artifactCard(d) : d.card === "quests" ? questsCard(d)
-    : d.card === "agent" ? agentCard(d) : null;
+    : d.card === "agent" ? agentCard(d) : d.card === "access" ? accessCard(d) : d.card === "cleanup" ? cleanupCard(d) : null;
   root.appendChild(el || h("p", { class: "c-text", text: textOf(result) }));
   root.setAttribute("data-ready", d.card);
   resized();

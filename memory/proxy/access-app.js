@@ -11,15 +11,17 @@
 // Every change names the version it was decided on. When that one is gone (409) nothing was changed: the page loads the current
 // version, says so, and waits. It never sends a change again by itself.
 
-/** ui: { api(path, opts), esc(text), time(timestamp) }. api throws an Error with status and data on an answer that isn't ok. */
+/** ui: { api(path, opts), esc(text), time(timestamp), names }. api throws an Error with status and data on an answer that isn't ok.
+ * names is agentNames (agent-names.js). */
 export function accessClient(ui) {
-  var esc = ui.esc, time = ui.time;
+  var esc = ui.esc, time = ui.time, names = ui.names;
   var GROUPS = "/me/access/groups", PRINCIPALS = "/me/access/principals";
   var SELECTOR = /^(principal|device|role):/;
   var ROLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
   var groups = [], people = [], messages = [], changes = [];
-  /** The group being edited: { id, version, members, start, dropped, moved }. And the one thing waiting for a second press. */
-  var edit = null, sure = "";
+  /** The group being edited: { id, version, members, start, dropped, moved }. The one thing waiting for a second press. And the
+   * computers and apps whose settings are open, by principal. */
+  var edit = null, sure = "", opened = {};
 
   async function load() {
     var got = await Promise.all([ui.api(GROUPS + "?deleted=1"), ui.api(PRINCIPALS), ui.api("/me/messages/needs-human"), ui.api("/me/access/audit?limit=20")]);
@@ -40,37 +42,55 @@ export function accessClient(ui) {
   var byId = function (id) { return groups.filter(function (g) { return g.id === id && !g.deleted_at; })[0]; };
   var person = function (principal) { return people.filter(function (p) { return p.principal === principal; })[0]; };
   var isOld = function (selector) { return !SELECTOR.test(selector); };
-  /** An app chooses its own name, so its id is always beside it. */
-  function nameOf(p) {
-    return p.kind === "app" ? p.name + " (" + p.principal.slice("oauth:".length) + ")" : p.name;
+  /** An app chooses its own name, so its id is always beside it: the start of it, or all of it when another app's starts the same. */
+  function appId(principal) {
+    var id = principal.slice("oauth:".length), short = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(id) ? id.slice(0, 8) : id;
+    return people.some(function (p) { return p.principal !== principal && p.principal.indexOf("oauth:" + short) === 0; }) ? id : short;
   }
+  var nameOf = function (p) { return p.kind === "app" ? (p.name === p.principal.slice("oauth:".length) ? "App " + appId(p.principal) : p.name + " (" + appId(p.principal) + ")") : p.name; };
+  /** The computer or app a principal names, in words, known or not. */
+  function placeOf(principal) {
+    var p = person(String(principal));
+    return p ? nameOf(p) : /^oauth:/.test(principal) ? "App " + appId(String(principal)) : String(principal);
+  }
+  var agentName = function (name) { return names([name]).text(); };
+  var and = function (list) { return list.length > 1 ? list.slice(0, -1).join(", ") + " and " + list[list.length - 1] : list[0] || ""; };
+  var OLD = { agent: "Agent ", type: "Agents of type ", harness: "Agents using ", prefix: "Agents named like " };
   /** What a selector names, in words, and whether it names nobody now. */
   function describe(selector) {
     var i = selector.indexOf(":"), kind = selector.slice(0, i), value = selector.slice(i + 1), p;
     if (kind === "role") {
       var n = people.filter(function (x) { return !x.revoked && x.role_tags.indexOf(value) >= 0; }).length;
-      return { text: "Everyone with role " + value, note: n ? n + " now" : "nobody has it", off: !n };
+      return { text: "Everything tagged " + value, note: n ? n + " now" : "nothing has this tag", off: !n };
     }
-    if (kind === "device") {
-      p = people.filter(function (x) { return String(x.device_id) === value; })[0];
-      return { text: p ? p.name + ", this sign-in only" : "Computer " + value, note: !p || p.revoked ? "not connected" : "", off: !p || p.revoked };
+    if (kind === "device" || kind === "principal") {
+      p = kind === "device" ? people.filter(function (x) { return String(x.device_id) === value; })[0] : person(value);
+      return {
+        text: (p ? nameOf(p) : kind === "device" ? "A computer" : placeOf(value)) + (p && kind === "device" ? ", until it reconnects" : ""),
+        note: !p || p.revoked ? "not connected" : p.quarantined_at ? "blocked" : p.kind === "app" ? "app" : "computer",
+        off: !p || p.revoked || Boolean(p.quarantined_at),
+      };
     }
-    if (kind === "principal") {
-      p = person(value);
-      return { text: p ? nameOf(p) : value.replace(/^oauth:/, "App "), note: !p || p.revoked ? "not connected" : p.quarantined_at ? "quarantined" : "", off: !p || p.revoked || Boolean(p.quarantined_at) };
-    }
-    return { text: selector, note: "matches no one", off: true, old: true };
+    return { text: OLD[kind] ? OLD[kind] + (kind === "agent" ? agentName(value) : value) : selector, note: "no longer works", off: true, old: true };
   }
   function chip(selector) {
     var d = describe(selector);
-    return '<li class="ac-chip' + (d.old ? " ac-chip--old" : d.off ? " ac-chip--off" : "") + '" title="' + esc(selector) + '"><span>' + esc(d.text) + "</span>" +
-      (d.note ? "<small>" + esc(d.note) + "</small>" : "") + "</li>";
+    return '<li class="ac-chip' + (d.old ? " ac-chip--old" : d.off ? " ac-chip--off" : "") + '"><span>' + esc(d.text) + "</span><small>" + esc(d.note) + "</small></li>";
+  }
+  /** The confirmed groups that let a computer or app in. */
+  function groupsOf(p) {
+    return p.quarantined_at || p.revoked ? [] : groups.filter(function (g) {
+      return !g.deleted_at && g.decided_by === "human" && g.members.some(function (m) {
+        return p.selectors.indexOf(m) >= 0 || (m.indexOf("role:") === 0 && p.role_tags.indexOf(m.slice(5)) >= 0);
+      });
+    });
   }
 
   // ---------------------------------------------------------------- pieces
+  /** Small, except for the first choice (primary) of a card. */
   function button(label, act, data, cls, aria) {
     var attrs = Object.keys(data).map(function (k) { return " data-" + k + '="' + esc(data[k]) + '"'; }).join("");
-    return '<button type="button" class="cl-btn cl-btn--sm' + (cls ? " cl-btn--" + cls : "") + '" data-act="' + act + '"' + attrs +
+    return '<button type="button" class="cl-btn' + (cls === "primary" ? "" : " cl-btn--sm") + (cls ? " cl-btn--" + cls : "") + '" data-act="' + act + '"' + attrs +
       (aria ? ' aria-label="' + esc(aria) + '"' : "") + ">" + esc(label) + "</button>";
   }
   /** Something that can't be taken back asks once more, in place. */
@@ -85,6 +105,32 @@ export function accessClient(ui) {
       (hint ? '<p class="cl-hint">' + hint + "</p>" : "") + body + "</section>";
   }
 
+  var plainChip = function (text, cls) { return '<li class="ac-chip' + (cls ? " " + cls : "") + '"><span>' + esc(text) + "</span></li>"; };
+  /** What is there to read at a glance, and the rest only for someone who asks. `rest` is a list of plain names. */
+  function folded(keep, label, chips, rest) {
+    var list = '<ul class="ac-chips" aria-label="' + label + '">' + chips.join("") + "</ul>";
+    return !rest.length ? list : '<div class="ac-fold">' + list + '<details class="ac-more" data-keep="' + esc(keep) + '"><summary><span class="ac-more__all">Show all</span><span class="ac-more__less">Show less</span></summary>' +
+      '<ul class="ac-names">' + rest.map(function (n) { return "<li>" + esc(n) + "</li>"; }).join("") + "</ul></details></div>";
+  }
+  /** The agents on one computer or app: a few names, and everything else as a count. */
+  function agentsOf(p) {
+    var on = names(p.agents), max = on.named.length > 4 ? 3 : 4, more = on.named.length - max;
+    if (!p.agents.length) return '<p class="cl-hint">No named agents yet.</p>';
+    return folded("agents:" + p.principal, "Agents", on.named.slice(0, max).map(function (n) { return plainChip(n); }).concat(
+      more > 0 ? [plainChip("+" + more + " more", "ac-chip--count")] : [], on.label ? [plainChip(on.label, "ac-chip--count")] : []), on.named.slice(max).concat(on.auto));
+  }
+  /** Who is in a group. Every member that lets someone in is a chip of its own up to `max`: this is what the owner approves. */
+  function membersOf(g, max) {
+    if (!g.members.length) return '<p class="cl-hint">No one yet.</p>';
+    var agent = function (m) { return m.replace(/^agent:/, ""); };
+    var auto = g.members.filter(function (m) { return isOld(m) && names([agent(m)]).auto.length; });
+    var rest = g.members.filter(function (m) { return auto.indexOf(m) < 0; }), more = rest.slice(max);
+    return folded("members:" + g.id, "Members", rest.slice(0, max).map(chip).concat(more.length ? [plainChip("+" + more.length + " more", "ac-chip--count")] : [],
+      auto.length ? ['<li class="ac-chip ac-chip--old"><span>' + esc(names(auto.map(agent)).label) + "</span><small>no longer " + (auto.length === 1 ? "works" : "work") + "</small></li>"] : []),
+      more.map(function (m) { return describe(m).text; }).concat(auto.map(agent)));
+  }
+  var fact = function (label, body) { return '<div class="ac-fact"><span class="cl-label">' + label + "</span><div>" + body + "</div></div>"; };
+
   /** Every selector the server would take, by what it names. */
   function choices(taken) {
     var option = function (value, label) { return taken.indexOf(value) >= 0 ? "" : '<option value="' + esc(value) + '">' + esc(label) + "</option>"; };
@@ -96,103 +142,115 @@ export function accessClient(ui) {
         return p.selectors.filter(function (x) { return x.indexOf(prefix) === 0; }).map(function (x) { return option(x, label(p)); }).join("");
       }).join("");
     };
-    var known = function (p) { return nameOf(p) + (p.agents.length ? ": " + p.agents.slice(0, 3).join(", ") + (p.agents.length > 3 ? " and " + (p.agents.length - 3) + " more" : "") : ""); };
+    var known = function (p) { return nameOf(p) + (p.agents.length ? ": " + names(p.agents).text(3) : ""); };
     return set("Computers", each("computer", "principal:", known)) + set("Apps", each("app", "principal:", known)) +
-      set("Roles", roles.sort().map(function (r) { return option("role:" + r, "Everyone with role " + r); }).join("")) +
-      set("Computers, this sign-in only", each("computer", "device:", function (p) { return p.name; }));
+      set("Group tags", roles.sort().map(function (r) { return option("role:" + r, "Everything tagged " + r); }).join("")) +
+      set("Computers, only until they reconnect", each("computer", "device:", function (p) { return p.name; }));
   }
 
   function editor(g) {
     var proposed = g.decided_by !== "human", options = choices(edit.members);
-    return '<div class="ac-edit" role="group" aria-label="' + esc("Who reads " + g.name) + '">' +
-      (edit.moved ? '<p class="app-banner app-banner--warn">This group changed while you were editing. It now has: ' +
-        esc(g.members.map(function (m) { return describe(m).text; }).join(", ") || "no one") + ". Your choices are below.</p>" : "") +
-      '<span class="cl-label">Who reads it</span>' +
+    var textOf = function (list) { return and(list.map(function (m) { return describe(m).text; })); };
+    return '<div class="ac-edit" role="group" aria-label="' + esc("Who is in " + g.name) + '">' +
+      (edit.moved ? '<p class="app-banner app-banner--warn">This group changed while you were editing. It now has: ' + esc(textOf(g.members) || "no one") + ". Your choices are below.</p>" : "") +
+      '<span class="cl-label">Who can read its notes</span>' +
       (edit.members.length ? '<ul class="ac-rows">' + edit.members.map(function (m) {
         var d = describe(m);
-        return '<li class="ac-row"><span>' + esc(d.text) + (d.note ? ' <small class="cl-hint">' + esc(d.note) + "</small>" : "") + "</span>" +
-          button("Remove", "drop", { member: m }, "", "Remove " + d.text) + "</li>";
+        return '<li class="ac-row"><span>' + esc(d.text) + ' <small class="cl-hint">' + esc(d.note) + "</small></span>" + button("Remove", "drop", { member: m }, "", "Remove " + d.text) + "</li>";
       }).join("") + "</ul>" : '<p class="cl-hint">No one yet. Add at least one.</p>') +
-      (edit.dropped.length ? '<p class="cl-hint">Left out, since they match no one: ' + esc(edit.dropped.join(", ")) + ".</p>" : "") +
-      (options ? '<div class="ac-pick"><div class="cl-field"><label for="ac-pick">Add a computer, app or role</label>' +
+      (edit.dropped.length ? '<p class="cl-hint">Left out because they no longer work: ' + esc(names(edit.dropped.map(function (m) { return describe(m).text; })).text(8)) + ".</p>" : "") +
+      (options ? '<div class="ac-pick"><div class="cl-field"><label for="ac-pick">Add a computer, app or group tag</label>' +
         '<select id="ac-pick" class="cl-select" data-pick="member"><option value="">Choose…</option>' + options + "</select></div>" +
-        button("Add", "add", {}) + "</div>" : '<p class="cl-hint">Every computer, app and role is in it.</p>') +
-      '<div class="app-actions"><button type="button" class="cl-btn cl-btn--primary cl-btn--sm" data-act="save" data-id="' + esc(g.id) + '"' +
-        (edit.members.length ? "" : " disabled") + ">" + (proposed ? "Confirm group" : "Save members") + "</button>" + button("Cancel", "close", { id: g.id }) + "</div></div>";
+        button("Add", "add", {}) + '</div><p class="cl-hint">Adding a computer or app lets in every agent on it.</p>' : '<p class="cl-hint">Every computer, app and group tag is in it.</p>') +
+      '<div class="app-actions"><button type="button" class="cl-btn cl-btn--primary" data-act="save" data-id="' + esc(g.id) + '"' +
+        (edit.members.length ? "" : " disabled") + ">" + (proposed ? "Approve group" : "Save members") + "</button>" + button("Cancel", "close", { id: g.id }) + "</div></div>";
   }
 
   function group(g) {
     var old = g.members.filter(isOld), proposed = g.decided_by !== "human", editing = edit && edit.id === g.id;
     var acts = editing ? "" : '<div class="app-actions">' +
-      (proposed && !old.length ? button("Confirm", "accept", { id: g.id, version: g.revocation_epoch }, "primary", "Confirm " + g.name) : "") +
-      button(old.length ? "Replace members" : "Change members", "edit", { id: g.id }, proposed && old.length ? "primary" : "", (old.length ? "Replace the members of " : "Change the members of ") + g.name) +
-      twice("delete:" + g.id, "Delete", "delete", { id: g.id, version: g.revocation_epoch }, "Delete " + g.name + " for good? Its members stop reading what it restricts.", "Delete for good", "Delete " + g.name) + "</div>";
+      (proposed && !old.length ? button("Approve group", "accept", { id: g.id, version: g.revocation_epoch }, "primary", "Approve group " + g.name) : "") +
+      button(old.length ? "Choose members" : "Edit members", "edit", { id: g.id }, proposed && old.length ? "primary" : "", (old.length ? "Choose members of " : "Edit members of ") + g.name) +
+      twice("delete:" + g.id, "Delete group", "delete", { id: g.id, version: g.revocation_epoch }, "Delete " + g.name + " for good? Its members can't read the notes saved to it any more.", "Delete for good", "Delete group " + g.name) + "</div>";
     return '<article class="cl-card app-grid ac-group' + (proposed ? " ac-group--ask" : "") + '" id="group-' + esc(g.id) + '">' +
-      '<div class="ac-head"><h3 class="cl-title-3">' + esc(g.name) + "</h3>" +
-      (proposed ? '<span class="cl-stamp cl-stamp--warn">Proposed</span>' : '<span class="cl-stamp cl-stamp--ok">Confirmed</span>') +
-      '<span class="cl-chip">Version ' + esc(g.revocation_epoch) + "</span></div>" +
-      (g.reason ? '<p class="ac-why">' + esc(g.reason) + "</p>" : "") +
-      '<p class="cl-hint">Asked for by ' + esc(g.created_by || "someone") + (g.created_principal ? " on " + esc(g.created_principal) : "") + ", " + time(g.created_at) +
-      (g.topic_tags.length ? ". For notes about " + esc(g.topic_tags.join(", ")) : "") + ".</p>" +
-      (editing ? editor(g) : '<ul class="ac-chips" aria-label="Members">' + (g.members.map(chip).join("") || '<li class="cl-hint">No members</li>') + "</ul>") +
-      (old.length && !editing ? '<p class="app-banner app-banner--bad">' + (old.length === 1 ? "The member in red goes" : "The members in red go") +
-        " by what an agent says of itself, so " + (old.length === 1 ? "it lets" : "they let") + " no one in. Replace " + (old.length === 1 ? "it" : "them") + (proposed ? " to confirm." : ".") + "</p>" : "") +
+      '<div class="ac-head"><h3 class="cl-title-3">' + esc(g.name) + "</h3></div>" +
+      (proposed ? '<p class="app-banner app-banner--warn"><strong>Paused until you approve.</strong> Its agents can\'t read these notes yet.</p>' : "") +
+      '<div class="ac-facts">' + fact("Notes", "<span>" + esc(g.topic_tags.length ? "About " + and(g.topic_tags) : "Anything your agents save to this group") + "</span>") +
+      (editing ? "" : fact("Members", membersOf(g, proposed ? 12 : 6))) +
+      (g.reason ? fact("Why", '<p class="ac-why">' + esc(g.reason) + "</p>") : "") +
+      fact("Asked by", '<span class="cl-hint">' + esc(agentName(g.created_by || "someone")) + (g.created_principal ? " on " + esc(placeOf(g.created_principal)) : "") + ", " + time(g.created_at) + "</span>") + "</div>" +
+      (editing ? editor(g) : "") +
+      (old.length && !editing ? '<p class="app-banner app-banner--bad">What is in red names an agent, and groups now let in whole computers and apps instead. Choose members' + (proposed ? " to approve this group." : " to replace it.") + "</p>" : "") +
       acts + "</article>";
   }
 
   function message(m) {
-    return '<article class="cl-card app-grid"><div class="ac-head"><strong>' + esc(m.sender) + "</strong>" +
-      '<span class="cl-hint">to ' + esc(m.recipients.join(", ")) + ", " + time(m.created_at) + (m.about ? ", about " + esc(m.about) : "") + "</span></div>" +
-      '<p class="app-body">' + esc(m.body) + '</p><div class="app-actions">' + button("Mark handled", "handled", { id: m.id }, "", "Mark the message from " + m.sender + " handled") + "</div></article>";
+    return '<article class="cl-card app-grid ac-group" id="message-' + esc(m.id) + '"><div class="ac-head"><strong>' + esc(agentName(m.sender)) + "</strong>" +
+      '<span class="cl-hint">to ' + esc(names(m.recipients).text()) + ", " + time(m.created_at) + (m.about ? ", about " + esc(m.about) : "") + "</span></div>" +
+      '<p class="app-body">' + esc(m.body) + '</p><div class="app-actions">' + button("Mark as done", "handled", { id: m.id }, "", "Mark as done: message from " + agentName(m.sender)) + "</div></article>";
   }
 
-  function credential(p) {
-    var at = { principal: p.principal, version: p.policy_version }, name = nameOf(p);
-    return '<details class="cl-card ac-who" data-keep="' + esc(p.principal) + '"><summary><span class="ac-who__name"><strong>' + esc(name) + "</strong>" +
-      '<small class="cl-hint">' + (p.kind === "app" ? "App" : "Computer") + (p.agents.length ? ": " + esc(p.agents.join(", ")) : "") + "</small></span>" +
-      '<span class="app-meta">' + p.role_tags.map(function (r) { return '<span class="cl-chip cl-chip--carbon">' + esc(r) + "</span>"; }).join("") +
-      (p.quarantined_at ? '<span class="cl-chip cl-chip--bad">Quarantined</span>' : "") + (p.revoked ? '<span class="cl-chip">Not connected</span>' : "") + '<span class="ac-who__more">Manage</span></span></summary>' +
-      '<div class="app-grid ac-who__body"><span class="cl-label">Roles</span>' +
-      (p.role_tags.length ? '<ul class="ac-rows">' + p.role_tags.map(function (r) {
-        return '<li class="ac-row"><span>' + esc(r) + "</span>" + button("Remove", "unrole", Object.assign({ role: r }, at), "", "Remove role " + r + " from " + name) + "</li>";
-      }).join("") + "</ul>" : '<p class="cl-hint">None. A role lets you add several computers and apps to a group at once.</p>') +
-      '<div class="ac-pick"><div class="cl-field"><label for="role-' + esc(p.principal) + '">New role</label>' +
-      '<input id="role-' + esc(p.principal) + '" class="cl-input" data-pick="role" maxlength="40" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="reviewer"></div>' +
-      button("Add role", "role", at, "", "Add the role to " + name) + "</div>" +
-      '<span class="cl-label">Quarantine</span>' +
+  /** What it can read now, as a few words. Open notes are the ones no group and no agent keeps to itself. */
+  function access(p) {
+    var n = groupsOf(p).length;
+    return p.revoked ? { text: "Not connected", cls: " ac-pill--off" } : p.quarantined_at ? { text: "Blocked: open notes only", cls: " ac-pill--bad" }
+      : { text: "Open notes" + (n ? " + " + n + (n === 1 ? " group" : " groups") : ""), cls: "" };
+  }
+  function settings(p, name) {
+    var at = { principal: p.principal, version: p.policy_version }, inside = groupsOf(p).map(function (g) { return g.name; });
+    return '<div class="ac-edit" role="group" aria-label="' + esc("Access of " + name) + '"><span class="cl-label">What it can read</span>' +
       (p.quarantined_at
-        ? '<p class="cl-hint">Since ' + time(p.quarantined_at) + ". It reads nothing restricted, its own notes included. It still reads open notes.</p>" +
-          '<div class="app-actions">' + button("End quarantine", "release", at, "", "End the quarantine of " + name) + "</div>"
-        : '<p class="cl-hint">Shuts it out of everything restricted at once, its own notes included. It still reads open notes.</p>' +
-          '<div class="app-actions">' + twice("shut:" + p.principal, "Quarantine", "quarantine", at, "Quarantine " + name + "?", "Quarantine now", "Quarantine " + name) + "</div>") +
-      "</div></details>";
+        ? '<p class="ac-why">Open notes only. You blocked it from restricted notes ' + time(p.quarantined_at) + ', so it can\'t read any group\'s notes, or notes its own agents kept to themselves.</p><div class="app-actions">' +
+          button("Unblock", "release", at, "", "Unblock " + name) + "</div>"
+        : '<p class="ac-why">' + (inside.length ? "Open notes, and notes saved to " + esc(and(inside)) + "." : "Open notes. It isn't in any active group.") + '</p><p class="cl-hint">To add it to a group or take it out, edit that group\'s members.</p>' +
+          '<span class="cl-label">Block it</span><p class="cl-hint">Blocking stops it reading every group\'s notes, and notes its own agents kept to themselves, right away. It can still read open notes.</p>' +
+          '<div class="app-actions">' + twice("shut:" + p.principal, "Block from restricted notes", "quarantine", at, "Block " + name + " from restricted notes?", "Block now", "Block from restricted notes: " + name) + "</div>") +
+      '<span class="cl-label">Group tags</span>' +
+      (p.role_tags.length ? '<ul class="ac-rows">' + p.role_tags.map(function (r) {
+        return '<li class="ac-row"><span>' + esc(r) + "</span>" + button("Remove", "unrole", Object.assign({ role: r }, at), "", "Remove tag " + r + " from " + name) + "</li>";
+      }).join("") + "</ul>" : "") +
+      '<p class="cl-hint">Give several computers or apps the same tag, then add the tag to a group to let them all in at once. A tag does nothing until a group uses it.</p>' +
+      '<div class="ac-pick"><div class="cl-field"><label for="role-' + esc(p.principal) + '">New tag</label>' +
+      '<input id="role-' + esc(p.principal) + '" class="cl-input" data-pick="role" maxlength="40" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="reviewer"></div>' +
+      button("Add tag", "role", at, "", "Add tag to " + name) + "</div>" +
+      (p.kind === "app" ? '<span class="cl-label">App ID</span><span class="cl-hint cu-code">' + esc(p.principal.slice("oauth:".length)) + "</span>" : "") + "</div>";
+  }
+  function credential(p) {
+    var name = nameOf(p), can = access(p), open = Boolean(opened[p.principal]);
+    return '<article class="cl-card ac-who" id="who-' + esc(p.principal) + '"><div class="ac-who__top"><div class="ac-head"><h3 class="cl-title-3">' + esc(name) + "</h3>" +
+      '<span class="cl-chip">' + (p.kind === "app" ? "App" : "Computer") + '</span><span class="ac-pill' + can.cls + '">' + esc(can.text) + "</span>" +
+      (p.role_tags.length ? '<span class="ac-pill ac-pill--off">Group tags: ' + esc(p.role_tags.join(", ")) + "</span>" : "") + "</div>" +
+      '<button type="button" class="cl-btn cl-btn--sm" data-act="manage" data-principal="' + esc(p.principal) + '" aria-expanded="' + open + '" aria-label="' + esc(open ? "Done editing " + name : "Edit access for " + name) + '">' +
+      (open ? "Done" : "Edit access") + "</button></div>" + agentsOf(p) + (open ? settings(p, name) : "") + "</article>";
   }
 
   /** One recorded change, as a sentence. */
   function change(c) {
-    var next = c.new_state || {}, before = c.old_state || {};
-    var name = next.name || before.name || c.target_id;
-    var who = c.actor === "owner" ? "You" : c.actor === "migration" ? "The upgrade" : String(c.actor).replace(/^agent:/, "");
-    var readers = next.readers ? next.readers === "@author" ? "its writer alone" : "the group " + next.readers : "all your agents";
+    var next = c.new_state || {}, before = c.old_state || {}, about = c.target_type + " " + c.action;
+    var known = groups.filter(function (g) { return g.id === c.target_id; })[0], name = next.name || before.name || (known ? known.name : "") || "a group";
+    var place = placeOf(c.target_id), actor = String(c.actor).replace(/^agent:/, ""), i = actor.indexOf("@");
+    var who = c.actor === "owner" ? "You" : c.actor === "migration" ? "A Clyde update" : i > 0 ? agentName(actor.slice(0, i)) + " on " + placeOf(actor.slice(i + 1)) : agentName(actor);
+    var readers = next.readers ? next.readers === "@author" ? "only the agent that wrote it" : "the group " + next.readers : "all your agents";
+    var tagged = (next.role_tags || []).join(", ");
     // A restore leaves out what an older line said was decided (redact-sweep.ts), and this doesn't make it up.
     var bare = !c.new_state && {
-      "principal roles": "changed the roles of " + c.target_id,
-      "entry apply": "changed who reads note " + c.target_id,
-      "quest apply": "changed who reads quest #" + c.target_id,
-    }[c.target_type + " " + c.action];
+      "principal roles": "changed the group tags of " + place,
+      "entry apply": "changed who can read note " + c.target_id,
+      "quest apply": "changed who can read quest #" + c.target_id,
+    }[about];
     var said = bare || {
-      "group accept": "confirmed the group " + name,
-      "group members": "changed the members of " + name,
+      "group accept": "approved the group " + name,
+      "group members": "changed who is in " + name,
       "group delete": "deleted the group " + name,
-      "group propose": "proposed the group " + name,
-      "group reset": "set the group " + name + " back to proposed",
-      "principal roles": "set the roles of " + c.target_id + " to " + ((next.role_tags || []).join(", ") || "none"),
-      "principal quarantine": "quarantined " + c.target_id,
-      "principal release": "ended the quarantine of " + c.target_id,
+      "group propose": "asked for the group " + name,
+      "group reset": "paused the group " + name + " until you approve it again",
+      "principal roles": tagged ? "set the group tags of " + place + " to " + tagged : "removed the group tags of " + place,
+      "principal quarantine": "blocked " + place + " from restricted notes",
+      "principal release": "unblocked " + place,
       "entry apply": "let " + readers + " read note " + c.target_id,
       "quest apply": "let " + readers + " read quest #" + c.target_id,
-    }[c.target_type + " " + c.action] || "changed the " + c.target_type + " " + c.target_id + " (" + c.action + ")";
-    return '<li class="ac-row"><span>' + esc(who + " " + said) + (c.reason ? ' <small class="cl-hint">' + esc(c.reason) + "</small>" : "") + "</span>" +
+    }[about] || "changed who can read something";
+    return '<li class="ac-row"><span>' + esc(who.replace(/^a (?=\w+ session)/, "A ") + " " + said) + (c.reason ? ' <small class="cl-hint">' + esc(c.reason) + "</small>" : "") + "</span>" +
       '<span class="cl-hint">' + time(c.created_at) + "</span></li>";
   }
 
@@ -206,17 +264,18 @@ export function accessClient(ui) {
       else bySender.push(Object.assign({ recipients: [m.recipient] }, m));
     });
     var here = people.filter(function (p) { return !p.revoked || p.policy_version > 0; });
-    var waiting = asked.length + bySender.length;
-    return section("ac-wait", "Waiting on you", waiting, "", waiting ? asked.map(group).join("") + bySender.map(message).join("") : '<p class="cl-hint">Nothing. Groups your agents propose and messages only you can answer show up here.</p>') +
-      section("ac-groups", "Groups", agreed.length, "A group's members are the only ones who read what is restricted to it.",
-        (agreed.map(group).join("") || '<div class="cl-empty"><p class="cl-empty__title">No confirmed groups</p><p class="cl-empty__text">Ask an agent to propose an access group, then confirm it here.</p></div>') +
+    return section("ac-wait", "Waiting for your OK", asked.length, asked.length ? "Your agents asked to keep some notes to a few computers and apps. Check who is in the group, then approve it." : "",
+        asked.map(group).join("") || '<p class="cl-hint">Nothing to approve right now.</p>') +
+      (bySender.length ? section("ac-messages", "Messages for you", bySender.length, "Only you can answer these. Reply to the agent in its own chat, then mark the message as done.", bySender.map(message).join("")) : "") +
+      section("ac-groups", "Active groups", agreed.length, "Only the computers and apps in a group can read the notes saved to it.",
+        (agreed.map(group).join("") || '<div class="cl-empty"><p class="cl-empty__title">No active groups</p><p class="cl-empty__text">That\'s normal: your notes are open to everything you connect. To keep some to a few computers or apps, ask an agent to set up an access group, then approve it here.</p></div>') +
         (gone.length ? '<details class="ac-more" data-keep="deleted"><summary>Deleted groups (' + gone.length + ")</summary><ul class=\"ac-rows\">" + gone.map(function (g) {
-          return '<li class="ac-row"><span>' + esc(g.name) + ' <small class="cl-hint">version ' + esc(g.revocation_epoch) + ", had " +
-            esc(g.members.map(function (m) { return describe(m).text; }).join(", ") || "no members") + '</small></span><span class="cl-hint">Deleted ' + time(g.deleted_at) + "</span></li>";
+          return '<li class="ac-row"><span>' + esc(g.name) + ' <small class="cl-hint">had ' + esc(names(g.members.map(function (m) { return isOld(m) ? m.replace(/^agent:/, "") : describe(m).text; })).text() || "no members") +
+            '</small></span><span class="cl-hint">Deleted ' + time(g.deleted_at) + "</span></li>";
         }).join("") + "</ul></details>" : "")) +
-      section("ac-people", "Computers and apps", here.length, "All agents on one computer share its sign-in, so a group lets in a computer or an app, not one agent on it.",
+      section("ac-people", "Computers &amp; apps", here.length, "Each computer or signed-in app below can read your open notes. It reads a group's notes only if it's in that group.",
         here.map(credential).join("") || '<p class="cl-hint">Nothing connected yet.</p>') +
-      '<details class="ac-more" data-keep="changes"><summary>Recent changes</summary>' +
+      '<details class="ac-more" data-keep="changes"><summary>Recent access changes (' + changes.length + ")</summary>" +
       (changes.length ? '<ul class="ac-rows">' + changes.map(change).join("") + "</ul>" : '<p class="cl-hint">None yet.</p>') + "</details>";
   }
 
@@ -231,7 +290,7 @@ export function accessClient(ui) {
     } catch (err) {
       if (err.status !== 409 && err.status !== 404) throw err;
       await load();
-      return { kind: "warn", text: err.status === 404 ? "That is gone. This is what is there now." : "Nothing was changed: this moved since you opened it. Check the current version, then decide again." };
+      return { kind: "warn", text: err.status === 404 ? "That is gone. This is what is there now." : "Nothing was changed, because this was updated after you opened the page. Here is the latest: check it, then try again." };
     }
     if (edit && path.indexOf(GROUPS + "/" + edit.id) === 0) edit = null;
     try {
@@ -252,6 +311,10 @@ export function accessClient(ui) {
     if (name === "ask") sure = d.key;
     else if (name === "unask") sure = "";
     else if (name === "close") edit = null;
+    else if (name === "manage" && p) {
+      opened[p.principal] = !opened[p.principal];
+      sure = "";
+    }
     else if (name === "edit" && g) {
       var open = edit && edit.id !== g.id && byId(edit.id);
       if (open && (text || edit.members.slice().sort().join("\n") !== edit.start)) return not("Your changes to " + open.name + " aren't saved. Save or cancel them first.");
@@ -259,25 +322,25 @@ export function accessClient(ui) {
       edit = { id: g.id, version: g.revocation_epoch, members: g.members.filter(function (m) { return !isOld(m); }), dropped: g.members.filter(isOld), moved: false };
       edit.start = edit.members.slice().sort().join("\n");
     } else if (name === "add" && edit) {
-      if (!text) return not("Choose a computer, app or role first.");
+      if (!text) return not("Choose a computer, app or group tag first.");
       if (edit.members.indexOf(text) < 0) edit.members.push(text);
     } else if (name === "drop" && edit) edit.members = edit.members.filter(function (m) { return m !== d.member; });
     else if (name === "save" && g && edit && edit.members.length) {
       if (text && edit.members.indexOf(text) < 0) return not("Press Add first: " + describe(text).text + " is picked but not in " + g.name + " yet.");
       var asked = g.decided_by !== "human";
       return send(GROUPS + "/" + encodeURIComponent(g.id) + (asked ? "/accept" : "/members"), { expected_epoch: edit.version, members: edit.members },
-        asked ? "Confirmed " + g.name + "." : "Saved who reads " + g.name + ".");
-    } else if (name === "accept" && g) return send(GROUPS + "/" + encodeURIComponent(g.id) + "/accept", { expected_epoch: Number(d.version) }, "Confirmed " + g.name + ".");
+        asked ? "Approved " + g.name + ". Its members can read its notes now." : "Saved who is in " + g.name + ".");
+    } else if (name === "accept" && g) return send(GROUPS + "/" + encodeURIComponent(g.id) + "/accept", { expected_epoch: Number(d.version) }, "Approved " + g.name + ". Its members can read its notes now.");
     else if (name === "delete" && g) return send(GROUPS + "/" + encodeURIComponent(g.id) + "/delete", { expected_epoch: Number(d.version) }, "Deleted " + g.name + ".");
     else if (name === "role" && p) {
       text = text.toLowerCase();
-      if (!ROLE.test(text)) return not("A role is up to 40 lowercase letters, digits and dashes, like reviewer.");
-      if (p.role_tags.indexOf(text) >= 0) return not(nameOf(p) + " has that role already.");
-      return policy({ role_tags: p.role_tags.concat([text]) }, "Gave " + nameOf(p) + " the role " + text + ".");
-    } else if (name === "unrole" && p) return policy({ role_tags: p.role_tags.filter(function (r) { return r !== d.role; }) }, "Took the role " + d.role + " from " + nameOf(p) + ".");
-    else if (name === "quarantine" && p) return policy({ quarantined: true }, nameOf(p) + " reads nothing restricted now.");
-    else if (name === "release" && p) return policy({ quarantined: false }, "Ended the quarantine of " + nameOf(p) + ".");
-    else if (name === "handled") return send("/me/messages/" + encodeURIComponent(d.id) + "/handled", {}, "Marked as handled.");
+      if (!ROLE.test(text)) return not("A tag is up to 40 lowercase letters, digits and dashes, like reviewer.");
+      if (p.role_tags.indexOf(text) >= 0) return not(nameOf(p) + " has that tag already.");
+      return policy({ role_tags: p.role_tags.concat([text]) }, "Tagged " + nameOf(p) + " " + text + ".");
+    } else if (name === "unrole" && p) return policy({ role_tags: p.role_tags.filter(function (r) { return r !== d.role; }) }, "Removed the tag " + d.role + " from " + nameOf(p) + ".");
+    else if (name === "quarantine" && p) return policy({ quarantined: true }, "Blocked " + nameOf(p) + ". It can read open notes only.");
+    else if (name === "release" && p) return policy({ quarantined: false }, "Unblocked " + nameOf(p) + ".");
+    else if (name === "handled") return send("/me/messages/" + encodeURIComponent(d.id) + "/handled", {}, "Marked as done.");
     return null;
   }
 

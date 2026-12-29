@@ -420,6 +420,18 @@ function clientAllowed(uri: string) {
   }
 }
 
+// The callbacks of the hosted chats a person may answer in, whole and exact, as memory/SIGN-IN.md lists them: Claude's and ChatGPT's. This is
+// its own list, not CLIENT_HOSTS: that one says where a sign-in may go.
+const CHAT_CALLBACKS = new Set([
+  "https://claude.ai/api/mcp/auth_callback",
+  "https://claude.com/api/mcp/auth_callback",
+  "https://chatgpt.com/connector_platform_oauth_redirect",
+]);
+const CHATGPT_CONNECTOR = /^https:\/\/chatgpt\.com\/connector\/oauth\/[A-Za-z0-9_-]{1,200}$/;
+/** Whether a callback is a hosted chat's own, so an app with no other may carry the person's answers (approvals.ts). It compares the text as
+ * it was registered, so another host, port, path, query or spelling is no match. */
+export const hostedCallback = (uri: string): boolean => CHAT_CALLBACKS.has(uri) || CHATGPT_CONNECTOR.test(uri);
+
 /** The email link or OAuth callback lands here. Sign the user in with the stored verifier and approve the client request.
  * direct is a Google or GitHub callback (/oauth/provider's redirect_to): it must come back to the browser that started it,
  * and a cancelled or failed one offers this request's sign-in page again. */

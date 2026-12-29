@@ -412,3 +412,24 @@ button.ln:hover:not([disabled]) { background: var(--p2) }
 .bot-answer { justify-self: start; margin-top: 4px; color: var(--blue); font-weight: 600; font-size: 14px; text-decoration: underline; text-underline-offset: 3px }
 .bot-age { font-weight: 500; color: var(--ink2) }
 .bot-claim { padding: 5px 8px; background: var(--p0); border: 1px solid var(--rule); border-radius: 4px; color: var(--ink2); font-size: 14px; overflow-wrap: anywhere }
+
+/* Approvals: what only the person may decide. Plain paper with a colored edge, so it reads apart from the wall's notes. */
+.approvals { font-size: 14px }
+.yes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr)); gap: 24px; align-items: start }
+.yes-card { box-sizing: border-box; min-width: 0; background: var(--p1); border: 1px solid var(--rules); border-top: 5px solid var(--blue); border-radius: 4px; box-shadow: 2px 7px 14px -8px var(--sh); padding: 14px 18px 18px; overflow-wrap: anywhere }
+.yes-card.is-permanent { border-top-color: var(--bad) }
+.yes-card p, .yes-in p { margin: 10px 0 0 } .yes-hint { color: var(--ink2) }
+.yes-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px }
+.yes-top h2, .yes-in h2 { margin: 0; font: 700 19px/1.25 var(--disp); letter-spacing: -.02em; min-width: 0 }
+.yes-warn { background: var(--sty); border-left: 3px solid var(--sedge); padding: 7px 11px } .yes-warn.is-bad { background: color-mix(in srgb, var(--bad) 9%, var(--p1)); border-left-color: var(--bad) }
+.yes-fact { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px; margin-top: 10px } .yes-fact strong { font-weight: 600; color: var(--ink2) } .yes-fact > div { display: flex; flex-wrap: wrap; gap: 5px 6px }
+.yes-pill { background: var(--p2); border-radius: 5px; padding: 1px 8px; white-space: pre-wrap } .yes-pill small, .yes-notes small { margin-left: 7px; font-size: 14px; color: var(--ink2) }
+.yes-notes { margin: 10px 0 0; padding: 0 0 0 18px } .yes-card details { margin-top: 10px } .yes-card summary { cursor: pointer; font-weight: 600; color: var(--blue) }
+.yes-do { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; margin-top: 16px }
+.yes-do button { font-weight: 600; padding: 6px 13px; border: 1.5px solid var(--rules); border-radius: 7px; background: var(--p1) } .yes-do button:hover:not([disabled]) { border-color: var(--ink) } .yes-do [disabled] { opacity: .5; cursor: default }
+.yes-do .yes-go { background: var(--blue); border-color: var(--blue); color: var(--p1) }
+.yes-do .yes-danger { color: var(--bad); border-color: var(--bad) } .yes-do .yes-danger.is-sure { background: var(--bad); color: var(--p1) }
+.yes-sure { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px } .yes-sure span { flex: 1 1 100%; font-weight: 600 }
+.yes-done { margin: 0 0 18px; border-left: 3px solid var(--ok); padding: 2px 0 2px 12px } .yes-out { margin: 26px 0 0 }
+.yes-in { max-width: 560px } .yes-in .field { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px; margin-top: 16px } .yes-in label { grid-column: 1 / -1; font-weight: 600 }
+.yes-in input { min-width: 0; box-sizing: border-box; font: inherit; color: var(--ink); background: var(--p1); border: 1.5px solid var(--rules); border-radius: 7px; padding: 6px 10px } .yes-in .do { font-size: 14px }

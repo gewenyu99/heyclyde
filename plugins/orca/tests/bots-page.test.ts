@@ -133,7 +133,7 @@ test("what waits on you, a bot's name and a claimed quest are all pressable and 
   const mock = botsOrca();
   await wall.show([quest(42, { title: "Kettle dashboard" }), quest(50, { state: "claimed", claimed_by: "web-engineer", title: "Descale the kettle" })], { orca: { ...fakeOrca(), orca: mock.orca } });
   const tabs = await wall.js(`[...document.querySelectorAll('[role="tab"]')].map((t) => t.textContent).join()`);
-  assert.equal(tabs, "Wall,Bots");
+  assert.equal(tabs, "Wall,Bots,Approvals");
   await wall.click(`document.querySelector('[role="tab"][data-view="bots"]')`);
   const home = ["bot", "chats", "open", "chat-web-home", "--bot", "Web Engineer", "--focus"];
   await wall.click(`document.querySelector('[data-open-item="22"]')`);

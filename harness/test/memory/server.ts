@@ -83,6 +83,13 @@ export function seatsForAll(seats = 1000): void {
     update memory.plan set seats = ${seats} where id = 'free';`)
 }
 
+/** The same as the owner of Supabase's own schemas, which postgres can't create a table in. */
+export function execAsSupabase(statements: string): void {
+  const url = new URL(DATABASE_URL)
+  url.username = 'supabase_admin'
+  database(['exec', statements], { SUPABASE_DB_URL: url.href })
+}
+
 /** The same in a session of its own that this test doesn't wait for, such as one that holds a lock. `done` settles when it ends. */
 export function background(statements: string): { done: Promise<void> } {
   const child = spawn(DENO, ['run', '-A', NO_NODE_MODULES, DATABASE, 'exec', statements], {

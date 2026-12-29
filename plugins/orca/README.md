@@ -23,7 +23,7 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 ## Where Clyde shows up in Orca
 
 - **The status bar** says the one thing that needs you most, like "Clyde: 1 waits for you". Click it for the wall. It reads the board every 5 minutes, and along with the wall while that's open.
-- **The wall** opens as a tab beside the bot's chat, or in a place of its own while Clyde isn't a bot. Switch between **Wall** and **Bots** at the top of the tab. On Bots, press what waits on you, or a bot's name, to open its Home and answer.
+- **The wall** opens as a tab beside the bot's chat, or in a place of its own while Clyde isn't a bot. Switch between **Wall**, **Bots** and **Approvals** at the top of the tab. On Bots, press what waits on you, or a bot's name, to open its Home and answer.
 - **The command palette** has "Clyde: open the wall" and "Clyde: talk to Clyde".
 - **Themes.** "Clyde paper" and "Clyde night" color Orca and its terminals like the desk. Pick them in Orca's Settings.
 
@@ -63,6 +63,14 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 | STOPPED EARLY | The chat let go before it was done, its claim ran out, or you put it back. While its chat is still open, **Carry on** on the note or the sheet gives the quest back to that chat, with its workspace and your comments. Other answers wait until the chat has claimed it again. |
 | DIDN'T START | Ten minutes went by without a claim. |
 | COULDN'T CONFIRM | Orca's answer was lost and no chat was found. Look in Orca before you start another. |
+
+## Approvals
+
+Some things only you may decide: an access group an agent asked for, and notes or words an agent wants to forget or erase. The **Approvals** tab lists them, with buttons to approve or reject each. Its label says how many wait. Deleting a group and a permanent erase ask a second time.
+
+This computer's Clyde token can't approve anything. You sign in yourself: write your Clyde email, copy the link from the email Clyde sends, and paste it. Copy it without opening it, since it works once. The sign-in stays in the plugin's memory and is never written to disk, so you sign in again after Orca restarts. **Sign out** ends it sooner. The bot can't answer these for you.
+
+The tab works only in an installed plugin. While Clyde runs from a development folder, or a development copy sits beside the installed one, it is off. Answer at `heyclyde.me/access` and `heyclyde.me/cleanup` instead.
 
 ## Sheets
 

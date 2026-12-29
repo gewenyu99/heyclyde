@@ -557,6 +557,10 @@ class Problem extends Error {
     super(message);
   }
 }
+/** Who gave the owner's answer. The page at /me leaves it out. A chat card (approvals.ts) names itself, and `claim` uses up its receipt inside
+ * the transaction that makes the change, before anything is looked at. Both happen, or neither. */
+export type By = { actor: string; app?: string; claim?: () => Promise<void> };
+const PAGE: By = { actor: "admin" };
 const stale = () => new Problem(409, "stale_job_state: this changed since you looked at it. Look again, then confirm.");
 const json = (body: unknown, code = 200) => Response.json(body, { status: code });
 
@@ -599,16 +603,23 @@ export async function handle(req: Request, path: string, owner: string): Promise
     }
     return json({ error: "No such endpoint." }, 404);
   } catch (e) {
-    if (e instanceof Problem) return json({ error: e.message, ...e.more }, e.status);
-    if (e instanceof Refused) return json({ error: e.message }, e.message === BUSY ? 409 : e.message.startsWith("Not found") ? 404 : 400);
-    if (e instanceof Unreadable) {
-      const lost = e.batches.filter((b) => b.fault !== "storage");
-      return lost.length
-        ? json({ error: `${lost.length} archived ${lost.length === 1 ? "batch" : "batches"} can't be read, so nobody can say what is in ${lost.length === 1 ? "it" : "them"}: ${lost.map((b) => b.sha256).join(", ")}.`, failed_batches: e.batches }, 409)
-        : json({ error: "File storage isn't answering, so the archive can't be read. Try again in a few minutes.", failed_batches: e.batches }, 503);
-    }
-    throw e;
+    const said = answerOf(e);
+    if (!said) throw e;
+    return json({ error: said.error, ...said.more }, said.status);
   }
+}
+
+/** What the owner is told when a step was refused, or null for an error that is nobody's answer. */
+export function answerOf(e: unknown): { status: number; error: string; more: Row } | null {
+  if (e instanceof Problem) return { status: e.status, error: e.message, more: e.more };
+  if (e instanceof Refused) return { status: e.message === BUSY ? 409 : e.message.startsWith("Not found") ? 404 : 400, error: e.message, more: {} };
+  if (e instanceof Unreadable) {
+    const lost = e.batches.filter((b) => b.fault !== "storage");
+    return lost.length
+      ? { status: 409, error: `${lost.length} archived ${lost.length === 1 ? "batch" : "batches"} can't be read, so nobody can say what is in ${lost.length === 1 ? "it" : "them"}: ${lost.map((b) => b.sha256).join(", ")}.`, more: { failed_batches: e.batches } }
+      : { status: 503, error: "File storage isn't answering, so the archive can't be read. Try again in a few minutes.", more: { failed_batches: e.batches } };
+  }
+  return null;
 }
 
 async function body(req: Request): Promise<Row> {
@@ -624,7 +635,7 @@ async function body(req: Request): Promise<Row> {
   throw new Problem(400, "Body must be a JSON object.");
 }
 
-const listMasks = (owner: string) =>
+export const listMasks = (owner: string) =>
   asTenant(owner, async () => ({
     masks: await sql`select m.id, m.entry_id, e.title, m.fields, m.spans, m.applied_by, m.reason_code, m.created_at from memory.amnestic_mask m
       left join memory.entry e on e.owner_id = m.owner_id and e.id = m.entry_id
@@ -637,23 +648,37 @@ const ownMask = (owner: string, b: Row) =>
     return { masked: r.notes, archived: r.archived, files_pending: r.pending, files_unmasked: r.binary, id_slug_contains_span: r.idHolds };
   });
 
-const revert = (owner: string, id: string) =>
+/** One mask as a card shows it, so an answer given on it counts for that mask and no other. */
+export const maskState = (m: Row) => sha256(JSON.stringify(["mask", m.id, m.entry_id, m.fields, m.spans]));
+/** The notes one forget hid that are still hidden, the same way. */
+export const forgottenState = (ids: string[]) => sha256(JSON.stringify(["forgotten", ...[...ids].sort()]));
+/** The archived batches that can't be read. */
+export const batchesState = (shas: string[]) => sha256(JSON.stringify(["batches", ...[...shas].sort()]));
+
+export const revert = (owner: string, id: string, by = PAGE, expected: string | null = null) =>
   asTenant(owner, async () => {
-    const [found] = await sql`select entry_id from memory.amnestic_mask where owner_id = memory.owner_default() and id = ${id} and reverted_at is null`;
+    await by.claim?.();
+    const [found] = await sql`select id, entry_id, fields, spans from memory.amnestic_mask where owner_id = memory.owner_default() and id = ${id} and reverted_at is null`;
     if (!found) throw new Problem(404, "No such mask, or it was undone already.");
     await sql`select 1 from memory.entry where owner_id = memory.owner_default() and id = ${found.entry_id} for update`;
     await lockNotes(sql, [found.entry_id]);
     if (await busy(sql, [found.entry_id])) throw new Refused(BUSY);
+    if (expected !== null) {
+      // Read again under the locks: a redact may have shortened the words since.
+      const [now] = await sql`select id, entry_id, fields, spans from memory.amnestic_mask where owner_id = memory.owner_default() and id = ${id} and reverted_at is null for update`;
+      if (!now || await maskState(now) !== expected) throw stale();
+    }
     await sql`update memory.amnestic_mask set reverted_at = now(), reverted_by = 'owner' where id = ${id} and owner_id = memory.owner_default()`;
     await remask(owner, [found.entry_id]);
-    await audit("amnestics_revert", `mask:${id}`, {});
+    await audit("amnestics_revert", `mask:${id}`, {}, by);
     return { reverted: id };
   });
 
-const audit = (action: string, target: string, after: Row) =>
-  sql`insert into memory.admin_audit (action, target, before, after) values (${action}, ${target}, null, ${sql.json(after)})`;
+const audit = (action: string, target: string, after: Row, by = PAGE) =>
+  sql`insert into memory.admin_audit (action, target, before, after, actor)
+    values (${action}, ${target}, null, ${sql.json(by.app ? { ...after, app: by.app } : after)}, ${by.actor})`;
 
-const listForgotten = (owner: string) =>
+export const listForgotten = (owner: string) =>
   asTenant(owner, async () => ({
     groups: await sql`select f.forget_group_id as id, min(f.forgotten_at) as forgotten_at, min(f.actor) as requested_by, min(f.reason_code) as reason_code,
         jsonb_agg(jsonb_build_object('id', f.entry_id, 'title', e.title) order by f.entry_id) as entries
@@ -661,17 +686,19 @@ const listForgotten = (owner: string) =>
       where f.owner_id = memory.owner_default() and f.restored_at is null group by 1 order by 2 desc limit 500`,
   }));
 
-const restore = (owner: string, group: string) =>
+export const restore = (owner: string, group: string, by = PAGE, expected: string | null = null) =>
   asTenant(owner, async () => {
+    await by.claim?.();
     const back = await sql`update memory.forgotten_entry set restored_at = now()
       where owner_id = memory.owner_default() and forget_group_id = ${group} and restored_at is null returning entry_id`;
     if (!back.length) throw new Problem(404, "Nothing forgotten under that id.");
+    if (expected !== null && await forgottenState(back.map((r) => String(r.entry_id))) !== expected) throw stale();
     await agentsChanged(sql, owner);
-    await audit("forget_restore", `forget:${group}`, { notes: back.length });
+    await audit("forget_restore", `forget:${group}`, { notes: back.length }, by);
     return { restored: back.map((r) => r.entry_id) };
   });
 
-const listRequests = (owner: string) =>
+export const listRequests = (owner: string) =>
   asTenant(owner, async () => ({
     requests: await sql`select request_id as id, 'forget' as kind, null as mode, state, entry_count as notes, reason_code, requested_by, created_at, expires_at, finished_at
         from memory.cleanup_request where owner_id = memory.owner_default()
@@ -699,7 +726,7 @@ const askOf = (r: Row) => ({ kind: r.kind, mode: r.mode, spans: (r.spans_temp?.s
 
 /** A request as the owner sees it. While it waits, the chain and its hash are worked out from the notes as they are now, so confirming that
  * hash confirms what was on the page. */
-async function view(owner: string, id: string): Promise<Row> {
+export async function view(owner: string, id: string): Promise<Row> {
   const now = await asTenant(owner, () => find(id));
   if (now.state !== "pending_confirmation" || expired(now)) return { ...base(now), entries: [] };
   return await withArchive(owner, async (raw, files) => {
@@ -829,12 +856,14 @@ async function ask(owner: string, b: Row): Promise<Row> {
   return await view(owner, id);
 }
 
-const cancel = (owner: string, id: string) =>
+export const cancel = (owner: string, id: string, by = PAGE, expected: string | null = null) =>
   asTenant(owner, async () => {
+    await by.claim?.();
     const r = await find(id, true);
+    if (expected !== null && r.chain_hash !== expected) throw stale();
     if (r.state !== "pending_confirmation") throw new Problem(409, `stale_job_state: this is ${r.state}, so it can't be canceled.`);
     await end(r);
-    await audit(`${r.kind}_cancel`, `${r.kind}:${id}`, {});
+    await audit(`${r.kind}_cancel`, `${r.kind}:${id}`, {}, by);
     return { id, state: "canceled" };
   });
 /** Cancels a waiting request and drops what it named. */
@@ -844,11 +873,15 @@ const end = (r: Row) =>
     : sql`update memory.redact_job set state = 'canceled', target_ids_temp = null, spans_temp = null, candidate_blob_shas_temp = null, finished_at = now()
         where job_id = ${r.id} and owner_id = memory.owner_default()`;
 
+/** Where a job stands. It moves with every step the sweep takes. */
+export const stepOf = (r: Row) => `step:${Number(r.step_version ?? 0)}`;
 /** Starts a job that needs attention again, or one that waits for Storage before its time. quarantine names batches nobody can read, which then
  * go for good: that is the only way past them, and the owner's to choose. */
-const retry = (owner: string, id: string, quarantine: unknown) =>
+export const retry = (owner: string, id: string, quarantine: unknown, by = PAGE, expected: string | null = null) =>
   asTenant(owner, async () => {
+    await by.claim?.();
     const r = await find(id, true);
+    if (expected !== null && stepOf(r) !== expected) throw stale();
     if (r.kind !== "redact" || r.state !== "needs_attention" && !(r.state === "running" && r.last_error)) throw new Problem(409, `stale_job_state: this is ${r.state}, so there is nothing to retry.`);
     const drop = quarantine === undefined || quarantine === null ? [] : quarantine;
     const failed = new Set((r.failed_batches as Row[]).filter((f) => f.fault !== "storage").map((f) => f.sha256));
@@ -857,7 +890,7 @@ const retry = (owner: string, id: string, quarantine: unknown) =>
     for (const sha of [...new Set(drop as string[])].sort()) if (await dropBatch(sql, owner, sha)) dropped++;
     await sql`update memory.redact_job set state = 'running', attempts = 0, failed_batches = '[]', last_error = null, batch_cursor = null, lease_until = null,
       step_version = step_version + 1 where job_id = ${id} and owner_id = memory.owner_default()`;
-    await audit("redact_retry", `redact:${id}`, { batches_deleted: dropped });
+    await audit("redact_retry", `redact:${id}`, { batches_deleted: dropped }, by);
     return { id, state: "running", batches_deleted: dropped };
   });
 
@@ -867,11 +900,11 @@ const faultsOf = async (owner: string, batches: Batch[]) =>
     ? batches.map((x) => ({ sha256: x.sha256, fault: "storage" })) : faultsIn(await readBatches(owner, batches));
 
 /** The batches that can't be read, for the owner's page: they stop every forget and redact, whether one is waiting or not. */
-const unreadable = async (owner: string) => ({ failed_batches: await faultsOf(owner, await asTenant(owner, () => listBatches(sql))) });
+export const unreadable = async (owner: string) => ({ failed_batches: await faultsOf(owner, await asTenant(owner, () => listBatches(sql))) });
 
 /** Gives up archived batches nobody can read, which then go for good with whatever they held. Until then they stop every forget and redact, so
  * this needs no request. Each is read once more first: one that reads, or that Storage only won't give right now, stays. */
-async function quarantine(owner: string, b: Row): Promise<Row> {
+export async function quarantine(owner: string, b: Row, by = PAGE): Promise<Row> {
   const named = b.batches, NO = "batches is a list of archived batches that can't be read, from failed_batches.";
   if (!Array.isArray(named) || !named.length || named.length > 200 || named.some((s) => typeof s !== "string" || !store.SHA_RE.test(s))) throw new Problem(400, NO);
   const want = new Set(named as string[]), batches = (await asTenant(owner, () => listBatches(sql))).filter((x) => want.has(x.sha256));
@@ -880,13 +913,14 @@ async function quarantine(owner: string, b: Row): Promise<Row> {
   if (faults.some((f) => f.fault === "storage")) throw new Unreadable(faults.filter((f) => f.fault === "storage"));
   if (faults.length !== want.size) throw new Problem(400, NO);
   return await asTenant(owner, async () => {
+    await by.claim?.();
     let dropped = 0;
     for (const sha of [...want].sort()) {
       if (await dropBatch(sql, owner, sha)) dropped++;
       forgetBatch(owner, sha);
     }
     await agentsChanged(sql, owner);
-    await audit("archive_quarantine", "archive", { batches_deleted: dropped });
+    await audit("archive_quarantine", "archive", { batches_deleted: dropped }, by);
     return { batches_deleted: dropped };
   });
 }
@@ -945,10 +979,11 @@ async function deleteNow(owner: string, id: string, raw: ColdRecord[], key: stri
 }
 
 /** The owner's yes. It counts for the notes exactly as they were shown: anything that changed since gives another hash, and a 409. */
-async function confirm(owner: string, id: string, expected: unknown): Promise<Row> {
+export async function confirm(owner: string, id: string, expected: unknown, by = PAGE): Promise<Row> {
   if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw new Problem(400, "expected_chain_hash must be the chain_hash you were shown.");
   try {
     return await withArchive(owner, async (raw, files, key) => {
+      await by.claim?.();
       // One confirm at a time for an owner. Each ends the requests that overlap it, so two at once would wait for each other's rows. The sweep
       // puts no batch in another's place meanwhile, so the batches found next are the ones there are when this commits.
       await lockCleanup(sql);
@@ -965,8 +1000,8 @@ async function confirm(owner: string, id: string, expected: unknown): Promise<Ro
       await sql`select 1 from memory.entry where owner_id = memory.owner_default() and project = any(${ids}::text[]) order by id for update`;
       await lockNotes(sql, ids);
       if (await busy(sql, ids, id)) throw new Refused(BUSY);
-      if (a.kind === "forget") return await forgetNow(owner, r, c);
-      return a.mode === "entry" ? await eraseNow(owner, r, c, cold, plan!, expected) : await scrubNow(owner, r, c, cold, key ? key.split(",") : [], a.spans, a.fields, expected);
+      if (a.kind === "forget") return await forgetNow(owner, r, c, by);
+      return a.mode === "entry" ? await eraseNow(owner, r, c, cold, plan!, expected, by) : await scrubNow(owner, r, c, cold, key ? key.split(",") : [], a.spans, a.fields, expected, by);
     });
   } catch (e) {
     if ((e as { code?: string }).code === "23505") throw new Refused(BUSY);
@@ -974,7 +1009,7 @@ async function confirm(owner: string, id: string, expected: unknown): Promise<Ro
   }
 }
 
-async function forgetNow(owner: string, r: Row, c: Chain): Promise<Row> {
+async function forgetNow(owner: string, r: Row, c: Chain, by: By): Promise<Row> {
   const ids = chainOf(c), group = crypto.randomUUID();
   await sql`insert into memory.forgotten_entry (forget_group_id, entry_id, actor, reason_code)
     select ${group}::uuid, i, ${r.requested_by}, ${r.reason_code} from unnest(${ids}::text[]) i on conflict (owner_id, entry_id) where restored_at is null do nothing`;
@@ -982,7 +1017,7 @@ async function forgetNow(owner: string, r: Row, c: Chain): Promise<Row> {
   await sql`update memory.cleanup_request set state = 'confirmed', confirmed_by = 'owner', target_ids_temp = null, entry_count = ${ids.length}, finished_at = now()
     where owner_id = memory.owner_default() and request_id = ${r.id}`;
   await agentsChanged(sql, owner);
-  await audit("forget", `forget:${group}`, { notes: ids.length, reason_code: r.reason_code });
+  await audit("forget", `forget:${group}`, { notes: ids.length, reason_code: r.reason_code }, by);
   return { id: r.id, kind: "forget", state: "confirmed", group, counts: { notes: ids.length, archived: archivedIn(c) } };
 }
 
@@ -1033,7 +1068,7 @@ async function scrubQuestFiles(owner: string, files: QuestFile[]): Promise<{ hel
 
 /** mode entry, the part agents see at once: the notes, their files, masks and vectors go now. The sweep takes them out of cold batches, logs and
  * Storage. */
-async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], plan: Plan, hash: string): Promise<Row> {
+async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], plan: Plan, hash: string, by: By): Promise<Row> {
   const ids = chainOf(c), live = [...c.notes.values()].filter((n) => n.live), erased = new Set(ids), { unread, unsearched } = plan;
   const shas = [...new Set((await filesOf(ids)).map((f) => String(f.sha256)))];
 
@@ -1080,7 +1115,7 @@ async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], pla
     target_ids_temp: ids, spans_temp: sql.json({ ...plan.kept, files: quests.held.filter((s) => shas.includes(s)) }), candidate_blob_shas_temp: quests.held, counts: sql.json(counts),
   });
   await agentsChanged(sql, owner);
-  await audit("redact", `redact:${r.id}`, { mode: "entry", notes: ids.length, reason_code: r.reason_code });
+  await audit("redact", `redact:${r.id}`, { mode: "entry", notes: ids.length, reason_code: r.reason_code }, by);
   return { id: r.id, kind: "redact", mode: "entry", state: "running", counts };
 }
 
@@ -1106,7 +1141,7 @@ export function residue(span: string, words: string[]): string[] {
 
 /** mode spans, the part agents see at once: the words go from live rows, text files in Postgres, masks and what cold notes read as. The sweep
  * does Storage files, cold batches and logs. */
-async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], batches: string[], spans: string[], fields: MaskField[], hash: string): Promise<Row> {
+async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], batches: string[], spans: string[], fields: MaskField[], hash: string, by: By): Promise<Row> {
   const ids = chainOf(c), touched = new Set(ids);
   const scrubEntry = (row: Row, on: readonly string[]) => {
     const out: Row = {};
@@ -1216,6 +1251,6 @@ async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], bat
   const rebuilt = await rebuildFiles(sql, owner, [...new Set([...ids, ...holding.map((h) => String(h.entry_id))])], new Set(held));
   if (rebuilt.pending > held.length) afterCommit(() => buildPending(owner));
   await agentsChanged(sql, owner);
-  await audit("redact", `redact:${r.id}`, { mode: "spans", notes: ids.length, reason_code: r.reason_code });
+  await audit("redact", `redact:${r.id}`, { mode: "spans", notes: ids.length, reason_code: r.reason_code }, by);
   return { id: r.id, kind: "redact", mode: "spans", state: "running", counts, id_slug_contains_span: ids.some((id) => inId(id, spans)) };
 }

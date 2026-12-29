@@ -12,13 +12,17 @@ import { redactText } from "./redact.ts";
 import { forgetGraph } from "./search.ts";
 
 /** An answer other than 200. Thrown inside the transaction, so nothing written before it stays. */
-class Answer extends Error {
+export class Answer extends Error {
   constructor(readonly status: number, message: string, readonly more: Record<string, unknown> = {}) {
     super(message);
   }
 }
 type Body = Record<string, unknown>;
-const OWNER = "owner";
+/** Who gave the answer, for the audit: the owner's page, or a chat card (approvals.ts), which also says which app it was in. */
+export type By = { actor: string; app?: string };
+const OWNER: By = { actor: "owner" };
+/** The reason a card's answer is written down with. It has no field for one. */
+const why = (body: Body, by: By) => reasonOf(body) ?? (by.app ? `Answered on a card in ${by.app}`.slice(0, 500) : null);
 const MAX_ITEMS = 50;
 const ENTRY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -69,7 +73,7 @@ async function seen(tx: Sql, id: string, body: Body): Promise<Row> {
 const asOwner = (tx: Sql) => tx`select set_config('memory.decided_by', 'owner', true)`;
 
 /** accept: the owner confirms a proposal, as it stands or with other members or topics. */
-async function accept(tx: Sql, id: string, body: Body) {
+async function accept(tx: Sql, id: string, body: Body, by = OWNER) {
   const g = await seen(tx, id, body);
   if (g.decided_by === "human") {
     throw new Answer(409, "You already confirmed this group. Change its members instead.", { code: "human_group_protected", epoch: Number(g.revocation_epoch) });
@@ -81,27 +85,27 @@ async function accept(tx: Sql, id: string, body: Body) {
   await asOwner(tx);
   const [after] = await tx`update memory.access_group set decided_by = 'human', members = ${tx.json(members)}, topic_tags = ${topics}::text[], updated_at = now()
     where id = ${g.id} returning *`;
-  await audit(tx, OWNER, "group", String(g.id), "accept", state(g), state(after), reasonOf(body));
+  await audit(tx, by.actor, "group", String(g.id), "accept", state(g), state(after), why(body, by));
   return { group: view(after) };
 }
 
 /** members: who is in a confirmed group from now on. An agent left out loses what the group reads at its next request. */
-async function members(tx: Sql, id: string, body: Body) {
+async function members(tx: Sql, id: string, body: Body, by = OWNER) {
   const g = await seen(tx, id, body);
   if (g.decided_by !== "human") throw conflict("This group is still a proposal. Accept it, with the members you want.");
   const list = membersOf(body.members);
   await asOwner(tx);
   const [after] = await tx`update memory.access_group set members = ${tx.json(list)}, updated_at = now() where id = ${g.id} returning *`;
-  await audit(tx, OWNER, "group", String(g.id), "members", state(g), state(after), reasonOf(body));
+  await audit(tx, by.actor, "group", String(g.id), "members", state(g), state(after), why(body, by));
   return { group: view(after) };
 }
 
 /** delete: for good. The row stays, so its name can be used again without the new group reading what this one could. */
-async function remove(tx: Sql, id: string, body: Body) {
+async function remove(tx: Sql, id: string, body: Body, by = OWNER) {
   const g = await seen(tx, id, body);
   await asOwner(tx);
   const [after] = await tx`update memory.access_group set deleted_at = now(), updated_at = now() where id = ${g.id} returning *`;
-  await audit(tx, OWNER, "group", String(g.id), "delete", state(g), state(after), reasonOf(body));
+  await audit(tx, by.actor, "group", String(g.id), "delete", state(g), state(after), why(body, by));
   return { group: view(after) };
 }
 
@@ -223,7 +227,7 @@ async function apply(tx: Sql, body: Body) {
         policy_version = excluded.policy_version, updated_at = now()`;
     await tx`delete from memory.entry_grant where entry_id = ${id}`;
     for (const source of sources) await tx`insert into memory.entry_grant (entry_id, source) values (${id}, ${source})`;
-    await audit(tx, OWNER, "entry", id, "apply", { ...now.state, policy_version: now.version }, { readers, grants: sources, policy_version: next }, reason);
+    await audit(tx, OWNER.actor, "entry", id, "apply", { ...now.state, policy_version: now.version }, { readers, grants: sources, policy_version: next }, reason);
     changed.push({ entry: id, policy_version: next });
   }
   for (const { id, expected } of [...quests].sort((a, b) => Number(a.id) - Number(b.id))) {
@@ -236,7 +240,7 @@ async function apply(tx: Sql, body: Body) {
     // A restricted quest leaves the pickup pile, which starts agents without asking who may read it.
     await tx`update memory.quest set readers = ${readers}, readers_group = ${groupId}, policy_version = ${next}, updated_at = now(),
       pile_rank = case when ${readers}::text is null then pile_rank end where id = ${id}`;
-    await audit(tx, OWNER, "quest", id, "apply", { readers: q.readers, group_id: q.readers_group, policy_version: expected },
+    await audit(tx, OWNER.actor, "quest", id, "apply", { readers: q.readers, group_id: q.readers_group, policy_version: expected },
       { readers, group_id: groupId, policy_version: next }, reason);
     done.push({ quest: Number(id), policy_version: next });
   }
@@ -248,8 +252,13 @@ async function apply(tx: Sql, body: Body) {
   return { readers, applied, already_restricted: already, also_open: await openCopies(tx, [...new Set([...entries, ...along].map((e) => e.id).concat(results))]) };
 }
 
+/** One at a time for each credential until the transaction ends: who changes what the owner decided about it, and what it changes for them on
+ * a card (approvals.ts). A credential nothing was decided about has no row to lock. */
+export const lockPrincipal = async (tx: Sql, principal: string): Promise<void> =>
+  void await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${"principal:" + principal}))`;
+
 /** principals: the role tags the owner gives one credential, and whether it is shut out of everything restricted. */
-async function setPrincipal(tx: Sql, body: Body) {
+async function setPrincipal(tx: Sql, body: Body, by = OWNER) {
   const parsed = parseSelector(`principal:${s(body.principal)}`);
   if ("error" in parsed) throw new Answer(400, "principal must be a computer's name or oauth:<client id>.");
   const principal = parsed.selector.slice("principal:".length);
@@ -262,9 +271,9 @@ async function setPrincipal(tx: Sql, body: Body) {
   }
   if (body.quarantined !== undefined && typeof body.quarantined !== "boolean") throw new Answer(400, "quarantined must be true or false.");
   if (roles === undefined && body.quarantined === undefined) throw new Answer(400, "Pass role_tags or quarantined.");
-  const reason = reasonOf(body);
+  const reason = why(body, by);
   // Two first answers at once would both find no row, so they take turns.
-  await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${"principal:" + principal}))`;
+  await lockPrincipal(tx, principal);
   const [old] = await tx`select * from memory.principal_policy where principal = ${principal} for update`;
   const have = Number(old?.policy_version ?? 0);
   if ((body.expected_policy_version === undefined ? 0 : version(body.expected_policy_version, "expected_policy_version")) !== have) {
@@ -276,13 +285,13 @@ async function setPrincipal(tx: Sql, body: Body) {
     on conflict (owner_id, principal) do update set role_tags = excluded.role_tags, quarantined_at = excluded.quarantined_at,
       reason = excluded.reason, policy_version = excluded.policy_version, updated_at = now() returning *`;
   const short = (r: Row | undefined) => r ? { role_tags: r.role_tags, quarantined: r.quarantined_at !== null, policy_version: Number(r.policy_version) } : null;
-  await audit(tx, OWNER, "principal", principal, shut !== Boolean(old?.quarantined_at) ? (shut ? "quarantine" : "release") : "roles", short(old), short(row), reason);
+  await audit(tx, by.actor, "principal", principal, shut !== Boolean(old?.quarantined_at) ? (shut ? "quarantine" : "release") : "roles", short(old), short(row), reason);
   return { principal, ...short(row) };
 }
 
 /** Every credential the owner let in, a computer or an app, with what they decided about it and the selectors that name it.
  * `agents` are the names the agents on it gave themselves, there to recognise it by: no selector goes by them. */
-async function principals(owner: string) {
+export async function principals(owner: string) {
   // One after the other: they share the request's one connection.
   const policies = new Map((await sql`select principal, role_tags, quarantined_at, reason, policy_version, updated_at from memory.principal_policy`)
     .map((r) => [String(r.principal), r]));
@@ -313,6 +322,13 @@ async function principals(owner: string) {
     };
   });
 }
+
+/** Every group that isn't deleted, as the owner sees it. */
+export const groups = async () => (await sql`select * from memory.access_group where deleted_at is null order by name, created_at`).map(view);
+
+/** One change a card's receipt allows, in the caller's transaction: the same functions the routes below run. */
+export const answer = (tx: Sql, what: "accept" | "members" | "delete" | "principal", id: string, body: Body, by: By): Promise<Body> =>
+  what === "principal" ? setPrincipal(tx, { ...body, principal: id }, by) : { accept, members, delete: remove }[what](tx, id, body, by);
 
 /** Every /me/access route, or null for a path that isn't one. */
 export async function handle(req: Request, path: string, owner: string, read: () => Promise<Body | null>): Promise<Response | null> {

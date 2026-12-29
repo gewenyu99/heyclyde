@@ -6,15 +6,16 @@ import type { Principal } from "./auth.ts";
 import type { Verdict } from "./billing/entitlement.ts";
 import * as limits from "./billing/limits.ts";
 import { config } from "./config.ts";
-import { sql } from "./db.ts";
+import { asTenant, sql } from "./db.ts";
 import * as pile from "./pile.ts";
 import * as quests from "./quests.ts";
 import { blameEntry } from "./archive.ts";
 import * as cleanup from "./cleanup.ts";
 import * as access from "./access.ts";
+import * as approvals from "./approvals.ts";
 import * as deep from "./deep.ts";
 import * as service from "./service.ts";
-import { CARD_KEY as CARD, readUiResource, requestWantsUi, UI_EXTENSION, uiResources, uiTools, wantsUi } from "./ui/apps.ts";
+import { CARD_KEY as CARD, isAppTool, readUiResource, requestWantsUi, UI_EXTENSION, uiResources, uiTools, wantsUi } from "./ui/apps.ts";
 import { type Badge, cardData } from "./ui/data.ts";
 import { clientStatus, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
@@ -1148,16 +1149,12 @@ type SessionInfo = {
 
 /** The client name a session gave at initialize, and the agent it is. A session opened under another credential is no one:
  * its id is not a bearer token. Shared connections never guess when unregistered or stateless, and unregistered callers
- * never impersonate a registered agent name or escape bound-app/stateless/malformed-slot ceilings. */
+ * never impersonate a registered agent name or escape bound-app/stateless/malformed-slot ceilings. A call with no session draws no cards
+ * because another chat of the same app does. */
 async function sessionOf(session: string | null, principal: string, reqSlot: { slot: string; invalid: boolean }): Promise<SessionInfo> {
   if (!session) {
     const live = await principalLiveProfiles(principal);
     if (principal.startsWith("oauth:")) {
-      // Only whether the app draws cards comes from its newest chat. That chat's name would open its @author notes to this caller.
-      const [latest] = await sql`select ui from memory.mcp_client
-        where owner_id = memory.owner_default() and principal = ${principal}
-        order by created_at desc limit 1`;
-      const ui = latest?.ui === true;
       if (live.length === 1 && !reqSlot.invalid) {
         // Verify slot compatibility when any binding on this OAuth principal uses explicit slots.
         const bindings = await sql`select client, agent, agents, registered_session, slots from memory.agent_binding
@@ -1170,14 +1167,14 @@ async function sessionOf(session: string | null, principal: string, reqSlot: { s
         if (!slotMismatch) {
           // The client it registered from, unless it did from more than one.
           const clients = uniqueStrings(bindings.filter((b) => bindingCandidateAgents(b).includes(live[0].name)).map((b) => b.client));
-          return { found: false, client: clients.length === 1 ? clients[0] : null, slot: reqSlot.slot, slotInvalid: false, agent: live[0], shared: false, sharedProfiles: [], sessionRepo: null, ui };
+          return { found: false, client: clients.length === 1 ? clients[0] : null, slot: reqSlot.slot, slotInvalid: false, agent: live[0], shared: false, sharedProfiles: [], sessionRepo: null, ui: false };
         }
-        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: false, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui };
+        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: false, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui: false };
       }
       if (live.length >= 1) {
-        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui };
+        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui: false };
       }
-      return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: false, sharedProfiles: [], sessionRepo: null, ui };
+      return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: false, sharedProfiles: [], sessionRepo: null, ui: false };
     }
     if (live.length >= 1) {
       return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui: false };
@@ -1294,8 +1291,82 @@ async function card(c: Parameters<typeof cardData>[0]): Promise<{ _meta: Record<
 
 const QUEST_TOOLS = new Set(["dispatch_quest", "move_quest", "start_quest", "restart_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
 
+/** An approval card to add to a reply once the request's transaction is over. */
+export type LaterCard = { id: RpcMessage["id"]; card: approvals.CardName; focus: string | null; badge: Badge; scope: AgentScope; /** Made in a chat that draws cards. */ chat: boolean };
+
+/** What the model is told when the card beside its reply has the buttons, so it doesn't send the person to the website. */
+const ANSWER_HERE = "The person can answer on the card shown with this reply. They don't need to open a website.";
+
+/** Adds the approval cards to an /mcp answer. Only a client that draws cards has any, so every other answer goes out as it was. */
+export async function laterCards(res: Response, later: LaterCard[], who: Principal, owner: string): Promise<Response> {
+  if (!later.length || !res.ok) return res;
+  const body = await res.json(), signedIn = later.some((c) => c.chat) ? await approvals.appOf(who, owner) : null;
+  for (const c of later) {
+    const reply = (Array.isArray(body) ? body : [body]).find((r) => r?.id === c.id && r?.result && !r.result._meta);
+    if (!reply) continue;
+    const app = c.chat ? signedIn : null;
+    try {
+      const data = await approvals.cardFor(c.card, { owner, app, scope: c.scope, badge: c.badge }, { focus: c.focus });
+      reply.result._meta = { [CARD]: data };
+      if (app) reply.result.content.push({ type: "text", text: ANSWER_HERE });
+    } catch (e) {
+      // The reply's text says all that matters.
+      console.error(e);
+    }
+  }
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  return Response.json(body, { status: res.status, headers });
+}
+
+const MAX_CARD_CALL = 64 * 1024;
+/** A card's own call (card_view, card_approval), or null for any other request, which goes the usual way. It has no transaction of its own
+ * while it runs: what it changes opens one that also uses up the receipt, and an erase reads the archive between two. */
+export async function cardCall(req: Request, who: Principal, owner: string): Promise<Response | null> {
+  if (req.method !== "POST" || who.denied || Number(req.headers.get("content-length") ?? 0) > MAX_CARD_CALL) return null;
+  let msg: RpcMessage;
+  try {
+    msg = JSON.parse(await req.clone().text());
+  } catch {
+    return null;
+  }
+  const name = msg?.params?.name, args = msg?.params?.arguments ?? {};
+  if (msg?.method !== "tools/call" || !isAppTool(name)) return null;
+  const session = req.headers.get("mcp-session-id"), reqSlot = parseSlot(req.headers.get("x-clyde-slot")), principal = who.device ?? who.role;
+  const known = await asTenant(owner, () => sessionOf(session, principal, reqSlot));
+  // A client that draws no cards never heard of these, and the usual way tells it so.
+  if (session && !known.found || !(known.ui || requestWantsUi(msg.params, req.headers.get("user-agent")))) return null;
+  await limits.burst(who.entitlement);
+  const say = (text: string, isError: boolean, data?: Record<string, unknown>) =>
+    Response.json(result(msg.id, { content: [{ type: "text", text }], ...(isError ? { isError } : {}), ...(data ? { _meta: { [CARD]: data } } : {}) }));
+  const which = args?.card;
+  if (which !== "access" && which !== "cleanup") return say("card must be access or cleanup.", true);
+  const scope = await asTenant(owner, () => callerScope({
+    agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client, sharedUnregistered: !known.agent && known.shared, sharedProfiles: known.sharedProfiles,
+  }));
+  // Buttons are for a chat that said at initialize that it draws cards, in that chat. Saying so on one request isn't enough.
+  const app = known.found && known.ui ? await approvals.appOf(who, owner) : null, viewer = { owner, app, scope, badge: badgeOf(known) };
+  const refused = () => say(`This connection can't answer for the person. They can at ${approvals.PAGES[which as approvals.CardName]}`, true);
+  if (!app) return refused();
+  const answer = name === "card_approval" ? await approvals.perform(owner, app, args) : undefined;
+  // The app was blocked while this press was on its way, so it gets no card either.
+  if (answer?.code === "blocked") return refused();
+  // It may also have just blocked itself.
+  if (answer?.ok) viewer.app = await approvals.appOf(who, owner);
+  let data: Record<string, unknown> | undefined;
+  try {
+    data = await approvals.cardFor(which, viewer, { focus: typeof args.id === "string" ? args.id : null, answer });
+  } catch (e) {
+    // The answer stands without the card. Asked only to draw one, there is nothing else to say.
+    console.error(e);
+    if (!answer) return say("Clyde couldn't draw this card right now. Try again in a minute.", true);
+    data = { card: which, version: 1, badge: viewer.badge, page: approvals.PAGES[which as approvals.CardName], can_answer: true, answer, unread: true };
+  }
+  return say(answer?.text ?? "Clyde card.", answer ? !answer.ok : false, data);
+}
+
 /** `at` is the request's session as it was read. A tools/call may change it, so the next one in a batch reads it again. */
-async function answer(msg: RpcMessage, session: string | null, at: { known: SessionInfo | null }, minted: { id?: string }, who: Principal, userAgent: string | null, reqSlot: { slot: string; invalid: boolean }, archive: cleanup.Archive | null) {
+async function answer(msg: RpcMessage, session: string | null, at: { known: SessionInfo | null }, minted: { id?: string }, who: Principal, userAgent: string | null, reqSlot: { slot: string; invalid: boolean }, archive: cleanup.Archive | null, later: LaterCard[]) {
   const id = msg.id;
   switch (msg.method) {
     case "initialize": {
@@ -1441,6 +1512,8 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         // What a remember just wrote is granted to its writer only now.
         if (cards && name === "remember") currentScope = await callerScope(caller);
         const meta = cards ? await card({ tool: name, args, text, error: false, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope }) : null;
+        // The approval cards show what this call made, so they are drawn once it is committed (laterCards).
+        if (cards && approvals.CARD_FOR[name]) later.push({ id, card: approvals.CARD_FOR[name], focus: approvals.focusOf(name, args, text), badge, scope: currentScope, chat: known.found && known.ui });
         return result(id, { content: [{ type: "text", text: await warn(await remind(text)) }, ...nudge], ...meta });
       } catch (e) {
         if (!(e instanceof Refused)) console.error(e);
@@ -1456,7 +1529,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
   }
 }
 
-export async function handle(req: Request, who: Principal, archive: cleanup.Archive | null = null): Promise<Response> {
+export async function handle(req: Request, who: Principal, archive: cleanup.Archive | null = null, later: LaterCard[] = []): Promise<Response> {
   if (req.method === "GET") return new Response(null, { status: 405, headers: { allow: "POST, DELETE" } });
   if (req.method === "DELETE") return new Response(null, { status: 200 });
   if (req.method !== "POST") return new Response(null, { status: 405 });
@@ -1487,7 +1560,7 @@ export async function handle(req: Request, who: Principal, archive: cleanup.Arch
   for (const msg of messages) {
     let reply;
     try {
-      reply = await answer(msg, session, at, minted, who, userAgent, reqSlot, archive);
+      reply = await answer(msg, session, at, minted, who, userAgent, reqSlot, archive, later);
     } catch (e) {
       if (e instanceof limits.Limited) return e.response;
       throw e;

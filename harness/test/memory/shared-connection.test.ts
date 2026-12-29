@@ -73,13 +73,13 @@ async function open(
   const send = async (
     name: string,
     args: Record<string, unknown> = {},
-    as: { session?: string | null; token?: string; slot?: string } = {},
+    as: { session?: string | null; token?: string; slot?: string; ui?: boolean } = {},
   ): Promise<Reply> => {
     const headers: Record<string, string> = { ...bearer(as.token ?? token) }
     const session = as.session === undefined ? id : as.session
     if (session) headers['mcp-session-id'] = session
     if (as.slot) headers['x-clyde-slot'] = as.slot
-    const r = await call('POST', '/mcp', headers, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } })
+    const r = await call('POST', '/mcp', headers, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args, ...(as.ui ? { _meta: { 'io.modelcontextprotocol/clientCapabilities': { extensions: { [UI]: { mimeTypes: [MIME] } } } } } : {}) } })
     assert.equal(r.status, 200, `${name}: ${r.text}`)
     const parsed = JSON.parse(r.text)
     const res = parsed.result
@@ -354,13 +354,17 @@ test('Q129-4: stateless OAuth resolves 1-agent cleanly and fails closed on 2-age
   const steal = await sB.send('complete_quest', { id: qid, evidence: 'steal', entry_id: idOf(statelessWrite.text) }, { session: null })
   assert.equal(steal.error, true, `shared stateless OAuth must not complete A's quest: ${steal.text}`)
 
-  // Card badge on stateless register_agent shows registered: true for the just-registered agent.
+  // Card badge on stateless register_agent shows registered: true for the just-registered agent. The call says itself that it draws cards:
+  // one that doesn't gets none, though the app's newest chat draws them (approvals.ts gives buttons to cards).
   const uiSession = await open(sharedTok, 'claude.ai', { ui: true })
   const oaC = `q129-oac-${nonce()}`
-  const regCard = await uiSession.send('register_agent', { name: oaC, context: 'work', surface: 'claude.ai', description: 'Stateless card bot.' }, { session: null })
+  const regCard = await uiSession.send('register_agent', { name: oaC, context: 'work', surface: 'claude.ai', description: 'Stateless card bot.' }, { session: null, ui: true })
   assert.equal(regCard.error, false, regCard.text)
   assert.equal(regCard.raw._meta?.[KEY]?.badge?.name, oaC, `card badge: ${JSON.stringify(regCard.raw._meta?.[KEY]?.badge)}`)
   assert.equal(regCard.raw._meta?.[KEY]?.badge?.registered, true)
+  const silent = await uiSession.send('recall', { query: 'oolong' }, { session: null })
+  assert.equal(silent.error, false, silent.text)
+  assert.equal(silent.raw._meta, undefined, 'no card from another chat')
 })
 
 // Defect #5: Strict intersection read ceiling on shared unregistered callers + unknown/forged X-Clyde-Slot

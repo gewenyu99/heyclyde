@@ -57,7 +57,7 @@ test('R67 only card-rendering clients get cards', () => {
 })
 
 test('R67 cards are self-contained', () => {
-  assert.equal(Object.keys(CARDS).length, 6)
+  assert.equal(Object.keys(CARDS).length, 8)
   for (const card of Object.keys(CARDS)) {
     const html = cardHtml(card)
     assert.equal((html.match(/(src|href)\s*=\s*["']?https?:/gi) ?? []).length, 0, `${card} fetches nothing`)
@@ -66,7 +66,7 @@ test('R67 cards are self-contained', () => {
     assert.equal(r.contents[0].mimeType, UI_MIME)
     assert.equal((r.contents[0]._meta.ui as any).csp?.connectDomains, undefined, `${card} connects nowhere`)
   }
-  assert.equal(uiResources().length, 6)
+  assert.equal(uiResources().length, 8)
   assert.equal(readUiResource('ui://clyde/nope.html', null), null)
 })
 

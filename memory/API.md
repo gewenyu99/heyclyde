@@ -207,6 +207,47 @@ The person's routes take the `/me` sign-in, never a computer's token or an app's
 - **Backups.** `redact_tombstone` holds only hashes and loads first in a restore, with `forgotten_entry` and `amnestic_mask`. `/api/v1/import` then leaves out erased notes, notes older than their scrub, their files and links, and masks from before it, and says how many rows it `withheld`. What a redact took out can't be found in a text by its hash, so messages, quests, quest notes, feedback notes, logs and the reasons on access groups, computers and apps written before the owner's last redact come back as `[redacted]`, and older `grant_audit` rows without their `old_state` and `new_state`, unless the backup was clean when it was made. Each of their lines carries `export: {exported_at, active_redact_jobs, tombstones}`, where `tombstones` is one hash of all the owner had. Made after the last redact, with none at work and the same tombstones, a backup comes back as it is. A line without `export`, from an older backup, is held to the date alone. The export's list of tables has `exported_at` and `active_redact_jobs` too. A link or title a redact changed comes back as `[redacted]`.
 - **Deleting one note** (`DELETE /me/entries/{id}`, `DELETE /api/v1/entries/{id}`) never brings back what it replaced. When nothing newer replaces those notes, they are hidden like a forget, and `hidden_older` lists them. `DELETE /me/entries/{id}` takes the note's archived copy too, or the note itself when it is only in the archive. If the archive can't be read it deletes nothing, since a copy in there would be read in the note's place: 503 while Storage is down, 409 with `failed_batches` for a broken batch. The console's route leaves an archived copy. The audit of an edit or a delete holds no note text.
 
+## Approvals in the chat and in Orca
+
+The person answers where they already are: on a card in Claude or ChatGPT, or in Clyde for Orca. `https://heyclyde.me/access` and `/cleanup` do the same for someone with neither, and no agent is told to send the person there while its reply has a card with buttons. The code is `approvals.ts`, `card-receipt.ts`, `ui/script.ts` and `plugins/orca/core/owner.ts`.
+
+**The cards.** `ui://clyde/access.html` comes with `access_group`, and `ui://clyde/cleanup.html` with `amnestics`, `forget` and `redact`. The access card approves, changes and deletes groups, blocks and unblocks computers and apps, and edits their group tags. The cleanup card confirms and rejects requests, retries an erase that stopped, reverts masks, restores forgotten notes and deletes archived batches that can't be read. Deleting a group, a permanent erase and deleting a batch take a second press. Two tools only a card calls are listed for clients that draw cards, with `_meta.ui.visibility: ["app"]` and `openai/visibility: "private"`: `card_view {card, id?}` draws a card again, and `card_approval {card, approval_receipt, permanent?, members?, role_tags?}` is a press. A client that draws no cards sees none of this: its 26 tools, `initialize` and every reply are byte for byte what they were, and `card_approval` is an unknown tool to it.
+
+**A receipt** is what a button sends back: `[owner, app, kind, target, version, expiry, nonce]` with an HMAC-SHA256 over it, under the domain tag `clyde-card-approval-v1`. The key is `MEMORY_CARD_APPROVAL_SECRET`, or `SUPABASE_SERVICE_ROLE_KEY` when that isn't set. With neither, nothing is signed and nothing is accepted: there is no key in the code. Each is good for one kind of change to one target, in the version the person was shown (`revocation_epoch`, `policy_version`, `chain_hash`, or a hash of the mask, the notes or the batches), for 24 hours or until its request ends, once.
+
+| A press that | Gets |
+|---|---|
+| has no receipt, a changed or made-up one, another app's or another owner's | `bad_receipt` (403), the same answer for each |
+| comes too late | `expired` (410) |
+| sends a field its button doesn't take, or a member the card didn't offer | `bad_input` or `refused` (400) |
+| would do something permanent without `permanent: true` | `needs_second_press` (400) |
+| was made before | `used` (409) |
+| is about something that changed since the card was drawn | `stale` (409) |
+| comes from an app the person blocked meanwhile | the answer for a connection that can't answer, and no card |
+
+None of these changes anything, and each but the last comes with the card as it is now. The nonce goes into `memory.card_approval_use` in the transaction that makes the change, so two presses at once make one change, and a change that failed leaves its receipt unused. Members can only be `principal:`, `device:` and `role:` selectors the card listed. The change itself runs through the same functions as `/me`, with their locks and version checks.
+
+**Who gets a receipt.** A receipt goes only into `_meta["clyde/card"]` of a tool result, never into `content`. Receipts are given and taken only when all of these are true:
+
+- the caller signed in over OAuth (`oauth:<client id>`, from a token Supabase Auth verified). A computer's token and the runtime token never get one.
+- every callback the app registered is exactly one of Claude's or ChatGPT's own (`hostedCallback`): `https://claude.ai/api/mcp/auth_callback`, the same on `claude.com`, `https://chatgpt.com/connector_platform_oauth_redirect`, or `https://chatgpt.com/connector/oauth/<id>`. This list is separate from the hosts an app may sign in through. Any other app may sign in where it is allowed to, and gets no receipt. An app whose callbacks aren't known gets none either.
+- the call belongs to a chat that draws cards, and sends that chat's `Mcp-Session-Id`. A chat draws cards when its `initialize` declared the `io.modelcontextprotocol/ui` extension, or gave a client name that starts with `claude-ai`, `anthropic`, `openai-mcp` or `chatgpt` (`wantsUi`). A call with no session gets no buttons.
+- the person hasn't blocked the app. The change's own transaction looks again, under the lock a block takes, so a press that meets a block either finished before it or changes nothing (`blocked`, 403).
+
+Anyone else gets a card that says where the person can answer, with no button and no more about the request than the reply's text.
+
+The access card tells the chat app more than its agent could read by itself. It has every access group's name, topic tags, members, reason and who asked for it, and every computer and app with its name, agents, group tags, groups and whether it is blocked. The `access_group` tool's `list` gives a coding agent only the names of its own groups and proposals. Claude or ChatGPT, as a company's service, gets all of that whenever it draws the card. The cleanup card is narrower: a card's data passes through the chat app, so it never has a private note's title, a title that agent can't read, or the masked words, and the words of an erase go only to the app that asked for it.
+
+**The record.** Each answer on a card is written down with `actor = 'card'`: groups, computers and apps in `memory.grant_audit` (its `reason` names the app), and the rest in `memory.admin_audit` (`after.app`). `memory.card_approval_use` (migration `20261230000000_inchat_approval_cards.sql`) holds nonces and nothing about what was decided. It has forced row-level security, no request can change a row or delete one before its receipt expires, the redact sweep prunes the expired ones, and account deletion takes them all. It isn't in `/export` or `/me/export`. After a restore, the version in an old receipt is what refuses it.
+
+**In Orca**, the wall's **Approvals** tab lists the groups that wait and the requests to forget or erase, with approve and reject, and a second press for what can't be undone. It never uses this computer's token, and the server would refuse it. The person signs in there with the link from Clyde's email, pasted, and the plugin's worker calls `/me/access` and `/me/cleanup` as them. So an answer from Orca is on record as the person's own, as one from the website is (`owner` in `grant_audit` with the reason `Answered in Orca`, `admin` in `admin_audit`), and not as `card`.
+
+- The session is only in the worker's memory. It is in no file, in no Orca storage, in no log and in nothing the page gets. It ends when Orca does.
+- Its address is fixed to `https://heyclyde.me`.
+- Only the plugin's own page reaches it. The bot's `./desk answer` can't, no Clyde tool leads to it, and the worker takes an answer only for something the page was just shown, in that version.
+- Approvals are off while the plugin runs from a development folder.
+- Every member of a group shows, up to the 50 a group may have. A group with more says how many aren't shown and can't be approved.
+
 ## Dashboard
 
 ### `GET /overview`

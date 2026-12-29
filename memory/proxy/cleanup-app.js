@@ -7,7 +7,8 @@
 // Confirm sends the chain_hash of the preview it was drawn with. When anything in that preview changed since, the server refuses with
 // a 409: the page loads the current preview, says so, and waits. It never sends a request again by itself, not after a lost answer either.
 
-/** ui: { api(path, opts), esc(text), time(timestamp) }. api throws an Error with status and data on an answer that isn't ok. */
+/** ui: { api(path, opts), esc(text), time(timestamp), names }. api throws an Error with status and data on an answer that isn't ok.
+ * names is agentNames (agent-names.js). Without it an agent goes by the name it has. */
 export function cleanupClient(ui) {
   var esc = ui.esc, time = ui.time;
   var REQUESTS = "/me/cleanup";
@@ -70,14 +71,15 @@ export function cleanupClient(ui) {
   }
   function noteName(id, title, archived) {
     return (archived || !title ? "<strong>" + esc(title || "Archived note") + "</strong>" : '<a href="/entries/' + esc(encodeURIComponent(id)) + '">' + esc(title) + "</a>") +
-      ' <small class="cl-hint">' + esc(id) + "</small>";
+      ' <small class="cu-id">' + esc(id) + "</small>";
   }
   var words = function (spans) { return '<ul class="ac-chips" aria-label="Words">' + spans.map(function (s) { return '<li class="ac-chip"><span>' + esc(s) + "</span></li>"; }).join("") + "</ul>"; };
   var where = function (fields) { return (fields || []).map(function (f) { return f === "project_slug" ? "project name" : f === "artifacts" ? "files" : f; }).join(", "); };
-  /** An agent is written down as its computer or app and its own name: studio-mac|claude-studio. */
+  /** An agent is written down as its computer or app and its own name: studio-mac|claude-studio. An app is there by its id only. */
   function who(by) {
-    var s = String(by || "someone"), i = s.lastIndexOf("|");
-    return s === "owner" ? "you" : esc(i > 0 ? s.slice(i + 1) + " on " + s.slice(0, i) : s);
+    var s = String(by || "someone"), i = s.lastIndexOf("|"), at = s.slice(0, Math.max(i, 0)), name = s.slice(i + 1);
+    if (s === "owner") return "you";
+    return esc((ui.names ? ui.names([name]).text() : name) + (!at ? "" : /^oauth:/.test(at) ? " in a connected app" : " on " + at));
   }
   var asker = function (r) { return "Asked for by " + who(r.requested_by) + ", " + time(r.created_at) + (r.reason_code ? ". Reason: " + esc(r.reason_code) : ""); };
   function titleOf(r, n) {
@@ -145,9 +147,10 @@ export function cleanupClient(ui) {
       (v.id_slug_contains_span ? '<p class="app-banner app-banner--warn">The id of one of these notes has these words. An id never changes, so they stay in it.</p>' : "") +
       (v.quotes ? '<p class="app-banner app-banner--warn">' + esc(v.quotes) + "</p>" : "") +
       (forget ? "" : '<p class="app-banner app-banner--bad">Permanent. Nobody can bring this back, and neither can a backup restored into Clyde. Exports you downloaded before stay as they are.</p>') +
-      '<p class="cl-hint">You confirm exactly this preview, version <code class="cu-code" title="' + esc(v.chain_hash) + '">' + esc(String(v.chain_hash || "").slice(0, 12)) + "</code>.</p>" +
-      '<div class="app-actions">' + (forget ? button("Confirm", "confirm", send, "primary", "Confirm: " + title)
-        : twice("confirm:" + r.id, "Confirm", "confirm", send, title + " for good? This can't be undone.", "Erase for good", "Confirm: " + title)) + reject + "</div></article>";
+      '<p class="cl-hint">You confirm exactly what is listed here. If any of it changes first, nothing happens and you are shown the new list.</p>' +
+      '<details class="ac-more" data-keep="version:' + esc(r.id) + '"><summary>Technical details</summary><p class="cl-hint">This list is version <code class="cu-code" title="' + esc(v.chain_hash) + '">' + esc(String(v.chain_hash || "").slice(0, 12)) + "</code>.</p></details>" +
+      '<div class="app-actions">' + (forget ? button(title, "confirm", send, "primary", "Confirm: " + title)
+        : twice("confirm:" + r.id, title, "confirm", send, title + " for good? This can't be undone.", "Erase for good", "Confirm: " + title)) + reject + "</div></article>";
   }
   /** A confirmed redact that is still at it, or that stopped. */
   function working(r) {
@@ -165,8 +168,8 @@ export function cleanupClient(ui) {
     var gone = lost(), shas = gone.map(function (f) { return f.sha256; }), these = gone.length === 1 ? "it" : "them";
     if (gone.length) {
       return '<article class="cl-card app-grid ac-group ac-group--ask" id="archive"><div class="ac-head"><h3 class="cl-title-3">' + many(gone.length, "archived batch", "archived batches") + " can't be read</h3></div>" +
-        '<p class="ac-why">Each holds many archived notes. Nothing can be forgotten or erased until ' + (gone.length === 1 ? "it is" : "they are") + " readable again or deleted. If you have a backup, put " + these + " back from there first.</p>" +
-        rows(gone.map(function (f) { return row('<code class="cu-code">' + esc(f.sha256) + '</code> <small class="cl-hint">' + esc(FAULT[f.fault] || f.fault) + "</small>"); }), "batches") +
+        '<p class="ac-why">Each is a file holding many of your older notes. Nothing can be forgotten or erased until ' + (gone.length === 1 ? "it is" : "they are") + " readable again or deleted. If you have a backup, put " + these + " back from there first.</p>" +
+        '<details class="ac-more" data-keep="lost"><summary>Show which ones</summary>' + rows(gone.map(function (f) { return row('<code class="cu-code">' + esc(f.sha256) + '</code> <small class="cl-hint">' + esc(FAULT[f.fault] || f.fault) + "</small>"); }), "batches") + "</details>" +
         '<div class="app-actions">' + twice("archive", "Delete what can't be read", "quarantine", { batches: shas.join(" ") }, "Delete " + many(gone.length, "archived batch", "archived batches") + " for good? Whatever notes " + (gone.length === 1 ? "it holds" : "they hold") + " are lost.", "Delete for good") + "</div></article>";
     }
     if (faults.length) return '<p class="app-banner app-banner--warn">File storage isn\'t answering, so archived notes can\'t be read now. Reload the page in a few minutes.</p>';

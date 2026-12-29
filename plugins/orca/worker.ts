@@ -16,14 +16,15 @@ import { sheetPath } from "./core/prompt.ts";
 import { checkouts, cloneRepo, homeless, reposOf } from "./core/repos.ts";
 import { type Ask, codeOf, openList, serve } from "./core/relay.ts";
 import { justAnswered, needOf, questionKey, REPLY, replyMessage, stampNow, stillAsked, unanswered, type Waits } from "./core/need.ts";
+import { connectOwner, type Owner, type OwnerAnswer } from "./core/owner.ts";
 import { type Answer, type Answers, type File, hides, planVersion, readFile } from "./core/sheet.ts";
 import { carryOn, findChats, findStarts, MOVED_ON, readBoard, readChats, start } from "./core/start.ts";
-import type { BotsData, SheetData, WallData } from "./core/views.ts";
+import type { ApprovalsData, BotsData, SheetData, WallData } from "./core/views.ts";
 import { bare, canCarryOn, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, repoIn, stampOf, wallOf } from "./core/wall.ts";
 
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
 export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
-type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web; clone?: (slug: string) => Promise<unknown> };
+type Parts = { clyde: Clyde; orca: Orca; home: Home; owner?: Owner; web?: Web; clone?: (slug: string) => Promise<unknown>; /** The folder this plugin runs from. */ folder?: string };
 
 const LOCAL = new Set(["127.0.0.1", "localhost"]);
 const browser: Web = {
@@ -49,13 +50,26 @@ const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handl
 /** Ends every answer the bot gives, so the chat knows who pressed. */
 const FOR_THEM = "\n\n(Clyde's bot answered this for the person, who told it to handle this quest.)";
 
-export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser, clone = cloneRepo }: Parts) {
+export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, owner = connectOwner(), web = browser, clone = cloneRepo, folder = import.meta.dirname }: Parts) {
   /** Clones that run, as null, and the ones that failed, with why. */
   const clones = new Map<string, string | null>();
   const must = async (args: string[], timeoutMs?: number) => {
     const reply = await cli(args, timeoutMs);
     if (!reply.ok) throw new Error(reply.error);
     return reply.result;
+  };
+  let isInstalled = false;
+  /** Approvals are on only in an installed plugin. Anything but a clear answer from `orca plugin list` counts as a development folder. The list
+   * may also hold another publisher's plugin with this one's id, so the folder this runs from says which entry is Clyde's own. */
+  const installed = async () => {
+    if (isInstalled) return;
+    const { id, name } = JSON.parse(readFileSync(join(import.meta.dirname, "orca-plugin.json"), "utf8")) as { id: string; name: string };
+    type Listed = { pluginKey: string; name?: string; isDev?: boolean; source?: { contentHash?: string } };
+    const listed = ((await must(["plugin", "list"])).plugins as Listed[] | undefined)?.filter((p) => p.pluginKey.endsWith(`.${id}`)) ?? [];
+    const own = listed.some((p) => p.isDev === false && p.pluginKey === basename(dirname(folder)) && p.source?.contentHash === basename(folder));
+    const another = (p: Listed) => own && p.isDev === true && typeof p.name === "string" && p.name !== name;
+    if (!listed.length || !listed.every((p) => p.isDev === false || another(p))) throw new Error("Approvals are off while Clyde runs from a development folder. Install the plugin, or answer at heyclyde.me/access and heyclyde.me/cleanup.");
+    isInstalled = true;
   };
   /** A name or id from the page, never something the CLI would read as a flag. */
   const plainWord = (v: unknown, label: string) => {
@@ -355,6 +369,29 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     },
     async "bot.setup"() {
       return { said: await setup({ orca: cli, home }, "Clyde") };
+    },
+    /** What only the person may decide. Their own sign-in answers it, never this computer's token (owner.ts), and only in an installed plugin. */
+    async "approvals.read"(): Promise<ApprovalsData> {
+      await installed();
+      return await owner.read();
+    },
+    async "approvals.send"({ email }: { email?: unknown }) {
+      await installed();
+      await owner.send(email);
+      return {};
+    },
+    async "approvals.enter"({ words }: { words?: unknown }) {
+      await installed();
+      await owner.enter(words);
+      return {};
+    },
+    async "approvals.out"() {
+      await owner.out();
+      return {};
+    },
+    async "approvals.answer"({ id, version, yes, sure }: OwnerAnswer) {
+      await installed();
+      return await owner.answer({ id, version, yes: yes === true, sure: sure === true });
     },
     async "bots.read"(): Promise<BotsData> {
       return await readBots({ clyde, orca: cli, home });

@@ -49,12 +49,37 @@ const INVOKING: Record<string, [string, string]> = {
   list_quests: ["Reading the quest board", "Read the quest board"], post_quest: ["Posting the quest", "Posted the quest"],
   claim_quest: ["Claiming the quest", "Claimed the quest"], update_quest: ["Updating the quest", "Updated the quest"],
   complete_quest: ["Completing the quest", "Completed the quest"], abandon_quest: ["Letting the quest go", "Let the quest go"],
-  register_agent: ["Registering", "Registered"],
+  register_agent: ["Registering", "Registered"], access_group: ["Checking access groups", "Checked access groups"],
+  amnestics: ["Masking words", "Masked words"], forget: ["Preparing the request", "Ready for your answer"], redact: ["Preparing the request", "Ready for your answer"],
 };
 
-/** The tool list a card-rendering client sees: the same tools, with a card linked in _meta. */
-export function uiTools<T extends { name: string }>(tools: T[]): (T & { _meta?: Record<string, unknown> })[] {
-  return tools.map((t) => {
+/** What only a card calls (visibility app): a host that draws cards keeps these from the model. They are listed for a card-rendering client
+ * and nobody else. Listing one gives nothing away: a change takes a receipt, which only a card is handed (approvals.ts). */
+export const APP_TOOLS = [
+  {
+    name: "card_view", title: "Refresh a Clyde card",
+    description: "For Clyde's own cards: reads the access or cleanup card again.",
+    inputSchema: { type: "object", required: ["card"], properties: { card: { type: "string", enum: ["access", "cleanup"] }, id: { type: "string" } } },
+    annotations: { title: "Refresh a Clyde card", readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "card_approval", title: "Answer on a Clyde card",
+    description: "For the buttons of Clyde's own cards: does the one thing the person pressed. It takes the signed receipt of that button, which works once.",
+    inputSchema: {
+      type: "object", required: ["card", "approval_receipt"],
+      properties: {
+        card: { type: "string", enum: ["access", "cleanup"] }, approval_receipt: { type: "string" }, permanent: { type: "boolean" },
+        members: { type: "array", items: { type: "string" } }, role_tags: { type: "array", items: { type: "string" } },
+      },
+    },
+    annotations: { title: "Answer on a Clyde card", readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+].map((t) => ({ ...t, _meta: { ui: { visibility: ["app"] }, "openai/visibility": "private", "openai/widgetAccessible": true } }));
+export const isAppTool = (name: unknown) => APP_TOOLS.some((t) => t.name === name);
+
+/** The tool list a card-rendering client sees: the same tools, with a card linked in _meta, and the ones only a card calls. */
+export function uiTools<T extends { name: string }>(tools: T[]): ((T | typeof APP_TOOLS[number]) & { _meta?: Record<string, unknown> })[] {
+  const own = tools.map((t) => {
     const card = CARD_OF[t.name];
     if (!card) return t;
     const uri = uriOf(card);
@@ -67,6 +92,7 @@ export function uiTools<T extends { name: string }>(tools: T[]): (T & { _meta?: 
       },
     };
   });
+  return [...own, ...APP_TOOLS];
 }
 
 /** The cards as MCP resources. */

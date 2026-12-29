@@ -68,7 +68,7 @@ export function fakeClyde(quests: Quest[], now = () => Date.now()) {
 
 export function fakeOrca(answers: { repos?: { id: string; path: string }[]; launch?: () => Reply; create?: (args: string[]) => Reply; send?: (args: string[]) => Reply | Promise<Reply> } = {}) {
   const calls: string[][] = [], agents: { orcaSessionId: string; kind: string; state: string; worktreeId: string; lastAssistantMessage?: string }[] = [], automations: { id: string; name: string }[] = [];
-  const plugins = [{ pluginKey: "local.other", version: "1.0.0", status: "running" }, { pluginKey: "someone.clyde", version: "9.9.9", status: "running" }];
+  const plugins: { pluginKey: string; name?: string; version: string; status: string; isDev: boolean }[] = [{ pluginKey: "local.other", version: "1.0.0", status: "running", isDev: false }, { pluginKey: "someone.clyde", version: "9.9.9", status: "running", isDev: false }];
   const flag = (args: string[], name: string) => args[args.indexOf(name) + 1];
   const orca: Orca = async (args) => {
     calls.push(args);

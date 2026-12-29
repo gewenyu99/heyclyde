@@ -1,5 +1,5 @@
 /**
- * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 21 global ones and the 46 an owner holds, and
+ * Tier 3 support for R48 to R50 (#53 to #55): Clyde's tables, split into the 21 global ones and the 47 an owner holds, and
  * SQL that writes one row into every owned table for whoever memory.owner names. The SQL never names owner_id except on the
  * four billing tables whose key always was the owner, so it runs both before the tenancy migration (to check its backfill)
  * and after it (where each row's owner comes from memory.owner).
@@ -26,11 +26,13 @@ export const OWNED_TABLES = [
   // Amnestics, forget and redact (20261229120000).
   'amnestic_mask', 'cleanup_request', 'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'forgotten_entry', 'owner_cache_epoch',
   'pending_storage_delete', 'redact_job', 'redact_tombstone',
+  // Nonces of the chat card receipts that were used (20261230000000).
+  'card_approval_use',
 ]
 
 /** Owned tables no export carries: what the server works out again from the others, and requests that are still open. */
 export const NOT_EXPORTED = ['cleanup_request', 'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'owner_cache_epoch',
-  'pending_storage_delete', 'redact_job']
+  'pending_storage_delete', 'redact_job', 'card_approval_use']
 
 export const VIEWS = ['entry_agent_current', 'entry_agent_live', 'entry_current', 'unanswered_recall', 'entries_overview', 'links_readable', 'recalls_recent', 'events_recent']
 
@@ -99,12 +101,15 @@ begin
     insert into memory.pending_storage_delete (sha256) values (${sha(5)});
     insert into memory.owner_cache_epoch default values on conflict do nothing;
   end if;
+  if to_regclass('memory.card_approval_use') is not null then
+    insert into memory.card_approval_use (jti, kind, expires_at) values (gen_random_uuid(), 'forget_confirm', now() + interval '1 day');
+  end if;
 end $seed$;`
 }
 
 /** Owned tables made after the tenancy migration, which R48's backfill never saw. */
 export const AFTER_TENANCY = ['access_group', 'entry_access_policy', 'entry_grant', 'principal_policy', 'grant_audit', 'amnestic_mask', 'cleanup_request',
-  'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'forgotten_entry', 'owner_cache_epoch', 'pending_storage_delete', 'redact_job', 'redact_tombstone']
+  'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'forgotten_entry', 'owner_cache_epoch', 'pending_storage_delete', 'redact_job', 'redact_tombstone', 'card_approval_use']
 
 /** A statement that counts each owned table's rows: total, null owners, and the rows of owner a and of owner b. */
 export function countsBy(a = '', b = '', withOwner = true, tables = OWNED_TABLES): string {
