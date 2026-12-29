@@ -11,7 +11,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { jwt } from './auth.ts'
 import { bearer, bedFor, idOf, marker, nonce, note, sha256 } from './bed.ts'
-import { exec, reapplyHardening, resetDatabase, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
+import { background, exec, reapplyHardening, resetDatabase, SKIP, sql, startRealMemory, startSibling, stateNow, timed, type RealMemory } from './server.ts'
 import { WEN_ID } from './tenants.ts'
 
 let memory: RealMemory
@@ -324,12 +324,24 @@ test("a replacement keeps the old note's readers: no agent opens a restricted no
 
 // ------------------------------------------------------------------------------------------------------ the open doors
 
+/** POST /entries, for tests the write's own deadline is no part of. A 503 says the write was slower than that and nothing about the note,
+ * so it fails the test there and then, with what the write was waiting for. It is never sent again. */
+async function entries(token: string, body: Record<string, unknown>) {
+  const { result: r, ms, stood } = await timed(() => bed.call('POST', '/entries', bearer(token), body))
+  if (r.status === 503) {
+    const state = stateNow()
+    assert.fail([`POST /entries answered 503 after ${ms} ms, of which this process itself stood still for ${stood} ms: ${r.text}`,
+      `headers: ${JSON.stringify(r.headers)}`, state, `the function's log ends: ${memory.log!().slice(-1500)}`].join('\n'))
+  }
+  return r
+}
+
 test('POST /entries is held to what its caller may read', { skip: SKIP }, async () => {
   const w = world('http'), a = await w.agent('au')
   w.group('evals', is(a))
   const id = idOf(ok(await a.send('remember', note(`Rubric ${nonce()}`, { readers: 'evals' }))))
   const other = w.computer()
-  const write = (extra: Record<string, unknown>) => bed.call('POST', '/entries', bearer(other.token), {
+  const write = (extra: Record<string, unknown>) => entries(other.token, {
     ...note(`Try ${nonce()}`), evidence_kind: 'summary', authority: 'draft', sensitivity: 'normal', lang: 'en', scope: 'global', links: [], supersedes: [], ...extra })
   assert.equal((await write({})).status, 200, 'the payload is a good one')
   for (const field of [{ supersedes: ['<ID>'] }, { links: [{ type: 'relates', to: '<ID>' }] }, { project: '<ID>' }]) {
@@ -339,6 +351,35 @@ test('POST /entries is held to what its caller may read', { skip: SKIP }, async 
     assert.equal(masked(hidden.text, id), masked(none.text, `${id}x`))
   }
   assert.equal(w.one(`select count(*)::int as n from memory.link where owner_id = $owner and dst = '${id}'`).n, 0)
+})
+
+test('a write past its deadline is answered on time wherever it waits, and the log says where', { skip: SKIP }, async () => {
+  const w = world('late'), box = w.computer(), secret = marker()
+  const payload = { ...note(`Late ${secret}`), evidence_kind: 'summary', authority: 'draft', sensitivity: 'normal', lang: 'en', scope: 'global', links: [], supersedes: [] }
+  const from = memory.log!().length
+  // What the caller may read is the write's first question, and it reads this table. The lock stays until the answer is in, so an
+  // answer that waits for the lookup never comes with it held: the lookup gives up on the lock first, and that is no 503.
+  const holder = background(`begin; lock table memory.access_group in access exclusive mode; select pg_sleep(60); commit;`)
+  const holds = `from pg_locks where relation = 'memory.access_group'::regclass and mode = 'AccessExclusiveLock' and granted`
+  for (const end = Date.now() + 10_000; !sql(`select 1 ${holds}`).length;) assert.ok(Date.now() < end, 'the lock is taken')
+  let r
+  try {
+    r = await bed.call('POST', '/entries', bearer(box.token), payload)
+  } finally {
+    sql(`select pg_terminate_backend(pid) ${holds}`)
+    await holder.done
+  }
+  assert.equal(r.status, 503, r.text)
+  assert.match(r.text, /retry the same entry/)
+  const line = memory.log!().slice(from).split('\n').find((l) => l.includes('POST /entries')) ?? ''
+  assert.match(line, /after \d+ ms.*waiting on \{"write_scope":\d+/, `the log says: ${memory.log!().slice(from)}`)
+  assert.ok(!line.includes(secret), line)
+  // It went on, and landed once.
+  const landed = () => w.one(`select count(*)::int as n from memory.entry where owner_id = $owner and title = '${payload.title}'`).n
+  for (const end = Date.now() + 5000; !landed() && Date.now() < end;) await new Promise((done) => setTimeout(done, 50))
+  const again = await entries(box.token, payload)
+  assert.equal(again.status, 200, again.text)
+  assert.equal(landed(), 1)
 })
 
 test('an agent that never registered is held to the realm, project and computer walls', { skip: SKIP }, async () => {
@@ -714,7 +755,7 @@ test("what a restricted archived note held can't be reopened by writing under it
 test("POST /entries with the runtime token can't take the id of an archived note", { skip: SKIP }, async () => {
   const word = marker(), id = `obs-held-${nonce()}`
   const entry = (title: string) => ({ ...note(title, { body: `${title} body.` }), id, evidence_kind: 'summary', authority: 'draft', sensitivity: 'normal', lang: 'en', scope: 'global', project: 'proj-tea', source: { id: 'src-a' }, links: [], supersedes: [] })
-  const write = (title: string) => bed.call('POST', '/entries', bearer(memory.runtimeToken), entry(title))
+  const write = (title: string) => entries(memory.runtimeToken, entry(title))
   const first = await write(`Held ${word}`)
   assert.equal(first.status, 200, first.text)
   await archive(WEN_ID, [id])

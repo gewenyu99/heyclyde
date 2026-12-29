@@ -6,10 +6,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 type Span = { ms: number; open: number; since: number };
 const clock = new AsyncLocalStorage<Map<string, Span>>();
 
-/** Runs `work` with a fresh clock. It is handed a function that gives each stage's whole milliseconds so far. */
-export function staged<T>(work: (times: () => Record<string, number>) => Promise<T>): Promise<T> {
+/** Runs `work` with a fresh clock. It is handed a function that gives each stage's whole milliseconds so far, and one that gives the
+ * stages still running, with how long each has been. */
+export function staged<T>(work: (times: () => Record<string, number>, running: () => Record<string, number>) => Promise<T>): Promise<T> {
   const spans = new Map<string, Span>();
-  return clock.run(spans, () => work(() => Object.fromEntries([...spans].map(([name, s]) => [name, Math.round(s.ms)]))));
+  return clock.run(spans, () =>
+    work(
+      () => Object.fromEntries([...spans].map(([name, s]) => [name, Math.round(s.ms)])),
+      () => Object.fromEntries([...spans].filter(([, s]) => s.open).map(([name, s]) => [name, Math.round(performance.now() - s.since)])),
+    ));
 }
 
 /** Runs `work` and adds how long it took to the stage, whether it returned or threw. */

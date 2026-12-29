@@ -157,6 +157,21 @@ Deno.test('R87 stages add up repeats, count an overlap once and keep a failed st
   assert.equal(await stage('outside', async () => 1), 1, 'outside a recall a stage only runs its work')
 })
 
+Deno.test('a clock names the stages still running and how long each has been, and only those', async () => {
+  await staged(async (times: () => Record<string, number>, running: () => Record<string, number>) => {
+    assert.deepEqual(running(), {})
+    await stage('over', () => sleep(20))
+    const open = stage('open', () => sleep(60))
+    await sleep(30)
+    const now = running()
+    assert.deepEqual(Object.keys(now), ['open'])
+    assert.ok(now.open >= 25 && Number.isInteger(now.open), `open ${now.open}`)
+    assert.equal(times().open, 0, 'its time counts once it ends')
+    await open
+    assert.deepEqual(running(), {})
+  })
+})
+
 Deno.test('R87 stages.ts reads no database', async () => {
   const source = await Deno.readTextFile(STAGES)
   const imports = [...source.matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].map((m) => m[1])

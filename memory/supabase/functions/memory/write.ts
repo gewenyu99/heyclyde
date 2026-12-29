@@ -20,6 +20,7 @@ import {
 } from "./permissions.ts";
 import { forgetGraph } from "./search.ts";
 import { nearDuplicate } from "./neardup.ts";
+import { stage } from "./stages.ts";
 import { archivedAlready } from "./archive.ts";
 import {
   AGENT_NAME,
@@ -771,14 +772,14 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   e.readersGroup = origin?.readersGroup;
   // R16: a resend answers as the first send did, near-duplicate line included.
   const similarTo = () => caller === "agent" && !e.supersedes.length && origin?.nearDup !== false
-    ? nearDuplicate(e.id, origin?.agentScope ?? null) : Promise.resolve(null);
-  await withheld(sql, e.id);
-  if (await landed(sql, e)) {
+    ? stage("write_similar", () => nearDuplicate(e.id, origin?.agentScope ?? null)) : Promise.resolve(null);
+  await stage("write_lookup", () => withheld(sql, e.id));
+  if (await stage("write_lookup", () => landed(sql, e))) {
     return { id: e.id, blobs: await blobsOf(e.id), embedded: false, trimmed: e.trimmed ?? null, similar: await similarTo(), readers: e.readers as string | null };
   }
   // One nobody restricted has no policy, only its record. The ids are kept in memory once read, so this is one small query.
   // With a batch missing nobody knows whether the note is in it, restricted, so nothing is written until it can be read again.
-  if (await archivedAlready(sql, e.id)) throw archived(e.id);
+  if (await stage("write_archive", () => archivedAlready(sql, e.id))) throw archived(e.id);
   let sessionRepo: string | null = origin?.repo ?? null;
   if (sessionRepo === null && origin?.session) {
     const [sess] = await sql`select repo from memory.mcp_session
@@ -811,8 +812,8 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   const titleOnly = e.sensitivity === "private" || e.sensitivity === "confidential";
   let why: string | null;
   try {
-    why = await screen(titleOnly ? e.title
-      : [e.title, e.body, e.evidence, ...e.blobs.map((b: Row) => (b.text ?? "").slice(0, 4000))].join("\n\n"));
+    why = await stage("write_judge", () => screen(titleOnly ? e.title
+      : [e.title, e.body, e.evidence, ...e.blobs.map((b: Row) => (b.text ?? "").slice(0, 4000))].join("\n\n")));
   } catch (err) {
     if (err instanceof OverBudget) throw new Refused(`memory won't take new notes this month: ${err.message}.`);
     throw new Refused(`memory couldn't screen this note right now (${(err as Error).message.slice(0, 80)}), so it wrote nothing. Try again later.`);
@@ -856,7 +857,7 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
       sent.push(b);
     }
     try {
-      await sql.begin(async (tx) => {
+      await stage("write_save", () => sql.begin(async (tx) => {
         if (await landed(tx, e)) return;
         await ensureNotesProject(tx, e);
         await check(tx, e, origin?.agentScope ?? null);
@@ -869,7 +870,7 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
         }
         await settle(tx);
         if (!(await insert(tx, e))) throw new Retry();
-      });
+      }));
     } catch (err) {
       if (!(err instanceof Retry)) throw err;
       // A send of the same payload committed between the lookup and the insert. Answer with its entry.

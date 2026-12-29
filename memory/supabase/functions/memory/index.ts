@@ -22,6 +22,7 @@ import * as quests from "./quests.ts";
 import { unregisteredScope } from "./access.ts";
 import * as store from "./blobs.ts";
 import { sweep } from "./redact-sweep.ts";
+import { stage, staged } from "./stages.ts";
 import { CLIENT_VERSION, clientStatus, fromClydeHook, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
 import type { EntryFilter } from "./permissions.ts";
@@ -120,13 +121,22 @@ async function httpRemember(req: Request, who: Principal) {
   if (full) return json({ error: full }, 402);
   await limits.charge(who.entitlement, "remembers_month");
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const from = performance.now();
   const deadline = new Promise<"late">((resolve) => timer = setTimeout(() => resolve("late"), WRITE_DEADLINE_MS));
+  let where = () => "";
   try {
-    const write = remember(payload, who.role === "runtime" ? "runtime" : "agent", "agent", who.device ?? who.role,
-      { agent: "http", context: null, session: null, agentScope: await httpScope(who), full: (tx) => limits.entriesFull(who.entitlement, payload, tx) });
+    // Everything the write waits for is inside it, what its caller may read included, so the deadline holds for all of it.
+    const write = staged(async (times, running) => {
+      where = () => `waiting on ${JSON.stringify(running())}, so far ${JSON.stringify(times())}`;
+      const agentScope = await stage("write_scope", () => httpScope(who));
+      return await remember(payload, who.role === "runtime" ? "runtime" : "agent", "agent", who.device ?? who.role,
+        { agent: "http", context: null, session: null, agentScope, full: (tx) => limits.entriesFull(who.entitlement, payload, tx) });
+    });
     const result = await Promise.race([write, deadline]);
     // The write goes on, and commits with this request's transaction, so a retry of the same entry finds it (R49).
     if (result === "late") {
+      // Far more than the deadline means this process itself stood still. Stage names and times only: nothing of the note.
+      console.warn(`POST /entries: no answer from the write after ${Math.round(performance.now() - from)} ms (its deadline is ${WRITE_DEADLINE_MS}), ${where()}`);
       hold(write);
       return json({ error: "write temporarily unavailable; retry the same entry" }, 503);
     }
