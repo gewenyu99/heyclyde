@@ -53,6 +53,10 @@ export const NEVER_SHIPPED: Record<string, string[]> = {
   // placeholder tokens, 8a85… with the first components.css). The branch reached main before any deploy, which shipped
   // ed27… first.
   '20261115.2': ['558ff788dd3c921c129b59dc9e6b5ca8cda51738a5fd01c26bf4e4257b96e6bf', '8a8599305cbb8fd36244b9b6237ce6b29eb054846f6bab79b028ed97be4a7d45'],
+  // Pinned while access groups were hardened and amnestics, forget and redact were built, on two branches that each used
+  // 20261228 and reached main together, as 20261229.1. Production went from 20261223.1 straight to that.
+  '20261228.1': ['05a17d14ff51a9eee4e91d7ae5f66b6c6426fe4fe7c08e3b54e8f67d7ae36108', 'd91cc6572b8d67d5a99c29fedd904f5f2b6143e1915e58b1be247c38046d427b'],
+  '20261228.2': ['f67e08562fca13541e9fd4e4bb6f116c4f72443fa68ee9497f14f2aafe05afe2'],
 }
 
 /** What is wrong with the pin, as sentences. Empty when the surface, its version and the history agree. */
