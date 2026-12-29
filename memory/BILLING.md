@@ -166,6 +166,33 @@ Approving then works for any confirmed user. Turning `open_signup` off stops new
 
 An account without a seat asks for one again at each sign-in check, so raising `seats` reaches them when they come back. Without a seat or a plan they can still read, export and delete what's theirs, and redeem an invite.
 
+### Only the owner (owner_only)
+
+`memory.setting owner_only` keeps everyone but the owner out for a while. Turning off `open_signup` only stops new people, and this stops the ones already in too. Only the exact word `on` turns it on. No row, `off`, `ON`, `true` and an empty value all leave it off.
+
+On:
+
+```sql
+insert into memory.setting (name, value) values ('owner_only', 'on') on conflict (name) do update set value = 'on' returning name, value;
+```
+
+Off:
+
+```sql
+update memory.setting set value = 'off' where name = 'owner_only' returning name, value;
+```
+
+- **How fast.** Each running server reads the setting at most once a minute, so on and off each take up to 60 seconds. Wait 61 before checking. Nothing needs a deploy or a restart.
+- **Who stays in.** Only the account whose id is the setting `owner_id`, with its computers, apps and website sign-in. It doesn't go by plan, so another account on plan `owner`, such as the store reviewer's, is kept out. Clyde's own runtime, console, research, backup and cron credentials keep working. With no `owner_id` set, no account gets in.
+- **What everyone else gets.** 503 with `Retry-After: 300` and "Clyde is closed for a check right now. Nothing you saved is lost. Try again later." That holds for apps, computers, hooks, the website, export, account deletion, invites, the installer and every sign-in. No sign-in email goes out. Nobody is signed out, so the same tokens work again once it's off.
+- **MCP apps** still connect and list their tools. A tool call gets the 503, and a batch with a tool call in it gets that one 503 for the whole batch.
+- **Computers with no owner.** A `memory.device` row whose `owner_id` is empty is refused too. Set it before turning this on if the owner still uses one.
+- **What stays.** Nothing of anyone's is deleted. Background jobs, billing webhooks and `/billing/lapse` carry on.
+
+Some things outlast the minute. A signed download link already handed out works until it expires, 10 minutes after it was made. An export already streaming runs to its end. A signed upload link keeps its own time limit, and it can only write.
+
+Turn it off, and wait the minute, before going back to a version of the function from before this setting. That version doesn't read it, so everyone would be let in at once.
+
 Counters (`memory.usage`, `memory.burst`, `memory.openai_usage`) are written outside the request's own transaction, so nobody waits in line behind a row while a model answers (R92). A call that fails after it was counted stays counted.
 
 ## Checkout

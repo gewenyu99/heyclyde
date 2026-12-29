@@ -4,7 +4,7 @@
 // stored, so a database read never yields a token.
 import { blockedOrigin, entitled, forget, geoOf, refusal, refusal451, type Verdict } from "./billing/entitlement.ts";
 import { isWebhook } from "./billing/index.ts";
-import { root, root as sql, secret, setting } from "./db.ts";
+import { root, root as sql, secret, setting, wen } from "./db.ts";
 import { sha256 } from "./embed.ts";
 import { resourceMetadataUrl } from "./oauth.ts";
 import { reportable } from "./version.ts";
@@ -30,6 +30,8 @@ export type Principal = {
   /** For an MCP client whose plan isn't open: the 402 or 451 its tools/call gets. initialize and tools/list still work, so
    * the client connects and can show why. */
   denied?: Response;
+  /** Set while owner_only is on and this isn't the owner: authenticate refuses it. */
+  shutOut?: boolean;
   /** The Server-Timing entry of the entitlement check. */
   timing?: string;
 };
@@ -163,18 +165,19 @@ async function resolve(kind: Kind, token: string, seen: Seen, req?: Request): Pr
       if (!claims?.client_id) return null;
       const cid = String(claims.client_id);
       const uid = UUID.test(String(claims.sub ?? "")) ? String(claims.sub).toLowerCase() : null;
+      const out = Boolean(claims._shut) || await shutOut(uid);
       if (uid) {
         const [acc] = await sql`select to_jsonb(a)->'oauth_apps' as apps from memory.account a where a.owner_id = ${uid}::uuid`;
         const apps = acc?.apps as Record<string, { revoked_at?: string | null }> | null | undefined;
         if (apps?.[cid]?.revoked_at) return null;
-        if (apps !== null && apps !== undefined && !apps[cid]) {
+        if (!out && apps !== null && apps !== undefined && !apps[cid]) {
           const cname = typeof claims.client_name === "string" && claims.client_name.trim() ? claims.client_name.trim() : cid;
           const entry = { id: cid, name: cname, granted_at: new Date().toISOString(), revoked_at: null };
           await sql`update memory.account set oauth_apps = coalesce(oauth_apps, '{}'::jsonb) || ${sql.json({ [cid]: entry })}
             where owner_id = ${uid}::uuid`.catch(() => {});
         }
       }
-      return { role: "device", device: `oauth:${cid}`, hooks: "metadata", ...(uid ? { owner: uid } : {}) };
+      return { role: "device", device: `oauth:${cid}`, hooks: "metadata", ...(uid ? { owner: uid } : {}), ...(out ? { shutOut: true } : {}) };
     }
     // A computer's token lapses after 90 days unused. Rerunning the installer signs it in again.
     // What a hook reports rides on the same write, so every computer's version is on its row.
@@ -197,7 +200,8 @@ async function resolve(kind: Kind, token: string, seen: Seen, req?: Request): Pr
   // Only a verified sign-in of the owner's own mints a device token or reads /me, never an unconfirmed or OAuth token.
   if (kind === "owner") {
     const claims = await ownerOf(token, req);
-    return claims && !claims.client_id && claims._confirmed ? { role: "owner", ...(claims.sub ? { owner: String(claims.sub) } : {}) } : null;
+    return claims && !claims.client_id && claims._confirmed
+      ? { role: "owner", ...(claims.sub ? { owner: String(claims.sub) } : {}), ...(claims._shut ? { shutOut: true } : {}) } : null;
   }
   return null;
 }
@@ -232,14 +236,39 @@ export async function entitlementOf(owner: string): Promise<Verdict> {
   return await entitled(owner);
 }
 
-/** Whether an email is on memory's allowlist. Only those emails sign in to connect a computer. */
+/** What everyone but the owner hears while owner_only is on. A 503, never a 401 or a closed sign-up, so nobody is signed out. */
+export const CHECKING = "Clyde is closed for a check right now. Nothing you saved is lost. Try again later.";
+export const CHECKING_RETRY = { "retry-after": "300" };
+export const checking = () => json({ error: CHECKING }, 503, CHECKING_RETRY);
+
+/** Whether only the owner may use Clyde for now: the setting owner_only, and only the exact word on. */
+export const shut = async () => (await setting("owner_only")) === "on";
+
+/** Whether this is the owner's own user id (setting owner_id). It never goes by plan, since the reviewer account is on plan
+ * owner too. With no owner_id set, nobody is the owner. */
+export async function isOwner(id: unknown) {
+  const owner = (await wen()).toLowerCase();
+  return UUID.test(owner) && String(id ?? "").toLowerCase() === owner;
+}
+
+/** Whether owner_only keeps this user id out. No id at all is kept out too. */
+export const shutOut = async (id: unknown) => await shut() && !(await isOwner(id));
+
+/** Whether an email is on memory's allowlist. Only those emails sign in to connect a computer. While owner_only is on, only the
+ * owner's own confirmed address is. */
 export async function allowed(email: string) {
+  if (await shut()) {
+    const owner = await wen();
+    return UUID.test(owner) && (await sql`select 1 from memory.account where owner_id = ${owner}::uuid and email_confirmed
+      and lower(email) = ${email.trim().toLowerCase()}`).length > 0;
+  }
   return (await sql`select 1 from memory.allowed_email where email = ${email.trim().toLowerCase()}`).length > 0;
 }
 
 /** Whether an email may sign in while sign-up is closed (R93): it's on the allowlist, or its account was confirmed while
- * sign-up was open. Closing sign-up stops new people, not the ones already in. */
+ * sign-up was open. Closing sign-up stops new people, not the ones already in. While owner_only is on, only the owner may. */
 export async function welcome(email: string) {
+  if (await shut()) return await allowed(email);
   return await allowed(email) ||
     (await sql`select 1 from memory.account where email = ${email.trim().toLowerCase()} and email_confirmed limit 1`).length > 0;
 }
@@ -280,8 +309,8 @@ export function forgetOwners() {
 }
 
 /** Whether anyone may sign in (R38), not just allowlisted emails. Off until tenancy (R25) gives each owner their own
- * memory: with it off, sign-in is exactly as before, so billing stays dormant. */
-export const openSignup = async () => (await setting("open_signup")) === "on";
+ * memory: with it off, sign-in is exactly as before, so billing stays dormant. Nobody new gets in while owner_only is on. */
+export const openSignup = async () => !(await shut()) && (await setting("open_signup")) === "on";
 
 /** Supabase Auth didn't answer, or said it can't right now. The caller's sign-in may be fine, so nobody is told to sign in
  * again and nothing is kept (R94). */
@@ -321,9 +350,12 @@ async function ownerOf(jwt: string, req?: Request) {
   }
   const user = r.ok ? await r.json() : null;
   const confirmed = Boolean(user?.email && user.email_confirmed_at);
-  const ok = Boolean(user?.email) && (await openSignup() || (confirmed && await welcome(user.email)));
   // Supabase Auth's user ids are uuids. Anything else has no owner, and can't get in with sign-in open.
   const id = UUID.test(String(user?.id ?? "")) ? String(user.id).toLowerCase() : null;
+  const closed = await shut();
+  // A good sign-in that owner_only keeps out: authenticate refuses it, and nothing about it is written or kept.
+  if (closed && user?.email && !(await isOwner(id))) return { ...claimsOf(jwt), sub: id, _confirmed: confirmed, _shut: true };
+  const ok = Boolean(user?.email) && (closed || await openSignup() || (confirmed && await welcome(user.email)));
   // Redeeming an invite asks for no free seat: the invite brings a plan, and a seat once given stays spent. A valid one lets
   // a new person in while sign-up is closed.
   const redeems = req?.method === "POST" && new URL(req.url).pathname.endsWith("/me/invite/redeem");
@@ -344,7 +376,7 @@ const json = (body: unknown, status: number, headers: Record<string, string> = {
   Response.json(body, { status, headers });
 
 /** The principal, or the response that refuses it: 401 for a wrong or missing token, 429 while the address is locked
- * out, 503 while the console has no admin token. */
+ * out, 503 while the console has no admin token or owner_only keeps this person out. */
 export async function authenticate(req: Request, path: string): Promise<Principal | Response> {
   const kind = credentialFor(path);
   // A webhook proves itself with its provider's signature, which billing/webhooks.ts checks.
@@ -390,6 +422,14 @@ export async function authenticate(req: Request, path: string): Promise<Principa
     const challenge: Record<string, string> = path.startsWith("/mcp")
       ? { "www-authenticate": `Bearer resource_metadata="${resourceMetadataUrl(await baseOf(req))}"` } : {};
     return json({ error: "unauthorized" }, 401, challenge);
+  }
+  // owner_only: everyone but the owner is refused on every request, before the plan lookup and whatever the caches above
+  // still hold. No route is excepted, not even export. A computer or sign-in with no user id would run as the owner, so it's
+  // refused too. The runtime, console, backup and cron credentials are the owner's own and carry no user id.
+  if (who.shutOut || ((who.role === "device" || who.role === "owner") && await shutOut(who.owner))) {
+    if (!path.startsWith("/mcp")) return checking();
+    who.denied = checking();
+    return who;
   }
   // R38: the one entitlement check, for every agent and owner request whose principal has an owner. It runs before the
   // burst limiter and the usage counters, so a refused call writes nothing. A lookup that fails refuses: 503.

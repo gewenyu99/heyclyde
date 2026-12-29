@@ -7,7 +7,9 @@
 //
 // A request belongs to the browser that started its sign-in (START_COOKIE), whichever way: only that window shows the code
 // or goes on to the client, and nobody else can start another sign-in for the request while one is under way.
-import { allowed, clientKey, CLOSED, DOMAIN, ensureAccount, entitlementOf, openSignup, SITE, viaProxy, welcome } from "./auth.ts";
+import {
+  allowed, CHECKING, CHECKING_RETRY, checking, clientKey, CLOSED, DOMAIN, ensureAccount, entitlementOf, isOwner, openSignup, shut, shutOut, SITE, viaProxy, welcome,
+} from "./auth.ts";
 import { codeAgain, codeHash, hashOf, keptCode, looksLikeCode, MAX_TRIES, randomToken, same, shownName, startCode, wrongCode } from "./codes.ts";
 import { geoBlocked, geoOf, NO_SEAT, SEATLESS } from "./billing/entitlement.ts";
 import { REFUSAL } from "./billing/regions.ts";
@@ -85,6 +87,9 @@ function page(p: Page, state: string, line: string, status = 200, extra: Record<
   if (!p.json) return text(`memory: ${line}`, status, headers);
   return Response.json({ state, message: `memory: ${line}`, ...extra }, { status, headers: { ...headers, "cache-control": "no-store" } });
 }
+
+/** The page for everyone but the owner while owner_only is on. Its state is error, since the page for closed has words of its own. */
+const checkPage = (p: Page, headers: Record<string, string> = {}) => page(p, "error", CHECKING, 503, {}, { ...headers, ...CHECKING_RETRY });
 
 /** The resource metadata (RFC 9728) an MCP client reads from the 401's WWW-Authenticate. It names Supabase Auth as the
  * authorization server; the client finds the rest at /.well-known/oauth-authorization-server/auth/v1. */
@@ -220,6 +225,8 @@ function masked(email: string) {
 
 /** Where Supabase sends the owner: email the sign-in link once per request, then wait. */
 async function consent(p: Page, req: Request, base: string, id: string) {
+  // While owner_only is on, nobody is emailed for only opening the page.
+  if (await shut()) return await emailForm(p, req, id);
   const emails = await sql`select email from memory.allowed_email order by email limit 2`;
   if (!emails.length) return page(p, "error", "connecting a client needs an allowed email.", 500);
   // Several allowlisted addresses (Wen and the reviewer account, R55): the page asks which, and only those get a link.
@@ -326,6 +333,7 @@ const FULL: No = {
  * Someone already in always may. */
 async function standing(email: string, invited = false): Promise<{ fresh: boolean } | No> {
   try {
+    if (await shut()) return await welcome(email) ? { fresh: false } : { state: "error", why: CHECKING, status: 503 };
     const open = await openSignup();
     if (!open && !invited) return await welcome(email) ? { fresh: false } : { state: "closed", why: CLOSED, status: 403 };
     const [{ is }] = await root`select memory.signup_standing(${email}) as is`;
@@ -461,6 +469,7 @@ async function approve(p: Page, req: Request, id: string, code: string | null, e
   direct = false, bind: string | null = null) {
   const row = await pendingRow(id);
   if (!row) return page(p, "expired", "that sign-in expired. Start connecting again from the app.", 410);
+  if (row.pending_jwt && await shutOut(userOf(row).id)) return checkPage(p);
   // Reloaded in the browser that has the Allow page open: the same page again.
   if (row.pending_jwt && allowsHere(req, id, row)) return await ask(p, id, row);
   if (direct && !code) {
@@ -525,6 +534,7 @@ const over = (id: string, verifier: string, why: string) => sql`update memory.oa
 
 /** The page for a sign-in that ended. */
 function ended(p: Page, why: string, headers: Record<string, string> = {}) {
+  if (why === "shut") return checkPage(p, headers);
   if (why === "closed") return page(p, "closed", CLOSED, 403, {}, headers);
   if (SEATLESS[why]) return page(p, "no_seat", SEATLESS[why], 403, { retry: true }, headers);
   return page(p, "error", FAILED, 403, {}, headers);
@@ -652,7 +662,12 @@ async function finish(p: Page, id: string, jwt: string, user: Record<string, any
   if (!(user?.email && user.email_confirmed_at)) {
     return page(p, "error", "that account has no verified email, so Clyde can't tell whose it is. Verify the email with your provider, or sign in with your email.", 403);
   }
-  if (!(await openSignup() || await welcome(user.email))) {
+  const closed = await shut();
+  if (closed && !(await isOwner(user.id))) {
+    await over(id, verifier, "shut");
+    return checkPage(p);
+  }
+  if (!(closed || await openSignup() || await welcome(user.email))) {
     await over(id, verifier, "closed");
     return page(p, "closed", CLOSED, 403);
   }
@@ -791,6 +806,8 @@ async function decide(p: Page, req: Request, id: string): Promise<Response> {
   if (!form.decisionToken || !same(form.decisionToken, token.split(".")[0]) || !allowsHere(req, id, row)) {
     return page(p, "error", "that approval check didn't match this browser session. Start connecting again from the app.", 403);
   }
+  // A page opened before owner_only went on. Nothing is decided, so it still works if the switch goes off in time.
+  if (await shutOut(userOf(row).id)) return checkPage(p);
   if (decision === "allow" && !direct) {
     if (!/[0-9A-Za-z]/.test(form.code)) return await ask(p, id, row, "Type the code from the window that asked.", 400);
     // From before startCode: no code can be right, so none is counted as wrong.
@@ -875,6 +892,7 @@ async function passwordSignIn(p: Page, req: Request, id: string, form: Form) {
   if (geoBlocked(geoOf(req, await viaProxy(req)))) return page(p, "blocked", REFUSAL, 451);
   const email = form.email.trim().toLowerCase();
   if (!EMAIL.test(email) || form.password.length > 200) return page(p, "error", "that isn't an email and password.", 400);
+  if (await shut() && !(await allowed(email))) return checkPage(p);
   const go = await counted(req, "password", email);
   if ("why" in go) return page(p, "error", go.why, go.status);
   const session = await auth("/token?grant_type=password", { method: "POST", body: JSON.stringify({ email, password: form.password }) });
@@ -964,6 +982,10 @@ export async function handle(req: Request, base: string, path: string, url: URL,
   // account, under sign-up's own checks (R93). Anyone else is told sign-ups are closed, and nobody is emailed.
   if (path === "/oauth/consent" && form) {
     const email = form.email.trim().toLowerCase();
+    if (await shut()) {
+      // The owner's link goes out under sign-up's own checks, so other people's tries can't use up its 15 minutes.
+      return await allowed(email) ? signUp(p, req, base, id, form, false) : checkPage(p);
+    }
     if (EMAIL.test(email) && await allowed(email)) {
       const [{ n }] = await sql`select count(*)::int as n from memory.oauth_consent where created_at > now() - ${FRESH}::interval`;
       if (n >= MAX_EMAILS) return page(p, "error", "too many sign-ins in the last 15 minutes. Try again later.", 429);
@@ -994,6 +1016,8 @@ export async function inviteInfo(url: URL): Promise<Response> {
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
   // With no code: what the page needs to draw the sign-up form, Turnstile's public site key (R93).
   if (!url.searchParams.has("code")) return j({ turnstile_site_key: await setting("turnstile_site_key") || null });
+  // The code isn't looked up, so the answer says nothing about it.
+  if (await shut()) return checking();
   const code = (url.searchParams.get("code") ?? "").trim();
   if (!INVITE_CODE.test(code)) return j({ valid: false, error: "Invalid invite code." }, 404);
   const [inv] = await sql`select code, plan, label, invited_by, note, max_uses, uses, expires_at, revoked_at
@@ -1026,6 +1050,7 @@ export async function inviteInfo(url: URL): Promise<Response> {
  * sent here, so it doesn't count against the address: siteOtp counts the email. */
 export async function installCheck(req: Request, email: string, claim?: unknown, computer?: unknown): Promise<Response> {
   email = email.trim().toLowerCase();
+  if (await shut() && !(await allowed(email))) return checking();
   const open = await openSignup();
   const go = async () => {
     // An installer from before codes sends no claim. Its link's page tells the person to run the command again.
@@ -1062,6 +1087,8 @@ export async function inviteSignup(req: Request): Promise<Response> {
   if (!EMAIL.test(email)) return j({ error: "Enter a valid email address." }, 400);
   if (!(await viaProxy(req))) return j({ error: "Sign up at https://heyclyde.me/invite, not this address." }, 403);
   if (geoBlocked(geoOf(req, true))) return j({ error: REFUSAL }, 451);
+  // No invite gets past owner_only. The owner signs in from the website's own form (siteOtp).
+  if (await shut()) return checking();
   const human = await turnstile(typeof parsed.turnstile === "string" ? parsed.turnstile : "", await clientKey(req));
   if (human === null) return j({ error: "Sign-up isn't ready yet. Try again later." }, 503);
   if (!human) return j({ error: "Clyde couldn't tell a person sent that. Wait for the check to finish, then send again." }, 400);
@@ -1112,6 +1139,7 @@ export async function siteOtp(req: Request, url: URL): Promise<Response> {
   try { body = JSON.parse((await req.text()).slice(0, 4096)); } catch { /* refused below */ }
   const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
   if (!EMAIL.test(email)) return no("Enter a valid email address.", 400);
+  if (await shut() && !(await allowed(email))) return Response.json({ error: CHECKING, msg: CHECKING }, { status: 503, headers: { ...CHECKING_RETRY, "cache-control": "no-store" } });
   const to = url.searchParams.get("redirect_to") || (typeof body?.email_redirect_to === "string" ? body.email_redirect_to : "");
   let claim: string | null = null;
   try {
