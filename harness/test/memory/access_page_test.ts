@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { accessClient } from '../../../memory/proxy/access-app.js'
+import { agentNames } from '../../../memory/proxy/agent-names.js'
 import { socialClient } from '../../../memory/proxy/social.js'
 import worker from '../../../memory/proxy/worker.js'
 
@@ -75,7 +76,7 @@ Deno.test('signed out, the page asks for a sign-in and calls no route', async ()
 // Every string an agent, an app or a person can choose, as markup that would run.
 const BAD = `"><img src=x onerror=alert(1)><script>alert(2)</script>'`
 const clientOver = (data: Record<string, unknown>, posts: unknown[] = []) => accessClient({
-  esc, time: (t: string) => `<time>${esc(t)}</time>`,
+  esc, names: agentNames, time: (t: string) => `<time>${esc(t)}</time>`,
   api: (path: string, opts?: { method?: string; body?: string }) => {
     if (opts?.method === 'POST') posts.push([path, JSON.parse(opts.body!)])
     return Promise.resolve(data[path.split('?')[0]] ?? {})
@@ -112,6 +113,9 @@ Deno.test('nothing an agent, an app or a person wrote becomes markup, in any sta
     assert.equal((html.match(/</g) ?? []).length, (html.match(/<\/?[a-z0-9]+(?:\s+[a-z-]+(?:="[^"]*")?)*\s*>/gi) ?? []).length, `${what}: every < opens a tag of the page's own`)
   }
   safe('as loaded')
+  await c.act('manage', { principal: `oauth:${BAD}` })
+  await c.act('manage', { principal: 'box' })
+  safe('settings open')
   await c.act('edit', { id: BAD })
   safe('editing')
   await c.act('ask', { key: `shut:oauth:${BAD}` })
@@ -123,8 +127,8 @@ Deno.test('a line of the audit that a restore left without its states claims not
   const c = clientOver({ '/me/access/audit': { audit: [line('entry', 'apply', 'obs-1'), line('quest', 'apply', '7'), line('principal', 'roles', 'box'), line('group', 'accept', 'g-1')] } })
   await c.load()
   const html = c.html()
-  for (const said of ['You changed who reads note obs-1', 'You changed who reads quest #7', 'You changed the roles of box', 'You confirmed the group g-1']) assert.ok(html.includes(said), said)
-  assert.doesNotMatch(html, /all your agents read|to none/)
+  for (const said of ['You changed who can read note obs-1', 'You changed who can read quest #7', 'You changed the group tags of box', 'You approved the group a group']) assert.ok(html.includes(said), said)
+  assert.doesNotMatch(html, /all your agents read|removed the group tags/)
 })
 
 Deno.test('a proposal with members of the old kind is confirmed only once they are replaced', async () => {
@@ -133,11 +137,11 @@ Deno.test('a proposal with members of the old kind is confirmed only once they a
   await c.load()
   let html = c.html()
   assert.equal((html.match(/ac-chip--old/g) ?? []).length, 2)
-  assert.match(html, /matches no one/)
+  assert.match(html, /Agent reviewer<\/span><small>no longer works/)
   assert.doesNotMatch(html, /data-act="accept"/, 'no way to confirm it as it stands')
   await c.act('edit', { id: 'g-1' })
   html = c.html()
-  assert.match(html, /Left out, since they match no one: agent:reviewer, type:review/)
+  assert.match(html, /Left out because they no longer work: Agent reviewer and Agents of type review\./)
   for (const v of ['principal:desk', 'device:5', 'device:4', 'role:grader']) assert.ok(html.includes(`<option value="${v}">`), v)
   assert.ok(!html.includes('<option value="principal:box">'), 'one that is in it already')
   await c.act('drop', { member: 'principal:box' })
@@ -153,6 +157,7 @@ Deno.test('what cannot be undone takes a second press', async () => {
   const posts: unknown[] = []
   const c = clientOver({ '/me/access/groups': { groups: [group({ decided_by: 'human' })] }, '/me/access/principals': { principals: [box({ policy_version: 2 })] } }, posts)
   await c.load()
+  await c.act('manage', { principal: 'box' })
   assert.doesNotMatch(c.html(), /data-act="(delete|quarantine)"/)
   await c.act('ask', { key: 'delete:g-1' })
   assert.match(c.html(), /data-act="delete" data-id="g-1" data-version="3"/)
@@ -171,7 +176,7 @@ const two = (posts: unknown[] = [], state: { broken?: boolean } = {}) => {
     '/me/access/principals': { principals: [box(), box({ principal: 'desk', name: 'desk', device_id: 5, selectors: ['principal:desk', 'device:5'] })] },
   }
   return accessClient({
-    esc, time: (t: string) => esc(t),
+    esc, names: agentNames, time: (t: string) => esc(t),
     api: (path: string, opts?: { method?: string; body?: string }) => {
       if (opts?.method === 'POST') posts.push([path, JSON.parse(opts.body!)])
       else if (state.broken) return Promise.reject(new Error('Failed to fetch'))
@@ -180,7 +185,7 @@ const two = (posts: unknown[] = [], state: { broken?: boolean } = {}) => {
   })
 }
 
-Deno.test('Save and Confirm refuse while something is picked and not added, and send nothing', async () => {
+Deno.test('Save and Approve refuse while something is picked and not added, and send nothing', async () => {
   for (const decided_by of ['human', 'proposed']) {
     const posts: unknown[] = []
     const c = clientOver({ '/me/access/groups': { groups: [group({ decided_by })] }, '/me/access/principals': { principals: [box(), box({ principal: 'desk', name: 'desk', device_id: 5, selectors: ['principal:desk'] })] } }, posts)
@@ -199,7 +204,7 @@ Deno.test('Save and Confirm refuse while something is picked and not added, and 
 Deno.test("another group's editor doesn't open over changes that aren't saved", async () => {
   const c = two()
   await c.load()
-  const editing = () => /aria-label="Who reads (\w+)"/.exec(c.html())?.[1]
+  const editing = () => /aria-label="Who is in (\w+)"/.exec(c.html())?.[1]
   // Nothing changed yet, so nothing is lost.
   await c.act('edit', { id: 'g-1' })
   await c.act('edit', { id: 'g-2' })
@@ -234,11 +239,99 @@ Deno.test('a change that went through is never reported as failed because the pa
   assert.equal(posts.length, 5)
 })
 
-Deno.test('a computer several agents share shows all their names', async () => {
-  const agents = ['ann', 'bob', 'cy', 'dee']
-  const c = clientOver({ '/me/access/groups': { groups: [group({ members: [] })] }, '/me/access/principals': { principals: [box({ agents })] } })
+const HEX = (i: number) => i.toString(16).padStart(32, '0')
+const paseo = (n: number) => Array.from({ length: n }, (_, i) => `paseo-${HEX(i)}`)
+/** What is on the screen before anyone opens anything: closed details show their summary only. */
+const seen = (html: string) => html.replace(/(<\/summary>)[\s\S]*?<\/details>/g, '$1').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
+const cardOf = (html: string, principal: string) => html.slice(html.indexOf(`id="who-${principal}"`)).split('</article>')[0]
+const page = async (principals: unknown[], groups: unknown[] = [], more: Record<string, unknown> = {}) => {
+  const c = clientOver({ '/me/access/groups': { groups }, '/me/access/principals': { principals }, ...more })
   await c.load()
-  assert.match(c.html(), /Computer: ann, bob, cy, dee</)
+  return c
+}
+
+Deno.test('names made from an id are told from names someone chose', () => {
+  const made = [`paseo-${HEX(7)}`, `codex-${HEX(7)}`, 'worker_0123456789abcdef', HEX(9).toUpperCase(), '7c1d2e3f-4a5b-4c6d-8e7f-901234567890', 'paseo-7c1d2e3f-4a5b-4c6d-8e7f-901234567890']
+  const chosen = ['claude-code-work', 'codex-studio', 'study-coach', 'paseo', 'paseo-reviewer', 'paseo-abc123', 'release-2026-12-28', 'deadbeef', 'x-0123456789abcde', `${HEX(7)}-notes`]
+  const got = agentNames([...made, ...chosen])
+  assert.deepEqual([got.auto, got.named], [made, chosen])
+  assert.equal(got.label, '6 background sessions', 'not all of them are from Paseo')
+})
+
+Deno.test('a list of agents in words: none, a few, many sessions, and both', () => {
+  const words = (list?: string[], max?: number) => agentNames(list as string[]).text(max)
+  assert.equal(words(undefined), '')
+  assert.equal(words([]), '')
+  assert.equal(words(['ann', 'bob', 'cy']), 'ann, bob and cy')
+  assert.equal(words(paseo(1)), 'a Paseo session')
+  assert.equal(words(['ann', ...paseo(1)]), 'ann and 1 Paseo session')
+  assert.equal(words(paseo(80)), '80 Paseo sessions')
+  assert.equal(words(['ann', ...paseo(80), 'bob', 'cy', 'dee', 'ann'], 3), 'ann, bob, cy, 1 more and 80 Paseo sessions')
+  assert.equal(agentNames([...paseo(2), ...paseo(2)]).label, '2 Paseo sessions', 'the same one twice counts once')
+})
+
+Deno.test('a computer with 80 sessions shows a number, and its names only to someone who asks', async () => {
+  const chosen = ['ann', 'bob', 'cy', 'dee', 'eli', 'fay'], many = paseo(80)
+  const c = await page([box({ agents: [] }), box({ principal: 'three', name: 'three', agents: ['ann', 'bob', 'cy'] }), box({ principal: 'busy', name: 'busy', agents: many }), box({ principal: 'both', name: 'both', agents: [...many, ...chosen] })])
+  const html = c.html(), chips = (p: string) => [...cardOf(html, p).matchAll(/<li class="ac-chip[^"]*"><span>([^<]*)</g)].map((m) => m[1])
+  assert.doesNotMatch(seen(html), /[0-9a-f]{16}/)
+  assert.match(cardOf(html, 'box'), /No named agents yet/)
+  assert.deepEqual([chips('three'), chips('busy'), chips('both')], [['ann', 'bob', 'cy'], ['80 Paseo sessions'], ['ann', 'bob', 'cy', '+3 more', '80 Paseo sessions']])
+  assert.doesNotMatch(cardOf(html, 'three'), /<details/, 'nothing is folded, so there is nothing to show')
+  for (const p of ['busy', 'both']) assert.match(cardOf(html, p), /<details class="ac-more" data-keep="agents:(busy|both)"><summary>.*Show all/)
+  for (const name of [...many, 'dee', 'eli', 'fay']) assert.ok(cardOf(html, 'both').includes(`<li>${name}</li>`), name)
+})
+
+Deno.test('no list of names anywhere on the page is a wall of ids', async () => {
+  const many = paseo(40), agents = ['ann', 'bob', 'cy', 'dee', ...paseo(80)]
+  const c = await page([box({ agents })], [group({ created_by: paseo(1)[0], members: [...many.map((n) => `agent:${n}`), 'principal:box'] }), group({ id: 'g-2', name: 'gone', members: many.map((n) => `agent:${n}`), deleted_at: '2026-12-02T00:00:00Z' })], {
+    '/me/messages/needs-human': { messages: many.map((recipient) => ({ id: 1, sender: paseo(1)[0], recipient, body: 'May I?', about: null, created_at: '2026-12-01T00:00:00Z' })) },
+    '/me/access/audit': { audit: [{ actor: `agent:${paseo(1)[0]}@box`, target_type: 'group', target_id: 'g-1', action: 'propose', old_state: null, new_state: { name: 'evals' }, reason: null, created_at: '2026-12-01T00:00:00Z' }] },
+  })
+  const html = c.html()
+  assert.doesNotMatch(seen(html), /[0-9a-f]{16}/)
+  assert.match(seen(html), /40 Paseo sessions no longer work/)
+  assert.match(seen(html), /a Paseo session on box/)
+  assert.match(seen(html), /to 40 Paseo sessions/)
+  assert.match(html, /A Paseo session on box asked for the group evals/)
   await c.act('edit', { id: 'g-1' })
-  assert.match(c.html(), />box: ann, bob, cy and 1 more</)
+  assert.doesNotMatch(seen(c.html()), /[0-9a-f]{16}/)
+  await c.act('drop', { member: 'principal:box' })
+  assert.match(c.html(), />box: ann, bob, cy, 1 more and 80 Paseo sessions</, 'the choice of who to add is short too')
+})
+
+Deno.test('who is in a group can be checked before approving it, up to 12 without a press', async () => {
+  const members = Array.from({ length: 14 }, (_, i) => `principal:pc-${i}`)
+  const html = (await page([], [group({ members })])).html()
+  assert.ok(seen(html).includes('pc-11') && !seen(html).includes('pc-12') && seen(html).includes('+2 more Show all'))
+  assert.ok(html.includes('<li>pc-12</li><li>pc-13</li>'))
+})
+
+Deno.test('what a computer or app can read is said as it is: open notes, its groups, or blocked', async () => {
+  const id = '7c1d2e3f-4a5b-4c6d-8e7f-901234567890', twin = '7c1d2e3f-0000-4c6d-8e7f-901234567890'
+  const app = (x: string, name: string, over = {}) => box({ principal: `oauth:${x}`, kind: 'app', name, device_id: null, selectors: [`principal:oauth:${x}`], ...over })
+  const c = await page([
+    box(), box({ principal: 'tagged', name: 'tagged', selectors: ['principal:tagged'], role_tags: ['grader'] }), box({ principal: 'shut', name: 'shut', selectors: ['principal:shut'], quarantined_at: '2026-12-01T00:00:00Z' }),
+    box({ principal: 'gone', name: 'gone', selectors: ['principal:gone'], revoked: true, policy_version: 1 }), app(id, 'Claude'),
+  ], [group({ decided_by: 'human', members: ['device:4', 'role:grader', 'principal:shut'] }), group({ id: 'g-2', name: 'more', decided_by: 'human' }), group({ id: 'g-3', name: 'asked', members: [`principal:oauth:${id}`] })])
+  const pill = (p: string) => /class="ac-pill[^"]*">([^<]*)</.exec(cardOf(c.html(), p))![1]
+  assert.deepEqual(['box', 'tagged', 'shut', 'gone', `oauth:${id}`].map(pill), ['Open notes + 2 groups', 'Open notes + 1 group', 'Blocked: open notes only', 'Not connected', 'Open notes'], 'a group that waits lets no one in yet')
+  await c.act('manage', { principal: 'box' })
+  assert.match(cardOf(c.html(), 'box'), /Open notes, and notes saved to evals and more\./)
+  // An app is told from another of the same name by its id, which is short only while that tells them apart.
+  assert.ok(seen(c.html()).includes('Claude (7c1d2e3f)') && !seen(c.html()).includes(id))
+  const both = seen((await page([app(id, 'Claude'), app(twin, 'Claude')])).html())
+  assert.ok(both.includes(`Claude (${id})`) && both.includes(`Claude (${twin})`))
+})
+
+Deno.test('the page speaks plainly: none of the words the code uses, and no limit it cannot set', async () => {
+  const line = (target_type: string, action: string, actor = 'owner') => ({ actor, target_type, target_id: 'box', action, old_state: null, new_state: { name: 'evals', role_tags: ['grader'] }, reason: null, created_at: '2026-12-01T00:00:00Z' })
+  const c = await page([box({ role_tags: ['grader'] }), box({ principal: 'shut', name: 'shut', quarantined_at: '2026-12-01T00:00:00Z' })],
+    [group({ members: ['principal:box', 'device:4', 'device:99', 'role:grader', 'type:review'] }), group({ id: 'g-2', name: 'more', decided_by: 'human' })],
+    { '/me/access/audit': { audit: [...['accept', 'members', 'delete', 'propose', 'odd'].map((a) => line('group', a)), line('group', 'reset', 'migration'), ...['roles', 'quarantine', 'release'].map((a) => line('principal', a))] } })
+  for (const step of [['manage', { principal: 'box' }], ['manage', { principal: 'shut' }], ['ask', { key: 'shut:box' }], ['edit', { id: 'g-1' }]] as const) {
+    await c.act(step[0], step[1] as Record<string, string>)
+    const said = c.html().replace(/<[^>]*?(?:aria-label="([^"]*)"[^>]*)?>/g, ' $1 ')
+    assert.doesNotMatch(said, /principal|proposed|epoch|policy|device:|oauth:|role:|legacy|quarantine|selector|migration|\brole\b|\bmemory\b|work only|personal only|undefined|null/i)
+  }
 })

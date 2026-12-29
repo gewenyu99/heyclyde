@@ -8,6 +8,7 @@ import { AUTH_PROVIDERS, OR_RULE, providerButton } from "../design/auth.js";
 import { AUTH_CSS } from "../design/css.js";
 import { appLogo, DESIGN_URL, esc, INSTALL, LEGAL, LOGO, MARK, MCP_URL, SCENE_IMG, shell } from "./pages.js";
 import { accessClient } from "./access-app.js";
+import { agentNames } from "./agent-names.js";
 import { cleanupClient } from "./cleanup-app.js";
 import { socialClient } from "./social.js";
 
@@ -231,6 +232,19 @@ const APP_CSS = `
 .ac-chip--off{border-style:dashed;color:var(--cl-ink-2)}
 .ac-chip--old{border-color:var(--cl-bad);background:var(--cl-bad-wash);color:var(--cl-bad)}
 .ac-chip--old small{color:inherit}
+.ac-chip--count{background:var(--cl-paper-2);color:var(--cl-ink-2)}
+.ac-fold{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;min-width:0}
+.ac-fold>.ac-more{min-width:0}
+.ac-fold>.ac-more[open]{flex:1 1 100%}
+.ac-fold>.ac-more summary{display:flex;align-items:center;width:fit-content;list-style:none;text-decoration:underline;text-underline-offset:3px}
+.ac-fold>.ac-more summary::-webkit-details-marker{display:none}
+.ac-names{list-style:none;margin:8px 0 0;padding:10px 12px;max-height:220px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:4px 16px;border:1px dashed var(--cl-rule-strong);border-radius:var(--cl-radius-md);background:var(--cl-paper-0);font:var(--cl-text-mono);color:var(--cl-ink-2)}
+.ac-names li{min-width:0;overflow-wrap:anywhere}
+.ac-facts{display:grid;gap:10px;min-width:0}
+.ac-fact{display:grid;grid-template-columns:72px minmax(0,1fr);gap:4px 12px;align-items:baseline}
+.ac-pill{display:inline-flex;align-items:center;max-width:100%;padding:3px 10px;border:1px solid var(--cl-ok);border-radius:var(--cl-radius-pill);background:var(--cl-ok-wash);color:var(--cl-ok);font:600 12px/1.4 var(--cl-font-sans);overflow-wrap:anywhere}
+.ac-pill--off{border-color:var(--cl-rule-strong);background:var(--cl-paper-0);color:var(--cl-ink-2)}
+.ac-pill--bad{border-color:var(--cl-bad);background:var(--cl-bad-wash);color:var(--cl-bad)}
 .ac-row{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;padding:8px 0;border-top:1px dashed var(--cl-rule);font:var(--cl-text-small)}
 .ac-row:first-child{border-top:0}
 .ac-row>span:first-child{min-width:0;flex:1 1 130px;overflow-wrap:anywhere}
@@ -240,16 +254,14 @@ const APP_CSS = `
 .ac-pick .cl-btn{height:40px}
 .ac-sure{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font:var(--cl-text-small)}
 .ac-sure>span{flex:1 1 220px;min-width:0;overflow-wrap:anywhere}
-.ac-who summary{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;cursor:pointer}
-.ac-who__name{display:grid;gap:2px;min-width:0;overflow-wrap:anywhere}
-.ac-who summary::-webkit-details-marker{display:none}
-.ac-who summary{list-style:none}
-.ac-who__more{font:var(--cl-text-small);color:var(--cl-ink-2);text-decoration:underline;text-underline-offset:3px}
-.ac-who[open] .ac-who__more{display:none}
+.ac-who{display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+.ac-who__top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.ac-who__top .cl-btn{flex:none}
+.ac-more[open] .ac-more__all,.ac-more:not([open]) .ac-more__less{display:none}
 .ac-body .app-banner{margin:0}
 #ac-note,.ac-body .app-banner{overflow-wrap:anywhere}
-.ac-who__body{margin-top:14px;padding-top:14px;border-top:1px dashed var(--cl-rule)}
 .cu-code{font-family:var(--cl-font-mono);overflow-wrap:anywhere}
+.cu-id{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--cl-text-mono);font-size:11px;color:var(--cl-ink-3)}
 .ac-more summary{cursor:pointer;font:var(--cl-text-small);color:var(--cl-ink-2)}
 .onb-tab,.gr-chip-btn,.gr-ins-link{touch-action:manipulation}
 .onb-tab:focus-visible,.gr-chip-btn:focus-visible,.gr-ins-link:focus-visible{outline:none;box-shadow:var(--cl-focus)}
@@ -269,8 +281,8 @@ const PAGE_SPEC = {
   quests: { title: "Quest board · Clyde", heading: "Quest board", sub: "Track open, claimed, and finished agent tasks. Post or claim quests through MCP." },
   agents: { title: "Agents and devices · Clyde", heading: "Agents and devices", sub: "Connect a new agent or inspect registered agents and devices. Updates happen through register_agent." },
   apps: { title: "Connected apps · Clyde", heading: "Connected apps", sub: "See which client apps hold OAuth access to your Clyde brain." },
-  access: { title: "Access · Clyde", heading: "Access", sub: "Decide which computers and apps read restricted notes and quests. Only you can, signed in here." },
-  cleanup: { title: "Cleanup · Clyde", heading: "Cleanup", sub: "Confirm what your agents ask to forget or erase, and bring back what is hidden. Only you can, signed in here." },
+  access: { title: "Access · Clyde", heading: "Access", sub: "By default, all of your connected computers and apps share your Clyde notes. Approve private groups here, or block a computer or app from restricted notes." },
+  cleanup: { title: "Cleanup · Clyde", heading: "Cleanup", sub: "When an agent asks to forget or erase notes, nothing happens until you confirm it here. You can also bring back notes and words that are hidden from your agents." },
   usage: { title: "Usage and billing · Clyde", heading: "Usage and billing", sub: "Check your plan, monthly usage meters, and billing status." },
   settings: { title: "Settings · Clyde", heading: "Settings", sub: "Except for Access and Cleanup, Clyde is read-only on the web. Check your endpoint details and copy MCP prompts below." },
   callback: { title: "Signing in · Clyde", heading: "Signing in", sub: "Finishing your Google or GitHub sign-in." },
@@ -305,6 +317,7 @@ var PROVIDER_BUTTONS = ${JSON.stringify(PROVIDER_BUTTONS).replace(/</g, "\\u003c
 var OR_RULE = ${JSON.stringify(OR_RULE).replace(/</g, "\\u003c")};
 function __name(f) { return f; }
 var social = (${socialClient.toString()})(window);
+var agentNames = ${agentNames.toString()};
 var accessClient = ${accessClient.toString()};
 var cleanupClient = ${cleanupClient.toString()};
 var afterSignIn = view === 'callback' ? '/memories' : (view === 'invite' ? '/memories?onboarding=1' : location.pathname + location.search);
@@ -2647,7 +2660,9 @@ async function renderAgents() {
     if (!agList || !devList) return;
     setBusyAttr(agList, false);
     setBusyAttr(devList, false);
-    agList.innerHTML = agents.length ? agents.map(function(a) {
+    // A session's own agent, named by an id, is one of many: those are folded away under their number.
+    var made = agentNames(agents.map(function(a) { return a.name; })), isMade = function(a) { return made.auto.indexOf(String(a.name)) >= 0; };
+    var agentCard = function(a) {
       var updatePrompt = 'Call Clyde register_agent with name "' + a.name + '", context "' + (a.context || 'both') + '", surface "' + (a.surface || 'Antigravity') +
         '", description "' + (a.description || 'Coding and ops agent') + '", and update my nickname, type, harness, or repos as needed.';
       return '<article class="cl-card agent-card">' +
@@ -2665,7 +2680,9 @@ async function renderAgents() {
         ((a.repos && a.repos.length) ? '<div class="app-meta"><span class="cl-label">Repos</span>' + a.repos.map(function(r) { return '<span class="cl-chip">' + esc(r) + '</span>'; }).join('') + '</div>' : '') +
         '<div class="app-actions"><button type="button" class="cl-btn cl-btn--sm" data-copy="' + esc(updatePrompt) + '" aria-label="' + esc('Copy MCP update prompt for ' + a.name) + '">Copy MCP update prompt</button></div>' +
       '</article>';
-    }).join('') : '<p class="cl-hint">No agents registered yet. Follow Step 1 above to connect Claude or Antigravity.</p>';
+    };
+    agList.innerHTML = agents.length ? agents.filter(function(a) { return !isMade(a); }).map(agentCard).join('') +
+      (made.auto.length ? '<details class="ac-more"><summary>' + esc(made.label) + '</summary><div class="app-grid">' + agents.filter(isMade).map(agentCard).join('') + '</div></details>' : '') : '<p class="cl-hint">No agents registered yet. Follow Step 1 above to connect Claude or Antigravity.</p>';
 
     devList.innerHTML = devices.length ? devices.map(function(dv) {
       return '<div class="cl-card app-actions"><strong>' + esc(dv.name) + '</strong>' +
@@ -2820,7 +2837,7 @@ async function renderUsage() {
 async function renderDesk(make, again) {
   root.innerHTML = '<div id="ac-note" class="is-hidden"></div><div id="ac-body" class="app-grid ac-body" aria-busy="true">' + skelCards(2, 3) + '</div>';
   var note = document.getElementById('ac-note'), body = document.getElementById('ac-body');
-  var client = make({ api: api, esc: esc, time: formatTime });
+  var client = make({ api: api, esc: esc, time: formatTime, names: agentNames });
 
   /** The page again, with the open parts still open and the keyboard where it was. */
   function paint(from) {
@@ -2830,10 +2847,14 @@ async function renderDesk(make, again) {
     var home = from && (from.closest('details[data-keep] > summary, .ac-group, .ac-who') || from);
     var card = home && home.id, keep = home && home.getAttribute && home.getAttribute('data-keep');
     var pick = document.getElementById('ac-pick'), picked = pick ? pick.value : '';
+    // So does what is typed beside another button than the one pressed.
+    var typed = {}, mine = from && from.closest('.ac-pick');
+    body.querySelectorAll('input[data-pick]').forEach(function(f) { if (f.value && f.closest('.ac-pick') !== mine) typed[f.id] = f.value; });
     body.innerHTML = client.html();
     // What is picked and not added yet stays picked, while it can still be added.
     pick = document.getElementById('ac-pick');
     if (picked && pick && [].some.call(pick.options, function(o) { return o.value === picked; })) pick.value = picked;
+    Object.keys(typed).forEach(function(id) { var f = document.getElementById(id); if (f) f.value = typed[id]; });
     body.querySelectorAll('details[data-keep]').forEach(function(d) { d.open = Boolean(open[d.getAttribute('data-keep')]); });
     if (!from) return;
     // The control that was pressed, else the one its card goes on with (Cancel, when it asks if you are sure), else what was said.
@@ -3003,7 +3024,8 @@ export function appPage(path, nonce) {
     (view === "invite" ? "" : `<nav class="app-nav" aria-label="Workspace">${nav}</nav>`) +
     `<div id="app-user-bar" class="app-bar-user"></div></header>`;
 
-  const headActs = view === "invite" || view === "callback"
+  // Access and Cleanup ask the owner to decide something, so the first button there is that decision's.
+  const headActs = ["invite", "callback", "access", "cleanup"].includes(view)
     ? ""
     : `<div class="app-head-acts"><a class="cl-btn cl-btn--primary cl-btn--sm" href="/agents?connect=1">Connect new agent</a>${view === "agents" ? "" : '<a class="cl-btn cl-btn--sm" href="/agents">View agents</a>'}</div>`;
 

@@ -748,6 +748,13 @@ Deno.test('Phase B: COPY_JS, ASK_JS, quests, agents, onboarding details, paginat
     return { ok: true, status: 200, text: async () => JSON.stringify({ devices: [{ name: 'mbp', hooks: 'full', client_version: '1.4.0', last_seen: '2026-11-23T12:00:00Z' }] }) }
   })
   assert.ok(agOkEls['ag-list'].innerHTML.includes('Context: work') && agOkEls['ag-list'].innerHTML.includes('Host: mac-1'), 'agent card renders context and host')
+  // Agents named by a session's id are folded away under their number, after the ones someone named.
+  const { els: manyEls } = await runApp('agents', '', async (url: string) => {
+    const agents = [...Array.from({ length: 80 }, (_, i) => ({ name: `paseo-${i.toString(16).padStart(32, '0')}` })), { name: 'claude' }]
+    return { ok: true, status: 200, text: async () => JSON.stringify(url.includes('/me/onboarding') ? { agents: 1, entries: 1, recalls: 1, devices: 1 } : url.includes('/me/agents') ? { agents } : { devices: [] }) }
+  })
+  const [first, folded] = manyEls['ag-list'].innerHTML.split('<details class="ac-more"><summary>80 Paseo sessions</summary>')
+  assert.ok(first.includes('<strong>claude</strong>') && !first.includes('paseo-') && folded.split('<article').length === 81, 'sessions are folded away')
   assert.ok(agOkEls['dev-list'].innerHTML.includes('v1.4.0') && agOkEls['dev-list'].innerHTML.includes('Seen '), 'device card renders client_version and last_seen')
 
   // Entries view fetches limit=50, surfaces Private/Confidential chip, and has zero /\bmemory\b/i in visible text

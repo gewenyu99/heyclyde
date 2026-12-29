@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { accessClient } from '../../../memory/proxy/access-app.js'
+import { agentNames } from '../../../memory/proxy/agent-names.js'
 import { jwt } from './auth.ts'
 import { bearer, bedFor, marker, nonce, note, idOf, sha256 } from './bed.ts'
 import { exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
@@ -48,7 +49,7 @@ function world() {
   const posts: string[] = []
   const page = (token = signIn(), headers: () => Record<string, string> = () => ({})) => {
     const client = accessClient({
-      esc, time: (t: string) => esc(t),
+      esc, names: agentNames, time: (t: string) => esc(t),
       // What app.js's api() does with an answer.
       api: async (path: string, opts: { method?: string; body?: string } = {}) => {
         if (opts.method === 'POST') posts.push(path)
@@ -105,40 +106,40 @@ test('from proposal to deleted: the owner confirms, changes and deletes a group,
 
   const p = w.page()
   await p.load()
-  assert.match(p.text(), /Waiting on you 1 evals Proposed Version 1 Graders <b>only<\/b>\. Asked for by au/)
-  assert.equal((await p.press('Confirm evals'))!.kind, 'ok')
+  assert.match(p.text(), /Waiting for your OK 1 .*evals Paused until you approve .* Notes About evals Members .* Why Graders <b>only<\/b>\. Asked by au on /)
+  assert.equal((await p.press('Approve group evals'))!.kind, 'ok')
   assert.equal(w.row('evals').decided_by, 'human')
   assert.equal(await reads(b), true)
 
-  await p.press('Change the members of evals')
+  await p.press('Edit members of evals')
   await p.press(`Remove ${b.name}`)
   await p.press('Add', `device:${c.id}`)
   assert.equal((await p.press('Save members'))!.kind, 'ok')
   assert.deepEqual(w.row('evals').members, [`principal:${a.name}`, `device:${c.id}`])
   assert.deepEqual([await reads(b), await reads(c)], [false, true])
-  assert.match(p.text(), new RegExp(`${c.name}, this sign-in only`))
+  assert.match(p.text(), new RegExp(`${c.name}, until it reconnects`))
 
-  await p.press('Delete evals')
+  await p.press('Delete group evals')
   assert.equal(w.row('evals').deleted_at, null, 'the first press only asks')
   assert.equal((await p.press('Delete for good'))!.kind, 'ok')
   assert.equal(await reads(c), false)
-  assert.match(p.text(), /Deleted groups \(1\) evals version \d+, had/)
-  assert.match(p.text(), /You deleted the group evals.*You changed the members of evals.*You confirmed the group evals.*au@\S+ proposed the group evals/)
+  assert.match(p.text(), /Deleted groups \(1\) evals had/)
+  assert.match(p.text(), /You deleted the group evals.*You changed who is in evals.*You approved the group evals.*au on \S+ asked for the group evals/)
 })
 
-test('members from before are shown as matching no one, and replaced with verified ones to confirm', { skip: SKIP }, async () => {
+test('members from before are shown as no longer working, and replaced with verified ones to confirm', { skip: SKIP }, async () => {
   const w = world(), a = await w.computer(`one-${nonce()}`, 'reviewer')
   w.group('evals', ['agent:reviewer', 'type:review', 'harness:codex', 'prefix:rev', `principal:${a.name}`])
   const p = w.page()
   await p.load()
-  for (const old of ['agent:reviewer', 'type:review', 'harness:codex', 'prefix:rev']) assert.ok(p.text().includes(`${old} matches no one`), old)
+  for (const old of ['Agent reviewer', 'Agents of type review', 'Agents using codex', 'Agents named like rev']) assert.ok(p.text().includes(`${old} no longer works`), old)
   assert.doesNotMatch(p.html(), /data-act="accept"/)
-  await p.press('Replace the members of evals')
+  await p.press('Choose members of evals')
   // The names the agents gave themselves say which computer is meant. The choice is the computer.
   assert.ok(p.html().includes(`<option value="device:${a.id}">`))
   assert.ok(p.html().includes('<option value="principal:oauth:client-x">Claude (client-x)</option>'))
   await p.press('Add', 'principal:oauth:client-x')
-  assert.equal((await p.press('Confirm group'))!.kind, 'ok')
+  assert.equal((await p.press('Approve group'))!.kind, 'ok')
   assert.deepEqual([w.row('evals').decided_by, w.row('evals').members], ['human', [`principal:${a.name}`, 'principal:oauth:client-x']])
 })
 
@@ -149,28 +150,28 @@ test('a group that changed since the page loaded is not confirmed: the page show
   const p = w.page()
   await p.load()
   await propose([`principal:${a.name}`, `principal:${b.name}`])
-  const late = await p.press('Confirm evals')
+  const late = await p.press('Approve group evals')
   assert.deepEqual([late!.kind, w.row('evals').decided_by, w.posts.length], ['warn', 'proposed', 1])
   assert.match(late!.text, /Nothing was changed/)
-  assert.ok(p.text().includes('Version 2') && p.text().includes(b.name))
+  assert.ok(p.text().includes(`${b.name} computer`))
 
   // The same while editing: what the owner chose stays, next to what is there now, and only another press sends it.
-  await p.press('Change the members of evals')
+  await p.press('Edit members of evals')
   await p.press(`Remove ${b.name}`)
   await propose([`principal:${b.name}`])
-  assert.equal((await p.press('Confirm group'))!.kind, 'warn')
+  assert.equal((await p.press('Approve group'))!.kind, 'warn')
   assert.equal(w.posts.length, 2)
   assert.ok(p.text().includes(`This group changed while you were editing. It now has: ${b.name}. Your choices are below.`), p.text())
   assert.equal(w.row('evals').decided_by, 'proposed')
-  assert.equal((await p.press('Confirm group'))!.kind, 'ok')
+  assert.equal((await p.press('Approve group'))!.kind, 'ok')
   assert.deepEqual(w.row('evals').members, [`principal:${a.name}`])
 
   // One deleted in another tab.
   const q = w.page()
   await q.load()
-  await p.press('Delete evals')
+  await p.press('Delete group evals')
   await p.press('Delete for good')
-  await q.press('Delete evals')
+  await q.press('Delete group evals')
   assert.equal((await q.press('Delete for good'))!.kind, 'warn')
   assert.match(q.text(), /Deleted groups \(1\)/)
 })
@@ -180,37 +181,39 @@ test('roles and quarantine, for a computer and an app, each on the version the p
   const p = w.page(), stale = w.page()
   await p.load()
   await stale.load()
-  assert.match(p.text(), new RegExp(`Computers and apps 3 .*${a.name} Computer: au`))
-  assert.equal((await p.press(`Add the role to ${b.name}`, 'Not a role!'))!.kind, 'warn')
+  assert.match(p.text(), new RegExp(`Computers & apps 3 .*${a.name} Computer Open notes Edit access au`))
+  for (const x of [p, stale]) await x.press(`Edit access for ${b.name}`)
+  await p.press('Edit access for Claude (client-x)')
+  assert.equal((await p.press(`Add tag to ${b.name}`, 'Not a role!'))!.kind, 'warn')
   assert.equal(w.posts.length, 0)
-  assert.equal((await p.press(`Add the role to ${b.name}`, 'Grader'))!.kind, 'ok')
-  assert.equal((await p.press('Add the role to Claude (client-x)', 'grader'))!.kind, 'ok')
+  assert.equal((await p.press(`Add tag to ${b.name}`, 'Grader'))!.kind, 'ok')
+  assert.equal((await p.press('Add tag to Claude (client-x)', 'grader'))!.kind, 'ok')
 
   await a.tool('access_group', { action: 'propose', name: 'evals', members: ['role:grader'], reason: 'Graders.' })
   const id = idOf((await a.tool('remember', note(`Held ${marker()}`, { readers: 'evals' }))).text)
   const reads = async () => !/^No entry /.test((await b.tool('get_entry', { id })).text)
   await p.load()
-  assert.match(p.text(), /Everyone with role grader 2 now/)
-  await p.press('Confirm evals')
+  assert.match(p.text(), /Everything tagged grader 2 now/)
+  await p.press('Approve group evals')
   assert.equal(await reads(), true)
 
   // The other tab still shows it without the role.
-  assert.equal((await stale.press(`Add the role to ${b.name}`, 'other'))!.kind, 'warn')
+  assert.equal((await stale.press(`Add tag to ${b.name}`, 'other'))!.kind, 'warn')
   assert.deepEqual(sql(`select role_tags from memory.principal_policy where owner_id = '${w.owner}' and principal = '${b.name}'`), [{ role_tags: ['grader'] }])
 
-  await p.press(`Quarantine ${b.name}`)
+  await p.press(`Block from restricted notes: ${b.name}`)
   assert.equal(await reads(), true, 'the first press only asks')
-  assert.equal((await p.press('Quarantine now'))!.kind, 'ok')
+  assert.equal((await p.press('Block now'))!.kind, 'ok')
   assert.equal(await reads(), false)
-  assert.match(p.text(), new RegExp(`${b.name} Computer: be grader Quarantined`))
-  assert.equal((await p.press(`End the quarantine of ${b.name}`))!.kind, 'ok')
+  assert.match(p.text(), new RegExp(`${b.name} Computer Blocked: open notes only Group tags: grader`))
+  assert.equal((await p.press(`Unblock ${b.name}`))!.kind, 'ok')
   assert.equal(await reads(), true)
-  assert.equal((await p.press(`Remove role grader from ${b.name}`))!.kind, 'ok')
+  assert.equal((await p.press(`Remove tag grader from ${b.name}`))!.kind, 'ok')
   assert.equal(await reads(), false)
-  assert.match(p.text(), new RegExp(`You set the roles of ${b.name} to none.*You ended the quarantine of ${b.name}.*You quarantined ${b.name}`))
+  assert.match(p.text(), new RegExp(`You removed the group tags of ${b.name}.*You unblocked ${b.name}.*You blocked ${b.name} from restricted notes`))
 })
 
-test('a message only the owner can answer waits on the page until it is marked as handled', { skip: SKIP }, async () => {
+test('a message only the owner can answer waits on the page until it is marked as done', { skip: SKIP }, async () => {
   const w = world(), a = await w.computer(`one-${nonce()}`, 'au'), b = await w.computer(`two-${nonce()}`, 'be')
   const word = marker(), posted = await a.tool('post_message', { to: 'be', body: `May I read ${word}? <script>alert(1)</script>` })
   assert.equal(posted.error, false, posted.text)
@@ -219,11 +222,11 @@ test('a message only the owner can answer waits on the page until it is marked a
   assert.equal(held.error, false, held.text)
   const p = w.page()
   await p.load()
-  assert.match(p.text(), new RegExp(`Waiting on you 1 au to be, .*May I read ${word}\\? <script>alert\\(1\\)</script>`))
+  assert.match(p.text(), new RegExp(`Messages for you 1 .*au to be, .*May I read ${word}\\? <script>alert\\(1\\)</script>`))
   assert.doesNotMatch(p.html(), /<script/)
-  assert.equal((await p.press('Mark the message from au handled'))!.kind, 'ok')
+  assert.equal((await p.press('Mark as done: message from au'))!.kind, 'ok')
   assert.ok(!p.text().includes(word))
-  assert.match(p.text(), /Waiting on you Nothing\./)
+  assert.match(p.text(), /Waiting for your OK Nothing to approve right now\./)
   assert.equal(sql(`select state from memory.message_delivery where owner_id = '${w.owner}' and message_id = ${id}`)[0].state, 'handled')
 })
 
@@ -246,7 +249,7 @@ test('a computer whose bots share one connection is listed with the name of ever
   assert.deepEqual([now[a.name], now[alone.name], now['oauth:client-x']], [['au', 'be', 'cy', 'dee'], ['lone'], []])
   const p = w.page()
   await p.load()
-  assert.match(p.text(), new RegExp(`${a.name} Computer: au, be, cy, dee `))
+  assert.match(p.text(), new RegExp(`${a.name} Computer Open notes Edit access au be cy dee `))
   // One that is gone isn't named any more.
   exec(`delete from memory.agent where owner_id = '${w.owner}' and name = 'cy'`)
   assert.deepEqual((await listed())[a.name], ['au', 'be', 'dee'])
