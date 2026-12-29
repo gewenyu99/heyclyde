@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { KEPT_AFTER } from '../../../memory/proxy/app.js'
 import worker from '../../../memory/proxy/worker.js'
 import { CLYDE_HOOK_SH } from '../../../memory/proxy/hook.js'
+import { UNINSTALL_SH } from '../../../memory/proxy/uninstall.js'
 import { APP_LOGO, appCards, appSteps, DESIGN_URL, homePage, SOON, statePage } from '../../../memory/proxy/pages.js'
 import { FREE_FOR } from '../../../memory/proxy/plan.js'
 import { INDEXED as SITE_INDEXED, INDEXNOW_KEY, MOVED } from '../../../memory/proxy/site.js'
@@ -760,5 +761,52 @@ Deno.test('the privacy page, the FAQ, the private notes guide and COPY.md point 
     }
     for (const k of KEPT_AFTER) assert.ok(t.includes(k), `${where} says "${k}"`)
     assert.ok(!/coming soon|a JSON archive|done within 30 days/i.test(t), `${where} drops the old words`)
+  }
+})
+
+Deno.test('/uninstall is the uninstaller, as text and never cached, and only on heyclyde.me', async () => {
+  calls = 0
+  for (const accept of ['*/*', 'text/html']) {
+    const r = await worker.fetch(new Request('https://heyclyde.me/uninstall', { headers: { accept } }), ENV)
+    assert.equal(r.status, 200)
+    assert.equal(r.headers.get('content-type'), 'text/plain; charset=utf-8')
+    assert.equal(r.headers.get('cache-control'), 'no-store')
+    assert.equal(await r.text(), UNINSTALL_SH)
+  }
+  const head = await worker.fetch(new Request('https://heyclyde.me/uninstall', { method: 'HEAD' }), ENV)
+  assert.deepEqual([head.status, head.headers.get('content-type'), head.headers.get('cache-control')], [200, 'text/plain; charset=utf-8', 'no-store'])
+  assert.equal((await worker.fetch(new Request('https://heyclyde.me/uninstall', { method: 'POST' }), ENV)).status, 405)
+  assert.equal(calls, 0, 'it never reaches the function')
+  const hook = await worker.fetch(new Request('https://heyclyde.me/clyde-hook.sh'), ENV)
+  assert.equal(hook.headers.get('cache-control'), 'public, max-age=3600', 'the other files keep their hour')
+  await hook.body?.cancel()
+  await worker.fetch(new Request('https://memory.heyclyde.me/uninstall'), ENV)
+  assert.equal(calls, 1, 'the API host has no such file')
+})
+
+Deno.test('the docs, the FAQ and the private notes guide name the line that takes Clyde off a computer', async () => {
+  const LINE = 'curl -fsSL https://heyclyde.me/uninstall | sh'
+  for (const path of ['/docs', '/faq', '/guides/private-notes']) {
+    const { html } = await get(`https://heyclyde.me${path}`), t = text(html).replaceAll('&#39;', "'")
+    assert.ok(t.includes(LINE), `${path} names it`)
+    assert.match(t, /removes only what the installer added[^.]* and restores (?:your|those) apps' own memory settings/, path)
+  }
+  const { html } = await get('https://heyclyde.me/docs')
+  assert.ok(html.includes('<a href="#uninstall">') && html.includes('<h2 id="uninstall">') && html.includes(`data-copy="${LINE}"`), 'the docs have a section with a Copy button')
+  assert.ok(Deno.readTextFileSync(new URL('../../../memory/listing/COPY.md', import.meta.url)).includes(LINE), 'COPY.md too')
+})
+
+Deno.test('the privacy page and everywhere that repeats it cover sign-in records, app registrations and links nobody opened', async () => {
+  const page = async (path: string) => text((await get(`https://heyclyde.me${path}`)).html).replaceAll('&#39;', "'").replace(/ ([.,])/g, '$1')
+  const copy = Deno.readTextFileSync(new URL('../../../memory/listing/COPY.md', import.meta.url)), priv = await page('/privacy')
+  const ours = copy.slice(copy.indexOf('[privacy-08]'), copy.indexOf('[privacy-26]'))
+  for (const [where, t] of [['/privacy', priv], ['/faq', await page('/faq')], ['/guides/private-notes', await page('/guides/private-notes')], ['COPY.md', ours]]) {
+    for (const w of ['started and never finished', 'without a user ID or any Google or GitHub token', 'network (IP) address and your browser or app name', 'deletes those when your account is deleted',
+      'The registration of every app', "the app's name, its callback address, and the dates, with no person or email address attached", "Registrations don't expire",
+      'nobody opened it: no Clyde account was created', `when the link was sent until you email ${SUPPORT}`, 'expires after 24 hours and the next cleanup clears it']) assert.ok(t.includes(w), `${where} says "${w}"`)
+  }
+  // The list of what is collected says it too, and not only the list of what stays.
+  for (const [where, t] of [['/privacy', priv.slice(priv.indexOf('What we collect'), priv.indexOf('Subprocessors'))], ['COPY.md', ours.slice(0, ours.indexOf('Subprocessors'))]]) {
+    for (const w of ['never open it, no Clyde account is created', 'network (IP) address and your browser or app name with each sign-in, until your account is deleted', 'name, callback address, and dates of every app that registers']) assert.ok(t.includes(w), `${where} collects "${w}"`)
   }
 })

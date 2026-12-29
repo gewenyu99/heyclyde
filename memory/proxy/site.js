@@ -6,7 +6,8 @@ import { appPage, DELETED_NOW, EXPORT_OR_DELETE, KEPT_AFTER } from "./app.js";
 import { ANTIGRAVITY_HOOKS_JSON, ANTIGRAVITY_RULE, CLAUDE_HOOKS_JSON, CLYDE_GATE_SH, CLYDE_HOOK_SH, CLYDE_RULE, CODEX_CONFIG_TOML, CODEX_HOOKS_JSON, GATE_URL, GEMINI_HOOKS_JSON, HOOK_APPS, HOOK_INSTALL, HOOK_PATH, HOOK_URL, hookSetupText, REGISTER_STEP } from "./hook.js";
 import { GUIDES, GUIDES_UPDATED } from "./guides.js";
 import { FREE, FREE_BUDGET, FREE_FOR, FREE_LIMITS, FREE_TOKENS, SEATS_JS, WORK_INSTALL } from "./plan.js";
-import { SOON, soon, SOON_NOTE, APP_STEPS_CSS, appCards, appLogo, appSteps, APP_LOGO, CONNECT_CSS, COPY_JS, copyBox, copyPre, DESIGN_URL, esc, HERO_CSS, INSTALL, LEGAL, LOGO, MARK, MASCOT, MCP_URL, SCENE, SCENE_CSS, SCENE_IMG, shell, SITE, WORKS } from "./pages.js";
+import { SOON, soon, SOON_NOTE, APP_STEPS_CSS, appCards, appLogo, appSteps, APP_LOGO, CONNECT_CSS, COPY_JS, copyBox, copyPre, DESIGN_URL, esc, HERO_CSS, INSTALL, LEGAL, LOGO, MARK, MASCOT, MCP_URL, SCENE, SCENE_CSS, SCENE_IMG, shell, SITE, UNINSTALL, WORKS } from "./pages.js";
+import { UNINSTALL_SH } from "./uninstall.js";
 
 // "Get Clyde" goes to sign-up: a new person needs an account before the docs are any use.
 const CONNECT = "/invite";
@@ -177,6 +178,7 @@ const FAQ = [
   ["Do I have to tell my agent to remember things?", "No. Tool descriptions, plugin skills, and CLI hooks let agents check and save notes on their own, and you can also ask in chat."],
   ["How do I give Claude memory across apps?", `Open Claude Settings, then Connectors, then Add custom connector. Paste ${MCP}, click Add, click Connect, click the sign-in link Clyde emails you, and type the code from the window that asked. That connects Claude on claude.ai, Cowork, and mobile, and other supported apps take the same URL.`],
   ["Does Clyde work with Claude Code and Codex?", `Yes. Run ${INSTALL} in your terminal. It signs your computer in by email and sets up Claude Code, Codex, Gemini CLI, and Antigravity.`],
+  ["How do I uninstall Clyde?", `Run ${UNINSTALL} in your terminal. It removes only what the installer added to Claude Code, Codex, Gemini CLI, and Antigravity, and restores those apps' own memory settings. Your account and notes stay. To delete those, use Delete my account in Settings (heyclyde.me/settings).`],
   ["Does Clyde read my chats?", `No, not from your chat apps. Over MCP, Clyde receives only the notes, search queries, messages, quests, and files your agent sends to it. If you install the CLI hooks for coding apps, terminal prompts and tool events are also sent, or only session IDs, folder paths and tool names if you install with ${WORK_INSTALL}.`],
   ["Where is my data, and can I delete it?", `Your data lives in Postgres on Supabase in Canada (ca-central-1). Normal notes reach third-party models for embeddings, screening, and ranking. For private and confidential notes, third-party models see only the title, never the body, evidence, or attached files. ${EXPORT_OR_DELETE}`],
   ["How does it decide what to keep?", "New notes start On trial for 3 recalls, except verified facts, which start settled. Feedback and usage move confidence up or down, and unused notes fade by recall count (ACT-R style) rather than wall-clock time, so nothing decays while you're away. Notes below 0.15 go dormant rather than being deleted, and recall_more can still find them."],
@@ -588,7 +590,7 @@ const DOCS = `<main id="main" tabindex="-1" class="doc doc--wide wrap">${hero("D
   SCENE_IMG("relay", "Clyde passing a sticky note from a chat window to a terminal", 230, 133), "")}
 <p><b>New here?</b> You need an account first. It's free for ${FREE_FOR}, one seat per person.</p>
 <a class="cl-btn cl-btn--primary" href="${CONNECT}">Create your account</a>
-<nav class="toc" aria-label="On this page"><a href="#agent-setup">Agent setup</a><a href="#hooks">Set up hooks</a><a href="#hook-configs">The hook configs</a><a href="#instructions">System instructions</a><a href="#support">Support</a></nav>
+<nav class="toc" aria-label="On this page"><a href="#agent-setup">Agent setup</a><a href="#hooks">Set up hooks</a><a href="#hook-configs">The hook configs</a><a href="#instructions">System instructions</a><a href="#uninstall">Uninstall</a><a href="#support">Support</a></nav>
 <p><b>Coding apps, one command.</b> Claude Code, Codex, Gemini CLI, and Antigravity: run this, open the sign-in link, type the code from your terminal, restart. It connects Clyde as <code>clyde</code>, removes old <code>memory</code> and <code>kb</code> entries, installs the hooks, and turns off each app's own memory. Rerun it any time. It changes nothing the second time.</p>
 ${copyBox(INSTALL, "Copy installer command")}
 <p><b>Register first, everywhere.</b> The first Clyde call in any app is <code>register_agent</code> (name, context, surface, description, computer, type, projects). In coding apps the hooks refuse every other tool until it happens.</p>
@@ -644,6 +646,10 @@ ${copyPre(".agents/rules/clyde.md (or .agent/rules/clyde.md)", ANTIGRAVITY_RULE)
 <h2 id="then">Keep notes short</h2>
 <p>Keep notes under 500 characters and attach longer specs or logs as artifacts. Recall replies remind the agent to call <code>feedback</code> on what helped.</p>
 <p>New notes start On trial for 3 recalls unless verified as facts, and unused notes fade by recall count rather than time. To export or delete your data, see the <a href="/privacy">Privacy policy</a>.</p>
+<h2 id="uninstall">Uninstall</h2>
+<p>To take Clyde off a computer, run this in its terminal. It removes only what the installer added to Claude Code, Codex, Gemini CLI, and Antigravity, and restores those apps' own memory settings. If an older installer kept no record of a setting, it goes back to the app's default.</p>
+${copyBox(UNINSTALL, "Copy uninstall command")}
+<p>Restart those apps afterwards. A Clyde plugin or connector you added inside an app yourself stays until you remove it there. Your account and notes stay too. To delete them, use <b>Delete my account</b> in <a href="/settings">Settings</a>.</p>
 <h2 id="support">Support</h2>
 <p>Need help? Email ${MAIL}.</p></main>`;
 
@@ -740,7 +746,7 @@ const PRIVACY = `<main id="main" tabindex="-1" class="doc wrap">${hero("Legal", 
 ${sticky("Short version: Clyde stores what your agents send it. We don't sell it or train models on it. You can export or delete your notes and account.")}
 <p>Clyde is operated by Pennywhistle Software in Ontario, Canada. Contact: ${MAIL}.</p>
 <h2>What we collect</h2>
-<ul><li>Your email address for authentication.</li><li>Content sent by your agents: notes, tasks, messages, attached files, and client/agent metadata.</li><li>Search queries and usage counts to enforce plan limits and rank results.</li><li>Session events (prompts, tool outputs, and directory names) if you install the Antigravity, Claude Code, Codex, or Gemini CLI hooks with a device token, or only session IDs, folder paths and tool names if you install with <code>${WORK_INSTALL}</code>.</li></ul>
+<ul><li>Your email address for authentication. If you ask for a sign-in link and never open it, no Clyde account is created, but Supabase Auth keeps your email address and when the link was sent. Email ${MAIL} to have them removed.</li><li>Sign-in records. Supabase Auth may keep your network (IP) address and your browser or app name with each sign-in, until your account is deleted. If you start a Google or GitHub sign-in and don't finish it, Supabase Auth keeps a record of that without a user ID or any Google or GitHub token.</li><li>The name, callback address, and dates of every app that registers to connect to Clyde. Supabase Auth keeps these with no person or email address attached, and they don't expire.</li><li>Content sent by your agents: notes, tasks, messages, attached files, and client/agent metadata.</li><li>Search queries and usage counts to enforce plan limits and rank results.</li><li>Session events (prompts, tool outputs, and directory names) if you install the Antigravity, Claude Code, Codex, or Gemini CLI hooks with a device token, or only session IDs, folder paths and tool names if you install with <code>${WORK_INSTALL}</code>.</li></ul>
 <h2>Subprocessors</h2>
 <ul><li><b>Supabase</b> hosts the database and file storage in Canada (ca-central-1), handles authentication, and keeps daily database backups for 7 days.</li><li><b>OpenAI</b> generates embeddings and is the fallback for write screening, search ranking, and pushback checks. OpenAI does not train on API data.</li><li><b>Google Gemini</b> screens writes for sensitive data, prompt injections, and harmful code, ranks search results, and checks follow-up prompts for pushback via the paid Gemini API.</li><li><b>Polar</b> handles payments, as merchant of record, for accounts that already have a paid plan. Clyde never sees card details, and a free account sends Polar nothing.</li><li><b>Resend</b> delivers sign-in emails.</li><li><b>Cloudflare</b> provides DNS, CDN, and routing for heyclyde.me and memory.heyclyde.me.</li></ul>
 <h2>What we don't do</h2>
@@ -909,8 +915,8 @@ Security and privacy: Secret redaction strips matched keys, tokens, cards, SSNs,
 Plans and regions: Clyde is free for ${FREE_FOR}, one seat per person. A free account gets ${FREE_LIMITS}. ${FREE_BUDGET} The Starter and Clyde plans are coming soon. Not offered in the EU, EEA, UK, Switzerland, or Quebec.
 `;
 
-/** robots.txt for either host, and heyclyde.me's sitemap. memory.heyclyde.me is the API and sign-in, so it stays out
- * of search. Returns null for any other path. */
+/** robots.txt for either host, and heyclyde.me's sitemap, scripts and other files. memory.heyclyde.me is the API and sign-in, so
+ * it stays out of search. cache is set where the Worker's usual hour is too long. Returns null for any other path. */
 export function siteFile(host, path) {
   if (path === "/robots.txt") {
     return { type: "text/plain; charset=utf-8", body: host === "heyclyde.me" ? `User-agent: *\nAllow: /\n\nSitemap: ${SITE}/sitemap.xml\n` : "User-agent: *\nDisallow: /\n" };
@@ -919,6 +925,8 @@ export function siteFile(host, path) {
   if (path === "/llms.txt" && host === "heyclyde.me") return { type: "text/markdown; charset=utf-8", body: LLMS_TXT };
   if (path === "/clyde-hook.sh" && host === "heyclyde.me") return { type: "text/x-shellscript; charset=utf-8", body: CLYDE_HOOK_SH };
   if (path === "/clyde-gate.sh" && host === "heyclyde.me") return { type: "text/x-shellscript; charset=utf-8", body: CLYDE_GATE_SH };
+  // Read before it's piped to sh, so it's text a browser shows, and never an old copy.
+  if (path === "/uninstall" && host === "heyclyde.me") return { type: "text/plain; charset=utf-8", body: UNINSTALL_SH, cache: "no-store" };
   if (path === "/sitemap.xml" && host === "heyclyde.me") {
     return { type: "application/xml; charset=utf-8", body: `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
       INDEXED.map((p) => `<url><loc>${SITE}${p}</loc><lastmod>${p.startsWith("/guides") ? GUIDES_UPDATED : UPDATED}</lastmod></url>`).join("\n") + "\n</urlset>\n" };

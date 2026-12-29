@@ -454,3 +454,32 @@ Deno.test('a renewal that ends after a sign-out does not sign back in', async ()
   assert.equal(p.session(), null)
   assert.equal(p.sent('GET', '/me/export').length, 1)
 })
+
+Deno.test("the page after a deletion has the one line that takes Clyde off a computer, whoever is signed in now", async () => {
+  const LINE = 'curl -fsSL https://heyclyde.me/uninstall | sh'
+  for (const other of [false, true]) {
+    const store: Record<string, string> = {}
+    const p = await open({ session: ADA, store, answer: deletes({ res: () => {
+      if (other) store.clyde_session_v1 = JSON.stringify(BEAS)
+      return Response.json({ deleted: 'u-ada' })
+    } }) })
+    await p.press('btn-delete')
+    await p.press('btn-delete-yes')
+    const page = p.els['app-root'].innerHTML
+    assert.match(page, /Your account is deleted/)
+    assert.equal(/signed in to a different account/.test(page), other)
+    assert.ok(page.includes(`<code>${LINE}</code>`) && page.includes(`data-copy="${LINE}"`), 'the line, with a Copy button')
+    assert.match(page, /removes only what the installer added and restores your apps' own settings/)
+    assert.doesNotMatch(page.replaceAll(LINE, ''), /\bmemory\b/i)
+  }
+})
+
+Deno.test('what the page says stays covers sign-in records, app registrations and links nobody opened', async () => {
+  const p = await open({ session: ADA })
+  await p.press('btn-delete')
+  const card = p.els['delete-ask'].innerHTML
+  for (const w of [/Google or GitHub that were started and never finished.*without a user ID or any Google or GitHub token/, /network \(IP\) address and your browser or app name with each one, and deletes those when your account is deleted/,
+    /registration of every app.*name, its callback address, and the dates, with no person or email address attached.*don&#39;t expire/,
+    /nobody opened it: no Clyde account was created.*when the link was sent until you email support@heyclyde\.me.*24 hours and the next cleanup/]) assert.match(card, w)
+  assert.doesNotMatch(card, /\bmemory\b|\u2014/i)
+})

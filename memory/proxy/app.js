@@ -6,7 +6,7 @@
 // zero slop, and zero matches of /\bmemory\b/i in visible copy.
 import { AUTH_PROVIDERS, OR_RULE, providerButton } from "../design/auth.js";
 import { AUTH_CSS } from "../design/css.js";
-import { appLogo, DESIGN_URL, esc, INSTALL, LEGAL, LOGO, MARK, MCP_URL, SCENE_IMG, shell } from "./pages.js";
+import { appLogo, copyBox, DESIGN_URL, esc, INSTALL, LEGAL, LOGO, MARK, MCP_URL, SCENE_IMG, shell, UNINSTALL } from "./pages.js";
 import { FREE, FREE_FOR, FREE_TOKENS, SEATS_SAY } from "./plan.js";
 import { accessClient } from "./access-app.js";
 import { cleanupClient } from "./cleanup-app.js";
@@ -26,18 +26,24 @@ const APP_ROUTES = [
 
 // What deleting an account does, said once: Settings asks with these words, and the privacy page and the FAQ (site.js) repeat them.
 export const DELETED_NOW = "Your notes, tasks, messages, and files are deleted from the live service right away. They age out of Supabase's daily database backups within 7 days.";
-/** Every kind of record that outlives an account (billing/lapse.ts, memory.leave_account). */
+/** Every kind of record that outlives an account (billing/lapse.ts, memory.leave_account), or that no account's deletion reaches:
+ * Supabase Auth's own tables auth.flow_state, auth.oauth_clients, and auth.users for a link nobody opened. auth.sessions goes
+ * with the account, and the first of those says so. */
 export const KEPT_AFTER = [
   "Supabase's daily database backups, for up to 7 days.",
   "If you had a free seat: we keep a code made from your email address, not the address itself (a keyed hash), and that month's use counts, so nobody gets a second seat.",
   "Short-lived failed sign-in records, plus sign-up attempt and token-revocation records. Failed sign-ins and sign-up attempts keep the network (IP) address they came from, to limit repeated tries. In sign-up attempts, a one-way code replaces your email address. All of these expire after 24 hours and the next cleanup clears them.",
   "An anonymous log entry that your account was deleted, or that a free seat was returned. It holds a short one-way code, with no email address or notes. The log also keeps the name, ID, and callback address of any app you approved or denied through OAuth, but not who did it. Log entries don't expire.",
+  "Sign-ins with Google or GitHub that were started and never finished. Supabase Auth keeps these without a user ID or any Google or GitHub token. Finished sign-ins are different: Supabase Auth may keep your network (IP) address and your browser or app name with each one, and deletes those when your account is deleted.",
+  "The registration of every app that asked to connect to Clyde. Supabase Auth keeps the app's name, its callback address, and the dates, with no person or email address attached. Registrations don't expire.",
+  "If a new email address asked for a sign-in link and nobody opened it: no Clyde account was created, so there is none to delete. Supabase Auth keeps that address and when the link was sent until you email support@heyclyde.me to have them removed. Our own record of the sign-up attempt, which has the address too, expires after 24 hours and the next cleanup clears it.",
   "If you have a paid plan: a record to cancel your subscription, cleared once it's cancelled.",
   "If we added your address to Clyde's allowlist by hand: that entry, until you ask us to remove it.",
 ];
 /** How to take a copy or leave, as the FAQ (site.js) and the private notes guide (guides.js) answer it. */
 export const EXPORT_OR_DELETE = "To take a copy or leave, open Settings (heyclyde.me/settings). Export my notes downloads an NDJSON archive, with one JSON record per line. " +
   `Delete my account asks you to confirm first. ${DELETED_NOW} What stays: ${KEPT_AFTER.join(" ")} ` +
+  `To take Clyde off a computer too, run ${UNINSTALL} in its terminal. It removes only what the installer added and restores your apps' own memory settings. ` +
   "Files over 4 MB, and any past 2 GB in total, are listed in the export without their contents. For those, or if you can't sign in, email support@heyclyde.me from your account email.";
 
 const APP_CSS = `
@@ -323,6 +329,7 @@ var entryId = root.getAttribute('data-id') || '';
 var STORE = 'clyde_session_v1';
 var MCP_ENDPOINT = ${JSON.stringify(MCP_URL)};
 var INSTALL_CMD = ${JSON.stringify(INSTALL)};
+var UNINSTALL_BOX = ${JSON.stringify(copyBox(UNINSTALL, "Copy uninstall command")).replace(/</g, "\\u003c")};
 var INVITE_ART = ${JSON.stringify(INVITE_ART).replace(/</g, "\\u003c")};
 var CLIENT_ICONS = ${JSON.stringify(CLIENT_ICONS).replace(/</g, "\\u003c")};
 var PROVIDER_BUTTONS = ${JSON.stringify(PROVIDER_BUTTONS).replace(/</g, "\\u003c")};
@@ -457,18 +464,6 @@ function setBusy(btn, busy, busyLabel) {
   }
 }
 
-function cleanOtp(v) {
-  return String(v || '').replace(/[\s-]+/g, '').trim();
-}
-
-function wireOtpInput(el) {
-  if (!el || typeof el.addEventListener !== 'function') return;
-  el.addEventListener('input', function() {
-    var cleaned = cleanOtp(el.value);
-    if (el.value !== cleaned) el.value = cleaned;
-  });
-}
-
 function wirePwToggle(btnId, inputId) {
   var b = document.getElementById(btnId), inp = document.getElementById(inputId);
   if (!b || !inp || typeof b.addEventListener !== 'function') return;
@@ -511,7 +506,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
         if (typeof b.removeAttribute === 'function') b.removeAttribute('aria-busy');
       });
     }
-    ['btn-send-code', 'btn-verify-code', 'btn-pw-submit', 'btn-inv-send', 'btn-inv-verify'].forEach(function(id) {
+    ['btn-send-code', 'btn-pw-submit', 'btn-inv-send'].forEach(function(id) {
       var btn = document.getElementById(id);
       if (btn) setBusy(btn, false);
     });
@@ -877,17 +872,13 @@ function renderSignIn(msg) {
   root.innerHTML =
     '<section class="cl-card signin-box">' +
       '<h2 class="cl-title-2">Sign in to Clyde</h2>' +
-      '<p class="cl-hint">Enter your email for a sign-in link or code, or use a password if your account has one. New here? <a class="cl-link" href="/invite">Create an account</a>.</p>' +
+      '<p class="cl-hint">Enter your email for a sign-in link, or use a password if your account has one. New here? <a class="cl-link" href="/invite">Create an account</a>.</p>' +
       '<div id="sign-msg" class="' + bannerClass + '">' + esc(bannerText) + '</div>' +
       '<div id="sign-providers" class="app-grid" aria-busy="true">' + PROV_SKEL + '</div>' +
       '<form id="otp-req" class="app-grid">' +
         '<div class="cl-field"><label for="s-email">Email</label><input id="s-email" class="cl-input" type="email" required placeholder="you@example.com" autocomplete="email"></div>' +
         '<div class="app-actions"><button type="submit" class="cl-btn cl-btn--primary" id="btn-send-code">Send sign-in email</button>' +
         '<button type="button" class="cl-btn cl-btn--ghost" id="btn-toggle-pw" aria-expanded="false" aria-controls="pw-form">Use password instead</button></div>' +
-      '</form>' +
-      '<form id="otp-verify" class="app-grid is-hidden">' +
-        '<div class="cl-field"><label for="s-code">One-time code</label><input id="s-code" class="cl-input" type="text" inputmode="numeric" autocomplete="one-time-code" required placeholder="123456"></div>' +
-        '<button type="submit" class="cl-btn cl-btn--primary" id="btn-verify-code">Verify code</button>' +
       '</form>' +
       '<form id="pw-form" class="app-grid is-hidden">' +
         '<div class="cl-field"><label for="s-pw">Password</label>' +
@@ -902,13 +893,10 @@ function renderSignIn(msg) {
   var banner = document.getElementById('sign-msg');
   var emailEl = document.getElementById('s-email');
   showProviders(document.getElementById('sign-providers'), banner);
-  var otpVerify = document.getElementById('otp-verify');
   var pwForm = document.getElementById('pw-form');
   var togglePwBtn = document.getElementById('btn-toggle-pw');
   var sendBtn = document.getElementById('btn-send-code');
-  var verifyBtn = document.getElementById('btn-verify-code');
   var pwBtn = document.getElementById('btn-pw-submit');
-  wireOtpInput(document.getElementById('s-code'));
   wirePwToggle('btn-s-pw-vis', 's-pw');
   function clearEmailErr() {
     if (!emailEl) return;
@@ -955,39 +943,11 @@ function renderSignIn(msg) {
       });
       var d = await r.json().catch(function() { return {}; });
       if (!r.ok) throw new Error(d.error_description || d.msg || d.error || "Couldn't send the sign-in email. Check your address and try again.");
-      otpVerify.classList.remove('is-hidden');
-      notice(banner, 'ok', 'Sign-in email sent. Click the link in your inbox, or paste the 6-digit code below if included.');
-      var sCode = document.getElementById('s-code');
-      if (sCode && typeof sCode.focus === 'function') sCode.focus();
+      notice(banner, 'ok', 'Sign-in email sent. Click the link in your inbox.');
     } catch (err) {
       notice(banner, 'bad', err.message);
     } finally {
       setBusy(sendBtn, false);
-    }
-  });
-
-  otpVerify.addEventListener('submit', async function(e) {
-    e.preventDefault();
-    if (verifyBtn && verifyBtn.disabled) return;
-    clearNotice(banner);
-    clearEmailErr();
-    var email = emailEl.value.trim();
-    var token = cleanOtp(document.getElementById('s-code').value);
-    setBusy(verifyBtn, true, 'Verifying…');
-    try {
-      var r = await fetch('/auth/v1/verify', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ type: 'email', email: email, token: token })
-      });
-      var d = await r.json().catch(function() { return {}; });
-      if (!r.ok || !d.access_token) throw new Error(d.error_description || d.msg || d.error || "That code didn't work or expired. Request a new sign-in email and try again.");
-      writeSession(d);
-      start();
-    } catch (err) {
-      notice(banner, 'bad', err.message);
-    } finally {
-      setBusy(verifyBtn, false);
     }
   });
 
@@ -1213,10 +1173,6 @@ async function renderInvite(focusId) {
             '<div id="inv-human" class="is-hidden"></div>' +
             '<button type="submit" class="cl-btn cl-btn--primary" id="btn-inv-send">Send sign-up link</button>' +
           '</form>' +
-          '<form id="inv-otp-form" class="app-grid is-hidden">' +
-            '<div class="cl-field"><label for="inv-code">One-time code</label><input id="inv-code" class="cl-input" type="text" inputmode="numeric" autocomplete="one-time-code" required placeholder="123456"></div>' +
-            '<button type="submit" class="cl-btn cl-btn--primary" id="btn-inv-verify">Verify code and continue</button>' +
-          '</form>' +
           '<p class="cl-hint">Already have an account? <a class="cl-link" href="' + (validCode ? ('/memories?invite=' + encodeURIComponent(validCode)) : '/memories') + '">Sign in instead</a>.</p>' +
         '</section>' +
       '</div>' +
@@ -1238,9 +1194,6 @@ async function renderInvite(focusId) {
 
   var banner = document.getElementById('inv-msg');
   var emailEl = document.getElementById('inv-email');
-  var otpForm = document.getElementById('inv-otp-form');
-  var invVerifyBtn = document.getElementById('btn-inv-verify');
-  wireOtpInput(document.getElementById('inv-code'));
   afterSignIn = redeemUrl;
   showProviders(document.getElementById('inv-providers'), banner);
   var human = drawHuman(document.getElementById('inv-human'), banner);
@@ -1266,39 +1219,12 @@ async function renderInvite(focusId) {
       });
       var d = await r.json().catch(function() { return {}; });
       if (!r.ok) throw new Error(d.error || "Couldn't send the sign-up link. Check your email and try again.");
-      otpForm.classList.remove('is-hidden');
-      notice(banner, 'ok', 'Sign-up link sent to ' + email + '. Click the link in your inbox, or enter the 6-digit code below.');
-      var invCodeEl = document.getElementById('inv-code');
-      if (invCodeEl && typeof invCodeEl.focus === 'function') invCodeEl.focus();
+      notice(banner, 'ok', 'Sign-up link sent to ' + email + '. Click the link in your inbox.');
     } catch (err) {
       notice(banner, 'bad', err.message);
     } finally {
       human.again();
       setBusy(btn, false);
-    }
-  });
-
-  otpForm.addEventListener('submit', async function(e) {
-    e.preventDefault();
-    if (invVerifyBtn && invVerifyBtn.disabled) return;
-    clearNotice(banner);
-    var email = emailEl.value.trim();
-    var token = cleanOtp(document.getElementById('inv-code').value);
-    setBusy(invVerifyBtn, true, 'Verifying…');
-    try {
-      var r = await fetch('/auth/v1/verify', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ type: 'email', email: email, token: token })
-      });
-      var d = await r.json().catch(function() { return {}; });
-      if (!r.ok || !d.access_token) throw new Error(d.error_description || d.msg || d.error || "That code didn't match or expired. Send a new sign-up link and try again.");
-      writeSession(d);
-      location.replace(redeemUrl);
-    } catch (err) {
-      notice(banner, 'bad', err.message);
-    } finally {
-      setBusy(invVerifyBtn, false);
     }
   });
 }
@@ -3249,6 +3175,8 @@ function renderDeleted(who) {
       '<h2 class="cl-title-2" id="deleted-title" tabindex="-1">Your account is deleted</h2>' +
       '<p>Your notes, tasks, messages, and files are gone from the live service, and age out of Supabase\\'s daily database backups within 7 days. The agents you connected to it can\\'t use it any more.</p>' +
       '<p>' + (other ? 'This browser is now signed in to a different account, <strong>' + esc(other.email || 'with no address shown') + '</strong>. Nothing in that one changed.' : 'You\\'re signed out of Clyde in this browser.') + '</p>' +
+      '<p>If you set up a computer with the deleted account, Clyde\\'s hooks and settings are still on it. To take them off, run this in that computer\\'s terminal. It removes only what the installer added and restores your apps\\' own settings for saving notes.</p>' +
+      UNINSTALL_BOX +
       '<p class="cl-hint">The <a class="cl-link" href="/privacy">Privacy policy</a> lists the few records that stay.</p>' +
       '<div class="app-actions">' + (other ? '<a class="cl-btn cl-btn--primary" href="/settings">Open Settings for that account</a>' : '<a class="cl-btn cl-btn--primary" href="/">Go to the home page</a>') + '</div>' +
     '</section>';

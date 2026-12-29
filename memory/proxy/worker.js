@@ -314,7 +314,7 @@ export default {
     if (url.hostname === "www.heyclyde.me") return Response.redirect(`https://heyclyde.me${url.pathname}${url.search}`, 301);
     // robots.txt on both hosts and heyclyde.me's sitemap (R72). They never reach the function.
     const file = (req.method === "GET" || req.method === "HEAD") && siteFile(url.hostname, url.pathname);
-    if (file) return new Response(file.body, { headers: { "content-type": file.type, "cache-control": "public, max-age=3600" } });
+    if (file) return new Response(file.body, { headers: { "content-type": file.type, "cache-control": file.cache ?? "public, max-age=3600" } });
     // The owner's Access and Cleanup pages have the other pages' kind of address, and /me/access and /me/cleanup, where their data is, lead a
     // browser to them.
     const owners = url.hostname === "heyclyde.me" && /^\/me(\/(?:access|cleanup))\/?$/.exec(url.pathname);

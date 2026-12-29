@@ -235,6 +235,8 @@ export function shell({ nonce, title, css, body, script = "", noindex = true, se
     script ? `<script nonce="${nonce}">${script}</script>` : ""}</body></html>`;
 }
 
+/** Takes the installer's work off a computer: uninstall.js, which siteFile (site.js) serves. */
+export const UNINSTALL = "curl -fsSL https://heyclyde.me/uninstall | sh";
 export const copyBox = (value, label = "Copy") =>
   `<div class="cl-copy"><code>${esc(value)}</code><button class="cl-btn cl-btn--sm" type="button" data-copy="${esc(value)}" aria-label="${esc(label)}">Copy</button></div>`;
 export const copyPre = (name, value) =>
@@ -422,7 +424,8 @@ ${human ? `<div class="cf-turnstile" data-sitekey="${esc(data.turnstile_site_key
     }
     case "closed":
       mark = stamp("warn", "Closed", date); h1 = "Sign-ups are closed"; title = "Sign-ups closed";
-      lead = "Clyde isn't taking new accounts right now. No account was made and no email went out.";
+      // An emailed link opened after a close lands here too, so this can't say what was sent or made.
+      lead = "Clyde isn't taking new accounts right now.";
       break;
     case "no_seat":
       mark = stamp("warn", "No seat", date); h1 = "No free seat"; title = "No free seat";
@@ -431,7 +434,7 @@ ${human ? `<div class="cf-turnstile" data-sitekey="${esc(data.turnstile_site_key
     case "blocked":
       mark = stamp("bad", "Not available", date); h1 = "Not available in your region"; title = "Not available";
       lead = esc(sentence(data?.message, "Connection canceled."));
-      extra = note("Clyde isn't available in the EU, EEA, UK, Switzerland, or Quebec yet. No account was created and no email went out.");
+      extra = note("Clyde isn't available in the EU, EEA, UK, Switzerland, or Quebec yet.");
       break;
     case "subscribed":
       kind = "Subscription";

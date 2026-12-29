@@ -185,6 +185,16 @@ Deno.test('a blocked country gets its own page with 451', async () => {
   assert.equal(r.headers.get('refresh'), null)
 })
 
+Deno.test('the closed and blocked-region pages say nothing about an email or an account, since an emailed link can land there', async () => {
+  for (const [state, status, says] of [['closed', 403, "Clyde isn't taking new accounts right now."], ['blocked', 451, "Clyde isn't available in the EU, EEA, UK, Switzerland, or Quebec yet."]] as const) {
+    stub(json({ state }, status))
+    const html = await (await get('/oauth/consent?authorization_id=abc12345')).text()
+    assert.ok(html.includes(`>${says}<`), `${state} says "${says}"`)
+    assert.doesNotMatch(html, /no email|no account|went out/i, state)
+  }
+  assert.doesNotMatch(Deno.readTextFileSync(new URL('../../../memory/listing/COPY.md', import.meta.url)), /no email went out|No account was/i)
+})
+
 Deno.test('a browser on /billing/thanks gets a page, and other callers reach the function', async () => {
   stub(json({ ok: true }))
   const r = await get('/billing/thanks')
@@ -534,7 +544,6 @@ Deno.test('the workspace sign-in carries the provider buttons and the callback p
     'sign-providers': { innerHTML: '', classList: { remove() {}, add() {} }, querySelectorAll: () => [] },
     'btn-toggle-pw': { addEventListener() {} },
     'otp-req': { addEventListener() {} },
-    'otp-verify': { addEventListener() {} },
     'pw-form': { addEventListener() {}, classList: { toggle() {} } },
   }
   const docStub = {
@@ -555,6 +564,53 @@ Deno.test('the workspace sign-in carries the provider buttons and the callback p
   assert.match(String(cb.headers.get('cache-control')), /no-store/)
   assert.match(String(cb.headers.get('content-security-policy')), /connect-src 'self'/)
   assert.match(await cb.text(), /data-view="callback"/)
+})
+
+/** The page's own script over a page that has only the elements it drew: asking for any other id gives null, as in a browser. */
+async function drawn(path: string, view: string, reply: (url: string) => unknown) {
+  stub(json({ ok: true }))
+  const url = new URL(path, 'https://heyclyde.me'), html = await (await at(url.href)).text()
+  const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>\s*<\/body>/.exec(html)![1]
+  const els: Record<string, any> = {}, asked: string[] = [], missing: string[] = []
+  const mk = (attrs: Record<string, string> = {}) => ({
+    innerHTML: '', textContent: '', value: '', className: '', disabled: false, on: {} as Record<string, (e: unknown) => Promise<void>>,
+    addEventListener(ev: string, fn: (e: unknown) => Promise<void>) { this.on[ev] = fn },
+    setAttribute(k: string, v: string) { attrs[k] = v }, getAttribute: (k: string) => attrs[k] ?? null, removeAttribute(k: string) { delete attrs[k] },
+    querySelector: () => null, querySelectorAll: () => [], focus() {}, classList: { add() {}, remove() {}, toggle: () => false },
+  })
+  for (const id of ['app-root', 'app-user-bar', 'app-invite-banner']) els[id] = mk(id === 'app-root' ? { 'data-view': view, 'data-id': '' } : {})
+  const getElementById = (id: string) => {
+    if (!els[id] && Object.values(els).some((e) => e.innerHTML.includes(`id="${id}"`))) els[id] = mk()
+    if (!els[id]) missing.push(id)
+    return els[id] ?? null
+  }
+  const document = { body: mk(), head: { appendChild() {} }, createElement: () => mk(), getElementById, querySelectorAll: () => [], addEventListener() {} }
+  const location = { origin: url.origin, pathname: url.pathname, search: url.search, hash: '' }, on: Record<string, () => void> = {}
+  const store = { getItem: () => null, setItem() {}, removeItem() {} }
+  const fetches = (to: string) => { asked.push(to); return Promise.resolve(json(reply(to))()) }
+  new Function('document', 'window', 'location', 'localStorage', 'sessionStorage', 'history', 'fetch', script)(
+    document, { location, addEventListener: (ev: string, fn: () => void) => { on[ev] = fn } }, location, store, store, { replaceState() {}, pushState() {} }, fetches)
+  await new Promise((r) => setTimeout(r, 20))
+  return { html, els, asked, missing, on }
+}
+
+Deno.test('the sign-in page and /invite promise the link the email has, and no code', async () => {
+  for (const f of ['magic_link', 'confirmation']) {
+    assert.ok(!Deno.readTextFileSync(new URL(`../../../memory/supabase/templates/${f}.html`, import.meta.url)).includes('{{ .Token }}'), `${f}.html sends no code`)
+  }
+  for (const [path, view, form, email, msg, call] of [
+    ['/memories', 'entries', 'otp-req', 's-email', 'sign-msg', '/auth/v1/otp'],
+    ['/invite?step=signup', 'invite', 'inv-email-form', 'inv-email', 'inv-msg', '/invite/signup'],
+  ]) {
+    const p = await drawn(path, view, () => ({ ok: true }))
+    for (const old of [/6[- ]digit/i, /one-time[- ]code/i, /link or code/i, /verify code/i, /otp-verify|inv-otp-form|cleanOtp|wireOtpInput|"s-code"|"inv-code"/]) assert.doesNotMatch(p.html, old, path)
+    p.els[email].value = 'new@example.com'
+    await p.els[form].on.submit({ preventDefault() {} })
+    assert.ok(p.asked.some((u) => u.startsWith(call)), `${path} sends the form`)
+    assert.match(p.els[msg].textContent, /sent.*Click the link in your inbox\.$/, path)
+    p.on.pageshow()
+    assert.deepEqual(p.missing.filter((id) => /code|otp|verify/.test(id) && id !== 'btn-send-code'), [], `${path} looks for no part of the old form`)
+  }
 })
 
 Deno.test('Quest #41: auth proxy forces create_user=false on /auth/v1/otp, enforces methods, and blocks restricted regions', async () => {
