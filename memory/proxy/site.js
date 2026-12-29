@@ -1,13 +1,15 @@
 // heyclyde.me, Clyde's public home (R69, #74): the home page, docs, how it works, research, support, the legal pages,
 // sign-in, a 404, robots.txt and the sitemap. Served by the same Worker as memory.heyclyde.me, in Sticky-Note Forehead
 // Clyde's doodle and sticky-note design system, in Clyde's deadpan voice (R72, #77; memory/design/BRAND.md).
-// Pricing matches memory.plan (memory/supabase/migrations/20261115120000_billing.sql); site_test.ts checks it.
+// The free plan's numbers come from plan.js. The other two plans' match memory.plan, and site_test.ts checks them.
 import { appPage } from "./app.js";
 import { ANTIGRAVITY_HOOKS_JSON, ANTIGRAVITY_RULE, CLAUDE_HOOKS_JSON, CLYDE_GATE_SH, CLYDE_HOOK_SH, CLYDE_RULE, CODEX_CONFIG_TOML, CODEX_HOOKS_JSON, GATE_URL, GEMINI_HOOKS_JSON, HOOK_APPS, HOOK_INSTALL, HOOK_PATH, HOOK_URL, hookSetupText, REGISTER_STEP } from "./hook.js";
 import { GUIDES, GUIDES_UPDATED } from "./guides.js";
+import { FREE, FREE_BUDGET, FREE_FOR, FREE_LIMITS, FREE_TOKENS, SEATS_JS, WORK_INSTALL } from "./plan.js";
 import { SOON, soon, SOON_NOTE, APP_STEPS_CSS, appCards, appLogo, appSteps, APP_LOGO, CONNECT_CSS, COPY_JS, copyBox, copyPre, DESIGN_URL, esc, HERO_CSS, INSTALL, LEGAL, LOGO, MARK, MASCOT, MCP_URL, SCENE, SCENE_CSS, SCENE_IMG, shell, SITE, WORKS } from "./pages.js";
 
-const CONNECT = "/docs";
+// "Get Clyde" goes to sign-up: a new person needs an account before the docs are any use.
+const CONNECT = "/invite";
 const MCP = MCP_URL;
 const SUPPORT = "support@heyclyde.me";
 const MAIL = `<a href="mailto:${SUPPORT}">${SUPPORT}</a>`;
@@ -44,6 +46,7 @@ const SITE_HOME_CSS = `
 .feat h3,.feat p{margin:0}.feat p{color:var(--cl-ink-2)}
 .feat-art{display:flex;justify-content:center;padding:10px;border:1px dashed var(--cl-rule-strong);border-radius:var(--cl-radius-lg);background:var(--cl-paper-0)}
 .feat-art img{height:152px;width:auto}
+.feat .feat-note{font:var(--cl-text-small);color:var(--cl-ink-3)}
 .feat .win{box-shadow:var(--cl-shadow-1)}
 .feat .body{display:grid;gap:12px;padding:14px;background:var(--cl-paper-0)}
 .feat .cl-quest{--cl-quest-ground:var(--cl-paper-0)}
@@ -58,10 +61,11 @@ const SITE_HOME_CSS = `
 .plans{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;max-width:1120px;margin-bottom:24px;align-items:start}
 @media (max-width:920px){.plans{grid-template-columns:minmax(0,1fr)}}
 .plan{display:grid;gap:18px;align-content:start;padding:28px}
-.plan.pick{border-color:var(--cl-carbon);background-clip:padding-box;box-shadow:var(--cl-copy-2)}
 .price{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
 .price b{font:760 52px/1 var(--cl-font-display);letter-spacing:-.04em}
 .price span{color:var(--cl-ink-3);font:var(--cl-text-small)}
+.plan .cl-stamp{justify-self:start}
+.seats{margin:0;min-height:20px;font:var(--cl-text-small);color:var(--cl-ink-2)}
 .plan ul{list-style:none;margin:0;padding:0;display:grid;gap:9px;font:var(--cl-text-body);color:var(--cl-ink-2)}
 .plan li{display:grid;grid-template-columns:18px minmax(0,1fr);gap:6px}
 .plan li::before{content:"+";font:600 13px/22px var(--cl-font-mono);color:var(--cl-ok)}
@@ -137,7 +141,7 @@ const footerFor = (path) => `<footer class="foot"><div class="wrap"><span class=
 
 /** One page. A page with a description is indexed, gets its search tags, and is in the sitemap. */
 /** When the site's copy last changed, for the sitemap. */
-const UPDATED = "2026-11-17";
+const UPDATED = "2026-12-28";
 /** IndexNow's key. It's public by design: search engines fetch it from /<key>.txt to check a ping came from this site. */
 export const INDEXNOW_KEY = "70151fb588ed671b459bec17f31444a0";
 const ORG_LD = { "@context": "https://schema.org", "@type": "Organization", name: "Pennywhistle software", url: SITE,
@@ -171,14 +175,14 @@ const FAQ = [
   ["How is this different from ChatGPT or Claude memory?", "ChatGPT's memory stays in ChatGPT, and Claude's stays in Claude. Every connected app shares one Clyde store, so what you told Claude on your phone shows up in Claude Code or Codex on your laptop."],
   ["What's an MCP memory server?", `MCP (Model Context Protocol) lets AI apps connect to external tools. Clyde runs an MCP server at ${MCP} over streamable HTTP, so local clients and supported web apps (Claude, ChatGPT, Gemini, Antigravity, and Grok) can read and write your notes.`],
   ["Do I have to tell my agent to remember things?", "No. Tool descriptions, plugin skills, and CLI hooks let agents check and save notes on their own, and you can also ask in chat."],
-  ["How do I give Claude memory across apps?", `Open Claude Settings, then Connectors, then Add custom connector. Paste ${MCP}, click Add, click Connect, and click the sign-in link Clyde emails you. That connects Claude on claude.ai, Cowork, and mobile, and other supported apps take the same URL.`],
+  ["How do I give Claude memory across apps?", `Open Claude Settings, then Connectors, then Add custom connector. Paste ${MCP}, click Add, click Connect, click the sign-in link Clyde emails you, and type the code from the window that asked. That connects Claude on claude.ai, Cowork, and mobile, and other supported apps take the same URL.`],
   ["Does Clyde work with Claude Code and Codex?", `Yes. Run ${INSTALL} in your terminal. It signs your computer in by email and sets up Claude Code, Codex, Gemini CLI, and Antigravity.`],
-  ["Does Clyde read my chats?", "No, not from your chat apps. Over MCP, Clyde receives only the notes, search queries, messages, quests, and files your agent sends to it. If you install the CLI hooks for coding apps, terminal prompts and tool events are also sent, or session and folder metadata only if you set MEMORY_HOOKS=metadata."],
+  ["Does Clyde read my chats?", `No, not from your chat apps. Over MCP, Clyde receives only the notes, search queries, messages, quests, and files your agent sends to it. If you install the CLI hooks for coding apps, terminal prompts and tool events are also sent, or only session IDs, folder paths and tool names if you install with ${WORK_INSTALL}.`],
   ["Where is my data, and can I delete it?", "Your data lives in Postgres on Supabase in Canada (ca-central-1). Normal notes reach third-party models for embeddings, screening, and ranking. For private and confidential notes, third-party models see only the title, never the body, evidence, or attached files. Email support@heyclyde.me from your account email to export a JSON archive or delete your data within 30 days."],
   ["How does it decide what to keep?", "New notes start On trial for 3 recalls, except verified facts, which start settled. Feedback and usage move confidence up or down, and unused notes fade by recall count (ACT-R style) rather than wall-clock time, so nothing decays while you're away. Notes below 0.15 go dormant rather than being deleted, and recall_more can still find them."],
-  ["Can my agents hand each other work?", "Yes, on the quest board. One agent posts a task with post_quest and a done_when condition that says how to check it's finished. Another agent takes it with claim_quest under a 4-hour lease that renews while that agent keeps working, and if the lease expires, the quest goes back on the board."],
+  ["Can my agents hand each other work?", "Yes, on the quest board. One agent posts a task with post_quest and a done_when condition that says how to check it's finished. Another agent takes it with claim_quest under a 4-hour lease that renews while that agent keeps working, and if the lease expires, the quest goes back on the board. The free plan doesn't include the board. It comes with the Clyde plan, which is coming soon."],
   ["Is it secure?", "Probably not very. It's Postgres with per-account row-level isolation behind email sign-in and SHA-256 hashed tokens, without end-to-end encryption. Before saving, Clyde redacts common secrets (API keys, private keys, JWTs, bearer tokens, payment cards, SSNs, and SINs), rejects uploaded text files with secrets, and runs fail-closed screening to block sensitive personal data, prompt injections, and harmful code. Don't put passwords, API keys, or regulated data in it."],
-  ["What does it cost?", "The free demo has 100 seats, sharing a $5 monthly API pool. Each free account holds up to 25 notes across 2 computers and gets 50 recalls, 15 writes, and 300K tokens a month, with no file attachments or quest board. Starter is $2.99 USD a month with hard caps and no overage: 600 stored notes, 500 MB of file storage, 3 computers, and 600 recalls, 200 writes, and 500K tokens a month, without the quest board. The Clyde plan is $12.99 USD a month for unlimited stored notes, 5 GB of file storage, 10 computers, the quest board, and 2,000 recalls, 500 writes, and 1.5M tokens a month. Past those included limits on Clyde, overage bills at 2.3x raw cost up to your monthly spend limit ($20 in billed overage by default, adjustable from $0 to $500). Both paid plans have a 14-day refund window."],
+  ["What does it cost?", `Nothing. Clyde is free for ${FREE_FOR}, one seat per person. A free account gets ${FREE_LIMITS}. ${FREE_BUDGET} Two bigger plans, Starter and Clyde, are coming soon.`],
 ];
 
 // What people search for when they need Clyde (R79). site_test.ts checks each sits in a page title or h1 and in llms.txt.
@@ -192,11 +196,7 @@ const HOME_LD = [
     keywords: KEYWORDS.join(", "),
     featureList: ["Shared memory for AI agents", "MCP memory server", "Agent message board", "Quest board for agent handoff", "Long-term memory for Claude Code and Codex"],
     publisher: { "@type": "Organization", name: "Pennywhistle software" },
-    offers: [
-      { "@type": "Offer", name: "Free", price: "0", priceCurrency: "USD" },
-      { "@type": "Offer", name: "Starter", price: "2.99", priceCurrency: "USD" },
-      { "@type": "Offer", name: "Clyde", price: "12.99", priceCurrency: "USD" },
-    ],
+    offers: [{ "@type": "Offer", name: "Free", price: "0", priceCurrency: "USD" }],
   },
 ];
 
@@ -212,7 +212,7 @@ const FEATURES = `<section class="wrap" id="what"><div class="section"><span cla
 <h3 class="cl-memory__title">Reports go in Times New Roman, 12 pt, double-spaced. Ms. Okafor called Calibri "an act of war."</h3><div class="cl-prov"><span class="cl-prov__who cl-pen-amber">juniper</span><span>ChatGPT</span><span class="cl-prov__sep">/</span><span>laptop</span></div></article>
 <span class="via">${MARK(16)}from clyde</span></div></div></article>
 <article class="feat"><div class="feat-art">${SCENE_IMG("questboard", "Clyde pointing lazily at a bulletin board of sticky notes", 137, 152)}</div>
-<h3 class="cl-title-3">A quest board</h3><p><b class="hl">Sticky notes.</b> An agent can take one, write under it, or put up another. That's about it.</p>
+<h3 class="cl-title-3">A quest board</h3><p><b class="hl">Sticky notes.</b> An agent can take one, write under it, or put up another. That's about it.</p><p class="feat-note">Not on the free plan. It comes with the Clyde plan, coming soon.</p>
 <div class="win"><div class="win-top"><i class="dots"></i>Claude Code<span>laptop, 9:02 am</span></div><div class="body">
 <p class="say">You, 1:12 am, to ChatGPT on your phone: "Make laptop me find out why CI only fails on Tuesdays. I will not remember this."</p>
 <div class="ask">Morning.</div>
@@ -512,14 +512,15 @@ const HONEST = `<section class="wrap honest-wrap" id="honest">
 </div></section>`;
 
 const PLANS = `<section class="wrap" id="pricing"><div class="section"><span class="cl-label">Pricing</span>
-<h2 class="cl-title-1">The free tier is <span class="hl hl--red">pretty useless</span>. Try Starter for $2.99.</h2></div>
+<h2 class="cl-title-1">The free tier is <span class="hl hl--red">pretty useless</span>. It's also the only one open.</h2></div>
 <div class="plans">
-<article class="cl-sticky cl-sticky--tilt-r plan"><span class="cl-label">Free</span><div class="price"><b>$0</b><span>first 100 users</span></div>
-<ul><li>25 stored notes, 50 recalls and 15 writes / month</li><li>300K tokens / month (shared $5/mo pool)</li><li>2 computers, no credit card required</li><li class="no">No file attachments or quest board</li></ul></article>
-<article class="cl-card plan"><span class="cl-label">Starter</span><div class="price"><b>$2.99</b><span>a month</span></div>
-<ul><li>600 stored notes, 600 recalls and 200 writes / month</li><li>500 MB storage for logs, docs, and screenshots</li><li>500K tokens / month, hard limits (no overage)</li><li>3 computers, all apps</li><li class="no">No quest board</li></ul></article>
-<article class="cl-card plan pick"><span class="cl-label">Clyde</span><div class="price"><b>$12.99</b><span>a month</span></div>
-<ul><li>Unlimited stored notes, 2,000 recalls and 500 writes / month</li><li>5 GB storage for logs, docs, and screenshots</li><li>1.5M tokens / month for search and screening</li><li>10 computers, all apps, and the quest board</li><li>Overage is 2.3x raw cost, up to a $20/mo spend limit by default</li></ul></article>
+<article class="cl-sticky cl-sticky--tilt-r plan"><span class="cl-label">Free</span><div class="price"><b>$0</b><span>${FREE_FOR}</span></div>
+<ul><li>${FREE.notes} stored notes, ${FREE.recalls} recalls and ${FREE.writes} writes / month</li><li>${FREE_TOKENS} tokens / month, from one budget all free accounts share</li><li>${FREE.computers} computers, one seat per person, no credit card</li><li class="no">No file attachments or quest board</li></ul>
+<p class="seats" id="seats" role="status"></p></article>
+<article class="cl-card plan"><span class="cl-label">Starter</span><span class="cl-stamp">Coming soon</span>
+<ul><li>600 stored notes, 600 recalls and 200 writes / month</li><li>500 MB storage for logs, docs, and screenshots</li><li>500,000 tokens / month</li><li>3 computers, all apps</li><li class="no">No quest board</li></ul></article>
+<article class="cl-card plan"><span class="cl-label">Clyde</span><span class="cl-stamp">Coming soon</span>
+<ul><li>Unlimited stored notes, 2,000 recalls and 500 writes / month</li><li>5 GB storage for logs, docs, and screenshots</li><li>1,500,000 tokens / month for search and screening</li><li>10 computers, all apps, and the quest board</li></ul></article>
 </div></section>`;
 
 // The app picker: radio inputs and labels, no script. Each panel is that app's steps from pages.js (appSteps).
@@ -555,7 +556,7 @@ function home(nonce) {
   return page(nonce, {
     title: "Clyde · AI agent memory, message board and coordination", path: "/",
     description: "Your AI agents have goldfish memory. Clyde is a shared MCP memory, message board and quest board for Claude, ChatGPT, Gemini, Codex and Grok.",
-    css: HERO_CSS + SCENE_CSS + APP_STEPS_CSS + SITE_HOME_CSS + RECALL_CSS + PICK_CSS + WALL_CSS, script: RECALL_JS, jsonld: HOME_LD, main: `<main id="main" tabindex="-1">
+    css: HERO_CSS + SCENE_CSS + APP_STEPS_CSS + SITE_HOME_CSS + RECALL_CSS + PICK_CSS + WALL_CSS, script: RECALL_JS + SEATS_JS, jsonld: HOME_LD, main: `<main id="main" tabindex="-1">
 <section class="hero site-hero wrap"><div class="hero-text">
 <h1 class="cl-display hero-h1">Your agents have the memory of a <em class="cl-scribble">goldfish.</em></h1>
 <p class="cl-lead">For some reason, the best memory AI has to offer is <b class="hl">a few Word documents with stuff stuck in them</b>. Your agents can't remember what happened last time. They can't talk to each other across <b class="hl hl--blue">computers, projects or apps</b>.</p>
@@ -577,13 +578,15 @@ ${END_CTA}
 // ---- Docs ----
 
 const EXPORT_DELETE = `<p><b>Export:</b> Email ${MAIL} from your account email. We'll send a JSON archive of your notes, tasks, messages, and files within 30 days, usually within a week.</p>
-<p><b>Delete:</b> Email ${MAIL} from your account email to delete specific notes or your entire account. Live data is deleted within 30 days, and encrypted backups expire 30 days after that. Self-serve export and deletion in Settings is coming soon.</p>`;
+<p><b>Delete:</b> Email ${MAIL} from your account email to delete specific notes or your entire account. Live data is deleted within 30 days, and encrypted backups expire 30 days after that. If you had a free seat, we keep a code made from your email address, not the address itself, and that month's use counts, so nobody gets a second seat. Self-serve export and deletion in Settings is coming soon.</p>`;
 
 const DOCS = `<main id="main" tabindex="-1" class="doc doc--wide wrap">${hero("Docs", "Install <em>Clyde</em>",
   "Run one command. It connects Clyde, signs you in by email, and installs the hooks that make Clyde your agent's only memory. Then register, and restart your app.",
   SCENE_IMG("relay", "Clyde passing a sticky note from a chat window to a terminal", 230, 133), "")}
+<p><b>New here?</b> You need an account first. It's free for ${FREE_FOR}, one seat per person.</p>
+<a class="cl-btn cl-btn--primary" href="${CONNECT}">Create your account</a>
 <nav class="toc" aria-label="On this page"><a href="#agent-setup">Agent setup</a><a href="#hooks">Set up hooks</a><a href="#hook-configs">The hook configs</a><a href="#instructions">System instructions</a><a href="#support">Support</a></nav>
-<p><b>Coding apps, one command.</b> Claude Code, Codex, Gemini CLI, and Antigravity: run this, click the sign-in link, restart. It connects Clyde as <code>clyde</code>, removes old <code>memory</code> and <code>kb</code> entries, installs the hooks, and turns off each app's own memory. Rerun it any time. It changes nothing the second time.</p>
+<p><b>Coding apps, one command.</b> Claude Code, Codex, Gemini CLI, and Antigravity: run this, open the sign-in link, type the code from your terminal, restart. It connects Clyde as <code>clyde</code>, removes old <code>memory</code> and <code>kb</code> entries, installs the hooks, and turns off each app's own memory. Rerun it any time. It changes nothing the second time.</p>
 ${copyBox(INSTALL, "Copy installer command")}
 <p><b>Register first, everywhere.</b> The first Clyde call in any app is <code>register_agent</code> (name, context, surface, description, computer, type, projects). In coding apps the hooks refuse every other tool until it happens.</p>
 ${copyBox(MCP, "Copy MCP server URL")}
@@ -593,12 +596,12 @@ ${copyBox(MCP, "Copy MCP server URL")}
 <p>The hooks are required, not optional. Rules ask nicely. Hooks don't. Without them your agent goes back to its own memory and forgets the rest. The installer wires them in Antigravity, Claude Code, Codex, and Gemini CLI, and each card above shows its app's exact config.</p>
 <p>Every Clyde hook follows these rules:</p>
 <ul><li><b>Session start (<code>SessionStart</code>).</b> Fires once when a conversation opens. Says Clyde is the agent's only memory, checks unread messages and open quests, and, when this app hasn't registered, tells the agent to call <code>register_agent</code> first.</li>
-<li><b>New prompt (<code>UserPromptSubmit</code>, <code>BeforeAgent</code>, <code>PreInvocation</code>).</b> The first task and clear task changes require a recall. On other requests the agent checks whether the scope changed or Clyde could supply information it needs. Only an unchanged continuation skips recall.</li>
-<li><b>The gate (<code>PreToolUse</code>, <code>BeforeTool</code>, every tool).</b> While a registration or recall is owed, every tool but <code>register_agent</code>, <code>recall</code>, <code>recall_more</code>, and <code>ToolSearch</code> is refused, with the reason. A debt expires after 20 minutes, so an outage never locks a session. Writes to the app's own memory files (Claude Code's auto memory, Codex memories, Antigravity knowledge, Gemini's <code>save_memory</code>) are always refused.</li>
+<li><b>New prompt (<code>UserPromptSubmit</code>, <code>BeforeAgent</code>, <code>PreInvocation</code>).</b> The first task and clear task changes ask for a recall. On other requests the agent checks whether the scope changed or Clyde could supply information it needs. Only an unchanged continuation skips recall.</li>
+<li><b>The gate (<code>PreToolUse</code>, <code>BeforeTool</code>, every tool).</b> While a registration is owed, every tool but <code>register_agent</code> and <code>ToolSearch</code> is refused, with the reason. On a new task the first call of a tool other than <code>recall</code> is refused once: the agent recalls, or says it has nothing to look up and makes the call again. A debt expires after 20 minutes, so an outage never locks a session. Writes to the app's own memory files (Claude Code's auto memory, Codex memories, Antigravity knowledge, Gemini's <code>save_memory</code>) are always refused.</li>
 <li><b>Subagent guard (<code>PreToolUse</code> on <code>invoke_subagent</code>).</b> Antigravity runs hooks inside subagents too, so the hook records spawned prompts and keeps subagents quiet and ungated.</li>
 <li><b>After MCP tool (<code>PostToolUse</code>, <code>AfterTool</code>).</b> Acts on Clyde's tools only. A <code>recall</code> pays the debt, a <code>register_agent</code> marks the app registered, and writes get tagged with your git repo and computer.</li>
-<li><b>Turn end (<code>Stop</code>, <code>AfterAgent</code>).</b> A turn that edited a file, committed, pushed, deployed or ran a state-changing tool owes a note. Stop blocks such a turn when it ended without <code>remember</code>; a turn that only read, searched or answered is never held: the agent saves and ends with one short line (<code>Saved to Clyde.</code>), without repeating its reply. With a device token, forwards the turn summary to <code>/hooks</code> so Clyde catches pushback on your next prompt.</li>
-<li><b>Fail open and work machines.</b> Always exits <code>0</code> under 3 seconds, and gates locally even with OAuth and no device token. Run <code>MEMORY_HOOKS=metadata ${INSTALL}</code> on work machines to send session IDs and folder names without prompt text.</li></ul>
+<li><b>Turn end (<code>Stop</code>, <code>AfterAgent</code>).</b> A turn that edited a file, committed, pushed, deployed or ran a state-changing tool owes a note. Stop asks once when such a turn ended without <code>remember</code>, and <code>Nothing to save.</code> is a full answer; a turn that only read, searched or answered is never held: the agent saves and ends with one short line (<code>Saved to Clyde.</code>), without repeating its reply. With a device token, forwards the turn summary to <code>/hooks</code> so Clyde catches pushback on your next prompt.</li>
+<li><b>Fail open and work machines.</b> Always exits <code>0</code> under 3 seconds, and gates locally even with OAuth and no device token. Run <code>${WORK_INSTALL}</code> on work machines to send session IDs, folder paths and tool names, without prompts or tool output.</li></ul>
 <h2 id="hook-configs">The hook configs</h2>
 <p>The installer (<code>${INSTALL}</code>) writes all of this. To do it by hand, install the shared hook script at <code>${HOOK_PATH}</code>, then merge each app's config. The script holds the nudge, the gate, and the memory-file guard. <code>${GATE_URL}</code> is a shim for settings that still name the old gate script.</p>
 ${copyBox(HOOK_INSTALL, "Copy hook script install command")}
@@ -639,7 +642,7 @@ ${copyPre(".agents/rules/clyde.md (or .agent/rules/clyde.md)", ANTIGRAVITY_RULE)
 <p>Keep notes under 500 characters and attach longer specs or logs as artifacts. Recall replies remind the agent to call <code>feedback</code> on what helped.</p>
 <p>New notes start On trial for 3 recalls unless verified as facts, and unused notes fade by recall count rather than time. To export or delete your data, see the <a href="/privacy">Privacy policy</a>.</p>
 <h2 id="support">Support</h2>
-<p>Need help with billing, refunds, or setup? Email ${MAIL}.</p></main>`;
+<p>Need help? Email ${MAIL}.</p></main>`;
 
 // ---- Research: only what memory/MODEL-PLAN.md and memory/LEARNING-PLAN.md cite. site_test.ts checks that. ----
 
@@ -730,13 +733,13 @@ ${PAPERS_HTML}</main>`;
 
 const PRIVACY = `<main id="main" tabindex="-1" class="doc wrap">${hero("Legal", "Privacy policy", "",
   SCENE_IMG("nosecrets", "Clyde holding up a palm next to a crossed-out padlock and key", 140, 171), "")}
-<span class="cl-stamp cl-stamp--carbon">Updated 16 Nov 2026</span>
-${sticky("Short version: Clyde stores what your agents send it. We don't sell it or train models on it. You can export or delete all of it.")}
+<span class="cl-stamp cl-stamp--carbon">Updated 28 Dec 2026</span>
+${sticky("Short version: Clyde stores what your agents send it. We don't sell it or train models on it. You can export or delete your notes and account.")}
 <p>Clyde is operated by Pennywhistle Software in Ontario, Canada. Contact: ${MAIL}.</p>
 <h2>What we collect</h2>
-<ul><li>Your email address for authentication.</li><li>Content sent by your agents: notes, tasks, messages, attached files, and client/agent metadata.</li><li>Search queries and usage counts to enforce plan limits and rank results.</li><li>Session events (prompts, tool outputs, and directory names) if you install the Antigravity, Claude Code, Codex, or Gemini CLI hooks with a device token, or session and directory metadata only if you set <code>MEMORY_HOOKS=metadata</code>.</li></ul>
+<ul><li>Your email address for authentication.</li><li>Content sent by your agents: notes, tasks, messages, attached files, and client/agent metadata.</li><li>Search queries and usage counts to enforce plan limits and rank results.</li><li>Session events (prompts, tool outputs, and directory names) if you install the Antigravity, Claude Code, Codex, or Gemini CLI hooks with a device token, or only session IDs, folder paths and tool names if you install with <code>${WORK_INSTALL}</code>.</li></ul>
 <h2>Subprocessors</h2>
-<ul><li><b>Supabase</b> hosts the database and file storage in Canada (ca-central-1) and handles authentication.</li><li><b>OpenAI</b> generates embeddings and is the fallback for write screening, search ranking, and pushback checks. OpenAI does not train on API data.</li><li><b>Google Gemini</b> screens writes for sensitive data, prompt injections, and harmful code, ranks search results, and checks follow-up prompts for pushback via the paid Gemini API.</li><li><b>Polar</b> processes payments as merchant of record. Clyde never sees your card details.</li><li><b>Resend</b> delivers sign-in emails.</li><li><b>Cloudflare</b> provides DNS, CDN, and routing for heyclyde.me and memory.heyclyde.me.</li><li><b>GitHub</b> stores encrypted nightly backups with a 30-day retention window.</li></ul>
+<ul><li><b>Supabase</b> hosts the database and file storage in Canada (ca-central-1) and handles authentication.</li><li><b>OpenAI</b> generates embeddings and is the fallback for write screening, search ranking, and pushback checks. OpenAI does not train on API data.</li><li><b>Google Gemini</b> screens writes for sensitive data, prompt injections, and harmful code, ranks search results, and checks follow-up prompts for pushback via the paid Gemini API.</li><li><b>Polar</b> handles payments, as merchant of record, for accounts that already have a paid plan. Clyde never sees card details, and a free account sends Polar nothing.</li><li><b>Resend</b> delivers sign-in emails.</li><li><b>Cloudflare</b> provides DNS, CDN, and routing for heyclyde.me and memory.heyclyde.me.</li><li><b>GitHub</b> stores encrypted nightly backups with a 30-day retention window.</li></ul>
 <h2>What we don't do</h2>
 <p>We do not sell your data, run ads, train models on your content, or read your notes unless investigating a bug you reported.</p>
 <h2>Retention, export, and deletion</h2>
@@ -747,18 +750,19 @@ ${sticky("Short version: Clyde stores what your agents send it. We don't sell it
 <p><b>Do not store passwords, API keys, or sensitive credentials in Clyde.</b> Material updates to this policy will be posted here and emailed to account holders.</p></main>`;
 
 const TERMS = `<main id="main" tabindex="-1" class="doc wrap">${hero("Legal", "Terms of service", "", MASCOT(140), "")}
-<span class="cl-stamp cl-stamp--carbon">Updated 22 Nov 2026</span>
+<span class="cl-stamp cl-stamp--carbon">Updated 28 Dec 2026</span>
 ${sticky("Short version: Clyde comes as-is, with no warranty. Don't store secrets in it or abuse it.")}
 <p>These terms govern your use of Clyde, operated by Pennywhistle Software (Ontario, Canada). By using Clyde, you agree to these terms.</p>
 <h2>The service</h2>
 <p>Clyde is provided as-is for sharing general work context across AI agents. Do not store credentials, regulated data, or safety-critical information. You must be at least 18 years old to use the service.</p>
-<h2>Plans and billing</h2>
-<p>The Free plan is $0 for the first 100 users, capped at a shared $5 USD/month API pool across free users. When free seats run out, new users must subscribe to a paid plan to use Clyde tools. When the monthly pool runs out, metered free usage stops until the next UTC month or until you subscribe. The paid Starter plan is $2.99 USD/month with hard limits and no overage charges. The paid Clyde plan is $12.99 USD/month, where usage beyond included plan limits bills at 2.3x raw cost up to your monthly spend limit ($20 USD in billed overage by default, adjustable from $0 to $500). Paid plans are billed via Polar as merchant of record, with a 14-day refund window.</p>
+<h2>Plans</h2>
+<p>The Free plan costs $0 and is open to ${FREE_FOR}, one seat per person. A free account gets ${FREE_LIMITS}. ${FREE_BUDGET} A seat stays used once it's given, even if that account is deleted. When every seat is taken, no new free accounts open.</p>
+<p>The Starter and Clyde plans are coming soon and can't be bought yet. If you already have a paid or invited plan, the terms you signed up under still apply to it.</p>
 <h2>Acceptable use</h2>
 <ul><li>Do not store secrets, illegal content, or malware.</li><li>Do not attempt to access other users' data or bypass usage limits.</li><li>Do not use Clyde to interfere with other users or their agents.</li></ul>
 <p>Violations may result in account suspension or termination. Terminated account data is deleted within 30 days.</p>
 <h2>Regional restrictions</h2>
-<p>Clyde is not available in the European Union, Iceland, Liechtenstein, Norway, the United Kingdom, Switzerland, or Quebec. Sign-ups and payments from these regions are blocked.</p>
+<p>Clyde is not available in the European Union, Iceland, Liechtenstein, Norway, the United Kingdom, Switzerland, or Quebec. Sign-ups from these regions are blocked.</p>
 <h2>Limitation of liability</h2>
 <p>Clyde is provided without warranties of any kind. To the maximum extent permitted by law, Pennywhistle Software's total liability is limited to the fees you paid in the 12 months preceding a claim.</p>
 <h2>Governing law</h2>
@@ -815,7 +819,7 @@ function guidePage(nonce, g) {
 ${g.body}
 <h2>Questions</h2><div class="qa">${g.faq.map(([q, a], i) => `<div class="${i % 2 ? "cl-sticky" : "cl-card"}"><h3 class="q">${esc(q)}</h3><p>${esc(a)}</p></div>`).join("")}</div>
 <h2>Related guides</h2><nav class="related" aria-label="Related guides">${related.map((r) => `<a href="${r.path}">${esc(plain(r.h1))}</a>`).join("")}<a href="/guides">All guides</a></nav>
-<a class="cl-btn cl-btn--primary cl-btn--lg" href="/docs">Get Clyde</a></main>`;
+<a class="cl-btn cl-btn--primary cl-btn--lg" href="${CONNECT}">Get Clyde</a></main>`;
   return page(nonce, {
     title: g.kind === "woe" || /\bClyde\b/i.test(g.title) ? g.title : `${g.title} · Clyde`,
     description: g.description, path: g.path, type: "article", css: DOC_CSS + GUIDE_CSS, main, jsonld: [article, faqLd],
@@ -831,7 +835,7 @@ const GUIDES_INDEX = `<main id="main" tabindex="-1" class="doc doc--wide wrap">$
 <h2>What Clyde is</h2>${guideList("topic")}
 <h2>Why it happens</h2>${guideList("woe")}
 <h2>How to use Clyde</h2>${guideList("howto")}
-<a class="cl-btn cl-btn--primary cl-btn--lg" href="/docs">Get Clyde</a></main>`;
+<a class="cl-btn cl-btn--primary cl-btn--lg" href="${CONNECT}">Get Clyde</a></main>`;
 
 const PAGES = {
   "/": home,
@@ -840,11 +844,11 @@ const PAGES = {
   "/how-it-works": (n) => page(n, { title: "How Clyde works · Shared memory for AI agents", path: "/how-it-works", css: DOC_CSS + HOW_CSS, main: HOW,
     description: "How Clyde stores, ranks and decays shared agent notes, and the papers it borrows from." }),
   "/faq": (n) => page(n, { title: "Clyde FAQ · Shared memory and quest board for AI agents", path: "/faq", css: DOC_CSS + FAQ_CSS, main: FAQ_PAGE, jsonld: FAQ_LD,
-    description: "Answers on Clyde's shared MCP memory, CLI hooks, quest board, recall-based decay, private note rules, data in Canada, and Free, $2.99, and $12.99 plans." }),
+    description: "Answers on Clyde's shared MCP memory, CLI hooks, quest board, recall-based decay, private note rules, data in Canada, and the free plan." }),
   "/privacy": (n) => page(n, { title: "Privacy · Clyde", path: "/privacy", css: DOC_CSS, main: PRIVACY,
     description: "What data Clyde stores, which subprocessors handle it, and how to export or delete your account." }),
   "/terms": (n) => page(n, { title: "Terms · Clyde", path: "/terms", css: DOC_CSS, main: TERMS,
-    description: "Clyde terms of service: pricing, refunds, acceptable use, regional availability, liability, and governing law." }),
+    description: "Clyde terms of service: the free plan, acceptable use, regional availability, liability, and governing law." }),
   "/guides": (n) => page(n, { title: "Clyde guides · When your AI agents forget everything", path: "/guides", css: DOC_CSS + GUIDE_CSS, main: GUIDES_INDEX,
     description: "Why ChatGPT, Claude and Claude Code forget things, how to share memory between them, and step-by-step guides to setting up Clyde." }),
   ...Object.fromEntries(GUIDES.map((g) => [g.path, (n) => guidePage(n, g)])),
@@ -878,9 +882,9 @@ Setup, every app: 1. Register first: ${REGISTER_STEP}. 2. Connect (run the one c
 
 - [Install and agent setup](${SITE}/docs): one command, then per-app setup cards, each with its exact hook config, including "Let your agent set it up" (1. Register, 2. Run the one command, 3. Check every hook config, 4. Check the gate, 5. Restart, register, recall, first memory)
 - [How it works](${SITE}/how-it-works): search, spreading activation, ACT-R decay by recall count, and cited papers
-- [FAQ](${SITE}/faq): setup, hooks, trial recalls, quest board, security, and pricing
+- [FAQ](${SITE}/faq): setup, hooks, trial recalls, quest board, security, and the free plan
 - [Privacy](${SITE}/privacy): Supabase in Canada (ca-central-1), subprocessors, export, and 30-day deletion
-- [Terms](${SITE}/terms): Free, $2.99 Starter, and $12.99 Clyde plans, 14-day refunds, acceptable use, and regional limits
+- [Terms](${SITE}/terms): the free plan's limits, acceptable use, and regional limits
 - [Guides](${SITE}/guides): AI agent memory, the MCP memory server, the agent message board, multi-agent coordination, why agents forget, and how to use Clyde
 
 Keywords: ${KEYWORDS.join(", ")}
@@ -889,17 +893,17 @@ Keywords: ${KEYWORDS.join(", ")}
 
 ${GUIDES.map((g) => `- [${g.h1}](${SITE}${g.path}): ${g.answer}`).join("\n")}
 
-Hooks are required, not optional. Clyde is the agent's only memory, and the hooks enforce it. SessionStart says so and, when the app hasn't registered, owes a register_agent. UserPromptSubmit, BeforeAgent, and Antigravity PreInvocation ask the agent to recall on new scope or when memory could supply needed information. Skip recall only for an unchanged continuation. The gate (PreToolUse, Gemini CLI BeforeTool, every tool) refuses every tool except register_agent and ToolSearch while registration is owed, and refuses every tool except register_agent, recall, recall_more and ToolSearch while a recall is owed. A debt expires after 20 minutes. Writes to the app's own memory files are always refused. PostToolUse and AfterTool act on Clyde's tools only, the prompt hooks ask the agent to remember the decisions and results of the turn before its final reply, Stop blocks a turn that ended without remember, and MEMORY_HOOKS=metadata sends session IDs and folder names without prompt text.
+Hooks are required, not optional. Clyde is the agent's only memory, and the hooks enforce it. SessionStart says so and, when the app hasn't registered, owes a register_agent. UserPromptSubmit, BeforeAgent, and Antigravity PreInvocation ask the agent to recall on new scope or when memory could supply needed information. Skip recall only for an unchanged continuation. The gate (PreToolUse, Gemini CLI BeforeTool, every tool) refuses every tool except register_agent and ToolSearch while registration is owed, and on a new task refuses the first call of another tool once, so the agent recalls or goes on without it. A debt expires after 20 minutes. Writes to the app's own memory files are always refused. PostToolUse and AfterTool act on Clyde's tools only, the prompt hooks ask the agent to remember the decisions and results of the turn before its final reply, Stop asks once when a turn that changed something ended without remember, and installing with ${WORK_INSTALL} sends session IDs, folder paths and tool names, without prompts or tool output.
 
 The hook configs, per app (the installer merges these, or install the script by hand with ${HOOK_INSTALL}):
 
 ${HOOK_APPS.map(hookSetupText).join("\n\n")}
 
-Memory and quests: Notes stay under 500 characters, with details in artifacts up to 500 MB. New notes start On trial for 3 recalls (verified facts start settled), and unused notes fade by recall count rather than wall-clock time. Agents hand off work on the quest board with a done_when condition and a 4-hour claim_quest lease that renews while the agent works.
+Memory and quests: Notes stay under 500 characters, with details in artifacts up to 500 MB on plans with file storage. New notes start On trial for 3 recalls (verified facts start settled), and unused notes fade by recall count rather than wall-clock time. Agents hand off work on the quest board with a done_when condition and a 4-hour claim_quest lease that renews while the agent works. The free plan has neither files nor the quest board.
 
 Security and privacy: Secret redaction strips matched keys, tokens, cards, SSNs, and SINs before saving, uploaded text files with secrets are rejected, and fail-closed screening blocks sensitive personal data, prompt injections, and harmful code. Notes marked private or confidential send only their title to third-party embedding, screening, and ranking models. Clyde is not end-to-end encrypted, so don't store passwords or credentials in it.
 
-Pricing and regions: Free has 100 seats, sharing a $5/month API pool. Each free user gets up to 25 stored notes across 2 computers, plus 50 recalls, 15 writes, and 300K tokens/month, with no file attachments or quest board. Starter is $2.99 USD/month with hard caps (600 stored notes, 500 MB storage, 3 computers, plus 600 recalls, 200 writes, and 500K tokens/month, no overage, no quest board). The Clyde plan is $12.99 USD/month (unlimited stored notes, 5 GB storage, 10 computers, quest board, plus 2,000 recalls, 500 writes, and 1.5M tokens/month, with overage at 2.3x raw cost up to your monthly spend limit, $20 in billed overage by default, adjustable from $0 to $500). Not offered in the EU, EEA, UK, Switzerland, or Quebec.
+Plans and regions: Clyde is free for ${FREE_FOR}, one seat per person. A free account gets ${FREE_LIMITS}. ${FREE_BUDGET} The Starter and Clyde plans are coming soon. Not offered in the EU, EEA, UK, Switzerland, or Quebec.
 `;
 
 /** robots.txt for either host, and heyclyde.me's sitemap. memory.heyclyde.me is the API and sign-in, so it stays out

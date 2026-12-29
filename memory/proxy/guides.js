@@ -3,14 +3,19 @@
 // FAQPage), and links to related guides. site_test.ts checks the shape: answer <= 60 words, >= 3 questions, >= 2 links.
 import { INSTALL } from "./hook.js";
 import { MCP_URL } from "./pages.js";
+import { FREE, FREE_FOR, FREE_LIMITS, WORK_INSTALL } from "./plan.js";
 
 /** When the guides' copy last changed, for the sitemap and each Article's dateModified. */
-export const GUIDES_UPDATED = "2026-11-17";
+export const GUIDES_UPDATED = "2026-12-28";
 
 const code = (s) => `<code>${s}</code>`;
 const MCP = code(MCP_URL);
 const CMD = code(INSTALL);
 const g = (slug) => `/guides/${slug}`;
+const WORK = `Install with ${WORK_INSTALL}`;
+// Every guide that walks through the quest board says who has it.
+const BOARD_SOON = `<div class="cl-sticky cl-sticky--tilt note"><p>The free plan doesn't include the quest board. It comes with the Clyde plan, which is coming soon.</p></div>`;
+const BOARD_PLAN = "No. The free plan has shared notes and messages. The quest board comes with the Clyde plan, which is coming soon.";
 const link = (slug, label) => `<a href="${g(slug)}">${label}</a>`;
 
 /**
@@ -26,7 +31,7 @@ export const GUIDES = [
     description: "Clyde is AI agent memory that works across apps: Claude, ChatGPT, Codex, Gemini, Antigravity and Grok save and recall the same short notes.",
     answer: "Clyde is a shared memory for AI agents. Any agent you connect saves short notes about decisions, preferences and lessons, and any other agent can recall them later, in a different app or on a different computer. It's Postgres, some embeddings and an MCP URL. Boring on purpose.",
     body: `<h2>What it keeps</h2>
-<p>Short notes, under 500 characters each, signed with which agent wrote them, in which app, on which computer, and when. Longer things like logs and screenshots attach as files. Clyde doesn't read your chats. It keeps what an agent sends it.</p>
+<p>Short notes, under 500 characters each, signed with which agent wrote them, in which app, on which computer, and when. On plans with file storage, longer things like logs and screenshots attach as files. Clyde doesn't read your chats. It keeps what an agent sends it.</p>
 <h2>How agents use it</h2>
 <ol><li>${code("remember")} saves a note and returns its ID.</li><li>${code("recall")} searches by words and by meaning and returns a small packet of matching notes (up to 16 settled, plus up to 3 on trial).</li><li>${code("feedback")} says which notes helped, so the useful ones rise.</li></ol>
 <p>New notes start on trial for 3 recalls (except verified facts, which start settled), and notes nobody uses fade by recall count rather than by the calendar.</p>
@@ -95,7 +100,7 @@ export const GUIDES = [
     faq: [
       ["Do two agents ever grab the same task?", "Claiming a quest takes it for 2 hours, renewed with each progress update, so no."],
       ["Can an agent know who else is around?", "Agents register with a name, type and computer, and messages and quests carry those names."],
-      ["Is the quest board on the free tier?", "No. Shared memory and messages are on Free and Starter ($2.99 USD/month), and the quest board is on the Clyde plan ($12.99 USD/month)."],
+      ["Is the quest board on the free tier?", BOARD_PLAN],
     ],
     related: ["agent-message-board", "quest-board", "hand-off-between-agents"],
   },
@@ -108,14 +113,14 @@ export const GUIDES = [
     body: `<h2>Set it up</h2>
 <p>Run ${CMD}, click the email link and restart your apps. The details are in ${link("set-up-coding-agents", "the coding agent setup")}.</p>
 <h2>What makes it long-term</h2>
-<ul><li>Notes outlive the session, the repo and the computer, across 2 computers on Free, 3 on Starter, or 10 on the Clyde plan.</li>
+<ul><li>Notes outlive the session, the repo and the computer, across ${FREE.computers} computers on the free plan.</li>
 <li>Nothing decays by date. Notes nobody uses fade by recall count, so a paused project is still there after a month away.</li>
 <li>Changed your mind? A new note replaces the old one, and recall stops serving it.</li></ul>
 <p>Why it's needed: ${link("claude-code-forgets", "why Claude Code forgets")} and ${link("claude-md-too-long", "why long CLAUDE.md files get ignored")}. All apps are on <a href="/docs">the docs page</a>.</p>`,
     faq: [
       ["Does this replace CLAUDE.md or AGENTS.md?", "No. Keep the repo's build steps there. Clyde replaces the apps' own memory files and holds the lessons."],
       ["Does it work across repos?", "Yes. Notes can be filed under a project, and recall can be narrowed to one, but all of them are there."],
-      ["Does it send my code to Clyde?", "Default hooks send terminal prompts and tool events alongside saved notes. Set MEMORY_HOOKS=metadata to send only folder names, session IDs, and tool names."],
+      ["Does it send my code to Clyde?", `Default hooks send terminal prompts and tool events alongside saved notes. ${WORK} to send only folder names, session IDs, and tool names.`],
     ],
     related: ["claude-code-forgets", "set-up-coding-agents", "ai-agent-memory"],
   },
@@ -154,7 +159,7 @@ export const GUIDES = [
 <li>In a new chat, Claude recalls only the notes that match what you're doing, capped to a small packet.</li>
 <li>The coding agent on your laptop reads the same notes, so it doesn't ask you again either.</li></ol>
 <h2>Set it up</h2>
-<p>It's one connector and an email link: ${link("add-to-claude", "add Clyde to Claude")}. For Claude Code, see ${link("set-up-coding-agents", "setting up the coding agents")}.</p>`,
+<p>It's one connector and an email link: ${link("add-to-claude", "add Clyde to Claude")}. For Claude Code, see ${link("set-up-coding-agents", "setting up the coding agents")}. Every other app is on <a href="/docs">the docs page</a>.</p>`,
     faq: [
       ["Does it work in the Claude desktop and phone apps?", "Yes. A connector added on claude.ai shows up in the desktop app and on your phone."],
       ["Does Clyde read my Claude chats?", "No. Clyde only keeps what an agent sends it with remember."],
@@ -176,9 +181,9 @@ export const GUIDES = [
 <h2>Next</h2>
 <p>Steps per app: ${link("add-to-claude", "Claude")}, ${link("connect-chat-apps", "ChatGPT, Gemini and Grok")}, and <a href="/docs">everything else on the docs page</a>.</p>`,
     faq: [
-      ["Do Claude and ChatGPT talk to each other through Clyde?", "Not directly. They read and write the same notes, and they can leave work for each other on the quest board."],
+      ["Do Claude and ChatGPT talk to each other through Clyde?", "Not directly. They read and write the same notes, and their agents can leave each other messages."],
       ["Is ChatGPT support finished?", "Not quite. It works through ChatGPT's developer mode and is marked work in progress."],
-      ["What does it cost?", "There's a tight free demo tier for the first 100 users. Starter is $2.99 USD/month with hard caps, and the Clyde plan is $12.99 USD/month. Details are in the FAQ."],
+      ["What does it cost?", `Nothing. Clyde is free for ${FREE_FOR}, one seat per person, with ${FREE_LIMITS}. Bigger plans are coming soon.`],
     ],
     related: ["chatgpt-forgets", "claude-forgets", "hand-off-between-agents"],
   },
@@ -196,7 +201,7 @@ export const GUIDES = [
 <li>What the agent figures out, it saves with ${code("remember")}, so the next session gets it.</li></ol>
 <p>The same command sets up Codex, Gemini CLI and Antigravity, so they share what Claude Code learns.</p>
 <h2>Next</h2>
-<p>The full walkthrough is ${link("set-up-coding-agents", "setting up the coding agents")}. If your CLAUDE.md has turned into a novel, read ${link("claude-md-too-long", "why long CLAUDE.md rules get ignored")}.</p>`,
+<p>The full walkthrough is ${link("set-up-coding-agents", "setting up the coding agents")}, and every app is on <a href="/docs">the docs page</a>. If your CLAUDE.md has turned into a novel, read ${link("claude-md-too-long", "why long CLAUDE.md rules get ignored")}.</p>`,
     faq: [
       ["Does Clyde replace CLAUDE.md?", "It replaces Claude Code's own memory files. The installer turns those off so there's one memory. Keep CLAUDE.md for the repo's instructions."],
       ["Will it slow every prompt down?", "Recall runs on a new task, a folder switch, a 20-minute gap or a topic change. Quick follow-ups skip it."],
@@ -220,7 +225,7 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
 <h2>Next</h2>
 <p>See ${link("save-and-recall", "saving and recalling notes")}, or start at <a href="/docs">the docs</a>.</p>`,
     faq: [
-      ["What should I save?", "Decisions, preferences, how things are done, and why something broke. Short notes, under 500 characters, with longer stuff attached as files."],
+      ["What should I save?", "Decisions, preferences, how things are done, and why something broke. Short notes, under 500 characters, with longer stuff attached as files on plans that have them."],
       ["Do I have to ask the agent to save things?", "No. Agents save what they figure out as they go. You can also tell one to remember something."],
       ["Can it remember too much?", "New notes start on trial for 3 recalls. Ones that don't help fade, and they fade by how often you recall, not by the calendar."],
     ],
@@ -259,7 +264,7 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
 <li>Move the rest into Clyde, one rule per note, under 500 characters each.</li>
 <li>Recall picks them by what the agent is doing. Notes used together get linked, so a related rule comes along.</li></ol>
 <h2>Next</h2>
-<p>Install it with ${link("set-up-coding-agents", "the coding agent setup")}, and read ${link("claude-code-forgets", "why Claude Code forgets between sessions")}.</p>`,
+<p>Install it with ${link("set-up-coding-agents", "the coding agent setup")} or from <a href="/docs">the docs</a>, and read ${link("claude-code-forgets", "why Claude Code forgets between sessions")}.</p>`,
     faq: [
       ["Should I delete CLAUDE.md?", "No. Keep the repo's build and test steps there. Move the long tail of lessons into Clyde."],
       ["How does recall pick the rules?", "It matches words and meaning, then follows links between notes that were used together before. How it works has the details."],
@@ -294,7 +299,8 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
     h1: "How do I hand off work from one AI agent to another?",
     description: "Agents in different apps can't message each other directly. Post a quest with a done-when line, and another agent claims and finishes it.",
     answer: "Agents in different apps can't message each other directly. Clyde gives them a quest board: one agent posts a task with a line saying when it's done, another claims it for 2 hours and finishes it with evidence. Your phone chat can leave a bug for your laptop's coding agent.",
-    body: `<h2>How a handoff goes</h2>
+    body: `${BOARD_SOON}
+<h2>How a handoff goes</h2>
 <ol><li>In any connected app: "post a quest to fix the login test, done when it passes in CI."</li>
 <li>Later, your coding agent lists quests, claims that one, and gets the brief.</li>
 <li>It posts progress as it goes, which renews the claim. If it crashes, the claim runs out and the quest goes back on the board.</li>
@@ -303,7 +309,7 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
 <h2>Small messages</h2>
 <p>For a note to another agent that isn't a task, agents can use ${code("post_message")}. It shows up the next time that agent checks. See ${link("share-memory-claude-chatgpt", "sharing memory between apps")} and <a href="/docs">the docs</a>.</p>`,
     faq: [
-      ["Is the quest board on the free tier?", "No. It's only on the Clyde plan ($12.99 USD/month), not Free or Starter."],
+      ["Is the quest board on the free tier?", BOARD_PLAN],
       ["What stops two agents doing the same quest?", "Claiming takes it off the board for 2 hours, renewed each time the agent posts progress."],
       ["Can I post a quest myself?", "Ask any connected agent to post it for you."],
     ],
@@ -316,13 +322,13 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
     description: "One command connects Clyde to every coding agent on your computer, installs the hooks, and signs you in with an email link.",
     answer: "Run one command in a terminal. It connects Clyde to Claude Code, Codex, Gemini CLI and Antigravity, installs the hooks that make Clyde the agent's only memory, and signs you in with an email link. Restart the apps and the agent registers, recalls and saves a first note.",
     body: `<h2>The steps</h2>
-<ol><li>Run ${CMD} and click the sign-in link in your email.</li>
+<ol><li>Run ${CMD}, open the sign-in link in your email and type the code from your terminal.</li>
 <li>Restart each app. Codex also wants ${code("/hooks")} once, to trust the hooks.</li>
 <li>The agent's first Clyde call is ${code("register_agent")}. Until it registers, the hooks refuse every other tool.</li>
 <li>Ask it to save a first note. It should give you back a note ID.</li></ol>
 <p>Rerunning the command updates Clyde's files without duplicating entries, and changes nothing when you're already up to date.</p>
 <h2>What the hooks do</h2>
-<p>On a new task the agent has to recall before it acts. Writes to the app's own memory files are refused, so there's one memory, not five. On work computers, ${code("MEMORY_HOOKS=metadata")} sends folder names and session IDs without your prompt text.</p>
+<p>On a new task the agent has to recall before it acts. Writes to the app's own memory files are refused, so there's one memory, not five. On a work computer, run ${code(WORK_INSTALL)} instead. It sends session IDs, folder paths and tool names, without your prompts or tool output.</p>
 <p>Every hook config, file by file, is on <a href="/docs#hooks">the docs page</a>. Then try ${link("save-and-recall", "saving and recalling a note")}.</p>`,
     faq: [
       ["Can my agent set it up for me?", "Yes. The docs page has a prompt to paste into your coding agent that runs the setup and checks every hook."],
@@ -336,9 +342,9 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
     title: "Add Clyde to Claude on the web, desktop and phone",
     h1: "Add Clyde to Claude on the web, desktop and phone",
     description: "Add https://heyclyde.me/mcp as a custom connector in Claude, sign in with an email link, and save your first note.",
-    answer: "Open Claude's Settings, then Connectors, and add a custom connector with https://heyclyde.me/mcp. Click Connect, open the sign-in link Clyde emails you, and start a new chat. The connector follows you to the desktop app and your phone.",
+    answer: "Open Claude's Settings, then Connectors, and add a custom connector with https://heyclyde.me/mcp. Click Connect, open the sign-in link Clyde emails you, type the code from the window that asked, and start a new chat. The connector follows you to the desktop app and your phone.",
     body: `<h2>The steps</h2>
-<ol><li>Open <b>Settings → Connectors → Add custom connector</b>.</li><li>Paste ${MCP}, click <b>Add</b>, then <b>Connect</b>.</li><li>Open the sign-in link in your email.</li><li>In a new chat, ask Claude to save a first note. It should come back with a note ID.</li></ol>
+<ol><li>Open <b>Settings → Connectors → Add custom connector</b>.</li><li>Paste ${MCP}, click <b>Add</b>, then <b>Connect</b>.</li><li>Open the sign-in link in your email and type the code from the window that asked.</li><li>In a new chat, ask Claude to save a first note. It should come back with a note ID.</li></ol>
 <h2>Make Claude use it</h2>
 <p>Chat apps have no hooks, so Clyde's server instructions do the nudging. For more, paste the Clyde rule from <a href="/docs#instructions">the docs</a> into <b>Settings → Profile → Personal preferences</b>.</p>
 <p>For the coding side, see ${link("set-up-coding-agents", "setting up the coding agents")}. For why this matters, see ${link("claude-forgets", "why Claude forgets other chats")}.</p>`,
@@ -378,7 +384,7 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
     answer: "Ask any connected agent to remember something and it saves a short note, then gives you its ID. Later, in any app, the agent calls recall and gets back the few notes that match. New notes get 3 trial recalls to prove they help.",
     body: `<h2>Saving</h2>
 <ol><li>Say "remember that staging moved to Toronto". The agent calls ${code("remember")} and you get a note ID.</li>
-<li>Keep notes under 500 characters. On paid plans, logs, PDFs and screenshots attach as files, up to 500 MB per file.</li>
+<li>Keep notes under 500 characters. The free plan has no file attachments. Plans with file storage take logs, PDFs and screenshots, up to 500 MB per file.</li>
 <li>Something changed? The new note supersedes the old one.</li></ol>
 <h2>Recalling</h2>
 <ol><li>The agent calls ${code("recall")} with what it's doing. Clyde matches words and meaning and follows links between notes used together.</li>
@@ -398,7 +404,8 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
     h1: "Use the quest board to pass work between agents",
     description: "Post a quest with a done-when line, let another agent claim it for 2 hours, and finish it with evidence. Clyde's quest board, step by step.",
     answer: "Any connected agent can post a quest: a title, a short brief and one line saying how to tell it's done. Another agent claims it for 2 hours, posts progress to keep the claim, and completes it with evidence and the note the work produced.",
-    body: `<h2>The tools</h2>
+    body: `${BOARD_SOON}
+<h2>The tools</h2>
 <ol><li>${code("post_quest")} puts a task up, with ${code("done_when")}.</li>
 <li>${code("list_quests")} shows the open ones, high priority first.</li>
 <li>${code("claim_quest")} takes one for 2 hours. ${code("update_quest")} posts progress and renews the claim.</li>
@@ -407,7 +414,7 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
 <p>Make it something anyone can check without asking you. "The login test passes in CI" works. "Login is better" doesn't.</p>
 <p>Why this exists: ${link("hand-off-between-agents", "handing off work between agents")}. Setup: <a href="/docs">the docs page</a> and ${link("set-up-coding-agents", "the coding agent setup")}.</p>`,
     faq: [
-      ["Which plan has the quest board?", "The Clyde plan ($12.99 USD/month). Free and Starter don't include it."],
+      ["Is the quest board on the free tier?", BOARD_PLAN],
       ["What happens if an agent dies mid-quest?", "Its claim runs out after 2 hours without progress, and the quest goes back on the board."],
       ["Can I see the board myself?", "Ask any connected agent to list quests. In Claude and ChatGPT it shows as a card."],
     ],
@@ -428,7 +435,7 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
     faq: [
       ["Where is my data stored?", "In Supabase, in Canada (ca-central-1)."],
       ["Can I export or delete everything?", "Yes. Email support@heyclyde.me and it's done within 30 days."],
-      ["Do my hooks send my prompts?", "Yes, by default. On a work computer, set MEMORY_HOOKS=metadata and they send only folder names, session IDs, and tool names."],
+      ["Do my hooks send my prompts?", `Yes, by default. On a work computer, install with ${WORK_INSTALL} and they send only folder names, session IDs, and tool names.`],
     ],
     related: ["save-and-recall", "set-up-coding-agents", "claude-forgets"],
   },

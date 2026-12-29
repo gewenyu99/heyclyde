@@ -7,14 +7,14 @@ import assert from 'node:assert/strict'
 import worker from '../../../memory/proxy/worker.js'
 
 const ENV = { PROXY_SECRET: 'test-proxy-secret' }
-type Sent = { url: string; headers: Headers }
+type Sent = { url: string; method: string; headers: Headers }
 let sent: Sent[] = []
 
 /** The function answers every call with this response. */
 function stub(reply: () => Response) {
   sent = []
   globalThis.fetch = ((input: string, init: RequestInit = {}) => {
-    sent.push({ url: String(input), headers: new Headers(init.headers) })
+    sent.push({ url: String(input), method: init.method ?? 'GET', headers: new Headers(init.headers) })
     return Promise.resolve(reply())
   }) as typeof fetch
 }
@@ -282,20 +282,119 @@ Deno.test('R55/oauth: POST /oauth/consent 303 and GET /oauth/provider 302 pass t
   assert.ok(html.includes('Not available'), html)
 })
 
-Deno.test('verify passes through, GET only', async () => {
-  stub(() => new Response(null, { status: 303, headers: { location: 'https://memory.heyclyde.me/oauth/approve?authorization_id=abc12345&code=pkce_1' } }))
-  const ok = await at('https://memory.heyclyde.me/auth/v1/verify?token=x&type=magiclink&redirect_to=https://evil.example')
+/** What the button on an emailed link's page posts. */
+const press = (host: string, fields: Record<string, string>) => at(`https://${host}/auth/v1/verify`, {
+  method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: 'a=b' }, body: new URLSearchParams(fields).toString(),
+})
+const APP = 'https://memory.heyclyde.me/oauth/approve?authorization_id=abc12345'
+const INSTALL = `https://memory.heyclyde.me/install/approve?claim=${'c'.repeat(32)}`
+
+Deno.test('an emailed link opens a page, and only its button goes to Supabase Auth', async () => {
+  stub(() => new Response(null, { status: 303, headers: { location: `${APP}&code=pkce_1` } }))
+  const page = await at(`https://memory.heyclyde.me/auth/v1/verify?token=token-x&type=magiclink&redirect_to=${encodeURIComponent(APP)}`)
+  assert.equal(page.status, 200)
+  assert.equal(sent.length, 0, 'opening it calls nothing')
+  assert.match(page.headers.get('content-security-policy') ?? '', /form-action 'self' https:\/\/memory\.heyclyde\.me https:\/\/heyclyde\.me;/)
+  assert.match(page.headers.get('cache-control') ?? '', /no-store/)
+  assert.ok((await page.text()).includes('value="token-x"'))
+
+  const ok = await press('memory.heyclyde.me', { token: 'token-x', type: 'magiclink', redirect_to: APP })
   assert.equal(sent.length, 1)
-  assert.equal(sent[0].url, 'https://wlhlncmgjqyidosunugv.supabase.co/auth/v1/verify?token=x&type=magiclink&redirect_to=https://evil.example')
+  assert.equal(sent[0].method, 'GET')
+  assert.equal(sent[0].url, `https://wlhlncmgjqyidosunugv.supabase.co/auth/v1/verify?${new URLSearchParams({ token: 'token-x', type: 'magiclink', redirect_to: APP })}`)
   assert.equal(sent[0].headers.get('x-memory-proxy'), null, 'must not leak PROXY_SECRET to /auth/v1/verify')
+  assert.equal(sent[0].headers.get('cookie'), null)
   assert.equal(ok.status, 303)
-  assert.equal(ok.headers.get('location'), 'https://memory.heyclyde.me/oauth/approve?authorization_id=abc12345&code=pkce_1')
+  assert.equal(ok.headers.get('location'), `${APP}&code=pkce_1`)
 
   sent = []
-  const post = await at('https://memory.heyclyde.me/auth/v1/verify?token=x&type=magiclink', { method: 'POST', body: 'x=1' })
-  assert.equal(post.status, 405)
-  assert.equal(post.headers.get('allow'), 'GET')
+  for (const init of [{ method: 'POST', body: 'x=1' }, { method: 'PUT' }, { method: 'HEAD' }]) {
+    const other = await at('https://memory.heyclyde.me/auth/v1/verify?token=token-x&type=magiclink', init)
+    assert.equal(other.status, 405, init.method)
+  }
   assert.equal(sent.length, 0)
+})
+
+Deno.test('an emailed link leads only to Clyde, and what it carries is text', async () => {
+  stub(() => new Response(null, { status: 303, headers: { location: 'https://evil.example/?code=1' } }))
+  for (const to of ['https://evil.example', 'https://heyclyde.me.evil.example/', 'https://x@heyclyde.me/', 'http://heyclyde.me/memories',
+    'https://heyclyde.me:8443/', 'javascript:alert(1)', '//evil.example', 'https://memory.heyclyde.me/oauth/wait?authorization_id=abc12345',
+    'https://memory.heyclyde.me/install/approve?claim=short', 'https://other.supabase.co/functions/v1/memory/install/approve?claim=' + 'c'.repeat(32)]) {
+    const get = await at(`https://heyclyde.me/auth/v1/verify?token=token-x&type=magiclink&redirect_to=${encodeURIComponent(to)}`)
+    const post = await press('heyclyde.me', { token: 'token-x', type: 'magiclink', redirect_to: to })
+    assert.deepEqual([get.status, post.status], [400, 400], to)
+  }
+  const odd = await at(`https://heyclyde.me/auth/v1/verify?token=${encodeURIComponent('"><script>x</script>')}&type=magiclink`)
+  assert.equal(odd.status, 400)
+  assert.ok(!(await odd.text()).includes('<script>x'))
+  assert.equal(sent.length, 0)
+  // Wherever Supabase Auth says to go, only Clyde's own hosts are followed.
+  const away = await press('heyclyde.me', { token: 'token-x', type: 'magiclink', redirect_to: 'https://heyclyde.me/memories' })
+  assert.deepEqual([away.status, away.headers.get('location')], [410, null])
+  stub(() => new Response(null, { status: 303, headers: { location: 'http://heyclyde.me/memories?code=1' } }))
+  const plain = await press('heyclyde.me', { token: 'token-x', type: 'magiclink', redirect_to: 'https://heyclyde.me/memories' })
+  assert.deepEqual([plain.status, plain.headers.get('location')], [410, null])
+})
+
+Deno.test("an install's link is spent only after the function takes its code", async () => {
+  const link = { token: 'token-x', type: 'magiclink', redirect_to: INSTALL }
+  const onSite = await at(`https://heyclyde.me/auth/v1/verify?${new URLSearchParams(link)}`)
+  assert.equal(onSite.status, 303)
+  assert.equal(onSite.headers.get('location'), `https://memory.heyclyde.me/auth/v1/verify?${new URLSearchParams(link)}`)
+
+  // A wrong code, a function that errs, and one that is down: the link stays unspent.
+  for (const [answer, status] of [
+    [() => Response.json({ state: 'install_code', computer: '<b>mac</b>', error: "That isn't the code." }, { status: 403 }), 403],
+    [() => new Response('<html>', { status: 502 }), 503],
+    [() => { throw new Error('down') }, 503],
+  ] as [() => Response, number][]) {
+    sent = []
+    stub(answer)
+    const r = await press('memory.heyclyde.me', { ...link, code: '"<i>ABCD' })
+    assert.equal(r.status, status)
+    const text = await r.text()
+    assert.ok(!text.includes('<b>mac') && !text.includes('"<i>ABCD'), text)
+    assert.ok(text.includes('value="token-x"'), 'the form is still there')
+    assert.ok(sent.every((s) => !s.url.includes('/auth/v1/verify')), sent.map((s) => s.url).join())
+    assert.ok(sent[0].headers.get('x-memory-proxy'), 'the function hears it from the Worker')
+  }
+})
+
+Deno.test("a function that doesn't know install codes yet: the page says what's true, and spends nothing", async () => {
+  for (const ask of [
+    () => at(`https://memory.heyclyde.me/auth/v1/verify?${new URLSearchParams({ token: 'token-x', type: 'magiclink', redirect_to: INSTALL })}`),
+    () => press('memory.heyclyde.me', { token: 'token-x', type: 'magiclink', redirect_to: INSTALL, code: 'ACDE-FGHJ' }),
+  ]) {
+    stub(() => Response.json({ error: 'No such endpoint.' }, { status: 404 }))
+    const r = await ask(), text = await r.text()
+    assert.equal(r.status, 503)
+    assert.equal(h1(text), 'Clyde is being updated')
+    assert.ok(!/still works|busy/.test(/<main[\s\S]*<\/main>/.exec(text)![0]), text)
+    assert.ok(text.includes('Run the install command again in a few minutes'))
+    assert.ok(!text.includes('<form'), 'there is nothing to press')
+    assert.ok(sent.every((s) => !s.url.includes('/auth/v1/verify')))
+  }
+})
+
+Deno.test('the code on the waiting page has a Copy button, which only a page with JavaScript shows', async () => {
+  for (const state of ['check_email', 'waiting']) {
+    stub(json({ state, email: 'g•••@gmail.com', code: 'ACDE-FGHJ' }))
+    const r = await get('/oauth/wait?authorization_id=abc12345'), text = await r.text()
+    assert.match(text, /<button[^>]*data-copy="ACDE-FGHJ"[^>]*\bhidden\b[^>]*>Copy<\/button>/)
+    const nonce = /script-src[^;]*'nonce-([^']+)'/.exec(r.headers.get('content-security-policy') ?? '')?.[1]
+    assert.ok(nonce && text.includes(`<script nonce="${nonce}">`) && text.includes('navigator.clipboard'), state)
+    assert.doesNotMatch(text, /\son(click|load)=/)
+  }
+  stub(json({ state: 'waiting' }))
+  assert.ok(!(await (await get('/oauth/wait?authorization_id=abc12345')).text()).includes('data-copy="'))
+})
+
+Deno.test('a verify call with a JSON body still reaches Supabase Auth from the site', async () => {
+  stub(json({ access_token: 't' }))
+  const r = await at('https://heyclyde.me/auth/v1/verify', { method: 'POST', headers: { 'content-type': 'application/json', apikey: 'k' }, body: '{"type":"email","token":"123456"}' })
+  assert.equal(r.status, 200)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].method, 'POST')
 })
 
 Deno.test('site pages say Clyde', async () => {
@@ -461,7 +560,7 @@ Deno.test('the workspace sign-in carries the provider buttons and the callback p
 Deno.test('Quest #41: auth proxy forces create_user=false on /auth/v1/otp, enforces methods, and blocks restricted regions', async () => {
   let lastBody = ''
   globalThis.fetch = ((input: string, init: RequestInit = {}) => {
-    sent.push({ url: String(input), headers: new Headers(init.headers) })
+    sent.push({ url: String(input), method: init.method ?? 'GET', headers: new Headers(init.headers) })
     lastBody = typeof init.body === 'string' ? init.body : ''
     return Promise.resolve(Response.json({ ok: true }))
   }) as typeof fetch
@@ -474,6 +573,26 @@ Deno.test('Quest #41: auth proxy forces create_user=false on /auth/v1/otp, enfor
   }), { ...ENV, SUPABASE_ANON_KEY: 'anon-test' })
   assert.equal(otp.status, 200)
   assert.deepEqual(JSON.parse(lastBody), { email: 'new@example.com', create_user: false }, 'allowlisted body drops case-variant bypass keys')
+  // The function sends it and counts it. One from before that route answers 401, and then Supabase Auth is asked here.
+  assert.deepEqual(sent.map((s) => new URL(s.url).pathname), ['/functions/v1/memory/auth/v1/otp'])
+  const asked = globalThis.fetch
+  for (const [path, body] of [['otp', { email: 'new@example.com', create_user: true }], ['token?grant_type=pkce', { auth_code: 'c', code_verifier: 'v' }]] as const) {
+    sent = []
+    globalThis.fetch = (async (input: string, init: RequestInit = {}) => {
+      const r = await asked(input, init)
+      return String(input).includes('/functions/v1/') ? Response.json({ error: 'unauthorized' }, { status: 401 }) : r
+    }) as typeof fetch
+    const old = await worker.fetch(new Request(`https://heyclyde.me/auth/v1/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }), { ...ENV, SUPABASE_ANON_KEY: 'anon-test' })
+    globalThis.fetch = asked
+    assert.equal(old.status, 200)
+    assert.deepEqual(sent.map((s) => new URL(s.url).pathname.startsWith('/functions/')), [true, false], path)
+    assert.equal(sent[1].headers.get('x-memory-proxy'), null, 'the secret stays with the function')
+    assert.deepEqual(JSON.parse(lastBody), path === 'otp' ? { email: 'new@example.com', create_user: false } : body)
+  }
+  // Someone signed in keeps their session from anywhere.
+  const renew = new Request('https://heyclyde.me/auth/v1/token?grant_type=refresh_token', { method: 'POST', body: '{}' })
+  Object.defineProperty(renew, 'cf', { value: { country: 'FR' } })
+  assert.equal((await worker.fetch(renew, { ...ENV, SUPABASE_ANON_KEY: 'anon-test' })).status, 200)
 
   sent = []
   const tooBig = await worker.fetch(new Request('https://heyclyde.me/auth/v1/otp', {
@@ -520,7 +639,7 @@ Deno.test('Quest #41: auth proxy forces create_user=false on /auth/v1/otp, enfor
 })
 
 Deno.test('Quest #37: confirm_allow, POST /oauth/approve, and denied state render safely through Worker', async () => {
-  const allowCookie = '__Host-clyde_allow=abc12345.bindtok; Path=/; Max-Age=900; HttpOnly; Secure; SameSite=Lax'
+  const allowCookie = '__Host-clyde_allow_abc12345=abc12345.bindtok; Path=/; Max-Age=900; HttpOnly; Secure; SameSite=Lax'
   stub(() => Response.json({
     state: 'confirm_allow',
     message: 'memory: Allow ChatGPT to use your Clyde? Callback: chatgpt.com.',
@@ -546,7 +665,7 @@ Deno.test('Quest #37: confirm_allow, POST /oauth/approve, and denied state rende
   stub(() => new Response(null, { status: 303, headers: { location: '/oauth/wait?authorization_id=abc12345', 'set-cookie': clearAllow } }))
   const post = await at('https://memory.heyclyde.me/oauth/approve?authorization_id=abc12345', {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: '__Host-clyde_allow=abc12345.bindtok' },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: '__Host-clyde_allow_abc12345=abc12345.bindtok' },
     body: 'decision=allow&decision_token=formtok-123',
   })
   assert.equal(post.status, 200)
@@ -554,13 +673,13 @@ Deno.test('Quest #37: confirm_allow, POST /oauth/approve, and denied state rende
   assert.equal(post.headers.get('set-cookie'), clearAllow)
   const postHtml = await post.text()
   assert.ok(postHtml.includes('location.replace("/oauth/wait?authorization_id=abc12345")'), postHtml)
-  assert.equal(sent[0].headers.get('cookie'), '__Host-clyde_allow=abc12345.bindtok')
+  assert.equal(sent[0].headers.get('cookie'), '__Host-clyde_allow_abc12345=abc12345.bindtok')
   assert.equal(sent[0].headers.get('accept'), 'application/json')
 
   stub(json({ state: 'denied', message: 'memory: denied ChatGPT. Nothing was shared.', client: 'ChatGPT' }))
   const denied = await at('https://memory.heyclyde.me/oauth/approve?authorization_id=abc12345', {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: '__Host-clyde_allow=abc12345.bindtok' },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: '__Host-clyde_allow_abc12345=abc12345.bindtok' },
     body: 'decision=deny&decision_token=formtok-123',
   })
   assert.equal(denied.status, 200)
