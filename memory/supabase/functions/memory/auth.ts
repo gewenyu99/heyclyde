@@ -208,8 +208,7 @@ async function resolve(kind: Kind, token: string, seen: Seen, req?: Request): Pr
  * blocked: from a blocked country, where nobody new gets an account or a seat. ask: false leaves the seat alone. */
 export async function ensureAccount(id: string, email: string, confirmed: boolean, jwt: string,
   o: { checked?: boolean; blocked?: boolean; ask?: boolean } = {}): Promise<string> {
-  const iat = Number(claimsOf(jwt).iat);
-  const issued = Number.isFinite(iat) && iat > 0 ? new Date(iat * 1000).toISOString() : null;
+  const issued = issuedAt(claimsOf(jwt));
   const [{ kept }] = await root`select memory.keep_account(${id}::uuid, ${email}, ${confirmed}, ${Boolean(o.checked)}, ${!o.blocked},
     ${issued}::timestamptz) as kept`;
   if (kept !== "ok") return kept === "gone" && o.blocked ? "blocked" : kept;
@@ -257,7 +256,22 @@ function claimsOf(jwt: string): Record<string, unknown> {
   }
 }
 
-// Answers for a minute, so an MCP client's burst of calls asks Supabase Auth once.
+/** When a token was signed, or null when it doesn't say. */
+function issuedAt(claims: Record<string, unknown>): string | null {
+  const iat = Number(claims.iat);
+  return Number.isFinite(iat) && iat > 0 ? new Date(iat * 1000).toISOString() : null;
+}
+
+/** Whether the account was deleted after this sign-in, by memory.keep_account's rule. One primary key read. */
+async function deletedSince(claims: Record<string, unknown>) {
+  if (!claims.sub) return false;
+  const issued = issuedAt(claims);
+  return (await root`select 1 from memory.deleted_account where owner_id = ${String(claims.sub)}::uuid
+    and (${issued}::timestamptz is null or ${issued}::timestamptz <= at)`).length > 0;
+}
+
+// Answers for a minute, so an MCP client's burst of calls asks Supabase Auth once. An account can be deleted on another
+// instance meanwhile, so a kept answer is still checked against memory.deleted_account.
 const owners = new Map<string, { until: number; claims: Record<string, unknown> | null }>();
 
 /** Clears the in-process token claims cache (used after app revocation or account deletion). */
@@ -290,7 +304,11 @@ async function liveInvite(req: Request) {
  * decides what they may do. The user's id and email are kept in memory.account, the owner billing keys on. */
 async function ownerOf(jwt: string, req?: Request) {
   const key = await sha256(jwt), hit = owners.get(key);
-  if (hit && hit.until > Date.now()) return hit.claims;
+  if (hit && hit.until > Date.now()) {
+    if (!hit.claims || !(await deletedSince(hit.claims))) return hit.claims;
+    owners.delete(key);
+    return null;
+  }
   const r = await fetch(`${Deno.env.get("SUPABASE_URL")}/auth/v1/user`, {
     headers: { apikey: Deno.env.get("SUPABASE_ANON_KEY") ?? "", Authorization: `Bearer ${jwt}` },
     signal: AbortSignal.timeout(10_000),

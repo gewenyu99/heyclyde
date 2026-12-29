@@ -8,7 +8,7 @@ import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
 import { jwt } from './auth.ts'
 import { bearer, idOf, marker, nonce } from './bed.ts'
-import { exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { exec, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
 import { NOT_EXPORTED, OWNED_TABLES, seedEveryTable } from './tenants.ts'
 import { setSetting } from './billing.ts'
 
@@ -655,6 +655,68 @@ test('delete account', { skip: SKIP }, async () => {
   assert.ok(memory.auth.deletedUsers.has(delId))
   const auditsAfter = sql(`select count(*)::int as n from memory.admin_audit where action = 'account_delete' and before is null and after is null`)[0].n
   assert.equal(auditsAfter, auditsBefore + 1)
+})
+
+test('an account deleted on one server is refused at once by another that had just let it in', { skip: SKIP }, async () => {
+  const o = createPaidOwner('two-servers')
+  exec(`delete from memory.allowed_email where email = '${o.email}';
+    update memory.entitlement set plan = 'clyde', state = 'paid' where owner_id = '${o.id}';`)
+  const other = createOwner('two-servers-stays')
+  const b = await startSibling(memory)
+  try {
+    const app = o.oauthJwt(), signIn = o.signInJwt(), otherApp = other.oauthJwt()
+    const initialize = (token: string) => request('POST', `${b.url}/mcp`, {
+      headers: bearer(token),
+      body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'claude-ai' } } },
+      timeoutMs: 30_000,
+    })
+    const exported = () => request('GET', `${b.url}/me/export`, { headers: bearer(signIn), timeoutMs: 30_000 })
+    for (const r of [await initialize(app), await initialize(otherApp), await exported(), await initialize(o.deviceToken)]) assert.equal(r.status, 200, r.text)
+    const rows = () => sql(`select (select count(*)::int from memory.mcp_client where owner_id = '${o.id}') as clients,
+      (select count(*)::int from memory.usage where owner_id = '${o.id}') as usage`)[0]
+    const before = rows()
+    assert.ok(before.clients > 0 && before.usage > 0, `both kinds of row were being written: ${JSON.stringify(before)}`)
+
+    const gone = await request('DELETE', `${memory.url}/me`, { headers: bearer(o.signInJwt()), timeoutMs: 30_000 })
+    assert.equal(gone.status, 200, gone.text)
+    const from = performance.now()
+    const answers = [await initialize(app), await exported(), await initialize(app), await initialize(o.deviceToken)]
+    const took = performance.now() - from
+    assert.deepEqual(answers.map((r) => r.status), [401, 401, 401, 401])
+    assert.ok(took < 1000, `asked within a second of the deletion, not once the minute was up: ${took} ms`)
+    assert.deepEqual(rows(), { clients: 0, usage: 0 })
+    const asked = memory.auth.calls.length
+    assert.equal((await initialize(otherApp)).status, 200)
+    assert.equal(memory.auth.calls.length, asked, "another account's kept answer still stands, without asking Supabase Auth")
+  } finally {
+    await b.close()
+  }
+})
+
+test('a kept sign-in and a new one hear the same about a deleted account, by when they were issued', { skip: SKIP }, async () => {
+  const b = await startSibling(memory)
+  try {
+    const iat = Math.floor(Date.now() / 1000) - 30
+    const cases = [
+      { what: 'before the deletion', iat, at: iat + 5, status: 401 },
+      { what: 'at the deletion', iat, at: iat, status: 401 },
+      { what: 'after it, signed in again', iat, at: iat - 1, status: 200 },
+      { what: 'without saying when', iat: undefined, at: iat, status: 401 },
+    ]
+    for (const c of cases) {
+      const o = createOwner('issued'), token = jwt({ sub: o.id, email: o.email, jti: randomUUID(), iat: c.iat })
+      const ask = (url: string) => request('GET', `${url}/me/devices`, { headers: bearer(token), timeoutMs: 30_000 }).then((r) => r.status)
+      assert.equal(await ask(b.url), 200, c.what)
+      exec(`insert into memory.deleted_account (owner_id, at) values ('${o.id}', to_timestamp(${c.at}));`)
+      assert.equal(await ask(b.url), c.status, `${c.what}: kept`)
+      assert.equal(await ask(memory.url), c.status, `${c.what}: new, by keep_account`)
+      // A computer's token answers for its own row, which a deletion removes.
+      const hook = await request('POST', `${b.url}/hooks/UserPromptSubmit?agent=claude`, { headers: bearer(o.deviceToken), body: { session_id: 's1', prompt: 'hello' }, timeoutMs: 30_000 })
+      assert.equal(hook.status, 200, hook.text)
+    }
+  } finally {
+    await b.close()
+  }
 })
 
 test('Quest #41: geo-blocked entitlement releases free_slot and cannot claim a free seat', { skip: SKIP }, () => {

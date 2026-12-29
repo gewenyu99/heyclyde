@@ -98,6 +98,13 @@ export async function cancelWanted(only: string | null = null): Promise<void> {
   }
 }
 
+/** Deletes an owner's rows from every owned table. */
+async function clearOwned(tx: Sql, owner: string) {
+  for (const table of OWNED_DELETE_ORDER) {
+    await tx`delete from ${tx("memory." + table)} where owner_id = ${owner}::uuid`;
+  }
+}
+
 async function deleteAuthUser(owner: string) {
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
   if (serviceKey && Deno.env.get("SUPABASE_URL")) {
@@ -131,12 +138,15 @@ export async function deleteOwnerAccount(owner: string, actor = "owner"): Promis
     const subId = typeof ent?.subscription_id === "string" && ent.subscription_id.trim() ? ent.subscription_id.trim() : null;
     // The person keeps their free seat and this month's use, by a keyed hash of the address. A request under way can't bring
     // the account back.
+    // leave_account drops every deleted_account row over a day old. One still there is waiting for a sweep that works
+    // (sweepDeletedAccounts), so it goes back.
+    const [{ waiting }] = await tx`select coalesce(jsonb_agg(d), '[]') as waiting from memory.deleted_account d where at < now() - interval '1 day'`;
     await tx`select memory.leave_account(${owner}::uuid)`;
+    await tx`insert into memory.deleted_account (owner_id, at)
+      select owner_id, at from jsonb_to_recordset(${tx.json(waiting)}) as d(owner_id uuid, at timestamptz) on conflict (owner_id) do nothing`;
     // The mark outlives the account, so the subscription ends even if the provider doesn't answer now.
     const ending = await wantCancel(tx, owner);
-    for (const table of OWNED_DELETE_ORDER) {
-      await tx`delete from ${tx("memory." + table)} where owner_id = ${owner}::uuid`;
-    }
+    await clearOwned(tx, owner);
     await tx`delete from memory.billing_event where owner_id = ${owner}::uuid`;
     // A partner invite's redemption holds the owner's id and email. The invite keeps its use count.
     await tx`delete from memory.invite_redemption where owner_id = ${owner}::uuid`;
@@ -161,6 +171,53 @@ export async function deleteOwnerAccount(owner: string, actor = "owner"): Promis
   forget(owner);
   forgetOwners();
   forgetGraph(owner);
+}
+
+/** Deletes what a request already under way wrote for an account after it was deleted: rows and Storage files, for every id in
+ * memory.deleted_account. The id itself goes once it's over a day old and its sweep worked. One that fails stays for the next
+ * hour's run (POST /billing/guard). Never the system owner's, nor an account that exists again. Returns how many failed. */
+export async function sweepDeletedAccounts(): Promise<number> {
+  const ids = await root`select owner_id from memory.deleted_account order by at`;
+  let failed = 0, storageSilent = false;
+  for (const { owner_id: owner } of ids) {
+    try {
+      // removeOwnerBlobs asks for it, and shouldn't need a second connection while the transaction holds one.
+      await wen();
+      const out = await root.begin(async (tx) => {
+        await tx`select set_config('lock_timeout', '8s', true)`;
+        // One sweep at a time. Whoever holds this is working through the same ids.
+        const [{ mine }] = await tx`select pg_try_advisory_xact_lock(hashtextextended('memory.deleted_sweep', 0)) as mine`;
+        if (!mine) return null;
+        // keep_account and leave_account take this lock too, so the account can't come back until the sweep is over.
+        await tx`select pg_advisory_xact_lock(hashtextextended('memory.account:' || ${owner}::text, 0))`;
+        const [row] = await tx`select owner_id is distinct from memory.wen() and memory.wen() is not null
+            and not exists (select 1 from memory.account a where a.owner_id = d.owner_id) as gone
+          from memory.deleted_account d where owner_id = ${owner}::uuid`;
+        if (!row) return null;
+        let ending: string | null = null, stored = true;
+        if (row.gone) {
+          // A subscription that landed late still has to end.
+          ending = await wantCancel(tx, owner);
+          await clearOwned(tx, owner);
+          // The rows go even when Storage fails. Once it hasn't answered, the other ids don't wait for it too.
+          stored = !storageSilent && await removeOwnerBlobs(owner).then(() => true, (e) => {
+            storageSilent = /didn't answer/.test((e as Error).message);
+            console.error("deleted account sweep, Storage:", (e as Error).message);
+            return false;
+          });
+        }
+        if (stored) await tx`delete from memory.deleted_account where owner_id = ${owner}::uuid and at < now() - interval '1 day'`;
+        return { ending, stored };
+      });
+      if (out?.ending) await cancelWanted(out.ending);
+      if (out && !out.stored) failed++;
+    } catch (e) {
+      failed++;
+      // Postgres can quote a row in its message, so only the code is logged.
+      console.error("deleted account sweep:", (e as Error).name, (e as { code?: string }).code ?? "");
+    }
+  }
+  return failed;
 }
 
 async function sendLapseNotice(apiKey: string, email: string, day: 60 | 83) {

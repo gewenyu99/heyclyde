@@ -1,22 +1,24 @@
 /**
  * Tier 3: what the hourly guard (POST /billing/guard) tells Wen's agent clyde, read the way clyde reads it, with
  * check_messages: free seats taken, the last one gone, the day's sign-up emails run out, and free closed over cost. Each is
- * told once, with counts and no addresses. No alert that fails keeps free open. The guard also clears deleted_account rows
- * over a day old.
+ * told once, with counts and no addresses. No alert that fails keeps free open. The guard also sweeps what a request under way
+ * wrote for an account after its deletion, and clears deleted_account rows over a day old once their sweep worked.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { after, before, beforeEach, test } from 'node:test'
 import { request } from '../../src/request.ts'
+import { jwt } from './auth.ts'
 import { bearer, bedFor } from './bed.ts'
 import { exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
+import { countsBy, OWNED_TABLES, seedEveryTable, WEN_ID } from './tenants.ts'
 
 let memory: RealMemory
 let clyde: Awaited<ReturnType<ReturnType<typeof bedFor>['mcp']>>['tool']
 
 before(async () => {
   if (SKIP) return
-  memory = await startRealMemory()
+  memory = await startRealMemory({}, { storage: true })
   clyde = (await bedFor(memory).mcp(memory.token, 'clyde-app')).tool
   const r = await clyde('register_agent', { name: 'clyde', context: 'personal', surface: 'claude-code', description: "Reads Clyde's own alerts." })
   assert.equal(r.error, false, r.text)
@@ -220,4 +222,135 @@ test('the guard clears deleted accounts after a day, and no sooner', { skip: SKI
   exec(`insert into memory.deleted_account (owner_id, at) values ('${old}', now() - interval '24 hours 1 minute'), ('${recent}', now() - interval '23 hours 55 minutes');`)
   await guard()
   assert.deepEqual(sql('select owner_id from memory.deleted_account').map((r) => r.owner_id), [recent])
+})
+
+// ------------------------------------------------------------------------------------- the sweep of deleted accounts (#126)
+
+const FRESH = '5 minutes', OLD = '24 hours 1 minute'
+const deleted = (id: string, age: string) => exec(`insert into memory.deleted_account (owner_id, at) values ('${id}', now() - interval '${age}');`)
+/** What a connected app's request under way at the deletion still writes. */
+const strays = (id: string) => exec(`insert into memory.mcp_client (owner_id, session_id, client) values ('${id}', 'late-${id}', 'late-app');
+  insert into memory.usage (owner_id, period, kind, amount) values ('${id}', date_trunc('month', now() at time zone 'utc')::date, 'requests', 1);`)
+const left = (id: string) => sql(`select (select count(*)::int from memory.mcp_client where owner_id = '${id}') as clients,
+  (select count(*)::int from memory.usage where owner_id = '${id}') as usage,
+  (select count(*)::int from memory.deleted_account where owner_id = '${id}') as marked`)[0]
+const files = (id: string) => [...memory.storage!.objects.keys()].filter((k) => k.includes(id))
+const clean = () => exec('delete from memory.deleted_account;')
+
+test('the guard sweeps what was written for a deleted account, and forgets the account only after a day', { skip: SKIP }, async () => {
+  clean()
+  const recent = randomUUID(), old = randomUUID(), other = randomUUID()
+  for (const id of [recent, old, other]) strays(id)
+  deleted(recent, FRESH)
+  deleted(old, OLD)
+  await guard()
+  assert.deepEqual(left(recent), { clients: 0, usage: 0, marked: 1 })
+  assert.deepEqual(left(old), { clients: 0, usage: 0, marked: 0 })
+  assert.deepEqual(left(other), { clients: 1, usage: 1, marked: 0 }, 'an id nobody deleted is left alone')
+  // The marked one is swept again each hour, so a later write goes too.
+  strays(recent)
+  await guard()
+  assert.deepEqual(left(recent), { clients: 0, usage: 0, marked: 1 })
+})
+
+test('the sweep covers every owned table and the files in Storage', { skip: SKIP }, async () => {
+  clean()
+  const id = randomUUID()
+  exec(`begin; select set_config('memory.owner', '${id}', true); ${seedEveryTable('sweepall')} delete from memory.account where owner_id = '${id}'; commit;`)
+  memory.storage!.put(`${id}/${'a'.repeat(64)}`, Buffer.from('late'))
+  memory.storage!.put(`incoming/${id}/${'b'.repeat(64)}`, Buffer.from('late'))
+  deleted(id, FRESH)
+  await guard()
+  assert.deepEqual(sql(countsBy(id)).filter((r) => r.a > 0).map((r) => r.t), [])
+  assert.deepEqual(files(id), [])
+  assert.equal(OWNED_TABLES.length, sql(countsBy(id)).length)
+})
+
+test('a subscription that landed after the deletion is marked to end before its row is swept', { skip: SKIP }, async () => {
+  clean()
+  const id = randomUUID(), sub = `sub-late-${id}`
+  exec(`insert into memory.entitlement (owner_id, provider, customer_id, subscription_id, plan, state, event_at)
+    values ('${id}', 'polar', 'cus-late', '${sub}', 'clyde', 'paid', now());`)
+  deleted(id, FRESH)
+  await guard()
+  assert.equal(sql(`select count(*)::int as n from memory.entitlement where owner_id = '${id}'`)[0].n, 0)
+  assert.deepEqual(sql(`select action from memory.billing_action where target = '${sub}'`), [{ action: 'cancel_wanted' }])
+})
+
+test('the sweep never touches the system owner or an account that exists', { skip: SKIP }, async () => {
+  clean()
+  const gone = randomUUID(), live = randomUUID(), liveOld = randomUUID()
+  for (const id of [gone, live, liveOld]) strays(id)
+  exec(`insert into memory.account (owner_id, email, email_confirmed) values ('${live}', 'live-${live}@example.com', true), ('${liveOld}', 'live-${liveOld}@example.com', true);`)
+  // Even without an account row of its own.
+  const wensAccount = sql(`select email from memory.account where owner_id = '${WEN_ID}'`)[0]
+  assert.ok(wensAccount)
+  strays(WEN_ID)
+  memory.storage!.put(`${live}/${'c'.repeat(64)}`, Buffer.from('kept'))
+  const wens = () => sql(countsBy(WEN_ID)).map((r) => [r.t, r.a]).filter(([t]) => ['mcp_client', 'usage', 'entry', 'device', 'message'].includes(String(t)))
+  const accounts = () => sql(`select owner_id from memory.account where owner_id in ('${live}', '${liveOld}')`).length
+  exec(`delete from memory.account where owner_id = '${WEN_ID}';`)
+  try {
+    for (const [id, age] of [[gone, FRESH], [live, FRESH], [liveOld, OLD], [WEN_ID, FRESH]]) deleted(id, age)
+    const was = wens()
+    await guard()
+    assert.deepEqual(wens(), was)
+  } finally {
+    exec(`insert into memory.account (owner_id, email, email_confirmed) values ('${WEN_ID}', '${wensAccount.email}', true);`)
+  }
+  assert.equal(left(gone).clients, 0, 'the sweep did run')
+  assert.deepEqual([left(live).clients, left(live).usage], [1, 1])
+  assert.deepEqual([left(liveOld).clients, left(liveOld).usage], [1, 1])
+  assert.equal(accounts(), 2)
+  assert.equal(files(live).length, 1)
+  clean()
+})
+
+test('a sweep the database fails keeps the id, and stops neither closing free nor its alert', { skip: SKIP }, async () => {
+  clean()
+  const bad = randomUUID(), good = randomUUID()
+  for (const id of [bad, good]) strays(id), deleted(id, OLD)
+  overCost()
+  exec(`create function memory.test_no_sweep() returns trigger language plpgsql as $$ begin raise exception 'no sweep'; end $$;
+    create trigger test_no_sweep before delete on memory.mcp_client for each row when (old.owner_id = '${bad}') execute function memory.test_no_sweep();`)
+  try {
+    assert.equal((await post()).status, 500)
+    assert.equal(setting('free_open'), 'off')
+    assert.match((await inbox()).join('\n'), /^Clyde's cost guard closed the free tier: db_bytes at [^\n]*$/)
+    assert.deepEqual(left(bad), { clients: 1, usage: 1, marked: 1 })
+    assert.deepEqual(left(good), { clients: 0, usage: 0, marked: 0 }, 'one that fails stops no other')
+    assert.ok(!memory.log!().includes(bad), 'the log names nobody')
+
+    // Deleting another account clears old ids too. This one still has to wait for its sweep.
+    const id = randomUUID(), email = `leaves-${id}@example.com`
+    exec(`insert into memory.allowed_email (email, plan) values ('${email}', 'owner');`)
+    const r = await request('DELETE', `${memory.url}/me`, { headers: bearer(jwt({ sub: id, email, jti: randomUUID() })), timeoutMs: 30_000 })
+    assert.equal(r.status, 200, r.text)
+    assert.equal(left(bad).marked, 1)
+  } finally {
+    exec(`drop trigger test_no_sweep on memory.mcp_client; drop function memory.test_no_sweep();`)
+  }
+  await guard()
+  assert.deepEqual(left(bad), { clients: 0, usage: 0, marked: 0 })
+})
+
+test('a sweep Storage fails keeps the id, and stops neither closing free nor its alert', { skip: SKIP }, async () => {
+  for (const mode of [{ status: 500 }, { hang: true }]) {
+    clean()
+    exec(`delete from memory.setting where name in ('free_open', 'cost_guard_quotas');`)
+    const ids = [randomUUID(), randomUUID()]
+    for (const id of ids) strays(id), deleted(id, OLD), memory.storage!.put(`${id}/${'d'.repeat(64)}`, Buffer.from('late'))
+    overCost()
+    memory.storage!.mode = mode
+    try {
+      assert.equal((await post()).status, 500)
+    } finally {
+      memory.storage!.mode = {}
+    }
+    assert.equal(setting('free_open'), 'off')
+    assert.match((await inbox()).join('\n'), /^Clyde's cost guard closed the free tier: db_bytes at [^\n]*$/)
+    for (const id of ids) assert.deepEqual(left(id), { clients: 0, usage: 0, marked: 1 })
+    await guard()
+    for (const id of ids) assert.deepEqual([left(id).marked, files(id)], [0, []])
+  }
 })

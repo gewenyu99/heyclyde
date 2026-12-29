@@ -10,6 +10,7 @@
 // it open. Messages carry counts only, never whose they are.
 import { root, type Sql } from "../db.ts";
 import { MICRO_USD, type ProMetric, SUPABASE_PRO } from "./cost.ts";
+import { sweepDeletedAccounts } from "./lapse.ts";
 
 /** The share of an included quota past which the guard looks at revenue. */
 const WARN = 0.8;
@@ -94,15 +95,13 @@ async function emailNews(tx: Sql, was: Reading["emails_told"] | undefined, sent:
 }
 
 export async function run(): Promise<Reading> {
-  // Rows of accounts deleted over a day ago go even when the check fails. leave_account clears them by the same rule, but only
-  // when another account is deleted.
-  const [checked, cleared] = await Promise.allSettled([
-    check(),
-    root`delete from memory.deleted_account where at < now() - interval '1 day'`,
-  ]);
-  if (cleared.status === "rejected") console.error("guard: couldn't clear deleted_account.", cleared.reason);
+  // The check first, so a sweep that fails or takes long never holds up closing free or an alert. The sweep runs even when the
+  // check fails, and its own failure still makes the run a 500.
+  const [checked] = await Promise.allSettled([check()]);
+  const [swept] = await Promise.allSettled([sweepDeletedAccounts()]);
   if (checked.status === "rejected") throw checked.reason;
-  if (cleared.status === "rejected") throw cleared.reason;
+  if (swept.status === "rejected") throw swept.reason;
+  if (swept.value) throw new Error(`guard: ${swept.value} deleted accounts couldn't be swept. The next run tries again.`);
   return checked.value;
 }
 
