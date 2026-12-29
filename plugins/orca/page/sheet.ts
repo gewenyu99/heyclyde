@@ -4,6 +4,7 @@ import type { SheetData } from "../core/views.ts";
 import { ask, face, h, svg } from "./dom.ts";
 import { planEl } from "./plan.ts";
 import { reviewEl, type ReviewView } from "./review.ts";
+import { createScaleController } from "./scale.ts";
 import { startKey, startOf } from "../core/sheet.ts";
 import { conflictOf, needOf, questionKey, REPLY, stampNow, unanswered } from "../core/need.ts";
 import { stuckEl } from "./stuck.ts";
@@ -38,6 +39,19 @@ const NARROW = matchMedia("(max-width: 860px)");
 export function showSheet(root: HTMLElement, first: string) {
   let sheet: Sheet | null = null, broken = "", raw = "";
   let data: SheetData = { linked: false, stamp: null, answers: {}, said: "", lost: false };
+  const scaleCtrl = createScaleController(root, {
+    onScaleChange: () => { if (sheet || broken) draw(); },
+    onError: (e) => { says = (e as Error).message; if (sheet || broken) draw(); },
+  });
+  const isNarrow = () => NARROW.matches || (root.clientWidth > 0 && root.clientWidth / scaleCtrl.value() <= 860);
+  let wasNarrow = isNarrow();
+  const onResize = () => {
+    const next = isNarrow();
+    if (next !== wasNarrow) {
+      wasNarrow = next;
+      if (sheet || broken) draw();
+    }
+  };
   // A delayed read must not overwrite an answer, a worker notification or a newer read.
   let sequence = 0, applied = 0, link: "checking" | "failed" | "checked" = "checking";
   const replying = new Set<string>();
@@ -398,7 +412,7 @@ export function showSheet(root: HTMLElement, first: string) {
     const repair = data.repair || (sheet && conflictOf(sheet));
     if (!sheet || repair) {
       offered = offering();
-      root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, repair || broken)), h("div", { class: "side" }, stands ? stamp(stands, stands === "WAITING FOR YOU" ? "" : "dim") : null)),
+      root.replaceChildren(h("div", { class: "paper" }, h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, "This sheet can't be read."), h("p", null, repair || broken)), scaleCtrl.el, h("div", { class: "side" }, stands ? stamp(stands, stands === "WAITING FOR YOU" ? "" : "dim") : null)),
         says ? h("p", { class: "says", role: "status" }, says) : "", stuck, data.linked || data.carry ? null : linked), h("pre", { class: "snip" }, raw));
       if (focus) root.querySelector<HTMLElement>(`[data-focus="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
       return;
@@ -416,11 +430,11 @@ export function showSheet(root: HTMLElement, first: string) {
     if (now?.blocks.length) work.unshift(...laid(layout(now.blocks, (plan.indexOf(now) + 1) * 1000, true)));
     root.replaceChildren(h("div", { class: "paper" },
       h("header", { class: "mast" }, face(), h("div", { class: "what" }, h("h1", null, sheet.title || "Untitled sheet"),
-        h("p", null, sheet.quest ? `Quest ${sheet.quest}. ` : null, [sheet.impact, sheet.status].filter(Boolean).map(visible).join(" "), " ", needs ? h("b", { class: waiting ? "mine" : undefined }, visible(needs)) : null)), h("div", { class: "side" }, state, ...planButtons())),
+        h("p", null, sheet.quest ? `Quest ${sheet.quest}. ` : null, [sheet.impact, sheet.status].filter(Boolean).map(visible).join(" "), " ", needs ? h("b", { class: waiting ? "mine" : undefined }, visible(needs)) : null)), scaleCtrl.el, h("div", { class: "side" }, state, ...planButtons())),
       says ? h("p", { class: "says", role: "status" }, says) : "", broken ? h("p", { class: "says" }, `The file can't be read right now, so this is the last version that could. ${broken}`) : "",
       data.unguarded && stands !== "DONE" ? h("p", { class: "aside" }, "This chat started without Clyde's guard, so nothing stops it from pushing or posting.") : "",
       stuck ?? (need && data.lost ? h("p", { class: "says" }, "Its chat may be closed. ", h("button", { class: "lift", onclick: () => void restart() }, "Start it again")) : ""),
-      plan.length ? planEl(plan, { started: going, asks: waiting > 0, work, open: (s) => flipped.has(s.id) !== (s.state === "next" && !NARROW.matches), toggle: (s) => flip(s.id), log: (s) => ({ open: flipped.has(`log.${s.id}`), toggle: () => flip(`log.${s.id}`), el: logEl }), inside: insideEl, more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)) }) : null,
+      plan.length ? planEl(plan, { started: going, asks: waiting > 0, work, open: (s) => flipped.has(s.id) !== (s.state === "next" && !isNarrow()), toggle: (s) => flip(s.id), log: (s) => ({ open: flipped.has(`log.${s.id}`), toggle: () => flip(`log.${s.id}`), el: logEl }), inside: insideEl, more: (s) => (s === now && !waiting ? [saidEl(stepKey(s))] : stepTools(s)) }) : null,
       // The running step holds the work. With no step running, it stands under the list.
       ...(now ? [] : work)));
     // A chat's question stands at the end of what it said.
@@ -465,9 +479,10 @@ export function showSheet(root: HTMLElement, first: string) {
     const { launch, answers } = p as { launch: string; answers: Answers };
     if (launch === launchId()) keep(answers), draw();
   });
-  NARROW.addEventListener("change", draw);
+  NARROW.addEventListener("change", onResize);
+  window.addEventListener("resize", onResize);
   const timer = setInterval(look, 15_000);
   document.addEventListener("visibilitychange", look);
   update(first);
-  return { update, stop: () => (clearInterval(timer), heard.dispose(), NARROW.removeEventListener("change", draw), document.removeEventListener("visibilitychange", look)) };
+  return { update, stop: () => (clearInterval(timer), heard.dispose(), scaleCtrl.stop(), NARROW.removeEventListener("change", onResize), window.removeEventListener("resize", onResize), document.removeEventListener("visibilitychange", look)) };
 }

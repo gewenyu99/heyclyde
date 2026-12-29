@@ -2,6 +2,7 @@
 // Clyde's bot has it too, with "bot" as a third word, and Codex runs it with "codex" (core/codex.ts).
 // Exit 0 lets the call go on to the person's own permission rules. Exit 2 refuses it and tells the agent why. Claude Code
 // treats any other exit as harmless, so the command in settings.local.json ends in `|| exit 2`.
+import { execFileSync } from "node:child_process";
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { useApproval } from "../core/approvals.ts";
 import { toolText } from "../core/sheet.ts";
@@ -31,6 +32,20 @@ function wasRefused(transcript: string | undefined, id: string): boolean {
   }
   return false;
 }
+/** Whether removing this checkout loses nothing: a linked worktree, no changed or new files, no ignored file that looks like a secret or
+ * data, and every commit already in GitHub's main as last fetched. Any doubt counts as no. */
+function finished(path: string): boolean {
+  const git = (...args: string[]) => execFileSync("git", ["-C", path, ...args], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    if (realpathSync(path) !== path || !statSync(`${path}/.git`).isFile()) return false;
+    if (git("status", "--porcelain", "--untracked-files=all").trim()) return false;
+    if (/(^|\/)\.env|\.(pem|key|p8|p12|sqlite3?|db)$/im.test(git("ls-files", "--others", "--ignored", "--exclude-standard", "--directory"))) return false;
+    git("merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main");
+    return true;
+  } catch {
+    return false;
+  }
+}
 // A hook that runs out of time lets the call through, so the guard gives up first.
 setTimeout(() => refuse("Clyde's guard took too long, so it refused this call. Try again."), 20_000).unref();
 
@@ -42,7 +57,7 @@ try {
   // A question in the chat is one the person can't see from the wall, and it would hold the chat until they find it.
   if (!bot && asksInChat(call.tool_name)) refuse("The person works from the wall and the sheet, so a question or a plan in the chat reaches nobody. Put a question on your sheet as a decision block, and a plan as its \"plan\". Then end your turn.");
   const why = judge(call.tool_name, input, {
-    cwd, workspace, desk, bot, codex,
+    cwd, workspace, desk, bot, codex, finished,
     read: (path) => {
       try {
         return statSync(path).size > 200_000 ? null : readFileSync(path, "utf8");

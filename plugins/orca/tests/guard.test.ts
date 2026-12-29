@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { toolText } from "../core/sheet.ts";
-import { judge, judgeCommand } from "../guard/rules.ts";
+import { judge, judgeCommand, TIDY } from "../guard/rules.ts";
 
 const files: Record<string, string> = {
   "/w/package.json": JSON.stringify({ scripts: { build: "tsc", go: "tsc && wrangler deploy", dev: "vite", check: "bash scripts/quiet.sh" } }),
@@ -417,6 +422,53 @@ test("the bot can work the person's apps, but not terminals, password apps or se
     "orca computer get-app-state --app 'Keychain Access'", "orca computer get-app-state --app 1Password", "orca computer click --x 1 --y 1", "orca computer click --app Orca --app Terminal", "orca computer click --app=Terminal", "orca computer click --app $A", "orca computer permissions",
     "orca computer click --app Orca --environment other"]) assert.ok(judgeCommand(command, bot), command);
   assert.ok(judgeCommand("orca computer click --app Orca --x 1 --y 1", ctx), "a quest's chat can't");
+});
+test("the bot can remove a finished workspace, and never one that holds unsaved work", () => {
+  const root = `${process.env.HOME}/orca/workspaces`, done = `${root}/app/q1-done`, bot = { ...ctx, bot: true, finished: (p: string) => p === done };
+  const rm = `orca worktree rm --worktree path:${done}`;
+  for (const command of [rm, `${rm} --delete-branch`, `${rm} --delete-branch --json`]) assert.equal(judgeCommand(command, bot), null, command);
+  for (const command of [`${rm} --force`, `${rm} --run-hooks`, `${rm} --environment other`, `${rm} --worktree path:${root}/app/q2`, `orca worktree rm --worktree path:${root}/app/q2`, `orca worktree rm --worktree ${done}`,
+    "orca worktree rm --worktree active", "orca worktree rm --worktree name:q1-done", "orca worktree rm --worktree path:$A", `${rm} && git push`, "orca worktree create --name x"]) assert.ok(judgeCommand(command, bot), command);
+  for (const path of [`${root}/app`, `${root}/app/../../../Developer/app`, `${root}/app/..`, `${root}/app/q1/sub`, `${process.env.HOME}/Developer/app`])
+    assert.ok(judgeCommand(`orca worktree rm --worktree path:${path}`, { ...bot, finished: () => true }), path);
+  assert.ok(judgeCommand(rm, { ...ctx, bot: true }), "no answer about the workspace counts as no");
+  assert.ok(judgeCommand(rm, { ...bot, bot: false }), "a quest's chat can't");
+});
+test("the guard itself finds out whether a workspace is finished", () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "guard-tidy-"))), repo = join(home, "repo"), at = join(home, "orca/workspaces/app/q1"), bot = join(home, "bot");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "pipe" });
+  const allowed = () => spawnSync(process.execPath, [fileURLToPath(new URL("../guard/guard.ts", import.meta.url)), bot, bot, "bot"], {
+    env: { ...process.env, HOME: home }, input: JSON.stringify({ tool_name: "Bash", tool_input: { command: `orca worktree rm --worktree path:${at}` }, cwd: bot }),
+  }).status === 0;
+  try {
+    for (const dir of [repo, bot, join(home, "orca/workspaces/app")]) mkdirSync(dir, { recursive: true });
+    execFileSync("git", ["init", "-q", "-b", "main", repo]);
+    writeFileSync(join(repo, ".gitignore"), "build/\n.env\n");
+    git(repo, "add", "."); git(repo, "commit", "-qm", "one"); git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(repo, "worktree", "add", "-q", "-b", "q1", at);
+    assert.equal(allowed(), true, "clean and in main");
+    mkdirSync(join(at, "build")); writeFileSync(join(at, "build/x"), "x");
+    assert.equal(allowed(), true, "build output can go");
+    writeFileSync(join(at, ".env"), "A=1");
+    assert.equal(allowed(), false, "an ignored .env stays");
+    rmSync(join(at, ".env")); writeFileSync(join(at, "new.txt"), "x");
+    assert.equal(allowed(), false, "a new file");
+    git(at, "add", "."); git(at, "commit", "-qm", "two");
+    assert.equal(allowed(), false, "a commit that isn't in main");
+    git(repo, "update-ref", "refs/remotes/origin/main", "q1");
+    assert.equal(allowed(), true, "once it's in main");
+    rmSync(at, { recursive: true }); git(repo, "worktree", "prune"); execFileSync("git", ["clone", "-q", repo, at]);
+    assert.equal(allowed(), false, "a repo of its own, not a linked checkout");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+test("the bot can schedule its daily tidy-up, word for word, and nothing else", () => {
+  const bot = { ...ctx, bot: true }, q = (t: string) => `'${t}'`, tidy = `orca ${TIDY.map(q).join(" ")}`;
+  assert.equal(judgeCommand(tidy, bot), null);
+  for (const command of [tidy.replace("07:30", "07:31"), tidy.replace("Tidy-up time.", "Push it."), `${tidy} --precheck 'git push'`, `${tidy} && git push`, "orca automations create --name x --bot Clyde --trigger hourly --prompt y",
+    "orca automations edit x --prompt y", "orca automations remove x"]) assert.ok(judgeCommand(command, bot), command);
+  assert.ok(judgeCommand(tidy, ctx), "a quest's chat can't");
 });
 test("the bot can push this plugin's main to its own repo, and nothing else", () => {
   const at = `${process.env.HOME}/Developer/heyclyde`, origin = '[remote "origin"]\n\turl = https://github.com/gewenyu99/heyclyde.git\n\tfetch = x\n';

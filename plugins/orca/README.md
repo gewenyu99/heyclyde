@@ -23,7 +23,7 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 ## Where Clyde shows up in Orca
 
 - **The status bar** says the one thing that needs you most, like "Clyde: 1 waits for you". Click it for the wall. It reads the board every 5 minutes, and along with the wall while that's open.
-- **The wall** opens as a tab beside the bot's chat, or in a place of its own while Clyde isn't a bot. Switch between **Wall** and **Bots** at the top of the tab.
+- **The wall** opens as a tab beside the bot's chat, or in a place of its own while Clyde isn't a bot. Switch between **Wall**, **Bots**, and **Displays** at the top of the tab, and adjust reading text size (`A−` / `%` / `A+` / `Reset`) across Wall, Bots, Displays, and Sheets without changing any monitor resolution.
 - **The command palette** has "Clyde: open the wall" and "Clyde: talk to Clyde".
 - **Themes.** "Clyde paper" and "Clyde night" color Orca and its terminals like the desk. Pick them in Orca's Settings.
 
@@ -90,6 +90,8 @@ The scheduled morning brief runs `./desk brief daily` to record when it checked 
 
 Setup writes the bot's `SOUL.md` ([bot/SOUL.md](bot/SOUL.md)), puts the guard below in its folder, sets its model, and makes two automations: a check every 10 minutes that wakes the bot only for a new urgent quest, and the brief at 09:00. Change any of them in Orca. While pickup is on, urgent quests start by themselves and the bot offers none. Each offer is also an item on the bot's Home page with **Start it** and **Not now**, and it counts as "needs you" in the sidebar. Quick work and explicitly asked work run directly in Clyde's chat; hefty projects go on the quest board.
 
+The bot may also tidy up: the guard lets it set one fixed daily schedule, and remove one of Orca's workspaces only while nothing in it is unsaved and all its commits are in main, never with `--force`.
+
 The bot starts a quest only after your yes in its chat or on its item. That is its instruction, and the guard can't check it. What it starts still can't send anything out without your click.
 
 ## Bot wrangling
@@ -108,6 +110,16 @@ Clyde's bot (and only Clyde's bot — quest chats are refused by the guard) can 
 - `./desk bots setup <bot> --repo <owner/repo> [--role ...] [--agent ...] [--model ...] [--effort ...] [--limits ...] [--ask ...] [--json]` — configure a bot the owner already created. Saves a one-time backup of Orca's starter `SOUL.md`, never overwrites a `SOUL.md` that has been edited or customized, checks whether the bot can reach Clyde MCP (showing the exact `Bot settings → Tools` step if not), and prints the manual icon upload step.
 - `./desk bots hand <quest> <bot> [--note ...] [--done-means ...] [--confirm-retry] [--json]` — hand an open quest to a bot after checking Clyde reachability, held claims, live chats, and every bot's items across all pages (closed items included) to prevent duplicates. An unclear Orca reply stays pending until checked (`./desk bots`) and retried with `--confirm-retry`.
 - `./desk bots move <quest> <bot> [--note ...] [--confirm-retry] [--json]` — move an unstarted (`planned`) item to another bot with `--expected-version`, refusing moves when there is a live chat, a held claim, an active worker, a non-planned status, or a duplicate.
+
+## Split displays & portrait console
+
+Switch to the **Displays** tab beside Wall and Bots (or run `./desk display`) to keep agent conversation/control windows on a portrait monitor and GUI/browser/app test windows on the primary landscape display without ever reducing monitor resolution:
+
+- **Independent reading scale:** `A−`, `A+`, `100%`/`125%`/`150%`, and `Reset` persist in `~/.clyde/orca/state.json` and sync live across Wall, Bots, Displays, and Sheets. Responsive container/portrait breakpoints stack columns cleanly at `1440pt`, `1152pt`, `720pt`, and `520–600pt` splits while keeping wide landscape layouts unchanged.
+- **Stable display identities:** Roles (`agent` and `test`) bind by macOS display UUID and hardware `vendor:model:serial` (never screen index or hard-coded coordinates). Frames clamp to live `NSScreen.visibleFrame` work areas and fall back cleanly to one display on unplug without losing saved bindings for replug.
+- **Orca vertical pane folding:** `Portrait chat` folds Orca's App Rail and Right Sidebar via background accessibility toggles so the chat is the widest column; `Focus chat` folds all sidebars; `Landscape` unfolds all panes. (Orca's own app shell currently lacks an automatic per-display pane-fold hook.)
+- **Full-screen-safe restoration & focus isolation:** Exits native full-screen before moving windows, never steals frontmost focus when moving scriptable apps or folding Orca panes, serializes isolated test browser launches (`open -g -n --args --user-data-dir=...`, reporting any macOS cold-launch activation honestly), prefers headless or app-targeted background tests, and serializes unavoidable physical UI actions via `~/.clyde/orca/ui-focus.lock`.
+- **CLI (`./desk display`):** `status`, `scale <pct|reset>`, `bind <agent|test> <id|auto>`, `layout <portrait|focus|landscape>`, `restore <app> [--role agent|test] [--window-id <n>] [--mode fill|fit]` (all accept `--json`).
 
 ## Nothing leaves without your click
 

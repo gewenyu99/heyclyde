@@ -10,6 +10,8 @@ export type Context = {
   desk: string;
   /** The text of a file, or null when there's none. */
   read: (path: string) => string | null;
+  /** Whether a workspace is a linked checkout with nothing unsaved in it and all its commits already in main. Left out, nothing counts as finished. */
+  finished?: (path: string) => boolean;
   /** Clyde's bot, in its own folder. It may run its desk command and keep its notes in Orca. */
   bot?: boolean;
   /** A Codex chat. It can type into a program that's already running, and the guard never sees what it types. */
@@ -88,6 +90,27 @@ function botDeskAllowed(args: Word[]): boolean {
     if (t.length === 2) return true;
     if (t.length === 3) return t[2] === "carry-on";
     return t.length === 4 && /^[0-9a-f]{6}$/.test(t[2]) && /^([1-9]|approve|no)$/.test(t[3]);
+  }
+  if (t[0] === "display") {
+    const rest = t.slice(1).filter((tok) => tok !== "--json");
+    if (!rest.length || (rest.length === 1 && rest[0] === "status")) return true;
+    if (rest[0] === "scale") return rest.length === 2 && /^(reset|[1-9]\d{1,2}%?)$/.test(rest[1]);
+    if (rest[0] === "bind") return rest.length === 3 && (rest[1] === "agent" || rest[1] === "test") && !rest[2].startsWith("-") && rest[2].trim().length > 0;
+    if (rest[0] === "layout") return rest.length === 2 && /^(portrait|focus|landscape)$/.test(rest[1]);
+    if (rest[0] === "restore") {
+      const app = (rest[1]?.trim() ?? "").replace(/(?:\.app)+$/i, "").trim();
+      if (app.length < 2 || app.startsWith("-") || DISPLAY_CLOSED_APPS.test(app)) return false;
+      for (let i = 2; i < rest.length; i++) {
+        const f = rest[i], v = rest[++i];
+        if (!v || v.startsWith("-")) return false;
+        if (f === "--role" && (v === "agent" || v === "test")) continue;
+        if (f === "--window-id" && /^[1-9]\d*$/.test(v)) continue;
+        if (f === "--mode" && (v === "fill" || v === "fit")) continue;
+        return false;
+      }
+      return true;
+    }
+    return false;
   }
   if (t[0] !== "bots") return false;
   const rest = t.slice(1).filter((tok) => tok !== "--json");
@@ -169,12 +192,25 @@ function botOffers(args: Word[]): boolean {
  * settings hold what only the person should touch, so those stay closed. A pid doesn't say which app it is. */
 const COMPUTER_USE = /^(capabilities|list-apps|launch-app|list-windows|get-app-state|wait|click|perform-secondary-action|scroll|drag|type-text|press-key|hotkey|paste-text|set-value)$/;
 const CLOSED_APPS = /^pid:|term|warp|ghostty|kitty|alacritty|hyper|console|script|automator|shortcuts|keychain|password|bitwarden|settings|preferences|securityagent/i;
+const DISPLAY_CLOSED_APPS = /^pid:|term|erminal|warp|ghost|kitty|alacritty|hyper|console|script|automator|shortcuts|keych|passw|1pass|bitwarden|setting|prefer|securityagent|\bsystem\b/i;
 function botUsesComputer(args: Word[]): boolean {
   if (args.some((w) => w.open) || args[0]?.text !== "computer" || !COMPUTER_USE.test(args[1]?.text ?? "")) return false;
   if (args.some((w) => /^--(environment|pairing-code|app=)/.test(w.text))) return false;
   const apps = args.flatMap((w, i) => (w.text === "--app" ? [args[i + 1]?.text ?? ""] : []));
   return apps.length ? apps.length === 1 && apps[0] !== "" && !CLOSED_APPS.test(apps[0]) : /^(capabilities|list-apps)$/.test(args[1].text);
 }
+/** The person lets the bot tidy up: remove one of Orca's workspaces, only while nothing in it would be lost, and never by force. */
+function botRemovesWorkspace(args: Word[], ctx: Context): boolean {
+  if (args.some((w) => w.open)) return false;
+  const [a, b, flag, at = "", ...rest] = args.map((w) => w.text), root = join(process.env.HOME || "/", "orca/workspaces");
+  if (a !== "worktree" || b !== "rm" || flag !== "--worktree" || !rest.every((t) => t === "--delete-branch" || t === "--json")) return false;
+  const path = at.replace(/^path:/, "");
+  return at !== path && Boolean(process.env.HOME) && path.startsWith(root + "/") && /^[\w-][\w.-]*\/[\w-][\w.-]*$/.test(path.slice(root.length + 1)) && ctx.finished?.(path) === true;
+}
+/** The one schedule the bot may set for itself, word for word: its daily tidy-up. */
+export const TIDY = ["automations", "create", "--name", "Clyde: tidy up", "--bot", "Clyde", "--trigger", "daily", "--time", "07:30", "--runs-in", "chat", "--prompt",
+  "Tidy-up time. Read skills/tidy/SKILL.md in your home folder and follow it exactly. If you removed nothing and there is nothing new for the owner to decide, answer only NO_REPLY."];
+const botSchedulesTidy = (args: Word[]) => args.length === TIDY.length && args.every((w, i) => !w.open && w.text === TIDY[i]);
 /** The one push the person lets the bot make: this plugin's main to its own GitHub repo, as a whole command by itself, so never forced and
  * never another branch. It only counts while the checkout still points at that repo. */
 function botPushes(script: string, ctx: Context): boolean {
@@ -302,7 +338,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
     if (head.text !== "./desk" || full !== resolve(run.ctx.workspace, "desk") || run.cwd !== run.ctx.workspace) {
       return "the bot can only run ./desk from its own folder";
     }
-    return botDeskAllowed(args) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief, ./desk start <number>, or ./desk bots [setup|hand|move] with allowed flags";
+    return botDeskAllowed(args) ? null : "the bot can only use ./desk todo, ./desk answer, ./desk offers, ./desk brief, ./desk start <number>, ./desk bots [setup|hand|move], or ./desk display [status|scale|bind|layout|restore] with allowed flags";
   }
   if (name === "env") {
     const judgeEnv = (envArgs: Word[], curRun: Run): Verdict => {
@@ -450,7 +486,7 @@ function judgeProgram(name: string, head: Word, args: Word[], c: Simple, run: Ru
   if (REMOTE.has(name)) return !args.length || helps(args) ? null : `${name} reaches outside this computer`;
   if (AGENTS.has(name)) return helps(args) || /^(mcp list|config|doctor)\b/.test(verb(args)) ? null : `${name} would start another agent, and that one wouldn't have this guard`;
   if (name === "orca" || name === "orca-dev" || name === "orca-ide") {
-    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args) || botOffers(args) || botSets(args) || botUsesComputer(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
+    return !args.length || args.some((w) => w.text === "--help") || helps(args) || ORCA_READS.test(verb(args)) || (run.ctx.bot && (BOT_NOTES.test(verb(args)) || botInstalls(args) || botOffers(args) || botSets(args) || botUsesComputer(args) || botRemovesWorkspace(args, run.ctx) || botSchedulesTidy(args))) ? null : `orca ${verb(args, 2)} acts outside this workspace`;
   }
   if (Object.hasOwn(HOSTS, name)) {
     if (helps(args) || args.some((w) => w.text === "--help" || w.text === "--dry-run")) return null;
