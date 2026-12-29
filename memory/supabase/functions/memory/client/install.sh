@@ -19,7 +19,9 @@
 #   - ~/.config/memory/clyde-hook.sh, and its entries merged into the app's hook config: the recall nudge, the gate (every
 #     tool but register_agent or recall is refused while one is owed) and the guard (writes to the app's own memory files are
 #     refused). Older memory-hook, kb-hook, gemini-hook, clyde-gate and clyde-guard entries go.
-#   - the app's own memory off: Claude Code's autoMemoryEnabled false, Codex's [features] memories = false.
+#   - the app's own memory off: Claude Code's autoMemoryEnabled false, Codex's [features] memories = false. What those said
+#     before is saved once in ~/.config/memory/install-prior.json, with the files that weren't there yet, so
+#     `curl -fsSL https://heyclyde.me/uninstall | sh` can put them back. No rerun or update changes what it already says.
 #   - the Clyde rule in ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md and ~/.gemini/GEMINI.md, between clyde:begin and clyde:end
 #     markers, so a rerun replaces it instead of adding it twice. An older "## Clyde" section with the old rule goes.
 # ~/.config/memory/computer is this computer's own id, so a new sign-in keeps its name, which is in ~/.config/memory/device.
@@ -156,6 +158,23 @@ probe() {
     --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install.sh"}}}'
 }
 
+# not_here: on a computer Clyde was never on, which of the files and folders this may make aren't there yet, as a JSON list. The
+# uninstaller removes those once nothing but Clyde was in them. A computer that already has Clyde answers nothing, since nobody
+# can tell any more.
+not_here() {
+  [ ! -e "$DIR/clyde-hook.sh" ] && [ ! -e "$DIR/memory-hook" ] && [ ! -e "$DIR/install-prior.json" ] || return 0
+  python3 -c 'import json, os, sys
+print(json.dumps([p for p in sys.argv[2:] if not os.path.lexists(os.path.join(sys.argv[1], p))]))' "$HOME" \
+    .config .claude.json .claude .claude/settings.json .claude/CLAUDE.md .codex .codex/config.toml .codex/hooks.json .codex/AGENTS.md \
+    .gemini .gemini/GEMINI.md .gemini/extensions .gemini/config .gemini/config/mcp_config.json .gemini/config/hooks.json
+}
+# Saves that list in install-prior.json, once. $DIR is there by now.
+save_not_here() {
+  [ -n "$NOT_HERE" ] && [ ! -e "$DIR/install-prior.json" ] || return 0
+  new=$(mktemp "$DIR/.install-prior.XXXXXX") || return 1
+  printf '{"created": %s}\n' "$NOT_HERE" > "$new" && chmod 600 "$new" && mv -f "$new" "$DIR/install-prior.json" || { rm -f "$new"; return 1; }
+}
+
 # Sign in with a link to the person's email and trade it for this computer's token. The server answers this install's claim
 # with a code to show here, and the link's page asks for it, so the link connects this computer and no other. The link lands
 # its PKCE code on the server. Only this script holds the verifier, so that alone signs nobody in. TOKEN comes in as the one
@@ -209,6 +228,7 @@ print(v, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"
   # This computer's id is saved before the claim, so if the claim's answer gets lost, the next run is still the same computer.
   SAVED=" No app was changed."
   mkdir -p "$DIR"
+  save_not_here || true
   [ -s "$DIR/computer" ] || python3 -c 'import secrets; print(secrets.token_hex(16))' > "$DIR/computer"
   asking=$(python3 -c 'import hashlib, json, sys
 name, computer, hooks, old = sys.argv[1:]
@@ -383,6 +403,20 @@ def write(path, text, mode=0o600, token=False):
 def dump(doc):
     return json.dumps(doc, indent=2) + "\n"
 
+PRIOR = Path.home() / ".config/memory/install-prior.json"
+
+def remember(app, was):
+    """Saves what these settings of an app were before Clyde, for the uninstaller. Only the first answer for each counts."""
+    try:
+        doc = json.loads(PRIOR.read_text()) if PRIOR.exists() else {}
+        have = doc.setdefault(app, {})
+        new = {k: v for k, v in was.items() if k not in have}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return  # not ours to repair, and never replaced
+    if new:
+        have.update(new)
+        write(PRIOR, dump(doc))
+
 CLYDE_URLS = ("https://heyclyde.me/mcp", "https://memory.heyclyde.me/mcp")
 
 def oauth_mcp(mcp, current, token_files):
@@ -426,6 +460,10 @@ extra = {k: v for k, v in snippet.items() if k != "hooks"}
 if settled(doc.get("hooks"), want) and not any(event in doc for event in want) and all(doc.get(k) == v for k, v in extra.items()):
     print("unchanged")
     sys.exit(0)
+# A setting that already says what ours does, beside our own hooks, may be from an earlier install, so nobody can say whose it
+# is and it is not saved as the user\x27s.
+wired = bool(OURS.search(json.dumps(doc.get("hooks"))))
+was = {k: {"had_key": True, "value": doc[k]} if k in doc else {"had_key": False} for k, v in extra.items() if not (wired and doc.get(k) == v)}
 clean(doc, want)  # an old installer left Codex groups at the top level, where Codex never looks
 hooks = doc.setdefault("hooks", {})
 if not isinstance(hooks, dict):
@@ -434,6 +472,8 @@ clean(hooks, list(hooks))
 for event, groups in want.items():
     hooks[event] = hooks.get(event, []) + groups
 doc.update(extra)
+if was:
+    remember("claude", was)
 print("changed" if write(path, dump(doc)) else "unchanged")
 ' "$1" "$2"
 }
@@ -573,6 +613,7 @@ write(path, dump(doc))
 }
 
 if [ -z "$UPDATE" ]; then
+  NOT_HERE=$(not_here)
   # The privacy mode asked for now, else the one this computer already has. Empty means neither, which is full.
   HOOKS=${MEMORY_HOOKS:-$(cat "$DIR/hooks" 2>/dev/null || true)}
   case $HOOKS in ''|full|metadata) ;; *) HOOKS=full ;; esac
@@ -619,7 +660,7 @@ if [ -z "$UPDATE" ]; then
   [ "$(cat "$DIR/url" 2>/dev/null)" = "$URL" ] || printf '%s\n' "$URL" > "$DIR/url"
   [ "$(cat "$DIR/token" 2>/dev/null)" = "$TOKEN" ] || printf '%s\n' "$TOKEN" > "$DIR/token"
   if [ -n "${MEMORY_HOOKS:-}" ]; then printf '%s\n' "$MEMORY_HOOKS" > "$DIR/hooks"; fi
-  { cmp -s "$HERE/signing-pub.pem" "$DIR/signing-pub.pem" 2>/dev/null || put_pub; } && put_hook && put_scripts ||
+  { cmp -s "$HERE/signing-pub.pem" "$DIR/signing-pub.pem" 2>/dev/null || put_pub; } && save_not_here && put_hook && put_scripts ||
     die "Clyde's files couldn't be written to $DIR. Check that folder, then $AGAIN"
 fi
 
@@ -827,6 +868,8 @@ by_hand = []
 # Drop the [mcp_servers.clyde] table and its subtables, and the ones named memory or kb that are Clyde\x27s. Comments after the
 # last setting stay, since they belong to what comes next.
 other = False
+hooks = Path.home() / ".codex/hooks.json"
+wired = hooks.exists() and bool(OURS.search(hooks.read_text(errors="replace")))
 for name in ("kb", "memory", "clyde"):
     want, parts = ["mcp_servers", name], []
     for first, end, table, key, header in statements():
@@ -841,7 +884,8 @@ for name in ("kb", "memory", "clyde"):
     body = "\n".join(l for a, b in parts for l in lines[a:b] if not l.strip().startswith("#"))
     if not parts or (name != "clyde" and not CLYDE.search(body)):
         continue
-    other = other or not (CLYDE.search(body) or mcp in body)
+    theirs = not (CLYDE.search(body) or mcp in body)
+    other, wired = other or theirs, wired or not theirs
     for first, end in reversed(parts):
         while end < len(lines) and not lines[end].strip():
             end += 1
@@ -877,8 +921,23 @@ def turn_off(section, key):
         lines.extend([""] * bool(lines) + [f"[{section}]", f"{key} = false"])
     return True
 
-# Codex memories off.
+def setting(section, key):
+    """What the file says of key before turn_off, for the uninstaller."""
+    table = any(header and t == [section] for _, _, t, _, header in statements())
+    for first, end, t, own, header in statements():
+        if not header and t + own == [section, key]:
+            return {"had_key": True, "value": not re.search(r"=\s*false\b", lines[first])}
+        if not header and t + own == [section]:
+            return {"had_key": True, "value": False}  # an inline table, which turn_off only takes when it says false
+    return {"had_key": False, "had_table": table}
+
+# Codex memories off. As in merge, a false beside our own entries may be ours, so it is not saved as the user\x27s.
+prior = {}
 for section, keys in (("features", ["memories"]), ("memories", ["use_memories", "generate_memories"])):
+    for k in keys:
+        now = setting(section, k)
+        if not (wired and now.get("value") is False):
+            prior[f"{section}.{k}"] = now
     # The last one first, since each goes in right under the header.
     left = [k for k in reversed(keys) if not turn_off(section, k)]
     if left:
@@ -898,6 +957,8 @@ except ImportError:
     pass
 except ValueError:
     sys.exit(f"{path} is not valid TOML once Clyde is added, so it was left as it was.")
+if prior:
+    remember("codex", prior)
 write(path, text, token=True)
 if other:
     print("other")
