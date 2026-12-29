@@ -225,7 +225,8 @@ Deno.test('a Google key is redacted whole, bare or quoted, whatever character it
     }
     // Text joined on with a hyphen can't be told from the key, so it goes too.
     if (redactText(`${key}-prod`)[0] !== mark) missed.push(`${key}-prod`)
-    if (redactText(`https://example.com/v1?key=${key}&x=1`)[0] !== `https://example.com/v1?key=${mark}&x=1`) missed.push(`?key=${key}`)
+    // In a web address the rule for its parameters may name it first.
+    if (!/^https:\/\/example\.com\/v1\?key=\[redacted:(?:url-token|google-key)\]&x=1$/.test(redactText(`https://example.com/v1?key=${key}&x=1`)[0])) missed.push(`?key=${key}`)
     // Around the 200 characters an alert quotes.
     for (const pad of [150, 165, 196, 199, 200, 201]) {
       const out = redactText(`${'w'.repeat(pad)} '${key}' is suspended.`)[0]
@@ -252,5 +253,48 @@ Deno.test('a long text that nearly holds Google keys is redacted in linear time'
     redactText(text)
     const ms = performance.now() - started
     assert.ok(ms < 2000, `${JSON.stringify(unit)} took ${Math.round(ms)} ms`)
+  }
+})
+
+Deno.test('a Google key beside or inside another secret leaves neither behind', () => {
+  const wrong: string[] = []
+  const check = (text: string, want: string) => {
+    const [out] = redactText(text)
+    if (out !== want) wrong.push(`${text}  ->  ${out}`)
+  }
+  for (const key of GOOGLE_KEYS) {
+    // The name goes with the key, since a hyphen joins them.
+    check(`${key}-password=${V}`, '[redacted:google-key]=[redacted:secret]')
+    check(`password=${key}+${V}`, 'password=[redacted:secret]')
+    for (const head of [V, V.slice(0, 12)]) check(`Authorization: Bearer ${head}-${key}`, 'Authorization: Bearer [redacted:bearer-token]')
+  }
+  assert.deepEqual(wrong, [])
+})
+
+Deno.test('an AQ. key counts from 30 characters after the dot, and only after a dot', () => {
+  const short = 'AQ.' + 'z'.repeat(29), long = 'AQ.' + 'z'.repeat(30), other = 'AQX' + 'z'.repeat(40)
+  assert.deepEqual(redactText(short), [short, []])
+  assert.deepEqual(redactText(long), ['[redacted:google-key]', ['google-key']])
+  assert.deepEqual(redactText(other), [other, []])
+})
+
+Deno.test('the open-source audit reports every form of Google key', async () => {
+  const dir = await Deno.makeTempDir()
+  const audit = async () => {
+    const script = new URL('../../../scripts/audit-oss.mjs', import.meta.url).pathname
+    const { code, stderr } = await new Deno.Command(Deno.execPath(), { args: ['run', '--no-config', '--allow-all', script, dir] }).output()
+    return { code, said: new TextDecoder().decode(stderr) }
+  }
+  try {
+    await Deno.writeTextFile(`${dir}/plain.txt`, `A key can start with "AQ.".\nAQ.${'z'.repeat(29)}\nAQX${'z'.repeat(40)}\n`)
+    const clean = await audit()
+    assert.equal(clean.code, 0, clean.said)
+    for (const [i, key] of GOOGLE_KEYS.entries()) await Deno.writeTextFile(`${dir}/key-${i}.txt`, `key: "${key}"\n`)
+    const { code, said } = await audit()
+    assert.equal(code, 1, said)
+    const reported = [...said.matchAll(/\[secret-leak\] key-(\d+)\.txt:1 - Matched google-key/g)].map((m) => Number(m[1]))
+    assert.deepEqual(reported, GOOGLE_KEYS.map((_, i) => i), said)
+  } finally {
+    await Deno.remove(dir, { recursive: true })
   }
 })
