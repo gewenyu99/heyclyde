@@ -7,6 +7,7 @@ import { ownerColdRecords } from "./archive.ts";
 import { connectedApps } from "./connected-apps.ts";
 import { bindingCandidateAgents, uniqueStrings } from "./core/binding.ts";
 import { AUTHOR_ONLY, GROUP_RE, MAX_MEMBERS, MAX_ROLES, parseMembers, parseSelector, TAG_RE } from "./core/access.ts";
+import { lockNotes } from "./masks.ts";
 import { redactText } from "./redact.ts";
 import { forgetGraph } from "./search.ts";
 
@@ -118,11 +119,9 @@ function items(raw: unknown, what: string, ok: RegExp): Item[] {
   return out;
 }
 
-/** What may read an entry now, live or archived, and that policy's version. null when there is no such entry. */
+/** What may read an entry now, live or archived, and that policy's version. null when there is no such entry. The caller has its locks. */
 async function entryPolicy(tx: Sql, id: string) {
   const [live] = await tx`select readers, policy_version from memory.entry where id = ${id} for update`;
-  // The lock a redact holds (cleanup.ts): a note erased while this waited has no policy to write.
-  await tx`select pg_advisory_xact_lock(memory.entry_lock_key(memory.owner_default(), ${id}))`;
   const [kept] = await tx`select readers, group_id, policy_version from memory.entry_access_policy where entry_id = ${id} for update`;
   const cold = live ? null : (await ownerColdRecords(tx)).find((r) => r.id === id);
   if (!live && !cold) return null;
@@ -195,7 +194,12 @@ async function apply(tx: Sql, body: Body) {
   const along: Item[] = [...history.keys()].filter((id) => !entries.some((e) => e.id === id)).map((id) => ({ id, expected: null }));
   const already: { id: string; policy_version: number }[] = [];
   const changed: Record<string, unknown>[] = [], done: Record<string, unknown>[] = [];
-  for (const { id, expected } of [...entries, ...along].sort((a, b) => a.id < b.id ? -1 : 1)) {
+  const named = [...entries, ...along].sort((a, b) => a.id < b.id ? -1 : 1), ids = named.map((e) => e.id);
+  // All the rows, then all the notes' own locks, as a mask, a forget and a redact take them (lockNotes). An archived note has no row, so
+  // going note by note would hold its lock while waiting for the next one's row. A note erased while this waited has no policy to write.
+  await tx`select 1 from memory.entry where id = any(${ids}::text[]) order by id for update`;
+  await lockNotes(tx, ids);
+  for (const { id, expected } of named) {
     const now = await entryPolicy(tx, id);
     if (!now && expected === null) continue;
     if (!now) throw new Answer(404, `No entry ${id}.`);

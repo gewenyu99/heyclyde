@@ -118,6 +118,15 @@ Deno.test('nothing an agent, an app or a person wrote becomes markup, in any sta
   safe('asking twice')
 })
 
+Deno.test('a line of the audit that a restore left without its states claims nothing it no longer knows', async () => {
+  const line = (target_type: string, action: string, target_id: string) => ({ actor: 'owner', target_type, target_id, action, old_state: null, new_state: null, reason: '[redacted]', created_at: '2026-12-01T00:00:00Z' })
+  const c = clientOver({ '/me/access/audit': { audit: [line('entry', 'apply', 'obs-1'), line('quest', 'apply', '7'), line('principal', 'roles', 'box'), line('group', 'accept', 'g-1')] } })
+  await c.load()
+  const html = c.html()
+  for (const said of ['You changed who reads note obs-1', 'You changed who reads quest #7', 'You changed the roles of box', 'You confirmed the group g-1']) assert.ok(html.includes(said), said)
+  assert.doesNotMatch(html, /all your agents read|to none/)
+})
+
 Deno.test('a proposal with members of the old kind is confirmed only once they are replaced', async () => {
   const posts: unknown[] = []
   const c = clientOver({ '/me/access/groups': { groups: [group({ members: ['agent:reviewer', 'type:review', 'principal:box'] })] }, '/me/access/principals': { principals: [box(), box({ principal: 'desk', name: 'desk', device_id: 5, selectors: ['principal:desk', 'device:5'], role_tags: ['grader'] })] } }, posts)

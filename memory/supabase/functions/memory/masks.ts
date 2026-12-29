@@ -116,14 +116,16 @@ const layersOr = <T>(v: T, layers: readonly Layer[]): T => typeof v === "string"
 /** The share of what its sign-in could read of a text that the last of these masks takes it to, 0 to 1. */
 export const coverage = (text: string, layers: readonly Layer[]): number => hiddenBy(text, layers).part;
 
-/** Every string in a JSON value, keys included, through `f`. */
-export function deepMap(v: unknown, f: (s: string) => string): unknown {
-  if (typeof v === "string") return f(v);
-  if (Array.isArray(v)) return v.map((x) => deepMap(x, f));
-  if (v && typeof v === "object" && !(v instanceof Date) && !(v instanceof Uint8Array)) {
-    return Object.fromEntries(Object.entries(v).map(([k, x]) => [f(k), deepMap(x, f)]));
-  }
-  return v;
+/** Holds every one of these notes against another mask, forget or redact, against a change of who reads it, and against a write of a note in
+ * one of them, to the end of the transaction. Rows come first, quests before notes, all in id order, and these locks after them, in one order
+ * too. Everything that takes several goes by that, so no two wait for each other (chain in cleanup.ts, apply in access-owner.ts). */
+export async function lockNotes(db: Sql, ids: string[]) {
+  for (const id of [...ids].sort()) await db`select pg_advisory_xact_lock(memory.entry_lock_key(memory.owner_default(), ${id}))`;
+}
+/** The rows for that: the quests that name one of these notes, the notes, and the notes in them. Gives the notes' rows. */
+export async function lockRows(db: Sql, ids: string[]): Promise<Row[]> {
+  await db`select 1 from memory.quest where owner_id = memory.owner_default() and (history_entry = any(${ids}::text[]) or result_entry = any(${ids}::text[])) order by id for update`;
+  return await db`select * from memory.entry where owner_id = memory.owner_default() and (id = any(${ids}::text[]) or project = any(${ids}::text[])) order by id for update`;
 }
 
 /** Shows agents nothing they had cached of an owner's graph: every instance compares the epoch it kept (search.ts). */

@@ -987,15 +987,17 @@ export async function handle(req: Request, path: string, owner: string): Promise
           await asTenant(owner, async () => {
             let storedBytes = 0;
             // Masks are for agents, so they change nothing here. What was scrubbed or erased is gone from here too.
-            const rules = await exportRules(sql, owner);
+            let before = await exportRules(sql, owner);
             for (const table of tables) {
               if (cancelled) return;
               const batchSize = table === "blob" ? 16 : 250;
               for (let offset = 0; !cancelled; offset += batchSize) {
                 const rows = await sql`select * from ${sql("memory." + table)}
                   where owner_id = ${owner}::uuid order by ctid limit ${batchSize} offset ${offset}`;
-                // A redact at work may put a batch in another's place while this runs, so the rules for a page are read after its rows.
-                const now = table === "blob" && rows.length ? await exportRules(sql, owner) : rules;
+                // The owner may confirm a redact while this runs, and one at work may put a batch in another's place, so the rules for a page
+                // are read again after its rows. The ones from before them count too: a redact that was done in between is only in those. They
+                // give the lines their mark, since nothing tells that the rows were clean at any later time.
+                const was = before, now = rows.length ? before = await exportRules(sql, owner) : before;
                 for (const r of rows) {
                   if (cancelled) return;
                   if (table === "blob") {
@@ -1012,12 +1014,12 @@ export async function handle(req: Request, path: string, owner: string): Promise
                       row: { ...row, content: content ? { base64: encodeBase64(new Uint8Array(content)) } : null },
                     }) + "\n"));
                   } else {
-                    const clean: Record<string, unknown> = {}, shown = exportRow(table, r, rules);
+                    const clean: Record<string, unknown> = {}, first = exportRow(table, r, was), shown = first && exportRow(table, first, now);
                     if (!shown) continue;
                     for (const [k, v] of Object.entries(shown)) {
                       clean[k] = v instanceof Uint8Array ? { base64: encodeBase64(v) } : v;
                     }
-                    controller.enqueue(enc.encode(exportLine(table, clean, rules)));
+                    controller.enqueue(enc.encode(exportLine(table, clean, was)));
                   }
                 }
                 if (rows.length < batchSize) break;

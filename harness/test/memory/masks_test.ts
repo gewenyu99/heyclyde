@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { residue } from '../../../memory/supabase/functions/memory/cleanup.ts'
 import { agentRecords, type ColdRules, coverage, idSha, maskLayers, maskText, settledRecords } from '../../../memory/supabase/functions/memory/masks.ts'
-import { cleaned, piecesOf, quotes, rulesOf, scrubRow } from '../../../memory/supabase/functions/memory/redact-sweep.ts'
+import { cleaned, exportLine, exportRow, piecesOf, quotes, RestoreGuard, rulesOf, scrubRow } from '../../../memory/supabase/functions/memory/redact-sweep.ts'
 
 Deno.test('maskText matches the original text once: overlaps and neighbours become one mark, and order changes nothing', () => {
   assert.equal(maskText('the blue door code', ['blue door', 'door code']), 'the [redacted]')
@@ -159,4 +159,84 @@ Deno.test("the 35% counts what the agent could read, and its own masks before it
   assert.equal(part('q'.repeat(4), 'other'), 0.3)
   assert.equal(part('q'.repeat(40), 'other'), 0.3)
   assert.equal(part('q'.repeat(40), 'me'), 0.5, 'bit by bit it adds up')
+})
+
+Deno.test('a secret is found after a colour code and in a URL, and still not inside a longer word', () => {
+  const r = erase(['The staging password is hunter22x. The code: 471108'])
+  for (const [text, want] of [
+    ['\x1b[32mhunter22x\x1b[0m', '\x1b[32m[redacted]\x1b[0m'], ['\x1b[1;38:5:12mhunter22x', '\x1b[1;38:5:12m[redacted]'], ['\x1b[0K471108', '\x1b[0K[redacted]'],
+    [JSON.stringify('\x1b[32mhunter22x\x1b[0m'), JSON.stringify('\x1b[32m[redacted]\x1b[0m')],
+    [JSON.stringify(JSON.stringify('\x1b[32mhunter22x\x1b[0m')), JSON.stringify(JSON.stringify('\x1b[32m[redacted]\x1b[0m'))],
+    ['echo -e "\\033[32mhunter22x"', 'echo -e "\\033[32m[redacted]"'], ['echo "\\e[1mhunter22x"', 'echo "\\e[1m[redacted]"'],
+    ['?q=%20hunter22x', '?q=%20[redacted]'], ['?p%3Dhunter22x', '?p%3D[redacted]'], ['?p%3dhunter22x%26x', '?p%3d[redacted]%26x'], ['?u=p%253Dhunter22x', '?u=p%253D[redacted]'],
+    ['%E5%AF%86%E7%A0%81hunter22x', '%E5%AF%86%E7%A0%81[redacted]'], ['?code=%20471108', '?code=%20[redacted]'],
+  ]) assert.equal(cleaned(r, text), want)
+  // %41 is an A and %39 a 9, so these are longer words.
+  for (const text of ['%41hunter22x', '%39471108', '[32mhunter22x', 'x20hunter22x', 'hunter22xy']) assert.equal(cleaned(r, text), text)
+  // One with signs in it reads differently in a URL.
+  const signs = erase(['password: "Tr0ub4 dor&3"'])
+  for (const text of ['?p=Tr0ub4%20dor%263', '?p=Tr0ub4+dor%263', '?p=Tr0ub4 dor&3']) assert.equal(cleaned(signs, text), '?p=[redacted]')
+})
+
+Deno.test('the ways people write a password down without a colon', () => {
+  for (const [said, secret] of [
+    ['The wifi password hunter22x works in the shed.', 'hunter22x'], ['wifi password Tr0ub4dor&3x', 'Tr0ub4dor&3x'], ['user bob, pass hunter22x', 'hunter22x'], ['pass hunter22x', 'hunter22x'],
+    ['PIN is 4711', '4711'], ['The pin is 471108.', '471108'], ['pin: 4711', '4711'], ['PIN 4711', '4711'], ['pin code -> 90210', '90210'], ['Passcode = 8812', '8812'],
+    ['login: bob / hunter22x', 'hunter22x'], ['Login is bob@example.com / hunter22x', 'hunter22x'], ['user: bob | hunter22x', 'hunter22x'],
+    ['密码hunter22x', 'hunter22x'], ['仓库密码hunter22x，不要外传', 'hunter22x'], ['密码 hunter22x', 'hunter22x'], ['密码471108', '471108'], ['密碼hunter22x', 'hunter22x'],
+    ['password -> hunter22x', 'hunter22x'], ['password => hunter22x', 'hunter22x'], ['password → hunter22x', 'hunter22x'], ['密码 -> hunter22x', 'hunter22x'],
+  ]) assert.equal(cleaned(erase([said]), `Use ${secret} there`), 'Use [redacted] there', said)
+  // What any text may say after the same words stays where other texts have it.
+  const plain = erase([[
+    'All tests pass round12 now.', 'Then pass owner_id2 to the function.', 'pass --flag22 there', 'pass sha256sum on', 'pass utils2.ts', 'We pass 917/917.', 'password argon2id hashing', 'password reset', 'password 100000 iterations',
+    'pass 20261229000000', 'pass 09f5b026a3e2', 'password required', 'login: app/routes22', 'login: https://example.com/a1b2c3', 'token -> route66ab', 'code -> python3', 'The gate needs a pin 4711 wide.', 'pinned: 17.6',
+    '密码12345次以后锁定', '密码需要更新', '密码SHA256加密', 'login screen -> password -> confirm-password-step', 'bypass hunter33x',
+  ].join('\n')])
+  for (const w of ['round12', 'owner_id2', '--flag22', 'sha256sum', 'utils2.ts', '917/917', 'argon2id', 'reset', '100000', '20261229000000', '09f5b026a3e2', 'required', 'app/routes22', 'https://example.com/a1b2c3', 'route66ab', 'python3',
+    '4711', '17.6', '12345', '1234', 'SHA256', 'confirm-password-step', 'hunter33x']) assert.equal(cleaned(plain, `use ${w} here`), `use ${w} here`, w)
+  // Four digits are a year and a port too.
+  const pin = erase(['The PIN is 2026.'])
+  assert.equal(cleaned(pin, 'Try 2026 on 2026-12-28 at 127.0.0.1:2026, 2026/12 and 12:2026.'), 'Try [redacted] on 2026-12-28 at 127.0.0.1:2026, 2026/12 and 12:2026.')
+})
+
+const spansOf = (...spans: string[]) => rulesOf({ mode: 'spans', target_ids_temp: ['n1'], spans_temp: { spans } })
+const STATE = { name: 'evals', members: ['principal:studio-mac', 'device:4', 'role:grader'], topic_tags: ['human-factors', 'tea'], decided_by: 'human', revocation_epoch: 3 }
+
+Deno.test("scrubRow takes words out of a log's free text, and never out of a property's name or a value with one meaning", () => {
+  assert.deepEqual(scrubRow('grant_audit', { target_type: 'group', reason: 'The human members asked.', new_state: STATE, old_state: null }, spansOf('members', 'human', 'principal', 'decided_by')),
+    { reason: 'The [redacted] [redacted] asked.', new_state: { ...STATE, topic_tags: ['[redacted]-factors', 'tea'] } })
+  assert.deepEqual(scrubRow('grant_audit', { new_state: STATE }, spansOf('studio-mac', 'principal:stu')), { new_state: { ...STATE, members: ['[redacted]', 'device:4', 'role:grader'] } }, 'who is named goes, with what runs into it')
+  assert.deepEqual(scrubRow('grant_audit', { new_state: { readers: '@author', grants: ['@author'], policy_version: 2 } }, spansOf('author', 'readers', 'grants')), {})
+  assert.deepEqual(scrubRow('admin_audit', { target: 'quest:1', before: null, after: { sensitivity: 'private', title: 'A private title', note: 'private' } }, spansOf('private', 'sensitivity', 'title')),
+    { after: { sensitivity: 'private', title: 'A [redacted] [redacted]', note: '[redacted]' } })
+  // An erased note called "human" or "members" is no reason to do it either.
+  const r = rulesOf({ mode: 'entry', target_ids_temp: ['note-about-kilns'], spans_temp: { texts: ['human', 'members'] } })
+  assert.deepEqual(scrubRow('grant_audit', { new_state: STATE }, r), {})
+  assert.deepEqual(scrubRow('retrieval', { context: { candidates: { 'note-about-kilns': 1, other: 2 } } }, r), { context: { candidates: { other: 2 } } }, 'what is listed by its id goes with it')
+  // In what an agent's tool was given, a name is the agent's text: no name is rewritten, and the word goes all the same.
+  assert.deepEqual(scrubRow('event', { payload: { tool_name: 'Write', tool_input: { env: { hunter22x: 1 }, file: 'a hunter22x b' }, prompt: 'no' } }, spansOf('hunter22x', 'tool_name')),
+    { payload: { tool_name: 'Write', tool_input: { env: '[redacted]', file: 'a [redacted] b' }, prompt: 'no' } })
+})
+
+Deno.test('the reason on an access group and on a computer is scrubbed, exported and restored like the audit of it', async () => {
+  const reason = 'Only ops may see that the staging password is hunter22-harbor.', at = '2026-12-01T00:00:00.000Z'
+  const group = { owner_id: 'o', id: 'g', name: 'ops', members: [], topic_tags: ['hunter22-harbor'], reason, created_at: at }, person = { owner_id: 'o', principal: 'studio', role_tags: [], reason, created_at: at }
+  const mark = { exported_at: at, active_redact_jobs: 1, tombstones: 'x' }
+  for (const [r, want] of [[spansOf('hunter22-harbor'), 'Only ops may see that the staging password is [redacted].'], [erase([`Note. ${reason}`]), '[redacted]']] as const) {
+    for (const [table, row] of [['access_group', group], ['principal_policy', person]] as const) {
+      assert.deepEqual(scrubRow(table, row, r), { reason: want }, `${table}: the reason and nothing else`)
+      const rules = { cold: null, jobs: [r], held: new Set<string>(), mark }
+      assert.equal(exportRow(table, row, rules)!.reason, want)
+      assert.deepEqual(JSON.parse(exportLine(table, row, rules)).export, mark)
+    }
+  }
+  // A restore of rows from before the owner's last redact, and of ones made after it.
+  const marks = { entry: new Set<string>(), spans: new Map(), since: Date.parse('2026-12-20T00:00:00.000Z'), ledger: 'x' }, guard = new RestoreGuard(null as never) as unknown as { one: (...a: unknown[]) => Promise<unknown> }
+  const back = (table: string, row: Record<string, unknown>) => guard.one(table, row, 'o', marks)
+  const line = { owner_id: 'o', id: 'a', target_type: 'group', target_id: 'g', reason, old_state: STATE, new_state: { ...STATE, topic_tags: ['hunter22-harbor'] }, created_at: at }, late = '2026-12-21T00:00:00.000Z'
+  assert.deepEqual(await back('access_group', group), { ...group, reason: '[redacted]' })
+  assert.deepEqual(await back('principal_policy', person), { ...person, reason: '[redacted]' })
+  assert.deepEqual(await back('principal_policy', { ...person, reason: null }), { ...person, reason: null })
+  assert.deepEqual(await back('grant_audit', line), { ...line, reason: '[redacted]', old_state: null, new_state: null }, 'as admin_audit')
+  for (const [table, row] of [['access_group', group], ['principal_policy', person], ['grant_audit', line]] as const) assert.deepEqual(await back(table, { ...row, created_at: late }), { ...row, created_at: late }, table)
 })

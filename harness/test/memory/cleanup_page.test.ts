@@ -149,7 +149,7 @@ test('an erase shows what it changes, is confirmed only as shown, and is followe
   // Someone quotes it once more before the second press: that isn't what was on the page.
   await a.ok('post_message', { to: 'claude', body: `Again: The key is ${word} in the spring. Thanks.` })
   const late = await p.press('Erase for good')
-  assert.match(late.text, /^Nothing was changed: this moved since you opened it/)
+  assert.match(late.text, /^This changed since you opened the page\. Check the refreshed state/)
   assert.equal(p.posts.length, 1, 'and it is not sent again')
   assert.equal(count(`memory.entry where owner_id = '${o.id}' and id = '${id}'`), 1)
   assert.match(p.text(), /Changes in 2 messages .*Again: /)

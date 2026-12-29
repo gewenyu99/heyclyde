@@ -30,6 +30,8 @@ import {
   layersOn,
   MASK_FIELDS,
   type MaskField,
+  lockNotes,
+  lockRows,
   maskHits,
   maskLayers,
   maskText,
@@ -132,8 +134,9 @@ type Chain = {
 };
 
 /** Follows "supersedes" down from each id, across live links and what archived notes say of theirs, until nothing older turns up. A note
- * that is forgotten or erased is passed through and left out. `lock` holds the live rows to the end of the transaction. */
-async function chain(db: Sql, ids: string[], cold: ColdRecord[], rules: ColdRules, opts: { follow?: boolean; lock?: boolean } = {}): Promise<Chain> {
+ * that is forgotten or erased is passed through and left out. `lock` holds the live rows to the end of the transaction, and "all" the quests
+ * that name them and the notes in them too, which an erase changes (lockRows). */
+async function chain(db: Sql, ids: string[], cold: ColdRecord[], rules: ColdRules, opts: { follow?: boolean; lock?: boolean | "all" } = {}): Promise<Chain> {
   const older = new Map<string, Set<string>>();
   const edge = (newer: unknown, old: unknown) => {
     if (typeof newer !== "string" || typeof old !== "string" || newer === old) return;
@@ -156,8 +159,8 @@ async function chain(db: Sql, ids: string[], cold: ColdRecord[], rules: ColdRule
     for (const x of seen) all.add(x);
   }
   const shown = [...all].filter((id) => !rules.forgotten.has(id) && !rules.erased.has(idSha(id))).sort();
-  const rows = await db`select * from memory.entry where owner_id = memory.owner_default() and id = any(${shown}::text[]) order by id
-    ${opts.lock ? db`for update` : db``}`;
+  const rows = opts.lock === "all" ? (await lockRows(db, shown)).filter((r) => shown.includes(String(r.id)))
+    : await db`select * from memory.entry where owner_id = memory.owner_default() and id = any(${shown}::text[]) order by id ${opts.lock ? db`for update` : db``}`;
   const live = new Map(rows.map((r) => [String(r.id), r as Row]));
   // An archived note says who could read it on the day it was archived. What the owner decided since counts (authorize).
   const kept = new Map((await withLivePolicy(db, shown.filter((id) => !live.has(id) && coldById.has(id)).map((id) => ({ ...coldById.get(id)! })))).map((r) => [r.id, r]));
@@ -169,11 +172,6 @@ async function chain(db: Sql, ids: string[], cold: ColdRecord[], rules: ColdRule
   return { notes, under };
 }
 
-/** Holds every one of these notes against another mask, forget or redact, and against a write of a note in one of them, to the end of the
- * transaction. In one order, so two of them never wait for each other. */
-async function lockNotes(db: Sql, ids: string[]) {
-  for (const id of [...ids].sort()) await db`select pg_advisory_xact_lock(memory.entry_lock_key(memory.owner_default(), ${id}))`;
-}
 async function busy(db: Sql, ids: string[], except: string | null = null) {
   return (await db`select 1 from memory.redact_job where owner_id = memory.owner_default() and state = any(${ACTIVE}::text[])
     and target_ids_temp && ${ids}::text[] and (${except}::uuid is null or job_id <> ${except}::uuid) limit 1`).length > 0;
@@ -566,10 +564,18 @@ const json = (body: unknown, code = 200) => Response.json(body, { status: code }
 export const isOwnerPath = (method: string, path: string) =>
   /^\/me\/(cleanup|amnestics|forgotten)(\/|$)/.test(path) || method === "DELETE" && /^\/me\/entries\/[^/]+$/.test(path);
 
+function partsOf(path: string): string[] {
+  try {
+    return path.split("/").slice(2).map(decodeURIComponent);
+  } catch {
+    throw new Problem(400, "That address isn't valid.");
+  }
+}
+
 /** The signed-in owner's side: see and undo masks, confirm what agents asked for or ask directly, and bring forgotten notes back. */
 export async function handle(req: Request, path: string, owner: string): Promise<Response> {
   try {
-    const m = req.method, part = path.split("/").slice(2).map(decodeURIComponent), id = part[1] ?? "";
+    const m = req.method, part = partsOf(path), id = part[1] ?? "";
     if (part[0] === "entries") return json(await deleteEntry(owner, id));
     if (m === "POST" && part.length === 2 && part[0] === "cleanup" && id === "quarantine") return json(await quarantine(owner, await body(req)));
     if (m === "GET" && part.length === 2 && part[0] === "cleanup" && id === "archive") return json(await unreadable(owner));
@@ -769,8 +775,8 @@ const boundHash = async (a: ReturnType<typeof askOf>, c: Chain, plan: Plan | nul
     plan.names.map((f) => [f.quest_id, f.name]), plan.all, plan.unread.length + plan.unsearched,
   ]));
 const MAX_SHOWN = 100;
-const QUOTES = "Only a sentence or line that quotes these notes word for word goes, from 16 characters. A shorter or reworded quote stays, and so does a password " +
-  "that is an ordinary word, or a word of theirs by itself in another sentence. To take one of those out everywhere, first redact the words themselves (mode spans).";
+const QUOTES = "Only a sentence or line that quotes these notes word for word goes, from 16 characters. A shorter or reworded quote stays, and so does a word of theirs " +
+  "by itself in another sentence, or a password that is an ordinary word or that the note names in an unusual way. To take one of those out everywhere, first redact the words themselves (mode spans).";
 
 async function shownTo(r: Row, c: Chain, cold: ColdRecord[], known: Files): Promise<Row> {
   const a = askOf(r), ids = chainOf(c);
@@ -894,7 +900,7 @@ async function deleteEntry(owner: string, id: string): Promise<Row> {
   return gone;
 }
 async function deleteNow(owner: string, id: string, raw: ColdRecord[], key: string): Promise<Row | null> {
-  const [row] = await sql`select id from memory.entry where owner_id = memory.owner_default() and id = ${id} for update`;
+  const row = (await lockRows(sql, [id])).find((r) => r.id === id);
   // The archive may have taken it while its row was waited for.
   await unmoved(key);
   const rules = await coldRules(sql), cold = settledRecords(raw, rules), copies = cold.filter((r) => r.id === id);
@@ -949,13 +955,13 @@ async function confirm(owner: string, id: string, expected: unknown): Promise<Ro
       const r = await find(id, true);
       if (r.state !== "pending_confirmation" || expired(r)) throw stale();
       const rules = await coldRules(sql), cold = settledRecords(raw, rules);
-      const c = await chain(sql, r.target_ids_temp, cold, rules, { lock: true }), a = askOf(r);
+      const c = await chain(sql, r.target_ids_temp, cold, rules, { lock: "all" }), a = askOf(r);
       await unmoved(key);
       if (!c.notes.size) throw stale();
       const plan = a.kind === "redact" ? await planOf(a, c, cold, files) : null;
       if (await boundHash(a, c, plan) !== expected) throw stale();
       const ids = chainOf(c);
-      // Rows before the notes' own locks, the order every write of a note takes them in. The members of a project change with it.
+      // Rows before the notes' own locks, the order every write of a note takes them in. A note may have joined one of these projects since.
       await sql`select 1 from memory.entry where owner_id = memory.owner_default() and project = any(${ids}::text[]) order by id for update`;
       await lockNotes(sql, ids);
       if (await busy(sql, ids, id)) throw new Refused(BUSY);

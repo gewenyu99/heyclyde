@@ -174,7 +174,13 @@ export function accessClient(ui) {
     var name = next.name || before.name || c.target_id;
     var who = c.actor === "owner" ? "You" : c.actor === "migration" ? "The upgrade" : String(c.actor).replace(/^agent:/, "");
     var readers = next.readers ? next.readers === "@author" ? "its writer alone" : "the group " + next.readers : "all your agents";
-    var said = {
+    // A restore leaves out what an older line said was decided (redact-sweep.ts), and this doesn't make it up.
+    var bare = !c.new_state && {
+      "principal roles": "changed the roles of " + c.target_id,
+      "entry apply": "changed who reads note " + c.target_id,
+      "quest apply": "changed who reads quest #" + c.target_id,
+    }[c.target_type + " " + c.action];
+    var said = bare || {
       "group accept": "confirmed the group " + name,
       "group members": "changed the members of " + name,
       "group delete": "deleted the group " + name,

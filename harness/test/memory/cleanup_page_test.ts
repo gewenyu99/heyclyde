@@ -196,7 +196,7 @@ Deno.test('a preview that changed is not confirmed: the page shows the new one, 
     hash = NEWER
     const said = await c.act('confirm', { id: 'r-1', hash: HASH })
     assert.equal(said!.kind, 'warn')
-    assert.match(said!.text, /^Nothing was changed: this moved since you opened it/)
+    assert.equal(said!.text, 'This changed since you opened the page. Check the refreshed state before trying again.')
     assert.equal(posts.length, 1)
     assert.match(c.html(), /version <code class="cu-code" title="(b2){32}">/)
     assert.doesNotMatch(c.html(), new RegExp(HASH), 'the old hash can’t be sent again')
@@ -213,10 +213,50 @@ Deno.test('a preview that changed is not confirmed: the page shows the new one, 
     await c.load()
     assert.deepEqual(await c.act('confirm', { id: 'r-1', hash: HASH }), { kind: 'warn', text })
   }
-  // An answer that says nothing of what happened isn't dressed up.
-  const c = pageOver({ ...one(), 'POST /me/cleanup/r-1/confirm': refuse(500, 'Internal error.') })
+  // What the page can't make sense of is said as it came.
+  const c = pageOver({ ...one(), 'POST /me/cleanup/r-1/confirm': refuse(400, 'expected_chain_hash must be the chain_hash you were shown.') })
   await c.load()
-  await assert.rejects(c.act('confirm', { id: 'r-1', hash: HASH }), /Internal error/)
+  await assert.rejects(c.act('confirm', { id: 'r-1', hash: HASH }), /expected_chain_hash must be/)
+})
+
+Deno.test('when no clear answer comes back, the page loads what is there now and claims neither', async () => {
+  const lost = () => { throw new TypeError('Failed to fetch') }
+  for (const answer of [lost, refuse(500, 'Internal error.'), refuse(502, 'Bad gateway'), refuse(546, 'WORKER_LIMIT')]) {
+    // The server did it, and only its answer was lost.
+    const posts: unknown[] = [], state: { broken?: boolean } = {}
+    let done = false
+    const c = pageOver({
+      '/me/cleanup': () => ({ requests: [listed({ ...redactOf(), state: done ? 'running' : 'pending_confirmation' })] }), '/me/cleanup/r-1': () => shown({ ...redactOf(), state: done ? 'running' : 'pending_confirmation' }),
+      'POST /me/cleanup/r-1/confirm': () => { done = true; return answer() },
+    }, posts, state)
+    await c.load()
+    await c.act('ask', { key: 'confirm:r-1' })
+    const said = await c.act('confirm', { id: 'r-1', hash: HASH })
+    assert.deepEqual(said, { kind: 'warn', text: 'No clear answer came back, so this may have gone through or not. Check the refreshed state before trying again.' })
+    assert.equal(posts.length, 1, 'it is not sent again')
+    assert.match(textOf(c.html()), /Erasing now 1 Erase 1 note Running/)
+    for (const act of ['confirm', 'ask', 'cancel']) assert.equal(button(c.html(), act), '', `no stale ${act} button is left`)
+    // With the connection still gone it says that too.
+    state.broken = true
+    assert.deepEqual(await c.act('cancel', { id: 'r-1' }).then(() => c.act('confirm', { id: 'r-1', hash: HASH })), { kind: 'warn', text: "No clear answer came back, so this may have gone through or not. The page couldn't refresh. Reload it." })
+  }
+  // A sign-in that ended sent nothing, and app.js shows the sign-in.
+  for (const message of ['Unauthorized', 'Sign in required.']) {
+    const c = pageOver({ ...one(), 'POST /me/cleanup/r-1/confirm': () => { throw new Error(message) } })
+    await c.load()
+    await assert.rejects(c.act('confirm', { id: 'r-1', hash: HASH }), new RegExp(message))
+  }
+})
+
+Deno.test('the card of a redact says what is not searched, and the card of a forget has no need to', async () => {
+  for (const mode of ['entry', 'spans']) {
+    const c = pageOver(one(redactOf({ mode }), { spans: ['hunter2pass'], fields: ['body'] }))
+    await c.load()
+    assert.match(textOf(c.html()), /Access group names, their topic tags, and agents' names and descriptions aren't searched\. If they are there, they stay\./)
+  }
+  const c = pageOver(one())
+  await c.load()
+  assert.doesNotMatch(textOf(c.html()), /aren't searched/)
 })
 
 const full = () => ({
@@ -270,7 +310,11 @@ Deno.test('a decision that went through is never reported as failed because the 
   const late: { broken?: boolean } = {}, d = pageOver({ ...full(), 'POST /me/cleanup/r-1/confirm': refuse(409, 'stale_job_state: x') }, [], late)
   await d.load()
   late.broken = true
-  assert.deepEqual(await d.act('confirm', { id: 'r-1', hash: HASH }), { kind: 'warn', text: "Nothing was changed, and the page couldn't refresh. Reload it." })
+  assert.deepEqual(await d.act('confirm', { id: 'r-1', hash: HASH }), { kind: 'warn', text: "This changed since you opened the page. The page couldn't refresh. Reload it." })
+  const busy: { broken?: boolean } = {}, e = pageOver({ ...full(), 'POST /me/cleanup/r-1/confirm': refuse(409, 'redact_in_progress: x') }, [], busy)
+  await e.load()
+  busy.broken = true
+  assert.deepEqual(await e.act('confirm', { id: 'r-1', hash: HASH }), { kind: 'warn', text: "Nothing was changed, and the page couldn't refresh. Reload it." })
 })
 
 Deno.test('one request that can’t be opened, or an archive that can’t be checked, leaves the rest of the page working', async () => {

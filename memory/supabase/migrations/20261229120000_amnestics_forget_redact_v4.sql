@@ -335,6 +335,37 @@ end $$;
 drop trigger if exists entry_tombstone on memory.entry;
 create trigger entry_tombstone before insert on memory.entry for each row execute function memory.entry_tombstone();
 
+/* 20261229000000's guard of access groups, with one more thing let through: the sweep of a redact takes its words out of a reason, of a
+   deleted group too. Only as postgres, only in a transaction that says so, and only when nothing but the reason changes, the version
+   included. Nothing else says so, and memory_tenant, which every agent's and owner's request runs as, gains nothing by saying it. */
+create or replace function memory.access_group_guard() returns trigger language plpgsql as $$
+begin
+  if tg_op = 'UPDATE' and current_user = 'postgres' and coalesce(current_setting('memory.redact_scrub', true), '') = 'on'
+      and to_jsonb(new) - 'reason' is not distinct from to_jsonb(old) - 'reason' then
+    return new;
+  end if;
+  -- The function's own role confirms a group, or changes a confirmed one in any way, only on the owner's route, which says so for
+  -- that one transaction. A restore runs as postgres and brings the answers it has.
+  if current_user = 'memory_tenant' and coalesce(current_setting('memory.decided_by', true), '') <> 'owner'
+      and (new.decided_by = 'human' or (tg_op = 'UPDATE' and old.decided_by = 'human')) then
+    raise exception 'only the owner confirms access group % or changes it once confirmed', new.name using errcode = '42501';
+  end if;
+  if tg_op = 'INSERT' then
+    return new;
+  end if;
+  if new.id <> old.id or new.owner_id <> old.owner_id or new.name <> old.name then
+    raise exception 'an access group keeps its id, owner and name' using errcode = '23514';
+  end if;
+  if old.deleted_at is not null then
+    raise exception 'access group % is deleted for good', old.name using errcode = '23514';
+  end if;
+  if old.decided_by = 'human' and new.decided_by <> 'human' then
+    raise exception 'access group % was decided by the owner', old.name using errcode = '23514';
+  end if;
+  new.revocation_epoch := greatest(new.revocation_epoch, old.revocation_epoch + 1);
+  return new;
+end $$;
+
 /* The nightly reseed puts the store reviewers' sample notes back whatever was done to them (R55), so what these tools left on that one
    account goes first: a sample note erased for good would otherwise stop the reseed. */
 create or replace function memory.clear_reviewer_cleanup() returns void language plpgsql security definer set search_path = memory, pg_temp as $$

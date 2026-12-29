@@ -5,7 +5,7 @@
 // html() and act(name, d). Everything in html() that came from a person, an agent, an app or the server goes through esc.
 //
 // Confirm sends the chain_hash of the preview it was drawn with. When anything in that preview changed since, the server refuses with
-// a 409 and nothing was done: the page loads the current preview, says so, and waits. It never sends a request again by itself.
+// a 409: the page loads the current preview, says so, and waits. It never sends a request again by itself, not after a lost answer either.
 
 /** ui: { api(path, opts), esc(text), time(timestamp) }. api throws an Error with status and data on an answer that isn't ok. */
 export function cleanupClient(ui) {
@@ -129,6 +129,7 @@ export function cleanupClient(ui) {
       : (n === 1 ? "This note is" : "These notes are") + " deleted from Clyde with " + (n === 1 ? "its" : "their") + " files, and what quotes " + (n === 1 ? "it" : "them") + " is cleaned up.";
     var send = { id: r.id, hash: v.chain_hash };
     return head + '<p class="ac-why">' + does + "</p>" +
+      (forget ? "" : '<p class="cl-hint">Access group names, their topic tags, and agents\' names and descriptions aren\'t searched. If they are there, they stay.</p>') +
       (spans ? '<span class="cl-label">Words, in ' + esc(where(v.fields)) + "</span>" + words(v.spans || []) : "") +
       '<span class="cl-label">' + many(entries.length, "note") + (entries.length > 1 ? ", the replaced versions included" : "") + "</span>" + rows(entries.map(function (e) {
         return row(noteName(e.id, e.title, e.archived), '<span class="app-meta">' + (e.matches !== undefined ? '<span class="cl-chip">' + many(e.matches, "match", "matches") + "</span>" : "") +
@@ -212,25 +213,32 @@ export function cleanupClient(ui) {
   }
 
   // ---------------------------------------------------------------- presses
-  /** Sends one decision and loads what is there now. One that came too late says so, and nothing is sent again. */
+  /** Whether an answer never came, or says nothing of what happened: the change may be there all the same. A missing sign-in was sent nothing. */
+  var unknown = function (err) { return err.status ? err.status >= 500 : ["Unauthorized", "Sign in required."].indexOf(err.message) < 0; };
+  /** Sends one decision and loads what is there now, also when nobody can say whether it went through. Nothing is sent again. */
   async function send(path, body, done) {
-    var late = null;
+    var late = null, blind = "The page couldn't refresh. Reload it.";
     sure = "";
     try {
       await ui.api(path, { method: "POST", body: JSON.stringify(body) });
     } catch (err) {
-      if (err.status !== 409 && err.status !== 404 && !(err.data && err.data.failed_batches)) throw err;
       var said = String(err.message).replace(/^[a-z]+(_[a-z]+)+: /, "");
-      late = err.status === 404 ? "That is gone. This is what is there now."
-        : /^stale_job_state/.test(err.message) ? "Nothing was changed: this moved since you opened it. Check what it takes now, then decide again."
-        : "Nothing was changed. " + said.charAt(0).toUpperCase() + said.slice(1);
+      if (err.status === 404) late = ["That is gone. This is what is there now.", "That is gone. " + blind];
+      // A press whose answer was lost comes back as this one too, so it can't say that nothing was changed.
+      else if (err.status === 409 && /^stale_job_state/.test(err.message)) {
+        late = ["This changed since you opened the page. Check the refreshed state before trying again.", "This changed since you opened the page. " + blind];
+      } else if (err.status === 409 || err.data && err.data.failed_batches) {
+        late = ["Nothing was changed. " + said.charAt(0).toUpperCase() + said.slice(1), "Nothing was changed, and the page couldn't refresh. Reload it."];
+      } else if (unknown(err)) {
+        late = ["No clear answer came back, so this may have gone through or not. Check the refreshed state before trying again.", "No clear answer came back, so this may have gone through or not. " + blind];
+      } else throw err;
     }
     try {
       await load();
     } catch (err) {
-      return { kind: "warn", text: late ? "Nothing was changed, and the page couldn't refresh. Reload it." : "Saved, but the page couldn't refresh. Reload it." };
+      return { kind: "warn", text: late ? late[1] : "Saved, but the page couldn't refresh. Reload it." };
     }
-    return late ? { kind: "warn", text: late } : { kind: "ok", text: done };
+    return late ? { kind: "warn", text: late[0] } : { kind: "ok", text: done };
   }
 
   async function act(name, d) {

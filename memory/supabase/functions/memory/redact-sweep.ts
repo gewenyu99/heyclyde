@@ -16,6 +16,10 @@ import {
   toNdjson,
 } from "./archive.ts";
 import * as store from "./blobs.ts";
+import { AUTHOR_ONLY, SELECTOR_KINDS } from "./core/access.ts";
+import { VERDICTS } from "./core/feedback.ts";
+import { AGENT_CONTEXTS, AGENT_TYPES, ENTRY_CONTEXTS, TRANSFERABILITIES } from "./core/permissions.ts";
+import { AUTHORITY, EVIDENCE_KINDS, LINK_TYPES, PATTERNS, SENSITIVITY } from "./core/write-rules.ts";
 import { asTenant, root, type Row, type Sql, sql, wen } from "./db.ts";
 import { sha256 } from "./embed.ts";
 import {
@@ -24,7 +28,6 @@ import {
   coldRules,
   type ColdRules,
   contentShaOf,
-  deepMap,
   fileSha,
   idSha,
   inBatch,
@@ -307,6 +310,16 @@ type Index = Map<number, Map<string, string | { lengths: number[]; all: Set<stri
 const escaped = (s: string) => JSON.stringify(s).slice(1, -1);
 /** A string as it stands, and as it reads inside JSON text and inside JSON in JSON text. */
 const variants = (s: string) => [...new Set([s, escaped(s), escaped(escaped(s))])];
+/** A secret as it stands, and as it reads in a URL. */
+const urlForms = (s: string) => {
+  try {
+    const coded = encodeURIComponent(s);
+    return [...new Set([s, coded, coded.replace(/%[0-9A-F]{2}/g, (x) => x.toLowerCase()), coded.replaceAll("%20", "+")])];
+  } catch {
+    // Half of a character pair has no form in a URL.
+    return [s];
+  }
+};
 
 /** How long a quote has to be. A sentence or line counts from the first length. Past that, any stretch of the note counts: it is cut into
  * windows that overlap by half, so a quote of a window and a half holds one whole, wherever in the note it is from. */
@@ -322,11 +335,27 @@ const tells = (s: string) => cjk(s) >= CJK_QUOTE || s.length >= QUOTE && (wordy(
 const KEY = 16, SHORT_KEY = 8, LINE = 400;
 
 /** What a text calls a password, a token or a code: the label when it can only name a secret, what is between, and the value, in quotes or not. */
-const NAMED = new RegExp("(?<![a-z])(?:(pass(?:wd|word|phrase|code)?|pwd?|secret|(?:api|access|private|secret)[ _-]?key|credentials?|密码|口令)|(pin|token|code))" +
-  "[\"'`]?\\s*((?:\\b(?:is|are)\\b|是|为)?\\s*[:=：]+|\\b(?:is|are)\\b|是|为)\\s*(?:(?:Bearer|Basic)\\s+)?" +
+const NAMED = new RegExp("(?<![a-z])(?:(pass(?:wd|word|phrase|code)?|pwd?|secret|(?:api|access|private|secret)[ _-]?key|credentials?|密码|密碼|口令)|(pin|token|code))" +
+  "[\"'`]?\\s*((?:\\b(?:is|are)\\b|是|为)?\\s*(?:-+>|=+>|→|[:=：]+)|\\b(?:is|are)\\b|是|为)\\s*(?:(?:Bearer|Basic)\\s+)?" +
   "(?:([\"'`])(.{1,200}?)\\4|“([^”\\n]{1,200})”|[\"'`]?([^\\s\"'`,;，。；]+))", "giu");
 /** The password in "credentials: name / password". */
 const LOGIN = /(?<![a-z])credentials?["'`]?\s*(?:[:=：]+|\b(?:is|are)\b)\s*["'`]?[^\s:/|"'`]{1,80}\s*[:/|]\s*([^\s"'`,;]+)/giu;
+/** The one in "login: name / password". A path or an address after "login:" has no spaces around its slash. */
+const SIGN_IN = /(?<![a-z])(?:log-?in|sign-?in|account|user(?:name)?)["'`]?\s*(?:[:=：]+|\bis\b)\s*["'`]?[^\s:/|"'`]{1,80}["'`]?\s+[/|]\s+["'`]?([^\s"'`,;]+)/giu;
+/** A PIN is digits alone, and shorter than any other secret. In capitals it needs nothing between it and them. */
+const PIN = /(?<![a-z])(?:pin|passcode)(?:[ _-]?(?:code|number))?["'`]?\s*(?:(?:\bis\b\s*)?(?:-+>|=+>|→|[:=：]+)|\bis\b|是|为)\s*["'`“]?(\d{4,12})(?!\w|\.\d)/giu;
+const PIN_BARE = /\bPIN\s+(\d{4,12})(?!\w|\.\d)/g;
+/** A password right after its label: "wifi password hunter22x", "user bob, pass hunter22x". "pass" is a verb too. */
+const BARE = /(?<![a-z])(pass(?:wd|word|phrase|code)?|pwd)\s+["'`“]?([^\s"'`“”,;，。；]+)/giu;
+const VERB_BEFORE = /\b(?:tests?|checks?|suites?|jobs?|runs?|must|should|to|we|you|I|can|could|will|would|that|all|they|now|don't|not|never|always|then|every|each|first|second|one)\s+$/i, VERB_AFTER = /^["'`]?\s+(?:to|into|through)\b/i;
+/** Chinese puts no space there. What is counted after it ("密码12345次") is no password. */
+const CJK_BARE = /(?:密码|密碼|口令)\s*["'`“「]?([\x21-\x7e]{4,200})/gu, COUNTED = /^[位次年月日天个個]/u;
+/** What is said about passwords, and other words with a digit in them that a text may have after one. */
+const ABOUT = /^(argon2\w*|bcrypt\w*|scrypt\w*|pbkdf2\w*|aes[-\d]*|sha.*|md5|[0-9a-f]{7,40}|(19|20)\d{6}(\d{6})?|\d+[-_]?(st|nd|rd|th|bits?|chars?|x|ms|s|min|h|d|days?|times)|.*\.[a-z]{1,4}\d?)$/i;
+/** Whether a word right after "password" is one. Nothing else says so there, so it has to look more like a secret than after a colon. */
+const bareSecret = (s: string, sure: boolean) =>
+  s.length >= 6 && !/^[-$*]|[/=\\<>|(){}[\]]/.test(s) && !ABOUT.test(s) && !COMMON_NAME.test(s) &&
+  (/^\d+$/.test(s) ? sure && s.length >= 8 : /[a-z]/i.test(s) && /[\d@#$%^&]/.test(s)) && secretLike(s, true, false);
 /** Versions, languages and models, which any text may name after "code:" or "token:". */
 const COMMON_NAME = /^(v?\d+(\.\d+)+([-+][\w.]+)?|(es|ecma|python|py|node|deno|java|go|php|ruby|swift|rust|kotlin|c|gcc|net|ubuntu|debian|windows|macos|ios|android|postgres|pg|mysql|tls|ipv|iso|rfc)[-_]?v?\d[\d.]*|(gpt|claude|gemini|gemma|llama|mistral|qwen|deepseek|grok)[-_][\w.-]+)$/i;
 const KEY_START = /^(sk|pk|rk|gh[opsu]|github_pat|glpat|xox[abprs]|whsec)[_-].{6}/i, PLACEHOLDER = /(^|[_-])(your|example|placeholder|change|not|none|todo|required|optional|missing|env)([_-]|$)/i;
@@ -337,6 +366,8 @@ function secretLike(s: string, sure: boolean, given: boolean) {
   if (/^\d{1,4}([-./:]\d{1,4})+$/.test(s) || !sure && COMMON_NAME.test(s)) return false;
   return /\d|[!@#$%^&*+~?]/.test(s) || /[b-df-hj-np-tv-xz]{6}/i.test(s) || KEY_START.test(s) || sure && given && /^[a-z]+([_-][a-z]+)+$/i.test(s) && s.length >= 12 && !PLACEHOLDER.test(s);
 }
+/** A value without the end of its sentence or bracket. */
+const unended = (s: string) => s.replace(/[.!?:)\]}>]+$/, "");
 /** The secrets a text names, each as it stands there. */
 function secretsIn(t: string): string[] {
   const out: string[] = [];
@@ -347,14 +378,27 @@ function secretsIn(t: string): string[] {
       if (sure && said.length >= 5) out.push(said);
       continue;
     }
-    const s = said ?? bare.replace(/[.!?:)\]}>]+$/, "");
+    const s = said ?? unended(bare);
     // A commit is a code any text may name.
     if (label?.toLowerCase() === "code" && /^(?=.*[a-f])[0-9a-f]{7,40}$/i.test(s)) continue;
-    if (secretLike(s, Boolean(sure), /[:=：]/.test(between))) out.push(s);
+    // An arrow gives a password, and only maps a "code" or a "token" to something.
+    const arrow = /->|→/.test(between);
+    if (!(arrow && !sure) && secretLike(s, Boolean(sure), !arrow && /[:=：]/.test(between))) out.push(s);
   }
-  for (const [, said] of t.matchAll(LOGIN)) {
-    const s = said.replace(/[.!?:)\]}>]+$/, "");
+  for (const [, said] of [...t.matchAll(LOGIN), ...t.matchAll(SIGN_IN)]) {
+    const s = unended(said);
     if (secretLike(s, true, false)) out.push(s);
+  }
+  for (const [, digits] of [...t.matchAll(PIN), ...t.matchAll(PIN_BARE)]) out.push(digits);
+  for (const m of t.matchAll(BARE)) {
+    const sure = m[1].toLowerCase() !== "pass", s = unended(m[2]);
+    if (!sure && (VERB_BEFORE.test(t.slice(Math.max(0, m.index - 20), m.index)) || VERB_AFTER.test(t.slice(m.index + m[0].length, m.index + m[0].length + 12)))) continue;
+    if (bareSecret(s, sure)) out.push(s);
+  }
+  for (const m of t.matchAll(CJK_BARE)) {
+    const s = unended(m[1].replace(/["'`,;].*$/, ""));
+    if (/^[:=\-]/.test(s) || COUNTED.test(t.slice(m.index + m[0].length, m.index + m[0].length + 1)) || ABOUT.test(s) && !/^\d+$/.test(s)) continue;
+    if (/^\d{4,}$/.test(s) || secretLike(s, true, false)) out.push(s);
   }
   return out;
 }
@@ -417,7 +461,7 @@ export function rulesOf(job: Row): JobRules {
   const said = piecesOf(job.spans_temp?.texts ?? []), common = new Set<string>(job.spans_temp?.common ?? []), own = (s: string) => !common.has(s);
   const pieces = said.pieces.filter(own);
   return {
-    mode: "entry", ids, words: [...ids].filter((i) => i.length >= ID_CONTAINED), secrets: said.secrets.filter(own).flatMap(variants),
+    mode: "entry", ids, words: [...ids].filter((i) => i.length >= ID_CONTAINED), secrets: [...new Set(said.secrets.filter(own).flatMap(urlForms).flatMap(variants))],
     whole: new Set([...ids, ...said.whole.filter(own)]), names: job.spans_temp?.names ?? [], pieces, index: indexOf(pieces),
   };
 }
@@ -440,14 +484,24 @@ function eachPiece(r: JobRules, s: string, found: (at: number, piece: string) =>
     }
   }
 }
+const word = (c: string | undefined) => c !== undefined && /[A-Za-z0-9]/.test(c);
+/** The end of a terminal's colour code, as it is or as a program or JSON writes it, and of a character as a URL writes it, once or twice over. */
+const CODE_END = /(?:(?:\x1b|\\+(?:u001b|u\{1b\}|x1b|033|e))\[[0-9;:?]*[A-Za-z]|%(?:25)*([0-9A-F]{2}))$/i;
+/** Whether what comes before i ends in a letter or digit of a longer word. The m of a colour code, the 0 of %20 and the n of a line break in
+ * JSON text are none. The A of %41 is one. */
+function joinedBefore(s: string, i: number): boolean {
+  if (!word(s[i - 1]) || /[nrt]/.test(s[i - 1]) && s[i - 2] === "\\") return false;
+  const code = CODE_END.exec(s.slice(Math.max(0, i - 40), i));
+  return !code || code[1] !== undefined && word(String.fromCharCode(parseInt(code[1], 16)));
+}
 /** Where a secret stands by itself. 471108 is in "the code 471108" and not in "invoice 9471108" or "471108.50". */
 function standing(s: string, secret: string): Range[] {
-  const word = (c: string | undefined) => c !== undefined && /[A-Za-z0-9]/.test(c), number = /^\d+$/.test(secret);
+  const number = /^\d+$/.test(secret), short = number && secret.length < 6;
   return maskHits(s, [secret]).filter(([from, to]) => {
-    // The n of a line break in JSON text is no letter.
-    const before = word(s[from - 1]) && !(/[nrt]/.test(s[from - 1]) && s[from - 2] === "\\");
-    if (before && word(s[from]) || word(s[to]) && word(s[to - 1])) return false;
-    return !(number && (/^\.\d/.test(s.slice(to, to + 2)) || /\d\.$/.test(s.slice(Math.max(0, from - 2), from))));
+    if (word(s[from]) && joinedBefore(s, from) || word(s[to]) && word(s[to - 1])) return false;
+    const before = s.slice(Math.max(0, from - 2), from), after = s.slice(to, to + 2);
+    // A PIN of four digits is no year in a date and no port in an address.
+    return !(number && (/^\.\d/.test(after) || /\d\.$/.test(before)) || short && (/^[-/:]\d/.test(after) || /\d[-/:]$/.test(before)));
   });
 }
 /** A text without the job's words and secrets. */
@@ -568,22 +622,55 @@ const LOGS: Record<string, LogTable> = {
   feedback: { text: { note: 0 } },
   confidence_log: { text: { reason: 0 } },
   grant_audit: { text: { reason: 500 }, json: ["old_state", "new_state"], whole: true },
+  // Not logs, but a reason stands in them as grant_audit has it. Their names and tags stay: agents and rules go by those.
+  access_group: { text: { reason: 500 }, whole: true },
+  principal_policy: { text: { reason: 500 }, whole: true },
 };
+/** What a table's rows are gone through by. */
+const keyOf = (table: string) => table === "principal_policy" ? "principal" : "id";
+/** The tables whose rows the owner still changes while a sweep is at them. */
+const REASONS = new Set(["access_group", "principal_policy"]);
 
 const holds = (r: JobRules, s: string) => r.words.some((w) => s.includes(w)) || r.secrets.some((w) => standing(s, w).length > 0) || r.names.some((n) => s.includes(n)) || quotes(r, s);
 
-/** A JSON value without what the job erases. An erased note's own entries in a list go with it. */
-function scrubJson(v: unknown, r: JobRules): unknown {
-  if (r.mode === "spans") return deepMap(v, (s) => r.ids.has(s) ? s : maskText(s, r.words));
-  if (typeof v === "string") return holds(r, v) ? REPLACEMENT : v;
+/** Values that are Clyde's own words, under the properties that take them. They say nothing of a note, and a line of the audit means something
+ * else without them. */
+const FIXED: Record<string, ReadonlySet<string>> = {
+  decided_by: new Set(["proposed", "human"]), readers: new Set([AUTHOR_ONLY, "open"]), grants: new Set([AUTHOR_ONLY]), authority: AUTHORITY, sensitivity: SENSITIVITY, pattern: PATTERNS,
+  type: new Set([...LINK_TYPES, ...AGENT_TYPES]), evidence_kind: EVIDENCE_KINDS, context: new Set([...ENTRY_CONTEXTS, ...AGENT_CONTEXTS]), transferability: new Set(TRANSFERABILITIES),
+  verdict: new Set(VERDICTS), mode: new Set(["entry", "spans"]),
+};
+/** The kind in front of who a group or a grant names: principal:studio-mac, group:<its id>. */
+const SELECTOR = new RegExp(`^(?:group:[0-9a-f-]{36}$|(?:${SELECTOR_KINDS.join("|")}):)`);
+
+/** A JSON value without what the job erases. An erased note's own entries in a list go with it. Only free text is scrubbed: the names of
+ * properties are Clyde's, and so are the FIXED values. `foreign` is for what an agent's tool was given or gave back, where the names are the
+ * agent's text too: an object with the words in one goes whole. */
+function scrubJson(v: unknown, r: JobRules, key = "", foreign = false): unknown {
+  if (typeof v === "string") {
+    if (!foreign && FIXED[key]?.has(v)) return v;
+    if (r.mode === "entry") return holds(r, v) ? REPLACEMENT : v;
+    if (r.ids.has(v)) return v;
+    const kind = !foreign && (key === "members" || key === "grants") ? SELECTOR.exec(v)?.[0].length ?? 0 : 0;
+    return put(v, maskHits(v, r.words).filter(([, to]) => to > kind));
+  }
   if (Array.isArray(v)) {
     const erased = (x: unknown) => typeof x === "string" ? r.ids.has(x)
       : Boolean(x) && typeof x === "object" && Object.values(x as Row).some((y) => typeof y === "string" && r.ids.has(y));
-    return v.filter((x) => !erased(x)).map((x) => scrubJson(x, r));
+    return (r.mode === "entry" ? v.filter((x) => !erased(x)) : v).map((x) => scrubJson(x, r, key, foreign));
   }
-  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).filter(([k]) => !holds(r, k)).map(([k, x]) => [k, scrubJson(x, r)]));
+  if (v && typeof v === "object") {
+    const all = Object.entries(v);
+    if (foreign && all.some(([k]) => holds(r, k))) return REPLACEMENT;
+    // What is listed by a note's id goes with the note.
+    const kept = r.mode === "entry" ? all.filter(([k]) => !r.ids.has(k) && !r.words.some((w) => k.includes(w))) : all;
+    return Object.fromEntries(kept.map(([k, x]) => [k, scrubJson(x, r, k, foreign)]));
+  }
   return v;
 }
+/** The payload of a hook: its own properties are the hook's, and what is in them the agent's. */
+const scrubPayload = (v: Row, r: JobRules) =>
+  v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubJson(x, r, k, true)])) : scrubJson(v, r, "", true);
 
 /** What to change in one log row: the new values of its columns, {} for nothing, or null when the whole row goes. */
 export function scrubRow(table: string, row: Row, r: JobRules): Row | null {
@@ -609,7 +696,7 @@ export function scrubRow(table: string, row: Row, r: JobRules): Row | null {
   }
   for (const col of t.json ?? []) {
     if (row[col] === null || row[col] === undefined) continue;
-    let now = scrubJson(row[col], r) as Row;
+    let now = (table === "event" ? scrubPayload(row[col], r) : scrubJson(row[col], r)) as Row;
     if (JSON.stringify(now) === JSON.stringify(row[col])) continue;
     // A tool call that wrote or read an erased note holds more of it than its first words.
     if (table === "event" && r.mode === "entry") {
@@ -638,11 +725,12 @@ export const findIn = (r: JobRules): string[] | null =>
     ...[...r.words, ...r.secrets, ...r.names].flatMap(variants), ...r.pieces.flatMap(variants).flatMap(variants), ...[...r.whole].map((w) => JSON.stringify(w)), ...[...r.ids].map((i) => escaped(`entry:${i}`)),
   ])];
 async function logPage(db: Sql, name: string, owner: string, find: string[] | null, after: string | number | null): Promise<{ rows: Row[]; last: boolean }> {
-  const limit = find ? LOG_PAGE : LOG_PAGE / 5;
+  const limit = find ? LOG_PAGE : LOG_PAGE / 5, key = keyOf(name);
+  const past = key === "principal" ? db`and t.principal > ${after}` : ["retrieval", "grant_audit", "access_group"].includes(name) ? db`and t.id > ${after}::uuid` : db`and t.id > ${after}::bigint`;
   const rows = await db`select t.* from ${db("memory." + name)} t where t.owner_id = ${owner}::uuid
-      ${after === null ? db`` : name === "retrieval" || name === "grant_audit" ? db`and t.id > ${after}::uuid` : db`and t.id > ${after}::bigint`}
+      ${after === null ? db`` : past}
       ${find ? db`and exists (select 1 from unnest(${find}::text[]) n where strpos(to_jsonb(t)::text, n) > 0)` : db``}
-    order by t.id limit ${limit}`;
+    order by ${db("t." + key)} limit ${limit}`;
   return { rows, last: rows.length < limit };
 }
 
@@ -686,20 +774,25 @@ async function scrubLogs(job: Row, until: number): Promise<boolean> {
   if (find && !find.length) return true;
   let { table = 0, id = null } = (job.batch_cursor?.logs ?? {}) as { table?: number; id?: string | number | null };
   for (; table < tables.length; table++, id = null) {
-    const name = tables[table];
+    const name = tables[table], key = keyOf(name);
     for (;;) {
       if (Date.now() > until) return false;
       const { rows, last } = await logPage(root, name, owner, find, id);
-      if (rows.length) id = rows[rows.length - 1].id;
+      if (rows.length) id = rows[rows.length - 1][key];
       await root.begin(async (tx) => {
-        for (const row of rows) {
+        // access_group_guard lets this transaction change a reason and nothing else, on a deleted group too.
+        if (name === "access_group" && rows.length) await tx`select set_config('memory.redact_scrub', 'on', true)`;
+        for (const read of rows) {
+          // The owner may have given another reason since the page was read.
+          const [row] = REASONS.has(name) ? await tx`select * from ${tx("memory." + name)} where owner_id = ${owner}::uuid and ${tx(key)} = ${read[key]} for update` : [read];
+          if (!row) continue;
           const patch = scrubRow(name, row, r);
           if (patch === null) await tx`delete from ${tx("memory." + name)} where id = ${row.id} and owner_id = ${owner}::uuid`;
           else if (Object.keys(patch).length) {
             const set = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, v !== null && LOGS[name].json?.includes(k) ? tx.json(v) : v]));
             // A line of the grants' audit can't be changed, only written again as it was, without the words.
             if (name === "grant_audit") await rewriteAudit(tx, owner, row.id, patch);
-            else await tx`update ${tx("memory." + name)} set ${tx(set)} where id = ${row.id} and owner_id = ${owner}::uuid`;
+            else await tx`update ${tx("memory." + name)} set ${tx(set)} where ${tx(key)} = ${row[key]} and owner_id = ${owner}::uuid`;
           }
         }
         const at = last ? { table: table + 1, id: null } : { table, id };
@@ -1043,7 +1136,7 @@ export async function exportRules(db: Sql, owner: string): Promise<ExportRules |
 }
 
 /** The tables whose rows may quote a note, which a restore blanks unless the export was made after the last redact. */
-const MAY_QUOTE = new Set(["message", "quest", "quest_note", "feedback", "retrieval", "event", "admin_audit", "grant_audit"]);
+const MAY_QUOTE = new Set(["message", "quest", "quest_note", "feedback", "retrieval", "event", "admin_audit", "grant_audit", "access_group", "principal_policy"]);
 /** One line of an export. The mark goes on each line that needs it, since a restore may load a backup in pieces and in several calls. */
 export const exportLine = (table: string, row: Row, rules: ExportRules | null) =>
   JSON.stringify({ table, row, ...(rules && MAY_QUOTE.has(table) ? { export: rules.mark } : {}) }) + "\n";
@@ -1166,8 +1259,10 @@ export class RestoreGuard {
     if ((table === "forgotten_entry" || ACCESS.has(table)) && erased(r.entry_id)) return null;
     if (table === "grant_audit") {
       const target = r.target_type === "entry" && erased(r.target_id) ? { target_id: REPLACEMENT } : {};
-      return { ...r, ...target, ...(old(r.created_at) ? blank(r, ["reason"]) : {}) };
+      return { ...r, ...target, ...(old(r.created_at) ? { ...blank(r, ["reason"]), old_state: null, new_state: null } : {}) };
     }
+    // What was decided stays, and the why goes.
+    if (REASONS.has(table)) return old(r.created_at) ? { ...r, ...blank(r, ["reason"]) } : r;
     if (table === "amnestic_mask") {
       // A mask quotes what it hides. One that no scrub of its note has gone over since may quote what the scrub took out.
       const time = (at: unknown) => at ? new Date(at as string).getTime() : 0, scrub = marks.spans.get(idSha(r.entry_id));
@@ -1269,12 +1364,13 @@ export async function keepReplaced(db: Sql, owner: string, id: string): Promise<
   return ids;
 }
 
-/** Who may read a note that is gone for good: its policy, and its grants with it (they cascade). A message about it keeps to the note's
- * readers from then on, or it would open to every agent the moment nothing says any more that it was about something restricted. */
+/** Who may read a note that is gone for good: its policy, and its grants with it (they cascade). A message about it keeps to the note's last
+ * readers from then on, whatever it was sent under: nothing says any more that it was about something restricted, or that the owner took
+ * the note from some of those who could read it then. */
 export async function dropPolicies(db: Sql, owner: string, ids: string[]) {
   await db`update memory.message m set readers = p.readers, readers_group = p.group_id from memory.entry_access_policy p
     where p.owner_id = ${owner}::uuid and p.entry_id = any(${ids}::text[]) and p.readers is not null
-      and m.owner_id = p.owner_id and m.about = p.entry_id and m.readers is null`;
+      and m.owner_id = p.owner_id and m.about = p.entry_id and (m.readers, m.readers_group) is distinct from (p.readers, p.group_id)`;
   await db`delete from memory.entry_access_policy where owner_id = ${owner}::uuid and entry_id = any(${ids}::text[])`;
 }
 
