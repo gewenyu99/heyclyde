@@ -125,7 +125,8 @@ async function httpRemember(req: Request, who: Principal) {
   const deadline = new Promise<"late">((resolve) => timer = setTimeout(() => resolve("late"), WRITE_DEADLINE_MS));
   let where = () => "";
   try {
-    // Everything the write waits for is inside it, what its caller may read included, so the deadline holds for all of it.
+    // The deadline covers all of this, from looking up what the caller may read to the saved note. What comes before the clock
+    // starts isn't in it: the sign-in and plan checks, the archive read ahead (warmArchive) and the limits above.
     const write = staged(async (times, running) => {
       where = () => `waiting on ${JSON.stringify(running())}, so far ${JSON.stringify(times())}`;
       const agentScope = await stage("write_scope", () => httpScope(who));

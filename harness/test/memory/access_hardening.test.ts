@@ -362,21 +362,25 @@ test('a write past its deadline is answered on time wherever it waits, and the l
   const holder = background(`begin; lock table memory.access_group in access exclusive mode; select pg_sleep(60); commit;`)
   const holds = `from pg_locks where relation = 'memory.access_group'::regclass and mode = 'AccessExclusiveLock' and granted`
   for (const end = Date.now() + 10_000; !sql(`select 1 ${holds}`).length;) assert.ok(Date.now() < end, 'the lock is taken')
-  let r
+  let answer
   try {
-    r = await bed.call('POST', '/entries', bearer(box.token), payload)
+    answer = await timed(() => bed.call('POST', '/entries', bearer(box.token), payload))
   } finally {
     sql(`select pg_terminate_backend(pid) ${holds}`)
     await holder.done
   }
+  const { result: r, ms, stood } = answer
   assert.equal(r.status, 503, r.text)
   assert.match(r.text, /retry the same entry/)
+  // Well under the 8 seconds the lookup itself waits for the lock, which is when an answer that waited for the write would come.
+  assert.ok(ms < 5000, `answered after ${ms} ms, of which this process itself stood still for ${stood} ms`)
   const line = memory.log!().slice(from).split('\n').find((l) => l.includes('POST /entries')) ?? ''
   assert.match(line, /after \d+ ms.*waiting on \{"write_scope":\d+/, `the log says: ${memory.log!().slice(from)}`)
   assert.ok(!line.includes(secret), line)
-  // It went on, and landed once.
+  // It went on and landed by itself, before anyone sends it again. The resend finds it and adds nothing.
   const landed = () => w.one(`select count(*)::int as n from memory.entry where owner_id = $owner and title = '${payload.title}'`).n
   for (const end = Date.now() + 5000; !landed() && Date.now() < end;) await new Promise((done) => setTimeout(done, 50))
+  assert.equal(landed(), 1, 'the write that was answered late landed')
   const again = await entries(box.token, payload)
   assert.equal(again.status, 200, again.text)
   assert.equal(landed(), 1)

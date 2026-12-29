@@ -819,12 +819,14 @@ async function recallPreview(data: Row) {
 }
 
 /** Embed what changed, one sync at a time across isolates. The lease in setting expires after five minutes, so a sync
- * that died mid-run never blocks the next. */
+ * that died mid-run never blocks the next. One that runs longer than that may find another holding the lease when it ends, and then
+ * leaves that one's lease and status alone. */
 export async function runEmbeddingSync(trigger: string): Promise<Row | null> {
   const started = new Date().toISOString();
-  const lease = await root`insert into memory.setting (name, value) values ('embed_sync_lease', (now() + interval '5 minutes')::text)
-    on conflict (name) do update set value = excluded.value where memory.setting.value::timestamptz < now() returning name`;
-  if (!lease.length) return null;
+  // The stored time names this run's hold: a later run takes the lease only once this time has passed, so its own is always later.
+  const [lease] = await root`insert into memory.setting (name, value) values ('embed_sync_lease', (now() + interval '5 minutes')::text)
+    on conflict (name) do update set value = excluded.value where memory.setting.value::timestamptz < now() returning value`;
+  if (!lease) return null;
   const status = (s: Row) => root`insert into memory.setting (name, value) values ('embed_sync_status', ${JSON.stringify(s)})
     on conflict (name) do update set value = excluded.value`;
   const base = { running: true, trigger, started_at: started, finished_at: null, embedded: null, error: null };
@@ -864,9 +866,12 @@ export async function runEmbeddingSync(trigger: string): Promise<Row | null> {
   }
   const done = { ...base, running: false, finished_at: new Date().toISOString(), ...result };
   // One statement, so whoever reads "running": false can start the next sync. In two, a process that ended between them left a lease
-  // nobody held, and every sync for the next five minutes did nothing.
-  await root`insert into memory.setting (name, value) values ('embed_sync_status', ${JSON.stringify(done)}), ('embed_sync_lease', now()::text)
-    on conflict (name) do update set value = excluded.value`;
+  // nobody held, and every sync for the next five minutes did nothing. Only while the lease is still this run's.
+  const said = await root`with released as (
+      update memory.setting set value = now()::text where name = 'embed_sync_lease' and value = ${lease.value} returning 1)
+    insert into memory.setting (name, value) select 'embed_sync_status', ${JSON.stringify(done)}::text from released
+    on conflict (name) do update set value = excluded.value returning 1`;
+  if (!said.length) console.warn("embedding sync: ended after another had taken its lease, so that one's lease and status stay.");
   if (trigger === "console") await audit(sql, "embeddings.sync", "embeddings", null, result);
   return done;
 }

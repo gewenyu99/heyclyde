@@ -11,7 +11,7 @@ import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
 import { waitFor } from '../helpers.ts'
 import { bearer, bedFor, marker } from './bed.ts'
-import { DATABASE_URL, exec, SKIP, sql, startRealMemory, startSibling, stateNow, type RealMemory } from './server.ts'
+import { background, DATABASE_URL, exec, SKIP, sql, startRealMemory, startSibling, stateNow, type RealMemory } from './server.ts'
 
 const STAGES = ['setup', 'embed', 'keyword', 'title', 'embed_wait', 'vector', 'graph', 'features', 'entries', 'judge', 'provenance', 'before_write']
 const MODEL = 'text-embedding-3-large'
@@ -198,6 +198,44 @@ test('R87 a sync that says it is done has let go of its lease, so the next one r
     from memory.setting where name = 'embed_sync_lease'`)
   assert.equal(lease.held, false, `the finished sync still holds the lease, for ${lease.seconds} s more`)
   assert.equal(await sync(), 0, 'the next sync runs')
+})
+
+test('R87 a sync that outlived its lease leaves the lease and status of the one that took over alone', { skip: SKIP }, async () => {
+  await sync()
+  const setting = (name: string) => sql(`select value from memory.setting where name = '${name}'`)[0]?.value as string | undefined
+  exec(`insert into memory.entry (id, pattern, title, body, authority, scope, sensitivity, lang, valid_from, source_id, evidence_kind, evidence, evidence_sha256, project)
+    values ('slow-sync', 'observations', 'Slow sync', 'A note to embed.', 'approved', 'global', 'normal', 'en', '2026-09-01', 'src-a', 'quote', 'slow', 'x', 'proj-tea')`)
+  // The first run stops where it stores this note's vector, until the lock is let go.
+  const holder = background(`begin; lock table memory.entry_embedding in exclusive mode; select pg_sleep(60); commit;`)
+  const locks = (granted: boolean) => `from pg_locks where relation = 'memory.entry_embedding'::regclass and ${granted ? `mode = 'ExclusiveLock' and granted` : 'not granted'}`
+  const from = memory.log!().length
+  let taken = '', theirs = ''
+  try {
+    try {
+      await waitFor(() => sql(`select 1 ${locks(true)}`).length, 10_000, 'the lock')
+      const r = await request('POST', `${memory.url}/embeddings/sync`, { headers: bearer(memory.cronSecret), timeoutMs: 30_000 })
+      assert.equal(r.status, 202, r.text)
+      await waitFor(() => sql(`select 1 ${locks(false)}`).length, 10_000, 'the first run to reach the lock')
+      // Five minutes on, as the database would have it: the first run's lease ran out, and a second run took it and said so.
+      const first = setting('embed_sync_lease')
+      theirs = JSON.stringify({ running: true, trigger: 'periodic', started_at: new Date().toISOString(), finished_at: null, embedded: null, error: null, run: 'the second' })
+      exec(`update memory.setting set value = (value::timestamptz + interval '5 minutes')::text where name = 'embed_sync_lease';
+        update memory.setting set value = '${theirs}' where name = 'embed_sync_status'`)
+      taken = setting('embed_sync_lease')!
+      assert.notEqual(taken, first)
+    } finally {
+      sql(`select pg_terminate_backend(pid) ${locks(true)}`)
+      await holder.done
+    }
+    // The first run ends: it says so in the log, or, if it took no notice, in the second run's place.
+    await waitFor(() => setting('embed_sync_status') !== theirs || memory.log!().slice(from).includes('another had taken its lease'), 20_000, 'the first run to end')
+    assert.equal(sql(`select 1 from memory.entry_embedding where entry_id = 'slow-sync'`).length, 1, 'the first run did its work')
+    assert.equal(setting('embed_sync_status'), theirs, 'the second run is still running')
+    assert.equal(setting('embed_sync_lease'), taken, 'the second run still holds its lease')
+  } finally {
+    exec(`update memory.setting set value = now()::text where name = 'embed_sync_lease'; delete from memory.entry where id = 'slow-sync'`)
+  }
+  assert.equal(await sync(), 0, 'once the lease is free, a sync runs')
 })
 
 test('R87 the sync still catches every change', { skip: SKIP }, async () => {
