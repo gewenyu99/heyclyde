@@ -899,6 +899,76 @@ test('Q129-10 (Item 49): personal bot on shared connection closes its own quest 
   assert.equal(hostSess.id.length > 0, true)
 })
 
+test('Q129-11: register_agent receipt echoes scope flags & slot, and tells the truth when a connection is shared', { skip: SKIP }, async () => {
+  const dev = `q129-receipt-${nonce()}`
+  const tok = newDevice(dev)
+  const slotA = `orca-bot-${sha(`${dev}-a`).slice(0, 16)}`
+
+  // 1. Slotted registration with projects, strict_projects, computer, and type echoes every stored scope flag and slot.
+  const sSlotted = await open(tok, 'codex-mcp-client', { slot: slotA })
+  const rSlotted = await sSlotted.send('register_agent', {
+    name: `q129-rec-a-${nonce()}`,
+    context: 'personal',
+    surface: 'codex',
+    description: 'Scoped bot.',
+    projects: ['gewenyu99/bgyy'],
+    strict_projects: true,
+    computer: 'mac-studio',
+    type: 'coding',
+  })
+  assert.equal(rSlotted.error, false, rSlotted.text)
+  assert.match(rSlotted.text, /projects gewenyu99\/bgyy \(strict\)/, rSlotted.text)
+  assert.match(rSlotted.text, /type coding/, rSlotted.text)
+  assert.match(rSlotted.text, /computer mac-studio/, rSlotted.text)
+  assert.match(rSlotted.text, new RegExp(`slot ${slotA}`), rSlotted.text)
+  assert.match(rSlotted.text, /next session in this slot starts registered/, rSlotted.text)
+
+  // 2. Un-slotted shared connection (2 distinct sessions/agents on slots[""]): receipt must NOT promise next session starts registered!
+  const u1 = await open(tok, 'codex-mcp-client')
+  const r1 = await u1.send('register_agent', {
+    name: `q129-rec-u1-${nonce()}`, context: 'work', surface: 'codex', description: 'First un-slotted.',
+  })
+  assert.equal(r1.error, false, r1.text)
+  assert.match(r1.text, /next session starts registered/, r1.text)
+
+  const u2 = await open(tok, 'codex-mcp-client')
+  const r2 = await u2.send('register_agent', {
+    name: `q129-rec-u2-${nonce()}`, context: 'personal', surface: 'codex', description: 'Second un-slotted.',
+  })
+  assert.equal(r2.error, false, r2.text)
+  assert.match(r2.text, /This connection is shared by multiple agents/i, r2.text)
+  assert.doesNotMatch(r2.text, /next session starts registered/, r2.text)
+
+  // 3. Re-registering the slotted bot while omitting scope fields still echoes the persisted scope from DB.
+  const rSlottedAgain = await sSlotted.send('register_agent', {
+    name: rSlotted.text.match(/^Registered ([^:]+):/)![1],
+    context: 'personal',
+    surface: 'codex',
+    description: 'Updated description only.',
+  })
+  assert.equal(rSlottedAgain.error, false, rSlottedAgain.text)
+  assert.match(rSlottedAgain.text, /projects gewenyu99\/bgyy \(strict\)/, rSlottedAgain.text)
+
+  // 4. Two distinct sessions sharing the SAME explicit slot -> receipt says "This slot is shared" (not "use a dedicated slot").
+  const sSlotted2 = await open(tok, 'codex-mcp-client', { slot: slotA })
+  const rSlottedShared = await sSlotted2.send('register_agent', {
+    name: `q129-rec-b-${nonce()}`, context: 'personal', surface: 'codex', description: 'Second bot in same slot.',
+    strict_projects: true,
+  })
+  assert.equal(rSlottedShared.error, false, rSlottedShared.text)
+  assert.match(rSlottedShared.text, /strict_projects on \(no projects listed\)/, rSlottedShared.text)
+  assert.match(rSlottedShared.text, /This slot is shared by multiple agents/i, rSlottedShared.text)
+  assert.doesNotMatch(rSlottedShared.text, /next session in this slot starts registered/, rSlottedShared.text)
+
+  // 5. Stateful nameless client -> session-only receipt.
+  const sNameless = await open(tok, null)
+  const rNameless = await sNameless.send('register_agent', {
+    name: `q129-rec-nl-${nonce()}`, context: 'personal', surface: 'codex', description: 'Nameless client.',
+  })
+  assert.equal(rNameless.error, false, rNameless.text)
+  assert.match(rNameless.text, /applies to this session only/i, rNameless.text)
+})
+
 
 // Slice 1 on a shared connection: an access group names the credential, so every bot on it reads the group's items and so does the
 // connection's unregistered caller, inside the bots' own walls. @author stays with one bot. A quarantine shuts out all of them.

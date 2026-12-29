@@ -10,6 +10,7 @@ import { type Orca, orcaCallerCli, orcaCli, RUNTIME } from "./cli.ts";
 import { type Clyde, connectClyde } from "./clyde.ts";
 import { codexNeeds } from "./codex.ts";
 import { type Home, installScripts, openHome, writeWhole } from "./home.ts";
+import { connectBotClyde, hasLocalClydeConfig } from "./mcp-bridge.ts";
 import { type Checkout, checkouts, homeless, reposOf } from "./repos.ts";
 import { CLAUDE_EFFORT, CLAUDE_MODEL, readBoard, readChats, start } from "./start.ts";
 import { agentFor, startsHere, type Chats, latest, launchOf, type Quest, stampOf, wallOf } from "./wall.ts";
@@ -192,8 +193,22 @@ export async function setup({ orca, home }: Pick<Deps, "orca" | "home">, name: s
   await add(URGENT, "--trigger", "*/10 * * * *", "--precheck", `${quote(script)} check`, "--precheck-timeout", "120",
     "--prompt", "Urgent quests are waiting. Run ./desk offers and offer the ones marked new.");
   await add(BRIEF, "--trigger", "weekdays", "--time", "09:00", "--prompt", "Run ./desk brief daily and give the morning brief.");
+
+  let clydeNote = "";
+  if (hasLocalClydeConfig()) {
+    try {
+      const wired = await connectBotClyde(orca, home, name, runtime, root);
+      if (wired.attached && wired.hasInheritedClyde && wired.toolName.toLowerCase() !== "clyde") {
+        clydeNote = ` Connected its own Clyde tool ${wired.toolName} (slot ${wired.slot}; use ${wired.toolName} rather than inherited host clyde).`;
+      } else if (wired.attached) {
+        clydeNote = ` Connected its own Clyde tool ${wired.toolName} (slot ${wired.slot}).`;
+      }
+    } catch (e) {
+      clydeNote = ` Dedicated Clyde slot bridge failed: ${e instanceof Error ? e.message : String(e)}.`;
+    }
+  }
   return `${name} is set up in ${folder}. It looks for urgent quests every 10 minutes and briefs on weekdays at 09:00.` +
-    (theirs ? " You changed its SOUL.md, so that file stayed as it is." : "");
+    (theirs ? " You changed its SOUL.md, so that file stayed as it is." : "") + clydeNote;
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {

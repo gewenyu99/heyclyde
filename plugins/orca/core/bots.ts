@@ -683,7 +683,18 @@ export async function setupEngineerBot(
   name: string,
   opts: SetupOptions,
   root = join(homedir(), ".orca/bots"),
-): Promise<{ ok: true; bot: string; folder: string; soulUpdated: boolean; clydeReady: boolean; clydeAccess: ClydeAccess; text: string }> {
+): Promise<{
+  ok: true;
+  bot: string;
+  folder: string;
+  soulUpdated: boolean;
+  clydeReady: boolean;
+  clydeAccess: ClydeAccess;
+  connectError?: string;
+  clydeTool?: string;
+  clydeSlot?: string;
+  text: string;
+}> {
   const repo = repoIn(opts.repo);
   if (!repo) throw new Error("Pass --repo as owner/repo (or a GitHub link).");
   const listReply = await deps.orca(["bot", "list"]);
@@ -766,22 +777,41 @@ export async function setupEngineerBot(
 
   let toolsReply = await deps.orca(["bot", "tools", "--bot", bot.name]);
   let clydeAccess = checkClydeAccess(toolsReply, bot.name, opts.agent ?? bot.agent);
-  // Clyde #129: if the bot has no bot-owned Clyde tool yet (missing or only host-inherited) and this computer already
-  // holds a Clyde connection, attach the shared slotted stdio bridge automatically (no extra sign-in, keeps hostMcpServers off).
-  if ((clydeAccess.state === "missing" || clydeAccess.via === "inherited") && hasLocalClydeConfig()) {
+  let connectError: string | undefined;
+  let wiredTool: string | undefined;
+  let wiredSlot: string | undefined;
+  let wiredInherited = false;
+  // Clyde #129: if the bot has no working bot-owned Clyde tool yet (missing, needs-signin, problem, or only host-inherited)
+  // and this computer already holds a Clyde connection, attach the shared slotted stdio bridge automatically
+  // (no extra sign-in, keeps hostMcpServers off).
+  const needsDedicatedBridge = clydeAccess.state === "missing" || clydeAccess.state === "needs-signin" || clydeAccess.state === "problem" || clydeAccess.via === "inherited";
+  if (needsDedicatedBridge && hasLocalClydeConfig()) {
     try {
       const wired = await connectBotClyde(deps.orca, deps.home, bot.name, RUNTIME, root);
+      wiredTool = wired.toolName;
+      wiredSlot = wired.slot;
+      wiredInherited = wired.hasInheritedClyde;
       if (wired.attached) {
         toolsReply = await deps.orca(["bot", "tools", "--bot", bot.name]);
         clydeAccess = checkClydeAccess(toolsReply, bot.name, opts.agent ?? bot.agent);
       }
-    } catch {
-      // Fall back gracefully to the existing Clyde access result when Orca refuses or no bridge is available.
+    } catch (e) {
+      connectError = e instanceof Error ? e.message : String(e);
     }
   }
-  const clydeLine = clydeAccess.state === "ready"
-    ? `Clyde connection: ready (${clydeAccess.via ?? "connected"}).`
-    : `Clyde connection: NOT READY. ${clydeAccess.detail}`;
+  const ownTool = clydeAccess.state === "ready" && clydeAccess.via === "own" ? (clydeAccess.tool ?? wiredTool) : undefined;
+  let clydeLine: string;
+  if (connectError && clydeAccess.state === "ready" && clydeAccess.via === "inherited") {
+    clydeLine = `Clyde connection: shared inherited tool only (dedicated slot bridge failed: ${connectError}).`;
+  } else if (connectError) {
+    clydeLine = `Clyde connection: NOT READY (${connectError}). ${clydeAccess.detail}`;
+  } else if (ownTool && wiredSlot && wiredInherited && ownTool.toLowerCase() !== "clyde") {
+    clydeLine = `Clyde connection: ready (own tool ${ownTool}, slot ${wiredSlot}; use ${ownTool} rather than inherited host clyde).`;
+  } else if (clydeAccess.state === "ready") {
+    clydeLine = `Clyde connection: ready (${clydeAccess.via ?? "connected"}).`;
+  } else {
+    clydeLine = `Clyde connection: NOT READY. ${clydeAccess.detail}`;
+  }
 
   let avatarUploaded = false;
   try {
@@ -793,7 +823,18 @@ export async function setupEngineerBot(
     : `Picture: open ${bot.name} → Bot settings, click its picture, press Upload, and pick an icon from ${iconsDir} (${ENGINEER_ICONS.join(", ")}).`;
 
   const text = [`${bot.name} set up for ${repo}. ${soulNote}`, clydeLine, avatarLine].filter(Boolean).join("\n");
-  return { ok: true, bot: bot.name, folder, soulUpdated, clydeReady: clydeAccess.state === "ready", clydeAccess, text };
+  return {
+    ok: true,
+    bot: bot.name,
+    folder,
+    soulUpdated,
+    clydeReady: clydeAccess.state === "ready" && !connectError,
+    clydeAccess,
+    ...(connectError ? { connectError } : {}),
+    ...(ownTool ? { clydeTool: ownTool } : {}),
+    ...(ownTool && wiredSlot ? { clydeSlot: wiredSlot } : {}),
+    text,
+  };
 }
 
 // ---- HAND OVER (bots hand & bots move)

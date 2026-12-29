@@ -769,7 +769,7 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
 
   const targetSlot = normalizeSlot(slot);
 
-  const agent = await sql.begin(async (tx) => {
+  const { row: agent, persistedForNextSession } = await sql.begin(async (tx) => {
     if (nickname !== null) {
       const [taken] = await tx`select name, registered_by from memory.agent
         where owner_id = memory.owner_default() and lower(nickname) = ${nickname}`;
@@ -824,6 +824,7 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
         where session_id = ${rawSession} and principal = ${principal}`;
     }
 
+    let persistedForNextSession = false;
     if (client) {
       let locked: BindingRow | undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -857,6 +858,7 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
           const merged = cur.agents.includes(name) ? cur.agents : [...cur.agents, name];
           slotMap[targetSlot] = { agents: merged, session: null };
         }
+        persistedForNextSession = (slotMap[targetSlot]?.agents.length ?? 0) === 1;
 
         const allAgents = uniqueStrings([...Object.values(slotMap).flatMap((e) => e.agents), name]);
         let fkAgent: string;
@@ -877,25 +879,49 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
           where owner_id = memory.owner_default() and principal = ${principal} and client = ${client}`;
       }
     }
-    return row;
+    return { row, persistedForNextSession };
   });
+
+  const savedProjects = Array.isArray(agent.projects) ? agent.projects : [];
+  const savedType = agent.agent_type ?? agent.type ?? "other";
+  const savedComputer = agent.computer ?? null;
+  const savedStrict = Boolean(agent.strict_projects);
 
   onRegistered?.({
     name: agent.name,
     context: agent.context,
     surface: agent.surface,
-    computer: agent.computer ?? null,
-    projects: Array.isArray(agent.projects) ? agent.projects : [],
-    repos: Array.isArray(agent.repos) ? agent.repos : (Array.isArray(agent.projects) ? agent.projects : []),
-    agent_type: agent.agent_type ?? agent.type ?? "other",
-    type: agent.type ?? agent.agent_type ?? "other",
+    computer: savedComputer,
+    projects: savedProjects,
+    repos: Array.isArray(agent.repos) ? agent.repos : savedProjects,
+    agent_type: savedType,
+    type: agent.type ?? savedType,
     harness: agent.harness ?? client ?? null,
     device_id: agent.device_id !== null && agent.device_id !== undefined ? Number(agent.device_id) : null,
-    strict_projects: Boolean(agent.strict_projects),
+    strict_projects: savedStrict,
   });
 
+  const scopeParts: string[] = [];
+  if (savedType && savedType !== "other") scopeParts.push(`type ${savedType}`);
+  if (savedProjects.length) scopeParts.push(`projects ${savedProjects.join(", ")}${savedStrict ? " (strict)" : ""}`);
+  else if (savedStrict) scopeParts.push("strict_projects on (no projects listed)");
+  if (savedComputer) scopeParts.push(`computer ${savedComputer}`);
+  if (targetSlot) scopeParts.push(`slot ${targetSlot}`);
+  const scopeText = scopeParts.length ? `Scope: ${scopeParts.join("; ")}. ` : "";
+  const persistenceText = persistedForNextSession && targetSlot
+    ? "memory remembers this for this token, app and slot, so your next session in this slot starts registered."
+    : persistedForNextSession
+    ? "memory remembers this for this token and app, so your next session starts registered."
+    : !client && rawSession !== null
+    ? "This client sent no name, so this registration applies to this session only."
+    : !client
+    ? "This client sent no name, so future sessions without a client name may need to call register_agent."
+    : targetSlot
+    ? "This slot is shared by multiple agents, so future sessions in this slot start unregistered until they call register_agent or each bot uses its own slot."
+    : "This connection is shared by multiple agents, so future sessions start unregistered until they call register_agent or use a dedicated slot.";
+
   return `${agent.created ? "Registered" : "Welcome back,"} ${name}: a ${context} agent on ${surface}. ` +
-    "memory remembers this for this token and app, so your next session starts registered. Your notes and messages carry your name.";
+    `${scopeText}${persistenceText} Your notes and messages carry your name.`;
 }
 
 /** The name a registered agent writes and posts under, else a non-colliding sentinel on shared connections or its client name. */

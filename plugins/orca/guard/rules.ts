@@ -655,8 +655,8 @@ const nameWrites = (name: string) => {
 };
 const nameReads = (name: string) => !nameWrites(name) && parts(name).some((p) => READS.has(p));
 
-/** Clyde's own tools, under any name its server was given. */
-const CLYDE = /^mcp__(clyde|memory|plugin_[a-z0-9-]*_?clyde|claude_ai_clyde)__/i;
+/** Clyde's own tools, under any name its server was given (including #129 slotted Orca bot bridges). */
+const CLYDE = /^mcp__(clyde|memory|plugin_[a-z0-9-]*_?clyde|claude_ai_clyde|orca_clyde(?:_[0-9a-f]{4,16})?)__/i;
 /** Tools of Claude Code that publish, or start an agent on another computer. */
 const SENDING_TOOL = /^(RemoteTrigger|PublishPlugin|SavePlugin|ShareOnboardingGuide|PushNotification|SendUserFile)$|artifact|publish|remote|share|upload/i;
 /** Tools that stop the chat on a prompt of its own. Leaving plan mode isn't one: a chat that began in it couldn't get out. */

@@ -7,11 +7,16 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { openHome } from "../core/home.ts";
-import { setupEngineerBot } from "../core/bots.ts";
+import { setup as setupClydeBot } from "../core/bot.ts";
+import { checkClydeAccess, setupEngineerBot } from "../core/bots.ts";
+import { judge } from "../guard/rules.ts";
 import {
+  activeClydeTool,
+  clydeToolCandidates,
   connectBotClyde,
   createBridge,
   detectBotSlot,
+  hasInheritedClydeTool,
   hasLocalClydeConfig,
   installBridge,
   normalizeMcpUrl,
@@ -281,8 +286,9 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
     process.env.CLYDE_CONFIG_DIR = cfgDir;
     assert.equal(hasLocalClydeConfig(), true);
 
-    // Simulate Orca 1.4 bot with ONLY host-inherited clyde (no bot-owned slotted bridge) + a needs-signin broken own entry.
+    // Simulate real Orca 1.4 Codex bot: host already inherits `clyde` (so Orca REJECTS `--name clyde`!).
     let addedCommand: string | null = null;
+    let addedName: string | null = null;
     const fakeOrca = async (args: string[]) => {
       if (args[0] === "bot" && args[1] === "list") {
         return { ok: true as const, result: { bots: [{ id: "f3bb0a4c-test", name: "bgyy Engineer", agent: "codex" }] } };
@@ -293,8 +299,105 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
           result: {
             agent: "codex",
             own: addedCommand
-              ? [{ name: "clyde", detail: addedCommand, remote: false }]
+              ? [{ name: addedName ?? "orca_clyde", detail: addedCommand, remote: false }]
               : [{ name: "clyde_broken", detail: "https://heyclyde.me/mcp", signIn: { state: "needs-signin" } }],
+            inherited: [{ name: "node_repl" }, { name: "clyde" }],
+            hostMcpServers: false,
+            problems: {},
+          },
+        };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "add") {
+        const nameIdx = args.indexOf("--name");
+        const requestedName = nameIdx >= 0 ? args[nameIdx + 1] : "";
+        if (requestedName.toLowerCase() === "clyde") {
+          return {
+            ok: false as const,
+            sure: true,
+            error: "Your Codex already has a tool named clyde, which this bot gets too. Pick another name with --name.",
+          };
+        }
+        addedCommand = args[3];
+        addedName = requestedName;
+        return { ok: true as const, result: { added: true } };
+      }
+      return { ok: false as const, sure: true, error: `unexpected: ${args.join(" ")}` };
+    };
+
+    // setupEngineerBot detects inherited-only/non-ready Clyde and automatically attaches slotted clyde-mcp as `orca_clyde`!
+    const res = await setupEngineerBot({ orca: fakeOrca, home }, "bgyy Engineer", { repo: "gewenyu99/bgyy" }, botsRoot);
+    assert.equal(res.clydeReady, true);
+    assert.equal(res.clydeAccess.via, "own");
+    assert.equal(addedName, "orca_clyde", "must pick orca_clyde when host inherits clyde");
+    assert.ok(addedCommand, "expected connectBotClyde to attach bridge");
+    assert.equal(addedCommand, `"${join(home.dir, "clyde-mcp")}" --slot ${wantSlot}`);
+    assert.match(res.text, /orca_clyde/, "setup summary must name orca_clyde when inherited clyde is also present");
+    assert.match(readFileSync(join(bgyyFolder, "SOUL.md"), "utf8"), /orca_clyde/, "generated SOUL.md must instruct bot to use orca_clyde over inherited host clyde");
+
+    // Re-running connectBotClyde now sees the active own clyde-mcp --slot entry under orca_clyde and is a no-op!
+    const again = await connectBotClyde(fakeOrca, home, "bgyy Engineer", "/fake/Orca", botsRoot);
+    assert.equal(again.attached, false);
+    assert.equal(again.alreadyConnected, true);
+
+    // When Orca refuses `bot tools add`, setupEngineerBot must surface the error instead of silently reporting ready (inherited)!
+    const failBotDir = join(botsRoot, "paperweight-engineer");
+    mkdirSync(failBotDir, { recursive: true });
+    writeFileSync(join(failBotDir, "bot.json"), JSON.stringify({ id: "a289f9f9-test", name: "Paperweight Engineer", agent: "codex" }));
+    const failingOrca = async (args: string[]) => {
+      if (args[0] === "bot" && args[1] === "list") {
+        return { ok: true as const, result: { bots: [{ id: "a289f9f9-test", name: "Paperweight Engineer", agent: "codex" }] } };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
+        return { ok: true as const, result: { agent: "codex", own: [], inherited: [{ name: "clyde" }], hostMcpServers: false, problems: {} } };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "add") {
+        return { ok: false as const, sure: true, error: "Orca tools storage read-only" };
+      }
+      return { ok: false as const, sure: true, error: `unexpected: ${args.join(" ")}` };
+    };
+    const failRes = await setupEngineerBot({ orca: failingOrca, home }, "Paperweight Engineer", { repo: "gewenyu99/paperweight" }, botsRoot);
+    assert.equal(failRes.clydeReady, false, "clydeReady must be false when dedicated slot bridge failed");
+    assert.match(failRes.connectError ?? "", /read-only/i);
+    assert.match(failRes.text, /dedicated slot bridge failed:.*read-only/i, "must surface bridge attach failure instead of silently claiming ready");
+    assert.doesNotMatch(failRes.text, /Clyde connection: ready \(inherited\)/);
+
+    // Broken / needs-signin inherited tool + connectError must report NOT READY (not "shared inherited tool only")!
+    const brokenInheritedOrca = async (args: string[]) => {
+      if (args[0] === "bot" && args[1] === "list") {
+        return { ok: true as const, result: { bots: [{ id: "a289f9f9-test", name: "Paperweight Engineer", agent: "codex" }] } };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
+        return { ok: true as const, result: { agent: "codex", own: [], inherited: [{ name: "clyde", signIn: { state: "signed-out" } }], hostMcpServers: false, problems: {} } };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "add") {
+        return { ok: false as const, sure: true, error: "Orca tools storage read-only" };
+      }
+      return { ok: false as const, sure: true, error: `unexpected: ${args.join(" ")}` };
+    };
+    const brokenInheritedRes = await setupEngineerBot({ orca: brokenInheritedOrca, home }, "Paperweight Engineer", { repo: "gewenyu99/paperweight" }, botsRoot);
+    assert.equal(brokenInheritedRes.clydeReady, false);
+    assert.match(brokenInheritedRes.text, /Clyde connection: NOT READY/);
+    assert.doesNotMatch(brokenInheritedRes.text, /shared inherited tool only/);
+
+    // Own needs-signin tool with NO inherited tool must still auto-wire slotted bridge!
+    const agyBotDir = join(botsRoot, "agy-bot");
+    mkdirSync(agyBotDir, { recursive: true });
+    writeFileSync(join(agyBotDir, "bot.json"), JSON.stringify({ id: "agy-own-broken-id", name: "Agy Bot", agent: "antigravity" }));
+    let agyAddedName = "";
+    let agyAddedCmd = "";
+    const agyOrca = async (args: string[]) => {
+      if (args[0] === "bot" && args[1] === "list") {
+        return { ok: true as const, result: { bots: [{ id: "agy-own-broken-id", name: "Agy Bot", agent: "antigravity" }] } };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
+        return {
+          ok: true as const,
+          result: {
+            agent: "antigravity",
+            own: [
+              { name: "orca_clyde", detail: "https://heyclyde.me/mcp", signIn: { state: "needs-signin" } },
+              ...(agyAddedCmd ? [{ name: agyAddedName, detail: agyAddedCmd }] : []),
+            ],
             inherited: [{ name: "clyde" }],
             hostMcpServers: false,
             problems: {},
@@ -302,23 +405,163 @@ test("connectBotClyde quotes wrapper paths with spaces, inspects Orca 1.4 own sc
         };
       }
       if (args[0] === "bot" && args[1] === "tools" && args[2] === "add") {
-        addedCommand = args[3];
+        agyAddedCmd = args[3];
+        agyAddedName = args[args.indexOf("--name") + 1];
         return { ok: true as const, result: { added: true } };
       }
       return { ok: false as const, sure: true, error: `unexpected: ${args.join(" ")}` };
     };
+    const agyRes = await setupEngineerBot({ orca: agyOrca, home }, "Agy Bot", { repo: "gewenyu99/heyclyde" }, botsRoot);
+    assert.equal(agyRes.clydeReady, true);
+    assert.equal(agyRes.clydeAccess.via, "own");
+    assert.equal(agyAddedName, "memory", "both clyde (inherited list) and orca_clyde (broken own) are taken, so picks memory");
+    assert.doesNotMatch(agyRes.text, /rather than inherited host clyde/, "Antigravity with hostMcpServers:false does not inherit host clyde");
 
-    // setupEngineerBot detects inherited-only/non-ready Clyde and automatically attaches slotted clyde-mcp with quoted path!
-    const res = await setupEngineerBot({ orca: fakeOrca, home }, "bgyy Engineer", { repo: "gewenyu99/bgyy" }, botsRoot);
-    assert.equal(res.clydeReady, true);
-    assert.equal(res.clydeAccess.via, "own");
-    assert.ok(addedCommand, "expected connectBotClyde to attach bridge");
-    assert.equal(addedCommand, `"${join(home.dir, "clyde-mcp")}" --slot ${wantSlot}`);
+    // If bot tools add succeeds but re-read still returns via:inherited, never print "own tool clyde ... rather than inherited host clyde"!
+    const staleRereadOrca = async (args: string[]) => {
+      if (args[0] === "bot" && args[1] === "list") {
+        return { ok: true as const, result: { bots: [{ id: "a289f9f9-test", name: "Paperweight Engineer", agent: "codex" }] } };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
+        return { ok: true as const, result: { agent: "codex", own: [], inherited: [{ name: "clyde" }], hostMcpServers: false, problems: {} } };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "add") {
+        return { ok: true as const, result: { added: true } };
+      }
+      return { ok: false as const, sure: true, error: `unexpected: ${args.join(" ")}` };
+    };
+    const staleRes = await setupEngineerBot({ orca: staleRereadOrca, home }, "Paperweight Engineer", { repo: "gewenyu99/paperweight" }, botsRoot);
+    assert.doesNotMatch(staleRes.text, /own tool clyde/i);
+    assert.equal(staleRes.clydeTool, undefined);
+    assert.equal(staleRes.clydeSlot, undefined);
+  } finally {
+    if (prevCfg === undefined) delete process.env.CLYDE_CONFIG_DIR;
+    else process.env.CLYDE_CONFIG_DIR = prevCfg;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
-    // Re-running connectBotClyde now sees the active own clyde-mcp --slot entry and is a no-op!
-    const again = await connectBotClyde(fakeOrca, home, "bgyy Engineer", "/fake/Orca", botsRoot);
-    assert.equal(again.attached, false);
-    assert.equal(again.alreadyConnected, true);
+test("connectBotClyde retries with orca_clyde if Orca reports a name collision on clyde even without inherited list", async () => {
+  const dir = tempDir("clyde-retry-name-");
+  try {
+    const botsRoot = join(dir, ".orca", "bots");
+    const botDir = join(botsRoot, "coach");
+    mkdirSync(botDir, { recursive: true });
+    writeFileSync(join(botDir, "bot.json"), JSON.stringify({ id: "coach-retry-id", name: "Interview Coach", agent: "codex" }));
+    const home = openHome(join(dir, "clyde-home"));
+    const triedNames: string[] = [];
+    const fakeOrca = async (args: string[]) => {
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
+        return { ok: true as const, result: { agent: "codex", own: [], inherited: [], hostMcpServers: false, problems: {} } };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "add") {
+        const idx = args.indexOf("--name");
+        const n = idx >= 0 ? args[idx + 1] : "";
+        triedNames.push(n);
+        if (n === "clyde") {
+          return { ok: false as const, sure: true, error: "Your Codex already has a tool named clyde, which this bot gets too. Pick another name with --name." };
+        }
+        return { ok: true as const, result: { added: true } };
+      }
+      return { ok: false as const, sure: true, error: `unexpected: ${args.join(" ")}` };
+    };
+    const res = await connectBotClyde(fakeOrca, home, "Interview Coach", "/fake/Orca", botsRoot);
+    assert.equal(res.attached, true);
+    assert.equal(res.toolName, "orca_clyde");
+    assert.equal(res.hasInheritedClyde, true, "inherited collision message must set hasInheritedClyde so caller prints tool guidance");
+    assert.deepEqual(triedNames, ["clyde", "orca_clyde"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("every fallback candidate matches guard/rules.ts, bots.ts, and hook regexes; activeClydeTool handles edge cases; bot.ts setup installs bridge from scratch", async () => {
+  const mainHookRegex = /(?:^|[_:.])(?:memory|clyde|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[_:.]+register_agent$/i;
+  const foldedHookRegex = /^(?:mcp[_:.]+)?(?:(?:claude_ai_|orca[_-])?(?:clyde(?:[_-][0-9a-f]{4,16})?|memory)|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[_:.]+register_agent$/i;
+  const guardCtx = { cwd: "/w", workspace: "/w", desk: "/home/me/.clyde/orca", read: () => null, bot: true };
+
+  const all = clydeToolCandidates({ own: [], inherited: [] }, "orca-bot-79aa552b78d04dfc");
+  assert.deepEqual(all, ["clyde", "orca_clyde", "memory", "orca_clyde_78d04dfc"]);
+  for (const candidate of all) {
+    assert.match(`mcp__${candidate}__register_agent`, foldedHookRegex, `candidate ${candidate} must satisfy #129 folded hook.js is_clyde_tool`);
+    if (["clyde", "orca_clyde", "memory"].includes(candidate)) {
+      assert.match(`mcp__${candidate}__register_agent`, mainHookRegex, `primary candidate ${candidate} must satisfy live main hook.js is_clyde_tool`);
+    }
+    for (const tool of ["register_agent", "remember", "post_quest", "ack_messages"]) {
+      assert.equal(judge(`mcp__${candidate}__${tool}`, {}, guardCtx), null, `guard must allow mcp__${candidate}__${tool}`);
+    }
+    const access = checkClydeAccess(
+      { ok: true, result: { agent: "codex", own: [{ name: candidate, detail: "/tmp/clyde-mcp --slot orca-bot-79aa552b78d04dfc" }], inherited: [], hostMcpServers: false, problems: {} } },
+      "Test Bot",
+      "codex",
+    );
+    assert.equal(access.state, "ready", `candidate ${candidate} must satisfy bots.ts checkClydeAccess`);
+  }
+  // Guard must still reject spoofed Clyde-like MCP server names!
+  assert.ok(judge("mcp__evil_clyde__send", {}, guardCtx) !== null);
+  assert.ok(judge("mcp__evil__clyde__send", {}, guardCtx) !== null);
+  assert.ok(judge("mcp__orca_clyde_evil__send", {}, guardCtx) !== null);
+
+  // Exhausting all 4 base candidates generates a fresh untaken hex-suffixed name that still passes all 3 checks.
+  const exhausted = clydeToolCandidates(
+    { own: all.map((name) => ({ name })), inherited: [] },
+    "orca-bot-79aa552b78d04dfc",
+  );
+  assert.equal(exhausted.length, 1);
+  assert.ok(!all.includes(exhausted[0]), "exhausted fallback must never repeat a taken name");
+  assert.match(`mcp__${exhausted[0]}__register_agent`, foldedHookRegex);
+  assert.equal(judge(`mcp__${exhausted[0]}__register_agent`, {}, guardCtx), null);
+
+  // activeClydeTool edge cases: problems[id], slot prefix boundary, --slot=, command+detail without args, unrecognized name.
+  assert.equal(activeClydeTool({ own: [{ id: "srv-1", name: "orca_clyde", detail: "/x/clyde-mcp --slot orca-bot-abc" }], problems: { "srv-1": "crashed" } }, "orca-bot-abc"), null);
+  assert.equal(activeClydeTool({ own: [{ name: "orca_clyde", detail: "/x/clyde-mcp --slot orca-bot-abcdef" }] }, "orca-bot-abc"), null, "slot prefix must not falsely match");
+  assert.equal(activeClydeTool({ own: [{ name: "orca_clyde", detail: "/x/clyde-mcp --slot=orca-bot-abc" }] }, "orca-bot-abc")?.name, "orca_clyde");
+  assert.equal(activeClydeTool({ own: [{ name: "orca_clyde", command: "/x/clyde-mcp", detail: "/x/clyde-mcp --slot orca-bot-abc" }] }, "orca-bot-abc")?.name, "orca_clyde");
+  assert.equal(activeClydeTool({ own: [{ name: "notes_bridge", detail: "/x/clyde-mcp --slot orca-bot-abc" }] }, "orca-bot-abc"), null, "unrecognized tool name must not count as active");
+  assert.equal(hasInheritedClydeTool({ agent: "antigravity", inherited: [{ name: "clyde" }], hostMcpServers: false }), false);
+  assert.equal(hasInheritedClydeTool({ agent: "codex", inherited: [{ name: "clyde", enabled: false }], hostMcpServers: false }), false);
+  assert.equal(hasInheritedClydeTool({ agent: "codex", inherited: [{ name: "clyde" }], hostMcpServers: false }), true);
+
+  // Verify bot.ts setup() copies mcp-bridge.ts into a fresh home.app (NO pre-called installBridge!) and wires Clyde bot with orca_clyde.
+  const dir = tempDir("clyde-coord-setup-");
+  const prevCfg = process.env.CLYDE_CONFIG_DIR;
+  try {
+    const botsRoot = join(dir, ".orca", "bots");
+    const clydeDir = join(botsRoot, "clyde");
+    mkdirSync(clydeDir, { recursive: true });
+    writeFileSync(join(clydeDir, "bot.json"), JSON.stringify({ id: "clyde-coord-uuid", name: "Clyde", agent: "claude" }));
+    const cfgDir = join(dir, "cfg");
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, "token"), "tok-coord\n");
+    process.env.CLYDE_CONFIG_DIR = cfgDir;
+    const home = openHome(join(dir, "clyde-home"));
+    // Deliberately copy only bot/SOUL.md and guard scripts, NOT core/mcp-bridge.ts, simulating an older home.app before #129.
+    const { installScripts } = await import("../core/home.ts");
+    const { dirname } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    installScripts(join(dirname(fileURLToPath(import.meta.url)), ".."), home.app);
+    rmSync(join(home.app, "core/mcp-bridge.ts"));
+    let wiredName = "";
+    let wiredCmd = "";
+    const fakeOrca = async (args: string[]) => {
+      if (args[0] === "bot" && args[1] === "set") return { ok: true as const, result: {} };
+      if (args[0] === "automations" && args[1] === "list") return { ok: true as const, result: { automations: [] } };
+      if (args[0] === "automations" && args[1] === "create") return { ok: true as const, result: { automation: { id: "a1" } } };
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "--bot") {
+        return { ok: true as const, result: { agent: "claude", own: [], inherited: [{ name: "clyde" }], hostMcpServers: false, problems: {} } };
+      }
+      if (args[0] === "bot" && args[1] === "tools" && args[2] === "add") {
+        wiredCmd = args[3];
+        wiredName = args[args.indexOf("--name") + 1];
+        return { ok: true as const, result: { added: true } };
+      }
+      return { ok: true as const, result: {} };
+    };
+    const msg = await setupClydeBot({ orca: fakeOrca, home }, "Clyde", botsRoot, process.execPath);
+    assert.equal(wiredName, "orca_clyde");
+    assert.match(wiredCmd, /clyde-mcp --slot orca-bot-/);
+    assert.match(msg, /Connected its own Clyde tool orca_clyde/);
+    assert.match(readFileSync(join(clydeDir, "SOUL.md"), "utf8"), /orca_clyde/);
   } finally {
     if (prevCfg === undefined) delete process.env.CLYDE_CONFIG_DIR;
     else process.env.CLYDE_CONFIG_DIR = prevCfg;

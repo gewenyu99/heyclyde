@@ -324,26 +324,120 @@ function ownToolEntries(toolsResult: any): any[] {
   return entries;
 }
 
-/** True only when the bot already has a working bot-owned Clyde connection: either our slotted `clyde-mcp --slot <slot>`
- * bridge or an active signed-in remote Clyde MCP tool. Ignores host-inherited, disabled, broken, or needs-signin entries. */
-function hasActiveClydeTool(toolsResult: any, slot: string): boolean {
+function inheritedToolEntries(toolsResult: any): any[] {
+  if (!toolsResult || typeof toolsResult !== "object") return [];
+  return Array.isArray(toolsResult.inherited) ? toolsResult.inherited : [];
+}
+
+function allToolNames(toolsResult: any): Set<string> {
+  const names = new Set<string>();
+  for (const item of [...ownToolEntries(toolsResult), ...inheritedToolEntries(toolsResult)]) {
+    if (!item || typeof item !== "object") continue;
+    const name = String(item.name ?? item.id ?? "").trim().toLowerCase();
+    if (name) names.add(name);
+  }
+  return names;
+}
+
+function isClydeToolName(name: string): boolean {
+  return /(^|[_:-])clyde($|[_:-])|^memory$/i.test(name.trim());
+}
+
+/** Strict name check for slotted bridges: accepted by bots.ts, guard/rules.ts, and #129 folded clyde-hook.sh. */
+function isSupportedBridgeToolName(name: string): boolean {
+  return /^(?:clyde|memory|orca_clyde(?:_[0-9a-f]{4,16})?|claude_ai_clyde|plugin_[a-z0-9-]*_?clyde)$/i.test(name.trim());
+}
+
+function isClydeUrlTarget(target: string): boolean {
+  const urls = target.match(/https?:\/\/[^\s'"()<>]+/gi) ?? [];
+  if (!urls.length) return false;
+  return urls.some((u) => {
+    try {
+      const parsed = new URL(u);
+      return parsed.protocol === "https:" && (parsed.hostname === "heyclyde.me" || parsed.hostname === "www.heyclyde.me") && /^\/mcp(?:\/|$)/i.test(parsed.pathname);
+    } catch {
+      return false;
+    }
+  });
+}
+
+function matchesSlottedBridgeTarget(target: string, slot: string): boolean {
+  if (!target.includes("clyde-mcp") || !slot) return false;
+  const escaped = slot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`--slot(?:=|\\s+)["']?${escaped}["']?(?:\\s|$)`, "i").test(target);
+}
+
+/** True when the bot actually inherits an active host Clyde MCP tool (e.g. host Codex or Claude Code configures `clyde`). */
+export function hasInheritedClydeTool(toolsResult: any): boolean {
+  const agent = String(toolsResult?.agent ?? "").trim().toLowerCase();
+  const inheritsHostMcp = !agent || agent === "claude" || agent === "codex" || toolsResult?.hostMcpServers === true;
+  if (!inheritsHostMcp) return false;
+  return inheritedToolEntries(toolsResult).some((item) => {
+    if (!item || typeof item !== "object") return false;
+    if (item.enabled === false || item.disabled === true) return false;
+    const targets = [item.detail, item.url, item.endpoint, item.command].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+    if (targets.some((t) => /https?:\/\//i.test(t))) return targets.some(isClydeUrlTarget);
+    const name = String(item.name ?? item.id ?? "").trim();
+    return isClydeToolName(name);
+  });
+}
+
+/** Ordered Clyde-recognized Orca tool names that avoid collisions with existing own or host-inherited tools.
+ * Primary names (`clyde`, `orca_clyde`, `memory`) satisfy `bots.ts`, `guard/rules.ts`, live `hook.js`, and `#129` folded `hook.js`;
+ * hex-suffixed fallbacks (`orca_clyde_<hex8>`) satisfy `bots.ts`, `guard/rules.ts`, and `#129` folded `hook.js` without ever repeating a taken name. */
+export function clydeToolCandidates(toolsResult: any, slot: string): string[] {
+  const taken = allToolNames(toolsResult);
+  const slotHex = (slot.match(/([0-9a-f]{8})$/i)?.[1] ?? sha256(slot || "bot").slice(0, 8)).toLowerCase();
+  const base = ["clyde", "orca_clyde", "memory", `orca_clyde_${slotHex}`];
+  const free = base.filter((n) => !taken.has(n.toLowerCase()));
+  if (free.length) return free;
+  for (let i = 2; i < 64; i++) {
+    const candidate = `orca_clyde_${sha256(`${slot || "bot"}:${i}`).slice(0, 8)}`;
+    if (!taken.has(candidate.toLowerCase())) return [candidate];
+  }
+  return [`orca_clyde_${sha256(`${slot || "bot"}:fallback`).slice(0, 12)}`];
+}
+
+export function pickClydeToolName(toolsResult: any, slot: string): string {
+  return clydeToolCandidates(toolsResult, slot)[0];
+}
+
+function isNameCollisionError(error: string): boolean {
+  return /already has a tool named|already exists|pick another name|name.*in use/i.test(error);
+}
+
+/** Returns the active bot-owned Clyde connection if present (either our slotted `clyde-mcp --slot <slot>` bridge under a
+ * Clyde-recognized name, or an active remote Clyde MCP tool). Ignores host-inherited, disabled, broken, or needs-signin entries. */
+export function activeClydeTool(toolsResult: any, slot: string): { name: string; kind: "slotted-bridge" | "oauth" } | null {
   const problems = toolsResult?.problems && typeof toolsResult.problems === "object" ? toolsResult.problems : {};
   for (const item of ownToolEntries(toolsResult)) {
     if (!item || typeof item !== "object") continue;
     if (item.enabled === false || item.disabled === true) continue;
-    const name = String(item.name ?? item.id ?? "").trim();
-    if (name && problems[name]) continue;
+    const rawName = typeof item.name === "string" ? item.name.trim() : "";
+    const rawId = typeof item.id === "string" ? item.id.trim() : "";
+    if ((rawName && problems[rawName]) || (rawId && problems[rawId])) continue;
     if (item.signIn && item.signIn.state && item.signIn.state !== "signed-in") continue;
-    const target = [item.command, item.detail, item.url, item.endpoint]
-      .find((v) => typeof v === "string" && v.trim().length > 0)?.trim() ?? "";
-    if (target.includes("clyde-mcp") && target.includes(`--slot ${slot}`)) return true;
-    if (/^https:\/\/(?:www\.)?heyclyde\.me\/mcp(?:\/|$)/i.test(target) && item.signIn?.state === "signed-in") return true;
+    const argsText = Array.isArray(item.args) ? item.args.map(String).join(" ") : "";
+    const commandWithArgs = typeof item.command === "string" && item.command.trim()
+      ? [item.command.trim(), argsText].filter(Boolean).join(" ")
+      : "";
+    const targets = [commandWithArgs, item.detail, item.url, item.endpoint]
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .map((v) => v.trim());
+    const name = rawName || rawId;
+    if (targets.some((t) => matchesSlottedBridgeTarget(t, slot)) && (!name || isSupportedBridgeToolName(name))) {
+      return { name: name || "clyde", kind: "slotted-bridge" };
+    }
+    if (targets.some(isClydeUrlTarget)) {
+      return { name: name || "clyde", kind: "oauth" };
+    }
   }
-  return false;
+  return null;
 }
 
 /** Attaches the shared Clyde stdio bridge to an Orca bot with its own pinned `--slot` and no extra sign-in or copied secrets.
- * Keeps `hostMcpServers: false` so the bot gets Clyde alone and none of the owner's other MCP servers. */
+ * Keeps `hostMcpServers: false` so the bot gets Clyde alone and none of the owner's other MCP servers, and automatically
+ * chooses `orca_clyde` (or a collision-free Clyde name) when the host app already provides an inherited `clyde` tool. */
 export async function connectBotClyde(
   orca: Orca,
   home: Home,
@@ -351,7 +445,7 @@ export async function connectBotClyde(
   runtime: string = RUNTIME,
   botsRoot: string = join(homedir(), ".orca/bots"),
   pluginDir: string = dirname(import.meta.dirname),
-): Promise<{ attached: boolean; alreadyConnected: boolean; slot: string; wrapper: string }> {
+): Promise<{ attached: boolean; alreadyConnected: boolean; slot: string; wrapper: string; toolName: string; hasInheritedClyde: boolean }> {
   const folder = findBotFolder(botName, botsRoot);
   const slot = detectBotSlot(folder, botsRoot);
   if (!slot) throw new Error(`Could not derive a Clyde bot slot for ${botName} (${folder}).`);
@@ -359,22 +453,43 @@ export async function connectBotClyde(
   const wrapper = installBridge(home, runtime, pluginDir);
   const existing = await orca(["bot", "tools", "--bot", botName]);
   if (!existing.ok) throw new Error(`orca bot tools: ${existing.error}`);
-  if (hasActiveClydeTool(existing.result, slot)) {
-    return { attached: false, alreadyConnected: true, slot, wrapper };
+  let hasInheritedClyde = hasInheritedClydeTool(existing.result);
+  const active = activeClydeTool(existing.result, slot);
+  if (active) {
+    return { attached: false, alreadyConnected: true, slot, wrapper, toolName: active.name, hasInheritedClyde };
   }
 
   const command = `${quoteCommandArg(wrapper)} --slot ${slot}`;
-  const added = await orca(["bot", "tools", "add", command, "--name", "clyde", "--bot", botName]);
-  if (!added.ok) throw new Error(`orca bot tools add: ${added.error}`);
-  return { attached: true, alreadyConnected: false, slot, wrapper };
+  const candidates = clydeToolCandidates(existing.result, slot);
+  let lastError = "";
+  for (let i = 0; i < candidates.length; i++) {
+    const toolName = candidates[i];
+    const added = await orca(["bot", "tools", "add", command, "--name", toolName, "--bot", botName]);
+    if (added.ok) {
+      return { attached: true, alreadyConnected: false, slot, wrapper, toolName, hasInheritedClyde };
+    }
+    lastError = added.error;
+    if (toolName.toLowerCase() === "clyde" && /already has a tool named clyde|which this bot gets too/i.test(lastError)) {
+      hasInheritedClyde = true;
+    }
+    if (!isNameCollisionError(lastError) || i === candidates.length - 1) {
+      throw new Error(`orca bot tools add: ${lastError}`);
+    }
+  }
+  throw new Error(`orca bot tools add: ${lastError || "no available tool name"}`);
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const argv = process.argv.slice(2);
   const connectIdx = argv.indexOf("--connect");
   if (connectIdx >= 0 && argv[connectIdx + 1]) {
-    const res = await connectBotClyde(orcaCli, openHome(), argv[connectIdx + 1]);
-    console.log(JSON.stringify(res));
+    try {
+      const res = await connectBotClyde(orcaCli, openHome(), argv[connectIdx + 1]);
+      console.log(JSON.stringify(res));
+    } catch (e) {
+      console.error(e instanceof Error ? e.message : String(e));
+      process.exit(1);
+    }
   } else {
     const slot = resolveSlotFromArgs(argv);
     const { done } = createBridge({ input: process.stdin, output: process.stdout, slot });
