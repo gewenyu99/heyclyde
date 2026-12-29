@@ -622,7 +622,9 @@ type Call = {
   session: string;
   /** The session id the call named, or null. Without one, no later call can be told to come from the same chat. */
   rawSession: string | null; client: string | null; slot: string; slotInvalid: boolean; agent: Profile | null; sessionRepo: string | null;
-  principal: string; physicalDevice: boolean; args: Record<string, any>; note: string; entitlement?: Verdict;
+  principal: string; physicalDevice: boolean;
+  /** Whether a recall may save its query and task (savesWords). */
+  keepWords: boolean; args: Record<string, any>; note: string; entitlement?: Verdict;
   /** What this caller may read: its R70 scope and its access groups (callerScope). */
   scope: AgentScope;
   sharedUnregistered: boolean;
@@ -971,7 +973,7 @@ function recallFilter(args: Record<string, unknown>): EntryFilter {
 const RUN: Record<string, (c: Call) => Promise<string>> = {
   register_agent: register,
   recall: (c) => service.recall(c.session, s(c.args.query), s(c.args.task), c.client, s(c.args.scope) || null, c.principal, nameOf(c),
-    c.args.depth ?? "packet", c.scope, recallFilter(c.args)),
+    c.args.depth ?? "packet", c.scope, recallFilter(c.args), c.keepWords),
   recall_more: (c) => service.recallMore(c.session, s(c.args.retrieval_id), { device: c.principal, agent: nameOf(c) }, c.scope),
   search_archive: (c) => {
     const query = s(c.args.query).trim();
@@ -1292,6 +1294,15 @@ async function card(c: Parameters<typeof cardData>[0]): Promise<{ _meta: Record<
   }
 }
 
+/** Whether a request came from a computer with a device token, not from an OAuth app like claude.ai. */
+const isComputer = (who: Principal) => who.role === "device" && !!who.device && !who.device.startsWith("oauth:");
+
+/** Whether a recall's query and task may be saved. The Paseo plugin sends the person's prompt as both, so on a metadata-only
+ * computer they are searched with and never written. Every version of it opens its session as paseo-<hash of the chat>. Other
+ * clients there word their own queries, and an OAuth app is "metadata" only because no hooks run in it (auth.ts). */
+const savesWords = (who: Principal, client: string | null) =>
+  !(isComputer(who) && who.hooks === "metadata" && /^paseo-/i.test(client ?? ""));
+
 const QUEST_TOOLS = new Set(["dispatch_quest", "move_quest", "start_quest", "restart_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
 
 /** `at` is the request's session as it was read. A tools/call may change it, so the next one in a batch reads it again. */
@@ -1422,7 +1433,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         let justRegistered: Profile | null = null;
         const text = await run({
           session: sid, rawSession: session, client: known.client, slot: known.slot, slotInvalid: known.slotInvalid, agent: known.agent, sessionRepo: known.sessionRepo,
-          principal, physicalDevice: who.role === "device" && !!who.device && !who.device.startsWith("oauth:"), args, note: installNote(who), entitlement: who.entitlement,
+          principal, physicalDevice: isComputer(who), keepWords: savesWords(who, known.client), args, note: installNote(who), entitlement: who.entitlement,
           scope: currentScope, sharedUnregistered, own: known.found, archive,
           onRegistered: (p) => { justRegistered = p; },
         });

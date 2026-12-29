@@ -440,6 +440,8 @@ Recalls, newest first. `q` is a substring of the query or the task. Each item ha
 
 `packet` is the exact text the agent read under the retrieval id. Recalls made before it was stored have null.
 
+A recall the Paseo plugin made on a metadata-only computer has `query` `""`, `task` null and `context.words` `"unsaved"`, since its words are the person's prompt. Its pages have the same `query` and `task`. No shadow set ranks it, and `recall_more` on it can't look for dormant or superseded entries, which it finds by the query.
+
 `parent_id` is set on a `recall_more` page (R29): the retrieval id it was called with, a recall or the page before it. A page has `depth` `deep`, the recall's arm, query, task and scope, no candidates, no rejected entries and no seq, since it doesn't tick the recall clock. A recall with depth `deep` has `depth` `deep` and no parent, and its `delivered` is the packet followed by the page. Every other recall has `depth` `packet`. The overview's `recalls` count leaves pages out.
 
 `exists` is false for an entry deleted since the recall. `superseded_by` and `current` are the entry's state now. The store keeps no history of it, so an entry superseded after the recall shows as superseded here.

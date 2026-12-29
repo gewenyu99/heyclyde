@@ -155,7 +155,7 @@ export async function recallsView(root) {
     rowLink: (r) => href('recall', r.id),
     cols: [
       { label: 'When', render: (r) => when(r.created_at) },
-      { label: 'Query', class: 'wide', render: (r) => [h('a', { href: href('recall', r.id) }, r.query),
+      { label: 'Query', class: 'wide', render: (r) => [h('a', { href: href('recall', r.id) }, r.query || 'Query not saved'),
         r.task && h('div', { class: 'muted small clip' }, r.task)] },
       { label: 'Arm', render: (r) => arm(r.arm) },
       { label: 'Client', class: 'nowrap', render: (r) => r.client || muted('unknown') },
@@ -225,7 +225,7 @@ export async function recallView(root, id, message = '') {
   const refresh = (msg) => recallView(root, id, msg).catch((err) => root.replaceChildren(failed(err, () => recallView(root, id))));
   fill(root,
     pageHead('Recall', h('a', { href: href('recalls') }, 'All recalls')),
-    h('blockquote', { class: 'query' }, r.query ?? ''),
+    r.query ? h('blockquote', { class: 'query' }, r.query) : note('This recall’s query was not saved.', 'empty'),
     r.task && h('p', null, h('span', { class: 'muted' }, 'Task: '), r.task),
     top,
     h('div', { class: 'grid-2' },

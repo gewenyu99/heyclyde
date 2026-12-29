@@ -149,6 +149,20 @@ test('R78 cards open inline and expanded', { skip: NO_CHROME }, () => {
   }
 })
 
+// Item 130: Paseo on a metadata-only computer saves no query, so its card has none to name.
+test('a recall card with no query names none', { skip: NO_CHROME }, () => {
+  const base = (FIXTURES.recall as any)._meta['clyde/card']
+  const frame = (id: string, card: Record<string, unknown>): Frame => ({ id, card: 'recall', html: cardHtml('recall'), theme: 'light', width: 640,
+    result: { content: [{ type: 'text', text: 'results' }], _meta: { 'clyde/card': { ...base, ...card } } } })
+  const report = run([frame('named', { query: 'deploys' }), frame('packet', { query: '' }), frame('more', { query: '', page: 'more' }), frame('empty', { query: '', items: [] })])
+  const text = (id: string) => report.frames[id].text as string
+  assert.ok(text('named').includes('3 memories for “deploys”'), text('named'))
+  assert.match(text('packet'), /3 memories(?! for)/)
+  assert.match(text('more'), /3 more memories(?! for)/)
+  assert.ok(text('empty').includes('Nothing in Clyde matches that yet.'), text('empty'))
+  for (const id of ['packet', 'more', 'empty']) assert.doesNotMatch(text(id), /“”|undefined|null/, id)
+})
+
 test('R67 multi-item cards cap at top three by default with a show-more button', { skip: NO_CHROME }, () => {
   const baseRecall = (FIXTURES.recall as any)._meta['clyde/card']
   const manyRecall = {

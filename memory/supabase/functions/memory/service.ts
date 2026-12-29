@@ -9,7 +9,7 @@ import { type Clocked, clocked, features, finalScore, relevanceOf } from "./feat
 import { runShadows } from "./shadow.ts";
 import { type Params, type ParamSet, paramSet } from "./params.ts";
 import { ARMS, fetchEntries, type Frontier, pack, type Ranked, redact as redactPrivate, renderEntry } from "./search.ts";
-import { closingLine, deepPool, DEPTHS, nextPage, PAGE_HEAD } from "./deep.ts";
+import { closingLine, deepPool, DEPTHS, nextPage, NOTHING_MORE, PAGE_HEAD } from "./deep.ts";
 import { getColdEntry } from "./archive.ts";
 import * as store from "./blobs.ts";
 import { agentFiles, maskedCopies } from "./masks.ts";
@@ -204,7 +204,10 @@ export function packetText(chunks: string[], lines: boolean, degraded: string | 
  * fails spends nothing, and an entry whose last chance a concurrent recall took is dropped from this packet. A scoped recall
  * serves its run's notes in the main list, and an HTTP recall (clyde-flow) has no way to give feedback or see a trial list.
  *
- * With depth "deep" (R29), the packet is followed by the page recall_more would give next, and the one row logs both. */
+ * With depth "deep" (R29), the packet is followed by the page recall_more would give next, and the one row logs both.
+ *
+ * Without `keepWords` the search is the same, but the query and task are never written: the row has "" and null for them, and
+ * context.words says why. No shadow ranks it either, since a shadow asks the judge again and caches answers by the request's hash. */
 function cleanFilter(raw?: EntryFilter): EntryFilter | undefined {
   if (!raw) return undefined;
   const out: EntryFilter = {};
@@ -237,18 +240,24 @@ function cleanFilter(raw?: EntryFilter): EntryFilter | undefined {
 
 export function recall(session: string, query: string, task = "", client: string | null = null,
   scope: string | null = null, principal = "anyone", agent: string = agentName(client), depth: unknown = "packet",
-  agentScope: AgentScope = null, entryFilter?: EntryFilter) {
+  agentScope: AgentScope = null, entryFilter?: EntryFilter, keepWords = true) {
   // The retrieval row logs what the recall spent at OpenAI and which unit it was, for the guardrails (R34), and where its time
   // went (R87).
-  return tallied((spent) => staged((times) => recallOnce(spent, times, session, query, task, client, scope, principal, agent, depth, agentScope, entryFilter)));
+  return tallied((spent) => staged((times) => recallOnce(spent, times, session, query, task, client, scope, principal, agent, depth, agentScope, entryFilter, keepWords)));
 }
+
+/** context.words of a recall whose query and task weren't saved. */
+const UNSAVED = "unsaved";
+/** How the last page of such a recall ends. recall_more finds dormant and replaced notes by the recall's words, and it has none. */
+export const UNSAVED_END =
+  "Nothing more from that recall. Its words weren't saved, so dormant and replaced notes weren't searched. To see them, call recall again with depth \"deep\".";
 
 // How cold this isolate is (R87): when it loaded, and whether it has finished a recall, which leaves its caches and connections open.
 const loaded = performance.now();
 let warm = false;
 
 async function recallOnce(spent: { tokens: number }, times: () => Record<string, number>, session: string, query: string, task: string, client: string | null,
-  scope: string | null, principal: string, agent: string, depth: unknown, agentScope: AgentScope = null, rawFilter?: EntryFilter) {
+  scope: string | null, principal: string, agent: string, depth: unknown, agentScope: AgentScope = null, rawFilter?: EntryFilter, keepWords = true) {
   if (scope && !SCOPE_RE.test(scope)) throw new Refused(`scope ${JSON.stringify(scope)} must look like run:<id>, or be left out.`);
   if (typeof depth !== "string" || !DEPTHS.includes(depth)) {
     throw new Refused(`depth must be "packet" (the default) or "deep" (the packet and the next page), not ${JSON.stringify(depth)}.`);
@@ -293,13 +302,14 @@ async function recallOnce(spent: { tokens: number }, times: () => Record<string,
     const context: Row = { param_set: set.id, c_now: cNow, candidates: logged, timing: { ...times(), before_write: beforeWrite, ...cold } };
     if (split) Object.assign(context, { judge_split: split, judge_items: judgeItems }, judgePassed === null ? {} : { judge_passed: judgePassed });
     if (entryFilter) context.filter = entryFilter;
+    if (!keepWords) context.words = UNSAVED;
     // Best-first spreading's frontier (R44), for recall_more to resume the same queue from.
     if (frontier?.length) context.frontier = frontier.map(([id, strength]) => ({ id, strength }));
     if (shown.length) context.trial = shown.map((id) => ({ id, chance: TRIAL_CHANCES - left.get(id)! }));
     if (weakShown.length) context.weak = weakShown;
     await tx`insert into memory.retrieval (id, mcp_session, arm, query, task, scope, candidates, delivered, rejected, on_trial, latency_ms,
         degraded, packet, param_set, propensity, seq, context, depth, openai_tokens, unit_hash)
-      values (${rid}, ${session}, ${set.arm}, ${query}, ${task || null}, ${scope || null},
+      values (${rid}, ${session}, ${set.arm}, ${keepWords ? query : ""}, ${keepWords ? task || null : null}, ${scope || null},
         ${tx.json(ranked.map(([id, score]: Ranked) => ({ id, score })))}, ${tx.json(delivered)}, ${tx.json(rejected)}, ${tx.json(shown)},
         ${Math.round(performance.now() - started)}, ${degraded}, ${text}, ${set.id}, ${propensity}, ${seq},
         ${tx.json(context)}, ${depth}, ${spent.tokens}, ${unitHash})`;
@@ -307,7 +317,7 @@ async function recallOnce(spent: { tokens: number }, times: () => Record<string,
   });
   // Shadow sets (R34) rank the same request after the response is out, as of the same clock reading. They never tick the
   // clock and never change this packet.
-  later(() => runShadows({ retrieval: rid, query, task, scope, cNow, set: set.id, judgments: underVersion(judgments, judgeVersion), judgeVersion, viewer, agentScope, entryFilter }));
+  if (keepWords) later(() => runShadows({ retrieval: rid, query, task, scope, cNow, set: set.id, judgments: underVersion(judgments, judgeVersion), judgeVersion, viewer, agentScope, entryFilter }));
   warm = true;
   return `retrieval ${rid}\n\n${text}`;
 }
@@ -352,7 +362,9 @@ export async function recallMore(session: string, retrievalId: string, viewer: V
   const rid = crypto.randomUUID();
   const head = degraded ? `Degraded: ${degraded}; results are keyword-only.\n\n` : "";
   const body = page.chunks.length ? page.chunks.join("\n\n") + "\n\n" : "";
-  const text = `${head}${PAGE_HEAD}\n\n${body}${closingLine(page, rid, set.params)}` + (page.delivered.length ? `\n${feedbackFooter(rid)}` : "");
+  const closing = closingLine(page, rid, set.params);
+  const end = root.context?.words === UNSAVED && closing === NOTHING_MORE ? UNSAVED_END : closing;
+  const text = `${head}${PAGE_HEAD}\n\n${body}${end}` + (page.delivered.length ? `\n${feedbackFooter(rid)}` : "");
   await sql`insert into memory.retrieval (id, mcp_session, arm, query, task, scope, candidates, delivered, rejected, on_trial, latency_ms,
       degraded, packet, param_set, propensity, seq, context, parent_id, depth)
     values (${rid}, ${session}, ${root.arm}, ${root.query}, ${root.task}, ${root.scope},
