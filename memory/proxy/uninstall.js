@@ -630,7 +630,7 @@ def rules():
 # go first. install-prior.json goes last, so a run cut short can still put the settings back.
 FILES = ("memory-hook", "clyde-hook.sh", "clyde-gate.sh", "clyde-guard.sh", "gemini-hook", "token", "url", "computer", "device",
     "device-id", "hooks", "claude-mode", "codex-retrust", "signing-pub.pem", "update-failed", "update.log")
-HALF = re.compile(r"\\.(?:memory-hook|signing-pub|clyde-hook\\.sh|clyde-gate\\.sh|install-prior)\\.\\w{6}|\\.install-prior\\.json\\.\\w{8}")
+HALF = re.compile(r"\\.(?:memory-hook|signing-pub|clyde-hook\\.sh|clyde-gate\\.sh|install-prior)\\.\\w{6}|\\.(?:install-prior\\.json|clyde-hook\\.sh)\\.\\w{8}")
 FETCHED = ("manifest", "manifest.sig", "manifest.b64", "install.sh", "memory-hook", "claude-settings.json", "codex-hooks.json",
     "signing-pub.pem", "gemini-hook", "gemini-hooks.json", "gemini-extension.json", "antigravity-mcp.json", "clyde-hook.sh",
     "clyde-gate.sh", "clyde-rule.md", "antigravity-hooks.json")
@@ -677,16 +677,23 @@ exit 0
 """
 
 def quiet_hook():
-    """clyde-hook.sh made to do nothing, when there is one and an app may still run it. True when it stays."""
+    """clyde-hook.sh made to do nothing, when there is one and an app may still run it. True when it stays. A new file takes its
+    name, so when it is a link, the link goes and the file it named is not touched."""
     path = DIR / "clyde-hook.sh"
-    if not stuck or not path.exists():
+    if not stuck or not os.path.lexists(path):
         return False
     try:
-        was = read(path)
-        if was != QUIET and not swap(path, was, QUIET):
-            raise OSError(errno.EBUSY, "it kept changing while this ran")
+        fd, tmp = tempfile.mkstemp(dir=DIR, prefix=".clyde-hook.sh.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(QUIET)
+            os.chmod(tmp, 0o700)
+            os.replace(tmp, path)
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
         told.append(f"{show(path)} stays, but does nothing now, since {', '.join(map(show, stuck))} may still run it. The next run deletes it, once that file can be changed.")
-    except (Leave, OSError):
+    except OSError:
         told.append(f"{show(path)} stays as it is, since {', '.join(map(show, stuck))} may still run it.")
     return True
 

@@ -607,6 +607,44 @@ test("breaker P3-1, P3-2: a config that can't be written keeps a clyde-hook.sh t
   assert.deepEqual(tree(c.h, false), { '.claude': 'dir ', '.claude/CLAUDE.md': 'file  # Mine\n' })
 })
 
+for (const mode of [0o755, 0o555]) {
+  test(`breaker P3-1: a clyde-hook.sh that is a link to a ${mode & 0o200 ? 'writable' : 'read-only'} file is replaced, and the file it named is untouched`, async () => {
+    const c = home()
+    await install(c)
+    const dir = join(c.h, '.config/memory'), hook = join(dir, 'clyde-hook.sh'), target = join(c.h, 'dotfiles/clyde-hook.sh'), key = join(dir, 'signing-key.pem')
+    put(c.h, 'dotfiles/clyde-hook.sh', readFileSync(hook, 'utf8'))
+    chmodSync(target, mode)
+    rmSync(hook)
+    symlinkSync(target, hook)
+    writeFileSync(key, 'not a real key\n', { mode: 0o600 })
+    const look = (f: string) => { const st = statSync(f); return [st.ino, st.mtimeMs, st.mode, readFileSync(f, 'utf8')] }
+    const was = [look(target), look(key)]
+    const payload = '{"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}'
+    const call = (event: string) => run('sh', ['-c', `~/.config/memory/clyde-hook.sh claude ${event}`], c, {}, payload)
+    chmodSync(join(c.h, '.claude'), 0o555)
+    // Its folder too, or a new file could still take its place.
+    chmodSync(join(c.h, 'dotfiles'), mode)
+    try {
+      const r = await run('sh', [], c, {}, UNINSTALL_SH)
+      assert.equal(r.status, 1, r.stderr)
+      assert.deepEqual([look(target), look(key)], was)
+      assert.ok(lstatSync(hook).isFile(), 'the link itself was replaced')
+      assert.equal(statSync(hook).mode & 0o777, 0o700)
+      for (const event of ['SessionStart', 'PreToolUse']) {
+        const { status, stdout, stderr } = await call(event)
+        assert.deepEqual([status, stdout, stderr], [0, '', ''], event)
+      }
+      assert.deepEqual(readdirSync(dir).sort(), ['clyde-hook.sh', 'install-prior.json', 'signing-key.pem'])
+      chmodSync(join(c.h, '.claude'), 0o755)
+      await uninstall(c)
+      assert.deepEqual(readdirSync(dir), ['signing-key.pem'])
+      assert.deepEqual([look(target), look(key)], was)
+    } finally {
+      for (const d of ['.claude', 'dotfiles']) if (existsSync(join(c.h, d))) chmodSync(join(c.h, d), 0o755)
+    }
+  })
+}
+
 test('breaker P3-3: the markers count only at the start of a line, not in a sentence about them', async () => {
   const prose = '# Notes\n\nClyde writes between <!-- clyde:begin --> and <!-- clyde:end --> in this file.\n<!-- clyde:begin --> to <!-- clyde:end --> is its part.\n'
   const c = home({ '.claude/CLAUDE.md': prose })
@@ -638,6 +676,9 @@ async function heldAt(c: Home, file: string, then: (pid: number) => void | Promi
       try { writer = openSync(join(c.h, file), constants.O_WRONLY | constants.O_NONBLOCK); return true } catch { return false }
     }, 20_000, `the uninstaller to read ${file}`)
     await then(child.pid!)
+    // The pipe ends now, as a real file would. A signal that came just before Python went to wait on it is seen only after that.
+    closeSync(writer)
+    writer = -1
     const end = await Promise.race([exited, new Promise<never>((_, no) => setTimeout(() => no(new Error('the uninstaller did not stop')), 10_000).unref())])
     return { ...end, stdout, stderr }
   } finally {
