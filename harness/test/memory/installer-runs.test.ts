@@ -526,6 +526,19 @@ test("a comment in Gemini CLI's settings is fine when nothing there is Clyde's",
   assert.ok(existsSync(join(home, '.gemini/extensions/clyde/gemini-extension.json')))
 }))
 
+test("item 138: Gemini CLI settings with comments and a hook that only sounds like Clyde's don't stop the setup, and a real one still does", () => withFake(async (fake) => {
+  const settings = (command: string) => `{\n  // memory-hook, for my notes\n  "hooks": { "AfterAgent": [{ "hooks": [{ "type": "command", "command": ${JSON.stringify(command)} }] }] }\n}\n`
+  for (const [command, code] of [['~/bin/obsidian-memory-hook', 0], ['python3 ~/.gemini/hooks/memory-hook.py', 0], ['~/.config/memory/memory-hook Stop', 1], ['"$HOME"/.config/memory/memory-hook Stop', 1]] as const) {
+    const home = temp(), text = settings(command)
+    put(home, '.gemini/settings.json', text)
+    const r = await run(home, fake.url)
+    assert.equal(r.code, code, r.out)
+    assert.equal(read(home, '.gemini/settings.json'), text)
+    assert.equal(existsSync(join(home, '.gemini/extensions/clyde/gemini-extension.json')), code === 0, command)
+    if (code) assert.match(r.out, /has an old Clyde entry to remove, so it was left as it was/)
+  }
+}))
+
 test('it ends with the privacy mode, and tells the server the same one', () => withFake(async (fake) => {
   const mode = (r: Ran) => { assert.equal(r.code, 0, r.out); return /^Privacy mode: (\w+)\./m.exec(r.out.trim().split('\n').at(-1)!)?.[1] }
   const plainHome = temp()

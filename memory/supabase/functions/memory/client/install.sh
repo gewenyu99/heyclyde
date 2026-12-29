@@ -6,9 +6,9 @@
 # email, opened on any device. The link's page asks for the code shown here, and then this computer gets a token of its own,
 # named after it (or MEMORY_DEVICE). MEMORY_EMAIL
 # names the email, so the installer asks nothing. On a work computer, set MEMORY_HOOKS=metadata so Clyde keeps no prompts or
-# tool output from its hooks. Rerun it any time: it replaces only its own entries (the old memory and kb ones too), keeps
-# the user's own, and a rerun on a computer that is already set up changes nothing. It checks for what it needs first, and
-# writes nothing until the sign-in is done.
+# tool output from its hooks. Rerun it any time: it replaces only its own entries (the old memory and kb ones too, each known
+# by the path or address it runs, never by its name alone), keeps the user's own, and a rerun on a computer that is already set
+# up changes nothing. It checks for what it needs first, and writes nothing until the sign-in is done.
 #
 # What it leaves, in each app it finds:
 #   - an MCP server named "clyde" at https://heyclyde.me/mcp, and no "memory" or "kb" one. Claude Code and Codex get the
@@ -18,20 +18,22 @@
 #     saved in ~/.config/memory/claude-mode, so a plain rerun keeps it.
 #   - ~/.config/memory/clyde-hook.sh, and its entries merged into the app's hook config: the recall nudge, the gate (every
 #     tool but register_agent or recall is refused while one is owed) and the guard (writes to the app's own memory files are
-#     refused). Older memory-hook, kb-hook, gemini-hook, clyde-gate and clyde-guard entries go.
+#     refused). Older entries go when they run memory-hook, gemini-hook, clyde-gate.sh or clyde-guard.sh from ~/.config/memory,
+#     ~/.config/kb/kb-hook, or curl on Clyde's own /messages/codex. A user's own hook with a name like those stays.
 #   - the app's own memory off: Claude Code's autoMemoryEnabled false, Codex's [features] memories = false. What those said
 #     before is saved once in ~/.config/memory/install-prior.json, with the files that weren't there yet, so
 #     `curl -fsSL https://heyclyde.me/uninstall | sh` can put them back. No rerun or update changes what it already says.
 #   - the Clyde rule in ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md and ~/.gemini/GEMINI.md, between clyde:begin and clyde:end
-#     markers, so a rerun replaces it instead of adding it twice. An older "## Clyde" section with the old rule goes.
+#     markers that each start a line, so a rerun replaces it instead of adding it twice. In an older "## Clyde" section with no
+#     markers, the lines of the old rule go and anything else stays.
 # ~/.config/memory/computer is this computer's own id, so a new sign-in keeps its name, which is in ~/.config/memory/device.
 # The token lands in ~/.config/memory/token, ~/.claude.json and ~/.codex/config.toml, all readable by you only.
 #
 # It also saves Clyde's public signing key to ~/.config/memory/signing-pub.pem and installs memory-hook, the updater. When the
 # server says a newer client is out, clyde-hook.sh starts `memory-hook --update`, which installs only files signed by that
 # key (R31) and runs `install.sh --update` beside them. That asks nothing and keeps the token: it replaces the scripts and
-# merges the hook configs, only for the apps that already have Clyde's hooks. It reads the server from
-# ~/.config/memory/url only, and only over https.
+# merges the hook configs, only for the apps that already run one of Clyde's hooks or have its Gemini CLI extension. It
+# reads the server from ~/.config/memory/url only, and only over https.
 set -eu
 DIR=$HOME/.config/memory
 if [ "${1:-}" = --update ]; then UPDATE=1; else UPDATE=; fi
@@ -289,7 +291,8 @@ put_scripts() {
     { [ ! -e "$DIR/clyde-gate.sh" ] || put "$HERE/clyde-gate.sh" "$DIR/clyde-gate.sh" 700; }
 }
 
-# The Python the merges share: our entries, told apart from the user's by the script they run, and a file written whole.
+# The Python the merges share: our entries, told apart from the user's by the path of the script they run, and a file written
+# whole.
 PYLIB='
 import json, os, re, sys, tempfile
 from pathlib import Path
@@ -297,7 +300,13 @@ from pathlib import Path
 # What goes wrong is one line, not a traceback.
 sys.excepthook = lambda kind, e, tb: print(f"{kind.__name__}: {e}", file=sys.stderr)
 
-OURS = re.compile(r"memory-hook|kb-hook|gemini-hook|clyde-hook|clyde-gate|clyde-guard|curl[^\n]*/messages/codex")
+HOME = Path.home()
+# A hook is ours when it runs one of our scripts from where this installer puts them, now or before, in this home folder, or curls
+# our own server. One of the user\x27s can have a name like memory-hook too, so a name alone says nothing. The uninstaller
+# (memory/proxy/uninstall.js) has the same rule, to the letter.
+OURS = re.compile(r"(?:~|\$HOME|\$\{HOME\}|" + "|".join(re.escape(h) for h in sorted({str(HOME), os.path.realpath(HOME)})) + r")[\x22\x27]?/+\.config/+"
+    r"(?:memory/+(?:memory-hook|gemini-hook|clyde-hook\.sh|clyde-gate\.sh|clyde-guard\.sh)|kb/+kb-hook)(?![\w.-])"
+    r"|curl[^\n]*https?://(?:(?:[\w-]+\.)*heyclyde\.me|wlhlncmgjqyidosunugv\.supabase\.co/functions/v1/memory)/messages/codex")
 # An MCP server that points at Clyde. Another product can have one named memory or kb, which is left alone.
 CLYDE = re.compile(r"https?://([\w-]+\.)*heyclyde\.me(?![\w.-])|/functions/v1/memory(?![\w-])")
 
@@ -306,6 +315,28 @@ def clydes(server):
 
 def ours(h):
     return isinstance(h, dict) and bool(OURS.search(str(h.get("command", ""))))
+
+def runs(node):
+    """Whether any hook in this parsed config, however deep, is ours."""
+    todo = [node]
+    while todo:
+        n = todo.pop()
+        if ours(n):
+            return True
+        todo.extend(n.values() if isinstance(n, dict) else n if isinstance(n, list) else ())
+    return False
+
+def plain(text):
+    """JSON text as its strings read, so a quoted path or an accent in it is the one the shell sees."""
+    text = re.sub(r"\\(?:u([0-9a-fA-F]{4})|(.))", lambda m: chr(int(m[1], 16)) if m[1] else {"n": "\n", "t": "\t"}.get(m[2], m[2]), text)
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+def runs_clyde(text):
+    """Whether a hook config\x27s text has a hook of ours, as well as can be told when it is not valid JSON."""
+    try:
+        return runs(json.loads(text))
+    except (ValueError, RecursionError):
+        return bool(OURS.search(plain(text)))
 
 def mine(g):
     """A group made of nothing but our entries, or one of our flat handlers (Antigravity)."""
@@ -416,6 +447,21 @@ def remember(app, was):
         have.update(new)
         write(PRIOR, dump(doc))
 
+def table(path):
+    """The JSON object in a file, or an empty one."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+def clydes_extension(ext, name, mcp):
+    """Whether a Gemini CLI extension folder is the one we make under that name: its own server of that name points at Clyde."""
+    was = table(ext / "gemini-extension.json")
+    servers = was.get("mcpServers")
+    server = servers.get(name) if isinstance(servers, dict) else None
+    return was.get("name") == name and bool(server) and (clydes(server) or mcp in json.dumps(server))
+
 CLYDE_URLS = ("https://heyclyde.me/mcp", "https://memory.heyclyde.me/mcp")
 
 def oauth_mcp(mcp, current, token_files):
@@ -461,7 +507,7 @@ if settled(doc.get("hooks"), want) and not any(event in doc for event in want) a
     sys.exit(0)
 # A setting that already says what ours does, beside our own hooks, may be from an earlier install, so nobody can say whose it
 # is and it is not saved as the user\x27s.
-wired = bool(OURS.search(json.dumps(doc.get("hooks"))))
+wired = runs(doc.get("hooks"))
 was = {k: {"had_key": True, "value": doc[k]} if k in doc else {"had_key": False} for k, v in extra.items() if not (wired and doc.get(k) == v)}
 clean(doc, want)  # an old installer left Codex groups at the top level, where Codex never looks
 hooks = doc.setdefault("hooks", {})
@@ -486,7 +532,7 @@ doc = load(path)
 if not isinstance(doc, dict):
     sys.exit(f"{path} is not a JSON object")
 for name in list(doc):
-    if isinstance(doc[name], dict):
+    if isinstance(doc[name], dict) and doc[name]:
         clean(doc[name], list(doc[name]))
         if not doc[name]:
             del doc[name]
@@ -498,23 +544,48 @@ print("changed" if write(path, dump(doc)) else "unchanged")
 ' "$1" "$2"
 }
 
-# The Clyde rule in an app's rule file, between markers. An older "## Clyde" section that carries the old rule goes.
+# The Clyde rule in an app's rule file, between markers. A marker counts only at the start of a line, as the uninstaller has it:
+# one inside a sentence is someone writing about them. In a "## Clyde" section with no markers, only lines that a release of
+# Clyde wrote go, word for word, and the heading goes when nothing else is under it.
 put_rule() {
   python3 -c "$PYLIB"'
 path, rule = Path(sys.argv[1]).expanduser(), Path(sys.argv[2]).read_text().strip()
 BEGIN, END = "<!-- clyde:begin -->", "<!-- clyde:end -->"
-block = f"{BEGIN}\n## Clyde\n\n{rule}\n{END}\n"
-text = read(path)
-if BEGIN in text and END in text and text.index(BEGIN) < text.index(END):
-    a, b = text.index(BEGIN), text.index(END) + len(END)
-    rest = text[b:]
-    text = text[:a] + block + (rest[1:] if rest.startswith("\n") else rest)
+OLD = {*rule.split("\n"),
+    "Use Clyde MCP tools for shared memory across sessions and apps:",
+    "- Once per session, call register_agent.",
+    "- Never use this app\x27s built-in memory or its memory files. Before replying, save new decisions and results, including preferences and corrections, with Clyde remember. Include evidence and keep each note under 500 characters. Never store secrets.",
+    "- Call Clyde recall before acting when the request changes scope or you need information that memory could supply, even after a recent recall. Skip it only when the same task continues unchanged. Call feedback on what helped. Skip Clyde inside subagents."} - {""}
+
+def unrule(m):
+    """An unmarked section without the old rule in it."""
+    kept, cut = [], False
+    for line in m[0].splitlines(keepends=True):
+        if line.strip() in OLD:
+            cut = True
+        elif not (cut and not line.strip() and not kept[-1].strip()):  # the blank line after what went, if one is above it too
+            kept.append(line)
+            cut = False
+    if len(kept) == len(m[0].splitlines()):
+        return m[0]
+    return "".join(kept) if any(line.strip() for line in kept[1:]) else ""
+
+read(path)  # says so when it is not text
+was = ""
+if path.exists():
+    with open(path, encoding="utf-8", newline="") as f:  # line ends as they are
+        was = f.read()
+eol = "\r\n" if "\r\n" in was else "\n"
+block = f"{BEGIN}\n## Clyde\n\n{rule}\n{END}\n".replace("\n", eol)
+start = "^" + re.escape(BEGIN) + r"[ \t]*\r?$"
+marked = re.search(start + "(?:(?!" + start + ").)*?^" + re.escape(END) + r"(?:\r?\n)?", was, re.S | re.M)
+if marked:
+    text = was[:marked.start()] + block + was[marked.end():]
 else:
-    old = re.compile(r"(?ms)^## Clyde[ \t]*\n(?:(?!^#{1,2} ).)*")
-    text = old.sub(lambda m: "" if "Clyde MCP tools" in m.group(0) or "Clyde is your only memory" in m.group(0) else m.group(0), text)
-    text = text.rstrip("\n")
-    text = (text + "\n\n" if text else "") + block
-write(path, text, 0o644)
+    text = re.sub(r"(?ms)^## Clyde[ \t]*\r?\n(?:(?!^#{1,2} ).)*", unrule, was).rstrip("\r\n")
+    text = (text + eol * 2 if text else "") + block
+if text != was:
+    write(path, text, 0o644)
 ' "$1" "$HERE/clyde-rule.md"
 }
 
@@ -533,24 +604,31 @@ fetch_newer() {
 
 replaced() { echo "$1: replaced a server named clyde that wasn't Clyde's."; }
 
-GEMINI_EXT=$HOME/.gemini/extensions/clyde
 # Gemini CLI: the clyde extension, which is all ours (its manifest, with the MCP server Gemini CLI signs in to through OAuth,
 # and its hooks). Clyde's old memory extension goes, and so do our hooks and servers in ~/.gemini/settings.json, so nothing
-# runs twice.
+# runs twice. A user's own extension can be named clyde or memory too: theirs named clyde, or a link of that name, stops the setup
+# before anything changes, with status 3, and theirs named memory loses only a hook of ours.
 put_gemini() {
   python3 -c "$PYLIB"'
 home, mcp, here = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+ext = home / ".gemini/extensions/clyde"
+old = home / ".gemini/extensions/memory"
+if ext.is_symlink():
+    print("is a link")
+    sys.exit(3)
+# A folder with neither file in it is no extension, so there is nothing of theirs to write over.
+if not clydes_extension(ext, "clyde", mcp) and any(os.path.lexists(ext / f) for f in ("gemini-extension.json", "hooks/hooks.json")):
+    print("is not the one Clyde makes")
+    sys.exit(3)
 settings = home / ".gemini/settings.json"
 # Gemini CLI allows comments there, which a rewrite would lose. A file with nothing of ours in it needs no change anyway.
 raw = settings.read_text(errors="replace") if settings.exists() else ""
 try:
     doc = json.loads(raw) if raw.strip() else None
 except ValueError:
-    if CLYDE.search(raw) or OURS.search(raw):
+    if CLYDE.search(raw) or runs_clyde(raw):
         sys.exit(f"{settings} has comments or is not valid JSON, and has an old Clyde entry to remove, so it was left as it was.")
     doc = None
-ext = home / ".gemini/extensions/clyde"
-old = home / ".gemini/extensions/memory"
 cur = []
 for p, k in ((ext / "gemini-extension.json", "clyde"), (old / "gemini-extension.json", "memory")):
     try:
@@ -562,16 +640,46 @@ manifest = json.loads((here / "gemini-extension.json").read_text())
 for server in manifest.get("mcpServers", {}).values():
     server["httpUrl"] = mcp
 write(ext / "gemini-extension.json", dump(manifest), 0o644)
-write(ext / "hooks/hooks.json", (here / "gemini-hooks.json").read_text(), 0o644)
-try:
-    was = json.loads((old / "gemini-extension.json").read_text())
-    runs = old / "hooks/hooks.json"
-    if was.get("name") == "memory" and (clydes(was) or runs.exists() and OURS.search(runs.read_text())):
-        import shutil
-        shutil.rmtree(old)
-except (OSError, ValueError):
-    pass
+
+def without_ours(path):
+    """That hooks.json minus our hooks, and minus hooks when that is then empty."""
+    left = table(path)
+    if isinstance(left.get("hooks"), dict):
+        clean(left["hooks"], list(left["hooks"]))
+        if not left["hooks"]:
+            del left["hooks"]
+    return left
+
+# A hook the user added to our extension stays, before ours.
+text = (here / "gemini-hooks.json").read_text()
+theirs = without_ours(ext / "hooks/hooks.json")
+if theirs:
+    hooks = theirs.setdefault("hooks", {})
+    if isinstance(hooks, dict):
+        for event, groups in json.loads(text)["hooks"].items():
+            hooks[event] = (hooks[event] if isinstance(hooks.get(event), list) else []) + groups
+        text = dump(theirs)
+write(ext / "hooks/hooks.json", text, 0o644)
+
+# The old extension goes file by file, so whatever else is in its folder stays. One that is not ours, or that is a link or came
+# with Gemini CLI itself, loses only our hooks.
+manifest, hooks = old / "gemini-extension.json", old / "hooks/hooks.json"
+whole = clydes_extension(old, "memory", mcp) and not old.is_symlink() and not any(
+    os.path.lexists(old / f) for f in (".gemini-extension-install.json", ".git"))
+left = without_ours(hooks)
+if whole and hooks.exists() and not left and (table(hooks) or read(hooks).strip() in ("", "{}")):
+    hooks.unlink()
+elif runs(table(hooks)):
+    write(hooks, dump(left))
+if whole:
+    manifest.unlink()
+    for folder in (old / "hooks", old):
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
 if isinstance(doc, dict):
+    before = dump(doc)
     if isinstance(doc.get("hooks"), dict):
         clean(doc["hooks"], list(doc["hooks"]))
         if not doc["hooks"]:
@@ -582,7 +690,8 @@ if isinstance(doc, dict):
             s = servers.get(name)
             if isinstance(s, dict) and clydes(s):
                 del servers[name]
-    write(settings, dump(doc))
+    if dump(doc) != before:
+        write(settings, dump(doc))
 ' "$HOME" "$MCP_URL" "$HERE"
 }
 
@@ -663,6 +772,28 @@ if [ -z "$UPDATE" ]; then
     die "Clyde's files couldn't be written to $DIR. Check that folder, then $AGAIN"
 fi
 
+# with_clyde: which apps a self-update may touch, by the same rules the merges use: the ones whose hook config runs a hook of ours,
+# and Gemini CLI when it has our extension or our old one. A config that won't parse counts when its text names a hook of ours, so
+# its merge says what is wrong with it.
+with_clyde() {
+  python3 -c "$PYLIB"'
+def has(name):
+    try:
+        return runs_clyde((HOME / name).read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+extensions = HOME / ".gemini/extensions"
+for app, here in (
+    ("claude", has(".claude/settings.json")),
+    ("codex", has(".codex/hooks.json")),
+    ("gemini", any(clydes_extension(extensions / n, n, sys.argv[1]) for n in ("clyde", "memory")) or has(".gemini/extensions/memory/hooks/hooks.json")),
+    ("antigravity", has(".gemini/config/hooks.json")),
+):
+    if here:
+        print(app)
+' "$MCP_URL"
+}
+
 # A self-update stops here. Each app's hook config is merged on its own, so a file that won't parse stops only that app's,
 # and its file is left exactly as it was. Then the key, and memory-hook last, since its new version stamp is what says the
 # update is done. Codex re-trusts hooks it has seen change, so a changed hooks.json leaves a note for the hook to print once.
@@ -672,21 +803,23 @@ if [ -n "$UPDATE" ]; then
   # Without the newer files there is nothing whole to install, so memory-hook stays as it is and the next call tries again.
   fetch_newer || { echo "install.sh --update: the files this release adds didn't verify." >&2; exit 1; }
   put_scripts || failed=1
-  if grep -qs 'memory-hook\|clyde-hook\|clyde-gate' "$HOME/.claude/settings.json"; then
+  apps=$(with_clyde) || failed=1
+  # updating <app>: whether it is one of them.
+  updating() { printf '%s\n' "$apps" | grep -qx "$1"; }
+  if updating claude; then
     merge ~/.claude/settings.json "$HERE/claude-settings.json" >/dev/null || failed=1
   fi
-  if grep -qs 'memory-hook\|clyde-hook' "$HOME/.codex/hooks.json"; then
+  if updating codex; then
     if merged=$(merge ~/.codex/hooks.json "$HERE/codex-hooks.json"); then
       if [ "$merged" = changed ]; then : > "$DIR/codex-retrust"; fi
     else
       failed=1
     fi
   fi
-  if [ -d "$GEMINI_EXT" ] || 
-    grep -qs 'heyclyde\.me\|/functions/v1/memory\|memory-hook\|gemini-hook\|clyde-hook' "$HOME/.gemini/extensions/memory/gemini-extension.json" "$HOME/.gemini/extensions/memory/hooks/hooks.json"; then
-    put_gemini || failed=1
+  if updating gemini; then
+    put_gemini >/dev/null || [ $? = 3 ] || failed=1
   fi
-  if grep -qs 'memory-hook\|clyde-hook' "$HOME/.gemini/config/hooks.json"; then
+  if updating antigravity; then
     merge_antigravity "$HOME/.gemini/config/hooks.json" "$HERE/antigravity-hooks.json" >/dev/null || failed=1
   fi
   newpub=$(mktemp "$DIR/.signing-pub.XXXXXX") || { failed=1; newpub=; }
@@ -868,7 +1001,7 @@ by_hand = []
 # last setting stay, since they belong to what comes next.
 other = False
 hooks = Path.home() / ".codex/hooks.json"
-wired = hooks.exists() and bool(OURS.search(hooks.read_text(errors="replace")))
+wired = hooks.exists() and runs_clyde(hooks.read_text(encoding="utf-8", errors="replace"))
 for name in ("kb", "memory", "clyde"):
     want, parts = ["mcp_servers", name], []
     for first, end, table, key, header in statements():
@@ -970,12 +1103,15 @@ else
   left "Codex"
 fi
 
+THEIRS=
 if [ -n "$GEMINI" ]; then
-  if put_gemini; then
-    echo "Gemini CLI: the clyde extension is in ~/.gemini/extensions/clyde, with its hooks. Sign in when Gemini CLI asks, or run /mcp auth clyde in it."
-  else
-    left "Gemini CLI"
-  fi
+  why=$(put_gemini) && got=0 || got=$?
+  case $got in
+    0) echo "Gemini CLI: the clyde extension is in ~/.gemini/extensions/clyde, with its hooks. Sign in when Gemini CLI asks, or run /mcp auth clyde in it." ;;
+    3) THEIRS=1
+      echo "Gemini CLI: ~/.gemini/extensions/clyde $why, so it was left as it was and Gemini CLI was not set up. To set it up, rename or remove that extension, then $AGAIN" ;;
+    *) left "Gemini CLI" ;;
+  esac
 else
   echo "Gemini CLI: not found, skipped."
 fi
@@ -988,9 +1124,11 @@ if [ -n "$ANTIGRAVITY" ]; then
 else
   echo "Antigravity: not found, skipped."
 fi
-if [ -n "$GEMINI" ] || [ -n "$ANTIGRAVITY" ]; then put_rule ~/.gemini/GEMINI.md || left "~/.gemini/GEMINI.md"; fi
+if [ -n "$GEMINI" ] && [ -z "$THEIRS" ] || [ -n "$ANTIGRAVITY" ]; then put_rule ~/.gemini/GEMINI.md || left "~/.gemini/GEMINI.md"; fi
 if [ -n "$LEFT" ]; then
   echo "Done, except $LEFT. Fix the file named above, then $AGAIN"
+elif [ -n "$THEIRS" ]; then
+  echo "Done, except Gemini CLI, as said above. In the others, the app's own memory is off, and Clyde's hooks make register_agent and recall come first."
 else
   echo "Done. Each app's own memory is off, and Clyde's hooks make register_agent and recall come first."
 fi

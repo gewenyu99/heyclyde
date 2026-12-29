@@ -993,6 +993,46 @@ test("a self-update writes through links, keeps each file's mode, and leaves ano
   }
 })
 
+test("item 138: an update leaves an app that never had Clyde byte for byte as it was, whatever its hooks and extensions are called", async () => {
+  const fake = await fakeServer(NEW)
+  const c = computer(fake.url, OLD)
+  try {
+    const looks = [{ type: 'command', command: 'python3 ~/.claude/hooks/memory-hook.py' }, { type: 'command', command: '~/bin/obsidian-memory-hook' }, { type: 'command', command: '~/tools/clyde-hook.sh clyde-gate' }]
+    const theirs: Record<string, string> = {
+      '.claude/settings.json': JSON.stringify({ autoMemoryEnabled: false, hooks: { Stop: [{ hooks: looks }] } }),
+      '.codex/hooks.json': JSON.stringify({ hooks: { Stop: [{ hooks: looks }] } }),
+      '.gemini/settings.json': `{ // memory-hook\n "hooks": { "AfterAgent": [${JSON.stringify({ hooks: looks })}] } }`,
+      '.gemini/config/hooks.json': JSON.stringify({ mine: { Stop: looks } }),
+      '.gemini/extensions/memory/gemini-extension.json': '{"name":"memory","description":"not heyclyde.me","mcpServers":{"memory":{"command":"my-memory"}}}',
+      '.gemini/extensions/memory/hooks/hooks.json': JSON.stringify({ hooks: { AfterAgent: [{ hooks: looks }] } }),
+      '.gemini/extensions/memory/notes.md': 'my notes\n',
+      '.gemini/extensions/clyde/gemini-extension.json': '{"name":"clyde","mcpServers":{"clyde":{"command":"my-clyde"}}}',
+      '.gemini/extensions/clyde/notes.md': 'my notes\n',
+    }
+    const put = (f: string, body: string) => { mkdirSync(dirname(join(c.home, f)), { recursive: true }); writeFileSync(join(c.home, f), body) }
+    for (const [f, body] of Object.entries(theirs)) put(f, body)
+    const all = () => (readdirSync(c.home, { recursive: true }) as string[]).filter((f) => !f.startsWith('.config') && !f.startsWith('Library') && statSync(join(c.home, f)).isFile()).sort()
+    await runHook(c, 'Stop')
+    await waitFor(() => versionOf(c) === NEW, 30_000, 'the update to land')
+    await clean(c)
+    assert.deepEqual(all(), Object.keys(theirs).sort(), 'no file was added or removed')
+    for (const [f, body] of Object.entries(theirs)) assert.equal(readFileSync(join(c.home, f), 'utf8'), body, f)
+    assert.equal(existsSync(join(c.dir, 'install-prior.json')), false)
+    assert.equal(existsSync(join(c.dir, 'codex-retrust')), false)
+
+    // One app with Clyde beside them: only that one is updated.
+    put('.codex/hooks.json', JSON.stringify({ hooks: { Stop: [{ hooks: [...looks, { type: 'command', command: 'MEMORY_AGENT=codex ~/.config/memory/memory-hook Stop' }] }] } }))
+    const ran = await runInstall(join(CLIENT, 'install.sh'), ['--update'], c)
+    assert.equal(ran.code, 0, ran.stderr)
+    const stop = JSON.parse(readFileSync(c.codex, 'utf8')).hooks.Stop
+    assert.deepEqual(stop[0], { hooks: looks })
+    assert.match(stop[1].hooks[0].command, /clyde-hook\.sh codex Stop/)
+    for (const [f, body] of Object.entries(theirs)) if (f !== '.codex/hooks.json') assert.equal(readFileSync(join(c.home, f), 'utf8'), body, f)
+  } finally {
+    await cleanup(fake, c)()
+  }
+})
+
 // R31 fix 11.
 test('calls name no computer: there is no x-memory-device header and no device-id file', async () => {
   const fake = await fakeServer(NEW)
@@ -1103,11 +1143,11 @@ test("a hooks file that won't parse blocks only its own client's update", async 
     const c = computer(fake.url, OLD)
     const bad = broken === 'codex' ? c.codex : c.claude
     const good = broken === 'codex' ? c.claude : c.codex
-    writeFileSync(bad, '{"hooks": [memory-hook is not json')
+    writeFileSync(bad, '{"hooks": [~/.config/memory/memory-hook is not json')
     try {
       await runHook(c, 'Stop')
       await waitFor(() => versionOf(c) === NEW, 30_000, `the update to land with ${broken} broken`)
-      assert.equal(readFileSync(bad, 'utf8'), '{"hooks": [memory-hook is not json', `${broken}'s own file is left exactly as it was`)
+      assert.equal(readFileSync(bad, 'utf8'), '{"hooks": [~/.config/memory/memory-hook is not json', `${broken}'s own file is left exactly as it was`)
       assert.ok(JSON.parse(readFileSync(good, 'utf8')).hooks.Notification, `the other client's hook config is updated`)
       await clean(c)
       // The client counts as updated when the installed memory-hook carries the new version, whatever one config did.

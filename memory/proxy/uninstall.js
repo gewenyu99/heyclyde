@@ -40,9 +40,9 @@ sys.stderr.reconfigure(errors="backslashreplace")
 
 # A hook is Clyde's when it runs one of Clyde's scripts from where the installer puts them, now or before, in this home folder.
 # A script of the user's own can have a name like memory-hook too, so a name alone says nothing.
-OURS = re.compile(r"(?:~|\\$HOME|\\$\\{HOME\\}|" + "|".join(re.escape(h) for h in {str(HOME), os.path.realpath(HOME)}) + r""")["']?/+\\.config/+"""
+OURS = re.compile(r"(?:~|\\$HOME|\\$\\{HOME\\}|" + "|".join(re.escape(h) for h in sorted({str(HOME), os.path.realpath(HOME)})) + r")[\\x22\\x27]?/+\\.config/+"
     r"(?:memory/+(?:memory-hook|gemini-hook|clyde-hook\\.sh|clyde-gate\\.sh|clyde-guard\\.sh)|kb/+kb-hook)(?![\\w.-])"
-    r"|curl[^\\n]*https?://(?:[\\w-]+\\.)*heyclyde\\.me/messages/codex")
+    r"|curl[^\\n]*https?://(?:(?:[\\w-]+\\.)*heyclyde\\.me|wlhlncmgjqyidosunugv\\.supabase\\.co/functions/v1/memory)/messages/codex")
 CLYDE = re.compile(r"https?://([\\w-]+\\.)*heyclyde\\.me(?![\\w.-])|/functions/v1/memory(?![\\w-])")
 NAMES = ("clyde", "memory", "kb")  # what the installer has named Clyde's MCP server, now and before
 BEGIN, END = "<!-- clyde:begin -->", "<!-- clyde:end -->"
@@ -438,13 +438,27 @@ def check_toml(text):
     except ValueError:
         raise Leave("is not valid TOML")
 
+def runs(node):
+    """Whether any hook in this parsed config, however deep, is ours."""
+    todo = [node]
+    while todo:
+        n = todo.pop()
+        if ours(n):
+            return True
+        todo.extend(n.values() if isinstance(n, dict) else n if isinstance(n, list) else ())
+    return False
+
+def plain(text):
+    """JSON text as its strings read, so a quoted path or an accent in it is the one the shell sees."""
+    text = re.sub(r"\\\\(?:u([0-9a-fA-F]{4})|(.))", lambda m: chr(int(m[1], 16)) if m[1] else {"n": "\\n", "t": "\\t"}.get(m[2], m[2]), text)
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
 def runs_clyde(text):
     """Whether a hook config's text has a hook of ours, as well as can be told when it isn't valid JSON."""
     try:
-        text = json.dumps(json.loads(text), ensure_ascii=False)
+        return runs(json.loads(text))
     except (ValueError, RecursionError):
-        pass
-    return bool(OURS.search(text))
+        return bool(OURS.search(plain(text)))
 
 def codex():
     config, hooks = HOME / ".codex/config.toml", HOME / ".codex/hooks.json"

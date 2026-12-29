@@ -45,10 +45,10 @@ after(() => {
 })
 
 type Home = { h: string; tmp: string }
-function home(files: Record<string, unknown> = {}): Home {
+function home(files: Record<string, unknown> = {}, name = 'home'): Home {
   const root = tempDir('uninstall-')
   temps.push(root)
-  const h = join(root, 'home'), tmp = join(root, 'tmp')
+  const h = join(root, name), tmp = join(root, 'tmp')
   mkdirSync(h)
   mkdirSync(tmp)
   for (const [f, body] of Object.entries(files)) put(h, f, body)
@@ -82,6 +82,13 @@ function apps(c: Home): string {
 }
 async function install(c: Home): Promise<Ran> {
   const r = await run('sh', [join(CLIENT, 'install.sh')], c, { PATH: apps(c), MEMORY_URL: url, CLYDE_MCP_URL: MCP, MEMORY_TOKEN: TOKEN, MEMORY_DEVICE: 'uninstall-test' })
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+  return r
+}
+/** What memory-hook runs after it verified a release. It reads the server from the url file, and only over https. */
+async function update(c: Home): Promise<Ran> {
+  put(c.h, '.config/memory/url', 'https://clyde.invalid\n')
+  const r = await run('sh', [join(CLIENT, 'install.sh'), '--update'], c, { CLYDE_MCP_URL: MCP })
   assert.equal(r.status, 0, r.stderr + r.stdout)
   return r
 }
@@ -507,7 +514,7 @@ test("an extension Gemini CLI itself installed keeps its files and loses only Cl
 })
 
 /** Something of the person's own whose name only sounds like a script of Clyde's. */
-const LOOKALIKES = ['python3 ~/bin/my-memory-hook.py', '~/tools/memory-hook-lint', '/opt/tools/team-memory-hook', '~/tools/clyde-hook.sh Stop', '~/.config/memory/clyde-hook.sh.mine', 'echo clyde-guard gemini-hook kb-hook']
+const LOOKALIKES = ['python3 ~/.claude/hooks/memory-hook.py', '~/bin/obsidian-memory-hook', 'curl -s https://example.com/messages/codex', 'python3 ~/bin/my-memory-hook.py', '~/tools/memory-hook-lint', '/opt/tools/team-memory-hook', '~/tools/clyde-hook.sh Stop', '~/.config/memory/clyde-hook.sh.mine', 'echo clyde-guard gemini-hook kb-hook']
 const lookalike = { hooks: LOOKALIKES.map((command) => ({ type: 'command', command })) }
 test("breaker P2-2: hooks and an extension of the person's own that sound like Clyde's are untouched, with Clyde and without", async () => {
   const OWN = {
@@ -525,7 +532,7 @@ test("breaker P2-2: hooks and an extension of the person's own that sound like C
   assert.deepEqual(tree(never.h), was)
   assert.match(r.stdout, /^Nothing of Clyde's installer was found/)
 
-  // The installer itself still goes by the name alone, so on a computer with Clyde these were added after it ran.
+  // The same things, added after the installer ran.
   const c = home()
   await install(c)
   const claude = json(c.h, '.claude/settings.json'), codex = json(c.h, '.codex/hooks.json'), agy = json(c.h, '.gemini/config/hooks.json')
@@ -540,6 +547,93 @@ test("breaker P2-2: hooks and an extension of the person's own that sound like C
   assert.deepEqual(json(c.h, '.codex/hooks.json'), { hooks: { Stop: [lookalike] } })
   assert.deepEqual(json(c.h, '.gemini/config/hooks.json'), { mine: { Stop: lookalike.hooks } })
   for (const f of ['.gemini/settings.json', '.gemini/extensions/memory/gemini-extension.json', '.gemini/extensions/memory/hooks/hooks.json'] as const) assert.deepEqual(json(c.h, f), OWN[f])
+})
+
+test("item 138: the person's own hooks, extension, settings and rule text from before Clyde come through install, update, rerun and uninstall", async () => {
+  const OWN = {
+    '.claude/settings.json': { autoMemoryEnabled: false, hooks: { Stop: [lookalike] } },
+    '.claude/CLAUDE.md': '# Mine\n\nClyde writes between <!-- clyde:begin --> and\nmy own line\n<!-- clyde:end --> here.\n\n## Clyde\n\nClyde is my cat.\n\n### Vet\n\nUse Clyde MCP tools to book.\n',
+    '.codex/hooks.json': { hooks: { Stop: [lookalike] } },
+    '.codex/config.toml': '[features]\nmemories = false\n\n[memories]\nuse_memories = false\ngenerate_memories = false\n',
+    '.gemini/settings.json': { hooks: { AfterAgent: [lookalike] } },
+    '.gemini/config/hooks.json': { mine: { Stop: lookalike.hooks } },
+    '.gemini/extensions/memory/gemini-extension.json': { name: 'memory', version: '3.0.0', mcpServers: { memory: { command: 'my-memory' } } },
+    '.gemini/extensions/memory/hooks/hooks.json': { hooks: { AfterAgent: [lookalike] } },
+    '.gemini/extensions/memory/notes.md': 'my notes\n',
+  }
+  const c = home(OWN)
+  const was = tree(c.h, false)
+  const there = () => {
+    assert.deepEqual(json(c.h, '.claude/settings.json').hooks.Stop[0], lookalike)
+    assert.deepEqual(json(c.h, '.codex/hooks.json').hooks.Stop[0], lookalike)
+    assert.deepEqual(json(c.h, '.gemini/config/hooks.json').mine, { Stop: lookalike.hooks })
+    for (const f of Object.keys(OWN).filter((f) => /^\.gemini\/(settings|extensions)/.test(f))) assert.equal(`file  ${text(c.h, f)}`, was[f], f)
+    assert.ok(text(c.h, '.claude/CLAUDE.md').startsWith(OWN['.claude/CLAUDE.md']))
+    // A name that only sounds like Clyde's doesn't make the person's own false look like Clyde's.
+    assert.deepEqual(json(c.h, PRIOR).claude, { autoMemoryEnabled: { had_key: true, value: false } })
+    assert.deepEqual(json(c.h, PRIOR).codex, Object.fromEntries(['features.memories', 'memories.use_memories', 'memories.generate_memories'].map((k) => [k, { had_key: true, value: false }])))
+  }
+  await install(c)
+  there()
+  await update(c)
+  there()
+  await install(c)
+  there()
+  await uninstall(c)
+  assert.deepEqual(tree(c.h, false), was)
+})
+
+/** Every form Clyde's own hooks have had, in this home folder. */
+const allForms = (h: string) => ['~/.config/memory/clyde-hook.sh claude Stop', 'MEMORY_AGENT=codex ~/.config/memory/memory-hook Stop', '~/.config/memory/clyde-gate.sh pre', '~/.config/memory/clyde-guard.sh', '~/.config/memory/gemini-hook AfterAgent',
+  '~/.config/kb/kb-hook Stop', 'sh "$HOME/.config/memory/clyde-hook.sh" claude Stop', '"$HOME"/.config/memory/memory-hook Stop', '"${HOME}"/.config/memory/memory-hook Stop', `${h}/.config/memory/clyde-hook.sh claude Stop`, `"${h}"/.config/memory/clyde-hook.sh claude Stop`,
+  'curl -fsS https://memory.heyclyde.me/messages/codex', 'curl -fsS https://heyclyde.me/messages/codex', 'curl -fsS -H "Authorization: Bearer x" https://wlhlncmgjqyidosunugv.supabase.co/functions/v1/memory/messages/codex']
+for (const name of ['home', "Zoé O'Neil 保"]) {
+  for (const [how, act] of [['install', install], ['update', update], ['uninstall', uninstall]] as const) {
+    test(`item 138: ${how} takes every old form of Clyde's hooks out of all four apps, one at a time, in a home named ${name}`, async () => {
+      const root = home({}, name)
+      for (const command of allForms(root.h)) {
+        const c = home({}, name), form = command.replaceAll(root.h, c.h), old = { type: 'command', command: form }
+        put(c.h, '.claude/settings.json', { hooks: { Stop: [{ hooks: [old] }, userHook('mine')] } })
+        put(c.h, '.codex/hooks.json', { hooks: { Stop: [{ hooks: [old] }, userHook('mine')] } })
+        put(c.h, '.gemini/config/hooks.json', { old: { Stop: [old] }, mine: { Stop: userHook('mine').hooks } })
+        put(c.h, '.gemini/extensions/memory/gemini-extension.json', { name: 'memory', mcpServers: { memory: { command: 'my-memory' } } })
+        put(c.h, '.gemini/extensions/memory/hooks/hooks.json', { hooks: { AfterAgent: [{ hooks: [old] }, userHook('mine')] } })
+        await act(c)
+        const claude = json(c.h, '.claude/settings.json'), codex = json(c.h, '.codex/hooks.json'), agy = json(c.h, '.gemini/config/hooks.json')
+        for (const doc of [claude, codex]) {
+          assert.deepEqual(doc.hooks.Stop[0], userHook('mine'), form)
+          assert.equal(doc.hooks.Stop.length, how === 'uninstall' ? 1 : 2, form)
+          if (how !== 'uninstall') assert.match(doc.hooks.Stop[1].hooks[0].command, /^~\/\.config\/memory\/clyde-hook\.sh (claude|codex) Stop$/)
+        }
+        assert.equal(agy.old, undefined, form)
+        assert.deepEqual(agy.mine, { Stop: userHook('mine').hooks })
+        assert.equal(Object.keys(agy).length > 1, how !== 'uninstall', form)
+        assert.deepEqual(json(c.h, '.gemini/extensions/memory/hooks/hooks.json'), { hooks: { AfterAgent: [userHook('mine')] } }, form)
+        assert.equal(existsSync(join(c.h, '.gemini/extensions/clyde/hooks/hooks.json')), how !== 'uninstall', form)
+        rmSync(dirname(c.h), { recursive: true, force: true })
+      }
+    })
+  }
+}
+
+test("item 138: a false beside an old quoted hook of Clyde's is not taken for the person's, in Codex too", async () => {
+  // Its config has no Clyde server, so only the hook says Clyde was here.
+  const old = { hooks: { Stop: [{ hooks: [{ type: 'command', command: '"$HOME"/.config/memory/memory-hook Stop' }] }] } }
+  const c = home({ '.claude/settings.json': { autoMemoryEnabled: false, ...old }, '.codex/hooks.json': old, '.codex/config.toml': '[features]\nmemories = false\n' })
+  await install(c)
+  assert.equal(json(c.h, PRIOR).claude, undefined)
+  assert.equal(json(c.h, PRIOR).codex?.['features.memories'], undefined)
+  // The uninstaller reads the same quoted form in hooks.json when nothing was saved.
+  const d = home({ '.codex/hooks.json': old, '.codex/config.toml': '[features]\nmemories = false\n' })
+  const r = await uninstall(d)
+  assert.deepEqual(tree(d.h), { '.codex': tree(d.h)['.codex'] })
+  assert.match(r.stdout, /Codex's own memory is back to its default/)
+})
+
+test('item 138: the installer and the uninstaller tell a hook of ours by the same rule, to the letter', () => {
+  const rule = (script: string) => /^OURS = [\s\S]*?messages\/codex"\)$/m.exec(script)?.[0]
+  assert.ok(rule(UNINSTALL_SH))
+  assert.equal(rule(readFileSync(join(CLIENT, 'install.sh'), 'utf8')), rule(UNINSTALL_SH))
 })
 
 test("breaker P2-2: every form Clyde's own hooks have had goes, and one in someone else's extension goes alone", async () => {

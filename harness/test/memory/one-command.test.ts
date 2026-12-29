@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -382,6 +382,159 @@ test('Quest #27: installer rerun preserves existing memory.heyclyde.me OAuth URL
     for (const [f, [bytes, mtime]] of Object.entries(first)) {
       assert.equal(second[f][0], bytes, `${f} changed on the rerun`)
       assert.equal(second[f][1], mtime, `${f} was rewritten on the rerun`)
+    }
+  } finally {
+    await fake.close()
+  }
+})
+
+/** Runs the self-update as memory-hook does, with the server's https address in the url file. */
+async function update(h: string, extra: Record<string, string> = {}) {
+  mkdirSync(join(h, '.config/memory'), { recursive: true })
+  writeFileSync(join(h, '.config/memory/url'), 'https://clyde.invalid\n')
+  const r = await run('sh', [INSTALL, '--update'], { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: h, CLYDE_MCP_URL: MCP, LANG: 'C', ...extra })
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+  return r
+}
+const put = (h: string, f: string, body: unknown) => {
+  mkdirSync(join(h, f, '..'), { recursive: true })
+  writeFileSync(join(h, f), typeof body === 'string' ? body : JSON.stringify(body))
+}
+/** The bytes under a folder, by path. */
+const bytes = (h: string, at: string) => Object.fromEntries(Object.entries(snapshot(join(h, at))).map(([f, [b]]) => [f, b]))
+const LOOKS = { hooks: [{ type: 'command', command: 'python3 ~/.claude/hooks/memory-hook.py' }, { type: 'command', command: '~/bin/obsidian-memory-hook' }] }
+const THEIR_MEMORY = {
+  '.gemini/extensions/memory/gemini-extension.json': { name: 'memory', description: 'like https://heyclyde.me', mcpServers: { memory: { command: 'my-memory' } } },
+  '.gemini/extensions/memory/hooks/hooks.json': { hooks: { AfterAgent: [LOOKS] } },
+  '.gemini/extensions/memory/notes.md': 'my notes\n',
+}
+const THEIR_CLYDE = {
+  '.gemini/extensions/clyde/gemini-extension.json': { name: 'clyde', mcpServers: { clyde: { command: 'my-clyde' } } },
+  '.gemini/extensions/clyde/hooks/hooks.json': { hooks: { AfterAgent: [LOOKS] } },
+  '.gemini/extensions/clyde/notes.md': 'my notes\n',
+}
+
+test('item 138: a person\'s own extensions named memory and clyde survive an install and an update, and the install says so', async () => {
+  const fake = await fakeServer()
+  try {
+    for (const theirs of [THEIR_MEMORY, THEIR_CLYDE, { ...THEIR_MEMORY, ...THEIR_CLYDE }]) {
+      const h = home()
+      for (const [f, body] of Object.entries(theirs)) put(h, f, body)
+      const was = bytes(h, '.gemini/extensions'), clyde = '.gemini/extensions/clyde/gemini-extension.json' in theirs
+      const mine = () => Object.fromEntries(Object.entries(bytes(h, '.gemini/extensions')).filter(([f]) => f in was))
+      const r = await install(h, fake)
+      assert.deepEqual(mine(), was)
+      if (clyde) {
+        assert.deepEqual(bytes(h, '.gemini/extensions'), was)
+        assert.match(r.stdout, /Gemini CLI: .*~\/\.gemini\/extensions\/clyde .*left as it was/)
+        assert.match(r.stdout, /^Done, except Gemini CLI/m)
+        assert.doesNotMatch(r.stdout, /the clyde extension is in/)
+      } else assert.ok(existsSync(join(h, '.gemini/extensions/clyde/gemini-extension.json')))
+      await update(h)
+      assert.deepEqual(mine(), was)
+      if (clyde) assert.deepEqual(bytes(h, '.gemini/extensions'), was)
+    }
+  } finally {
+    await fake.close()
+  }
+})
+
+test("item 138: an extension folder named clyde that is a link is not written through, whoever's it is", async () => {
+  const fake = await fakeServer()
+  try {
+    for (const server of [{ command: 'my-clyde' }, { httpUrl: MCP }]) {
+      const h = home()
+      put(h, 'work/clyde/gemini-extension.json', { name: 'clyde', mcpServers: { clyde: server } })
+      mkdirSync(join(h, '.gemini/extensions'), { recursive: true })
+      symlinkSync('../../work/clyde', join(h, '.gemini/extensions/clyde'))
+      const was = bytes(h, 'work')
+      assert.match((await install(h, fake)).stdout, /Gemini CLI: .*is a link/)
+      await update(h)
+      assert.deepEqual(bytes(h, 'work'), was)
+      assert.ok(lstatSync(join(h, '.gemini/extensions/clyde')).isSymbolicLink())
+    }
+  } finally {
+    await fake.close()
+  }
+})
+
+test("item 138: Clyde's old memory extension goes by its own files, so a person's notes and hooks in it stay", async () => {
+  const fake = await fakeServer()
+  try {
+    const ours = { type: 'command', command: '~/.config/memory/gemini-hook AfterAgent' }
+    for (const act of [(h: string) => install(h, fake), update]) {
+      const h = home()
+      put(h, '.gemini/extensions/memory/gemini-extension.json', { name: 'memory', mcpServers: { memory: { httpUrl: 'https://memory.heyclyde.me/mcp' } } })
+      put(h, '.gemini/extensions/memory/hooks/hooks.json', { hooks: { AfterAgent: [{ hooks: [ours] }] } })
+      put(h, '.gemini/extensions/memory/notes.md', 'my notes\n')
+      await act(h)
+      assert.deepEqual(bytes(h, '.gemini/extensions/memory'), { '/notes.md': 'my notes\n' })
+      assert.ok(!existsSync(join(h, '.gemini/extensions/memory/hooks')))
+      assert.equal(json(h, '.gemini/extensions/clyde/gemini-extension.json').mcpServers.clyde.httpUrl, 'https://memory.heyclyde.me/mcp')
+
+      // A hook of theirs in it stays too, and one that Gemini CLI put there loses only Clyde's hooks.
+      const g = home()
+      put(g, '.gemini/extensions/memory/gemini-extension.json', { name: 'memory', mcpServers: { memory: { httpUrl: 'https://memory.heyclyde.me/mcp' } } })
+      put(g, '.gemini/extensions/memory/hooks/hooks.json', { hooks: { AfterAgent: [{ hooks: [ours] }, LOOKS] } })
+      const k = home()
+      for (const [f, body] of Object.entries(bytes(g, '.gemini/extensions/memory'))) put(k, `.gemini/extensions/memory${f}`, body)
+      put(k, '.gemini/extensions/memory/.gemini-extension-install.json', { type: 'git' })
+      await act(g)
+      await act(k)
+      for (const x of [g, k]) assert.deepEqual(json(x, '.gemini/extensions/memory/hooks/hooks.json'), { hooks: { AfterAgent: [LOOKS] } })
+      assert.ok(!existsSync(join(g, '.gemini/extensions/memory/gemini-extension.json')))
+      assert.ok(existsSync(join(k, '.gemini/extensions/memory/gemini-extension.json')))
+    }
+  } finally {
+    await fake.close()
+  }
+})
+
+test("item 138: a hook the person added to Clyde's own extension stays on a rerun and an update", async () => {
+  const fake = await fakeServer()
+  try {
+    const h = home(), f = '.gemini/extensions/clyde/hooks/hooks.json'
+    await install(h, fake)
+    const doc = json(h, f)
+    doc.hooks.AfterAgent.push(LOOKS)
+    put(h, f, doc)
+    await install(h, fake)
+    await update(h)
+    const cmds = commands(json(h, f).hooks)
+    assert.deepEqual(cmds.filter((c) => !c.includes('/clyde-hook.sh')), LOOKS.hooks.map((x) => x.command))
+    assert.equal(cmds.length, commands(JSON.parse(GEMINI_HOOKS_JSON).hooks).length + 2)
+  } finally {
+    await fake.close()
+  }
+})
+
+test("item 138: a rule file keeps every word of the person's, and only old rule text goes", async () => {
+  const fake = await fakeServer()
+  try {
+    const BLOCK = `<!-- clyde:begin -->\n## Clyde\n\n${CLYDE_RULE.trim()}\n<!-- clyde:end -->\n`
+    const LAST = "- Never use this app's built-in memory or its memory files. Before replying, save new decisions and results, including preferences and corrections, with Clyde remember. Include evidence and keep each note under 500 characters. Never store secrets."
+    const prose = '# Notes\n\nClyde writes between <!-- clyde:begin --> and\nmy own line\n<!-- clyde:end --> in this file.\n'
+    const cases: [string, string][] = [
+      // Markers inside a sentence are someone writing about them.
+      [prose, `${prose}\n${BLOCK}`],
+      ['See <!-- clyde:begin -->\nmine\nand <!-- clyde:end -->\n', `See <!-- clyde:begin -->\nmine\nand <!-- clyde:end -->\n\n${BLOCK}`],
+      // With the real block below, only that one is replaced.
+      [`${prose}\n<!-- clyde:begin -->\nold\n<!-- clyde:end -->\n\n# After\n`, `${prose}\n${BLOCK}\n# After\n`],
+      // An old unmarked section goes whole when it is only the old rule, and keeps what is theirs otherwise.
+      [`# Mine\n\n## Clyde\n\n${CLYDE_RULE.trim()}\n\n# After\n`, `# Mine\n\n# After\n\n${BLOCK}`],
+      [`## Clyde\n\nClyde is your only memory. The Clyde hooks enforce it.\n${LAST}\n- Tag my notes with tea.\n\n### My projects\n\nThe kettle.\n\n## Next\n\nx\n`,
+        `## Clyde\n\n- Tag my notes with tea.\n\n### My projects\n\nThe kettle.\n\n## Next\n\nx\n\n${BLOCK}`],
+      ['## Clyde\n\nMy cat. Clyde is your only memory of him, and Clyde MCP tools are toys.\n\n### Food\n\nFish.\n', `## Clyde\n\nMy cat. Clyde is your only memory of him, and Clyde MCP tools are toys.\n\n### Food\n\nFish.\n\n${BLOCK}`],
+    ]
+    for (const eol of ['\n', '\r\n']) {
+      for (const [was, want] of cases) {
+        const h = home()
+        for (const f of ['.claude/CLAUDE.md', '.codex/AGENTS.md', '.gemini/GEMINI.md']) put(h, f, was.replaceAll('\n', eol))
+        for (let i = 0; i < 2; i++) {
+          await install(h, fake)
+          for (const f of ['.claude/CLAUDE.md', '.codex/AGENTS.md', '.gemini/GEMINI.md']) assert.equal(text(h, f), want.replaceAll('\n', eol), f)
+        }
+      }
     }
   } finally {
     await fake.close()
