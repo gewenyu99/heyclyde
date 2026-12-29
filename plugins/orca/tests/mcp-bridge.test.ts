@@ -132,8 +132,10 @@ test("createBridge serializes pipelined initialize, handles HTTP 202, clears sta
       `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n` +
       `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`,
     );
-    // Give first batch time to complete before re-initializing (simulating reconnect).
-    await new Promise((r) => setTimeout(r, 120));
+    // The first batch must arrive before re-initializing (simulating reconnect), however busy the computer is.
+    const deadline = Date.now() + 5_000;
+    while (seen.length < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+    if (seen.length < 3) throw new Error(`only ${seen.length} of the first 3 calls arrived in 5 seconds`);
     input.write(
       `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "initialize", params: { clientInfo: { name: "claude-code" } } })}\n` +
       `${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "recall" } })}\n`,

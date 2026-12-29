@@ -118,6 +118,8 @@ export function onlyJson<T>(value: T, at = "it"): T {
 // Codex's and Clyde's settings are the person's own. No test may ever reach the real ones.
 process.env.CODEX_HOME = join(tmpdir(), "clyde-orca-no-codex");
 process.env.CLYDE_CONFIG_DIR = join(tmpdir(), "clyde-orca-no-config");
+// Repos cloned into it would show up as checkouts in every other test.
+delete process.env.CLYDE_HOME;
 
 const homes: string[] = [];
 process.on("exit", () => homes.forEach((d) => rmSync(d, { recursive: true, force: true })));

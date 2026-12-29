@@ -1,6 +1,6 @@
 // What Clyde's bot in Orca runs, as ./desk in its own folder. It reads the board, says what to offer, and starts a quest the person said
 // yes to through the same guarded start as the wall. `setup` is for the person: it turns a bot they made in Orca into Clyde.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync, type StdioOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { constants as osConstants, homedir } from "node:os";
@@ -10,7 +10,7 @@ import { formatBotsText, handQuestToBot, liveQuestIds, moveQuestToBot, parseBots
 import { type Orca, orcaCallerCli, orcaCli, RUNTIME } from "./cli.ts";
 import { type Clyde, connectClyde } from "./clyde.ts";
 import { codexNeeds } from "./codex.ts";
-import { clampMaxChars, compactOutput, evidenceDirFor, listEvidence, readEvidence } from "./concise.ts";
+import { clampMaxChars, compactOutput, evidenceDirFor, listEvidence, readEvidence, resolveEvidenceFile } from "./concise.ts";
 import { type Home, installScripts, openHome, writeWhole } from "./home.ts";
 import { connectBotClyde, hasLocalClydeConfig } from "./mcp-bridge.ts";
 import { type Checkout, checkouts, homeless, reposOf } from "./repos.ts";
@@ -18,6 +18,7 @@ import { CLAUDE_EFFORT, CLAUDE_MODEL, readBoard, readChats, start } from "./star
 import { agentFor, startsHere, type Chats, latest, launchOf, type Quest, stampOf, wallOf } from "./wall.ts";
 import { botOf, wallFile } from "./place.ts";
 import { askWorker } from "./relay.ts";
+import { type Sink, sinkOf } from "./sink.ts";
 import { todo } from "./todo.ts";
 import { guardFolder } from "./workspace.ts";
 import { isProtectedDeskCwd, judgeCommand } from "../guard/rules.ts";
@@ -254,8 +255,9 @@ const isFinishedWorktree = (path: string): boolean => {
   }
 };
 
-/** Runs a guarded shell/inspection command and returns concise output by default, saving 100% raw output privately. */
-export function runConcise(home: Home, argv: string[], defaultCwd = process.cwd()): { result: RunConciseResult; json: boolean; outText: string; errText: string } {
+/** Runs a guarded shell/inspection command. What the chat shows is concise, with 100% of it saved privately. A stream that goes to a
+ * pipe or a file is handed to the command itself, so every byte arrives and no copy is kept. */
+export function runConcise(home: Home, argv: string[], defaultCwd = process.cwd(), sinks: { out: Sink; err: Sink } = { out: "chat", err: "chat" }): { result: RunConciseResult; json: boolean; outText: string; errText: string } {
   let maxChars = clampMaxChars(process.env.CLYDE_CONCISE_MAX_CHARS);
   let json = false;
   let cwd = defaultCwd;
@@ -384,9 +386,13 @@ export function runConcise(home: Home, argv: string[], defaultCwd = process.cwd(
     };
   }
 
+  // --json is always one JSON document, wherever it goes.
+  const outRaw = !json && sinks.out === "raw", errRaw = !json && sinks.err === "raw";
+  // The command never gets an input: the guard judged only its words.
+  const stdio: StdioOptions = ["ignore", outRaw ? "inherit" : "pipe", errRaw ? "inherit" : "pipe"];
   const exec = shCmd !== null
-    ? spawnSync("/bin/sh", ["-c", shCmd], { cwd: realCwd, encoding: "utf8", maxBuffer: 64 << 20 })
-    : spawnSync(directArgs![0], directArgs!.slice(1), { cwd: realCwd, encoding: "utf8", maxBuffer: 64 << 20 });
+    ? spawnSync("/bin/sh", ["-c", shCmd], { cwd: realCwd, encoding: "utf8", maxBuffer: 64 << 20, stdio })
+    : spawnSync(directArgs![0], directArgs!.slice(1), { cwd: realCwd, encoding: "utf8", maxBuffer: 64 << 20, stdio });
 
   let exitCode = exec.status ?? 1;
   let rawOut = exec.stdout ?? "";
@@ -396,7 +402,8 @@ export function runConcise(home: Home, argv: string[], defaultCwd = process.cwd(
     const sigNum = (osConstants.signals as Record<string, number>)[exec.signal] ?? 0;
     exitCode = sigNum ? 128 + sigNum : 128;
     const sigNote = `[terminated by signal ${exec.signal}]`;
-    rawErr = rawErr ? `${rawErr}\n${sigNote}` : sigNote;
+    // `| head -n 1` ends the command with SIGPIPE, as it would without ./desk run.
+    if (!errRaw && !(outRaw && exec.signal === "SIGPIPE")) rawErr = rawErr ? `${rawErr}\n${sigNote}` : sigNote;
   }
   if (exec.error) {
     const errCode = (exec.error as NodeJS.ErrnoException).code;
@@ -411,6 +418,30 @@ export function runConcise(home: Home, argv: string[], defaultCwd = process.cwd(
     }
   }
 
+  // Nothing is left to shorten: the pipe or file already has it all. Only a command that couldn't start has something to say.
+  if (outRaw && (errRaw || !rawErr)) {
+    const said = rawErr ? `${rawErr}\n` : "";
+    return {
+      json,
+      outText: "",
+      errText: said,
+      result: {
+        ok: exitCode === 0 && !truncatedBuffer,
+        exitCode,
+        ...(exec.signal ? { signal: exec.signal } : {}),
+        ...(truncatedBuffer ? { truncatedBuffer: true } : {}),
+        compacted: false,
+        totalChars: 0,
+        totalBytes: 0,
+        totalLines: 0,
+        findings: [],
+        stdout: "",
+        stderr: said,
+        preview: "",
+      },
+    };
+  }
+
   const compact = compactOutput({
     text: rawOut,
     stderr: rawErr,
@@ -422,8 +453,10 @@ export function runConcise(home: Home, argv: string[], defaultCwd = process.cwd(
     evidenceDir: evidenceDirFor(home.dir),
   });
 
-  const outText = compact.compacted ? (exitCode === 0 ? `${compact.text}\n` : "") : rawOut;
-  const errText = compact.compacted ? (exitCode !== 0 ? `${compact.text}\n` : "") : rawErr;
+  // A summary only goes to a stream the chat shows. When it shows both, a failure's summary goes to stderr.
+  const toErr = outRaw || (exitCode !== 0 && !errRaw);
+  const outText = compact.compacted ? (toErr ? "" : `${compact.text}\n`) : rawOut;
+  const errText = compact.compacted ? (toErr ? `${compact.text}\n` : "") : rawErr;
 
   return {
     json,
@@ -449,8 +482,8 @@ export function runConcise(home: Home, argv: string[], defaultCwd = process.cwd(
   };
 }
 
-/** Reads saved complete evidence on demand via `./desk output <id|list> [...]`. */
-export function outputEvidence(home: Home, argv: string[]): { text: string; json: boolean; data: unknown } {
+/** Reads saved complete evidence on demand via `./desk output <id|list> [...]`. `raw` is the whole saved file, for `--full` into a pipe or file. */
+export function outputEvidence(home: Home, argv: string[], sink: Sink = "chat"): { text: string; json: boolean; data: unknown; raw?: Buffer } {
   const dir = evidenceDirFor(home.dir);
   const target = argv[0] ?? "";
   if (!target) throw new Error("Use: ./desk output <id> [--offset N] [--limit N] [--tail N] [--grep PATTERN] [--stderr] [--full] [--json] or ./desk output list [--json].");
@@ -492,9 +525,13 @@ export function outputEvidence(home: Home, argv: string[]): { text: string; json
   if (target === "list") {
     const items = listEvidence(dir, limit ?? 20);
     const text = items.length
-      ? items.map((m) => `${m.id}  ${m.createdAt}  ${m.tool}  exit=${m.exitCode ?? (m.isError ? 1 : 0)}  ${m.totalChars} chars${m.command ? `  ${line(m.command, 80)}` : ""}`).join("\n")
+      ? items.map((m) => `${m.id}  ${m.createdAt}  ${m.tool}  ${m.status ?? `exit=${m.exitCode ?? (m.isError ? 1 : 0)}`}  ${m.totalChars} chars${m.command ? `  ${line(m.command, 80)}` : ""}`).join("\n")
       : "No saved tool output files.";
     return { text, json, data: { ok: true, dir, items } };
+  }
+
+  if (full && !json && sink === "raw" && offset === undefined && tail === undefined && grep === undefined) {
+    return { text: "", json, data: null, raw: readFileSync(resolveEvidenceFile(dir, target, stderr ? "stderr" : "stdout")) };
   }
 
   const res = readEvidence(dir, target, { offset, limit, tail, grep, stderr, full });
@@ -504,7 +541,7 @@ export function outputEvidence(home: Home, argv: string[]): { text: string; json
       ? ` · tail clipped to ${res.returnedChars.toLocaleString("en-US")} chars; read from offset: ./desk output ${res.id} --offset ${res.nextOffset}${stderr ? " --stderr" : ""}`
       : ` · more: ./desk output ${res.id} --offset ${res.nextOffset}${extraFlags}`
     : "";
-  const header = `[clyde-output] ${res.id} (${res.stream}) · showing ${res.returnedChars.toLocaleString("en-US")} of ${res.totalChars.toLocaleString("en-US")} chars (offset ${res.offset}, ${res.totalLines} lines)` +
+  const header = `[clyde-output] ${res.id} (${res.stream}) · ${full && res.hasMore ? "CUT, not the full output · " : ""}showing ${res.returnedChars.toLocaleString("en-US")} of ${res.totalChars.toLocaleString("en-US")} chars (offset ${res.offset}, ${res.totalLines} lines)` +
     (res.matchCount !== undefined ? ` · ${res.matchCount} matching line(s)` : "") + moreHint;
   return {
     text: `${header}\n${res.text}`,
@@ -537,7 +574,7 @@ async function runCli(): Promise<void> {
   const arg = rest[0] ?? "", wantJson = wantsJsonFlag(command, rest);
   try {
     if (command === "run") {
-      const { result, json, outText, errText } = runConcise(openHome(), rest);
+      const { result, json, outText, errText } = runConcise(openHome(), rest, process.cwd(), { out: sinkOf(1), err: sinkOf(2) });
       if (json) {
         process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       } else {
@@ -548,8 +585,8 @@ async function runCli(): Promise<void> {
       return;
     }
     if (command === "output") {
-      const { text, json, data } = outputEvidence(openHome(), rest);
-      process.stdout.write((json ? JSON.stringify(data, null, 2) : text) + "\n");
+      const { text, json, data, raw } = outputEvidence(openHome(), rest, sinkOf(1));
+      process.stdout.write(raw ?? (json ? JSON.stringify(data, null, 2) : text) + "\n");
       process.exitCode = 0;
       return;
     }
