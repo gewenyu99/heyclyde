@@ -1,12 +1,13 @@
 // R79 (like-vincent #84): heyclyde.me/guides. Woes are the questions people search when their agents forget things, and
 // how-tos walk through using Clyde. site.js renders each one: the short answer first, then the body, the questions (with a
 // FAQPage), and links to related guides. site_test.ts checks the shape: answer <= 60 words, >= 3 questions, >= 2 links.
+import { EXPORT_OR_DELETE } from "./app.js";
 import { INSTALL } from "./hook.js";
 import { MCP_URL } from "./pages.js";
 import { FREE, FREE_FOR, FREE_LIMITS, WORK_INSTALL } from "./plan.js";
 
 /** When the guides' copy last changed, for the sitemap and each Article's dateModified. */
-export const GUIDES_UPDATED = "2026-12-28";
+export const GUIDES_UPDATED = "2026-12-29";
 
 const code = (s) => `<code>${s}</code>`;
 const MCP = code(MCP_URL);
@@ -434,7 +435,7 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
 <p>Related: ${link("save-and-recall", "saving and recalling notes")}, ${link("set-up-coding-agents", "the coding agent setup")} and <a href="/docs">the docs</a>.</p>`,
     faq: [
       ["Where is my data stored?", "In Supabase, in Canada (ca-central-1)."],
-      ["Can I export or delete everything?", "Yes. Email support@heyclyde.me and it's done within 30 days."],
+      ["Can I export or delete everything?", `Yes. ${EXPORT_OR_DELETE}`],
       ["Do my hooks send my prompts?", `Yes, by default. On a work computer, install with ${WORK_INSTALL} and they send only folder names, session IDs, and tool names.`],
     ],
     related: ["save-and-recall", "set-up-coding-agents", "claude-forgets"],

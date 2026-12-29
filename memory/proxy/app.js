@@ -35,6 +35,10 @@ export const KEPT_AFTER = [
   "If you have a paid plan: a record to cancel your subscription, cleared once it's cancelled.",
   "If we added your address to Clyde's allowlist by hand: that entry, until you ask us to remove it.",
 ];
+/** How to take a copy or leave, as the FAQ (site.js) and the private notes guide (guides.js) answer it. */
+export const EXPORT_OR_DELETE = "To take a copy or leave, open Settings (heyclyde.me/settings). Export my notes downloads an NDJSON archive, with one JSON record per line. " +
+  `Delete my account asks you to confirm first. ${DELETED_NOW} What stays: ${KEPT_AFTER.join(" ")} ` +
+  "Files over 4 MB, and any past 2 GB in total, are listed in the export without their contents. For those, or if you can't sign in, email support@heyclyde.me from your account email.";
 
 const APP_CSS = `
 .app-wrap{flex:1;padding-block:12px 64px;display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-content:start}
@@ -649,6 +653,9 @@ async function refreshSession(s) {
         return null;
       }
       var d = await r.json();
+      // Another tab may have signed out, or in to a different account, while this was on its way. What it did stands.
+      var stored = readSession();
+      if (!stored || stored.refresh_token !== s.refresh_token) return stored;
       return writeSession(d);
     } finally {
       refreshInFlight = null;
@@ -665,8 +672,11 @@ function sameAccount(a, b) {
 // opts.as: the session of the account this is for. Another tab may have signed in to a different one since, and that one is never sent.
 async function api(path, opts) {
   opts = opts || {};
+  function onlyFor(s) {
+    if (opts.as && !sameAccount(s, opts.as)) throw new Error('This browser is now signed in to a different account, so this page stopped. Reload it to go on.');
+  }
   function send(s, headers) {
-    if (opts.as && !sameAccount(s, opts.as)) throw new Error('This browser is now signed in to a different account, so nothing was sent. Reload the page.');
+    onlyFor(s);
     return fetch(path, { method: opts.method || 'GET', headers: headers, body: opts.body });
   }
   var s = readSession();
@@ -713,6 +723,8 @@ async function api(path, opts) {
       renderSignIn('Your session expired. Sign in again.');
     } else if (!latest) {
       renderSignIn('Your session expired. Sign in again.');
+    } else {
+      onlyFor(latest);
     }
     throw new Error('Unauthorized');
   }
@@ -3129,8 +3141,13 @@ function wireAccount(who) {
       if (!r.ok) throw await refusalOf(r);
       if (!/^application\\/x-ndjson\\b/i.test(r.headers.get('content-type') || '')) throw new Error("Clyde's answer wasn't an export. Try again in a minute.");
       // All of it is read before anything is saved, so an export that breaks off leaves no half file.
-      var all;
-      try { all = await r.blob(); } catch (e) { throw new Error('The export stopped before it finished. Check your connection and try again.'); }
+      var all, last;
+      try {
+        all = await r.blob();
+        last = new Uint8Array(await all.slice(-1).arrayBuffer())[0];
+      } catch (e) { throw new Error('The export stopped before it finished. Check your connection and try again.'); }
+      // Every record ends its line, so an empty file or one that stops inside a line isn't all of it.
+      if (last !== 10) throw new Error('The export arrived incomplete. Try again.');
       var url = URL.createObjectURL(all), a = document.createElement('a');
       a.href = url;
       a.download = 'clyde-export.ndjson';
@@ -3141,7 +3158,7 @@ function wireAccount(who) {
       setTimeout(function() { URL.revokeObjectURL(url); }, 10000);
       notice(outMsg, 'ok', 'Export ready. Your browser is saving clyde-export.ndjson.');
     } catch (err) {
-      if (!isAuthFlowErr(err)) notice(outMsg, 'bad', "Couldn't export your notes, and nothing was downloaded. " + saidBy(err));
+      if (!isAuthFlowErr(err)) notice(outMsg, 'bad', "Couldn't export your notes, and nothing was downloaded. " + saidBy(err) + ' If it keeps failing, email support@heyclyde.me from your account email.');
     } finally {
       exporting = false;
       setBusy(out, false);
@@ -3178,6 +3195,8 @@ function wireAccount(who) {
     yes.addEventListener('click', async function() {
       if (deleting) return;
       if (exporting) { notice(delMsg, 'warn', 'Your export is still running. Wait for it to finish, then delete.'); return; }
+      // The answer names the account it deleted, which can only be checked against a known one.
+      if (!who.user_id) { notice(delMsg, 'bad', "Clyde couldn't check which account this is, so nothing was sent. Reload the page and try again."); return; }
       deleting = true;
       clearNotice(delMsg);
       setBusy(yes, true, 'Deleting…');
@@ -3185,10 +3204,16 @@ function wireAccount(who) {
       try {
         var r = await api('/me', { method: 'DELETE', raw: true, as: who });
         if (!r.ok) throw await refusalOf(r);
+        var done = r.status === 204 ? { deleted: who.user_id } : await r.json().catch(function() { return null; });
+        if (!done || done.deleted !== who.user_id) {
+          var odd = new Error("Clyde's answer wasn't the one this page expected. Try again in a minute, or email support@heyclyde.me.");
+          odd.unsure = true;
+          throw odd;
+        }
         renderDeleted(who);
       } catch (err) {
         // With no answer, or a server error, some or all of it may be done already.
-        var unsure = err instanceof TypeError || err.status >= 500;
+        var unsure = err.unsure || err instanceof TypeError || err.status >= 500;
         if (!isAuthFlowErr(err)) notice(delMsg, 'bad', (unsure ? "Clyde couldn't confirm that your account was deleted. You're still signed in. " : "Your account wasn't deleted. ") + saidBy(err));
       } finally {
         deleting = false;
@@ -3205,12 +3230,16 @@ function saidBy(err) {
   return err instanceof TypeError ? "Clyde's server couldn't be reached. Check your connection and try again." : err.message;
 }
 
-/** The account is gone: so are its session, its saved invite and whatever the address still carried. */
+/** The account is gone: so are its session, its saved invite and whatever the address still carried. When another tab signed in to
+ * a different account meanwhile, that one's session and invite stay as they are, and the page says who is signed in now. */
 function renderDeleted(who) {
-  var now = readSession();
-  // Another tab may have signed in to a different account meanwhile, which stays signed in.
-  if (!now || sameAccount(now, who)) writeSession(null);
-  savePendingInvite('');
+  var now = readSession(), other = now && !sameAccount(now, who) ? now : null;
+  if (other) {
+    updateUserBar(other);
+  } else {
+    writeSession(null);
+    savePendingInvite('');
+  }
   INV_BANNER_MSG = '';
   INV_ASK = null;
   renderInviteBanner();
@@ -3218,9 +3247,10 @@ function renderDeleted(who) {
   root.innerHTML =
     '<section class="cl-card signin-box" role="status">' +
       '<h2 class="cl-title-2" id="deleted-title" tabindex="-1">Your account is deleted</h2>' +
-      '<p>Your notes, tasks, messages, and files are gone from the live service, and age out of Supabase\\'s daily database backups within 7 days. You\\'re signed out of Clyde in this browser, and your agents can\\'t use it any more.</p>' +
+      '<p>Your notes, tasks, messages, and files are gone from the live service, and age out of Supabase\\'s daily database backups within 7 days. The agents you connected to it can\\'t use it any more.</p>' +
+      '<p>' + (other ? 'This browser is now signed in to a different account, <strong>' + esc(other.email || 'with no address shown') + '</strong>. Nothing in that one changed.' : 'You\\'re signed out of Clyde in this browser.') + '</p>' +
       '<p class="cl-hint">The <a class="cl-link" href="/privacy">Privacy policy</a> lists the few records that stay.</p>' +
-      '<div class="app-actions"><a class="cl-btn cl-btn--primary" href="/">Go to the home page</a></div>' +
+      '<div class="app-actions">' + (other ? '<a class="cl-btn cl-btn--primary" href="/settings">Open Settings for that account</a>' : '<a class="cl-btn cl-btn--primary" href="/">Go to the home page</a>') + '</div>' +
     '</section>';
   focusOn(document.getElementById('deleted-title'));
 }

@@ -734,13 +734,16 @@ Deno.test('R93: the sign-up page draws the check', async () => {
   assert.equal(sent.length, 1)
 })
 
-Deno.test('the privacy page, the FAQ and COPY.md point at the Settings buttons and say what outlives an account', async () => {
+Deno.test('the privacy page, the FAQ, the private notes guide and COPY.md point at the Settings buttons and say what outlives an account', async () => {
   const unescaped = (t: string) => t.replaceAll('&#39;', "'").replaceAll('&quot;', '"').replaceAll('&amp;', '&')
   const priv = (await get('https://heyclyde.me/privacy')).html, part = /<h2>Retention, export, and deletion<\/h2>[\s\S]*?<h2>/.exec(priv)![0]
   const faq = unescaped(text(/<h2[^>]*>Where is my data, and can I delete it\?<\/h2>[\s\S]*?<\/div>/.exec((await get('https://heyclyde.me/faq')).html)![0]))
+  const guide = unescaped(text(/<h3[^>]*>Can I export or delete everything\?<\/h3>[\s\S]*?<\/div>/.exec((await get('https://heyclyde.me/guides/private-notes')).html)![0]))
   const copy = Deno.readTextFileSync(new URL('../../../memory/listing/COPY.md', import.meta.url)), ours = copy.slice(copy.indexOf('[privacy-24]'), copy.indexOf('[privacy-26]'))
   assert.ok(part.includes('href="/settings"'), 'the privacy page links Settings')
-  for (const [where, t] of [['/privacy', unescaped(text(part)).replace(/ ([.,])/g, '$1')], ['/faq', faq], ['COPY.md', ours]] as const) {
+  for (const [where, t] of [['/privacy', unescaped(text(part)).replace(/ ([.,])/g, '$1')], ['/faq', faq], ['/guides/private-notes', guide], ['COPY.md', ours]] as const) {
+    // The files an export leaves out.
+    for (const w of ['Files over 4 MB', '2 GB in total', 'without their contents']) assert.ok(t.includes(w), `${where} says "${w}"`)
     if (where !== '/privacy') assert.ok(t.includes('heyclyde.me/settings'), `${where} names Settings`)
     for (const w of ['Export my notes', 'Delete my account', 'Settings', 'NDJSON archive', 'one JSON record per line', SUPPORT, "can't sign in",
       'deleted from the live service right away', 'daily database backups within 7 days',
@@ -749,6 +752,6 @@ Deno.test('the privacy page, the FAQ and COPY.md point at the Settings buttons a
       'sign-up attempt and token-revocation records', '24 hours', 'An anonymous log entry', 'no email address or notes', 'If you have a paid plan: a record to cancel your subscription', 'allowlist']) {
       assert.ok(t.includes(w), `${where} says "${w}"`)
     }
-    assert.ok(!/coming soon|a JSON archive/i.test(t), `${where} drops the old words`)
+    assert.ok(!/coming soon|a JSON archive|done within 30 days/i.test(t), `${where} drops the old words`)
   }
 })

@@ -341,3 +341,106 @@ Deno.test('a running export holds the deletion back', async () => {
   assert.equal(p.sent('DELETE', '/me').length, 0)
   assert.match(p.els['delete-msg'].textContent, /export is still running/)
 })
+
+const BEAS = { ...ADA, access_token: 'bea-1', refresh_token: 'bea-r', user_id: BEA.id, email: BEA.email }
+
+Deno.test('an export that arrives empty or stops inside a line is not saved', async () => {
+  const cases: [string, string][] = [['empty', ''], ['cut inside a line', LINES.join('').slice(0, -9)], ['cut just before the last line ends', LINES.join('').slice(0, -1)]]
+  for (const [name, body] of cases) {
+    const p = await open({ session: ADA, answer: exports(() => new Response(body, { headers: NDJSON })) })
+    await p.press('btn-export')
+    assert.match(errorIn(p.els['export-msg']), /nothing was downloaded.*incomplete.*support@heyclyde\.me/, name)
+    assert.deepEqual([p.files.length, p.downloads.length], [0, 0], `${name}: no file`)
+    assert.equal(p.els['btn-export'].disabled, false, `${name}: it can be tried again`)
+  }
+})
+
+Deno.test('every failed export says where to get help', async () => {
+  for (const res of [() => Response.json({ error: 'The kettle broke.' }, { status: 500 }), streamed(true), () => { throw new TypeError('Failed to fetch') }]) {
+    const p = await open({ session: ADA, answer: exports(res) })
+    await p.press('btn-export')
+    assert.match(errorIn(p.els['export-msg']), /support@heyclyde\.me/)
+  }
+})
+
+Deno.test('only an answer that names this account counts as deleted', async () => {
+  const cases: [string, () => Response][] = [
+    ['a page', () => new Response('<html>Sign in to the wifi</html>', { headers: { 'content-type': 'text/html' } })],
+    ['another account', () => Response.json({ deleted: BEA.id })],
+    ['no account', () => Response.json({ ok: true })],
+    ['null', () => Response.json(null)],
+    ['nothing', () => new Response('', { status: 200 })],
+  ]
+  for (const [name, res] of cases) {
+    const p = await open({ session: ADA, answer: deletes({ res }) })
+    await p.press('btn-delete')
+    await p.press('btn-delete-yes')
+    assert.match(errorIn(p.els['delete-msg']), /couldn't confirm.*wasn't the one this page expected/, name)
+    assert.equal(p.session()?.access_token, 'ada-1', `${name}: still signed in`)
+    assert.ok(!p.els['app-root'].innerHTML.includes('Your account is deleted'), name)
+    assert.equal(p.els['btn-delete-yes'].disabled, false, name)
+  }
+})
+
+Deno.test('an account the page can not name is not deleted', async () => {
+  const p = await open({ session: { ...ADA, user_id: '' }, answer: (c) => c.path === '/auth/v1/user' ? { status: 503 } : deletes({ data: { deleted: 'u-ada' } })(c) })
+  await p.press('btn-delete')
+  await p.press('btn-delete-yes')
+  assert.equal(p.sent('DELETE', '/me').length, 0)
+  assert.match(errorIn(p.els['delete-msg']), /which account this is/)
+})
+
+Deno.test('a different account signed in while the deletion ran keeps its session and its invite', async () => {
+  let go = () => {}
+  const p = await open({ session: ADA, answer: deletes({ res: () => new Promise((r) => { go = () => r(Response.json({ deleted: 'u-ada' })) }) }) })
+  await p.press('btn-delete')
+  await p.tap('btn-delete-yes')
+  // Another tab signs in to a different account and opens an invite for it.
+  const theirs = { clyde_session_v1: JSON.stringify({ ...BEAS, email: 'bea<img src=x>@example.com' }), [INVITE]: 'oolong-invite' }
+  Object.assign(p.store, theirs)
+  go()
+  await settle()
+  assert.deepEqual(p.store, theirs)
+  const page = p.els['app-root'].innerHTML, bar = p.els['app-user-bar'].innerHTML
+  assert.match(page, /Your account is deleted/)
+  assert.match(page, /now signed in to a different account.*bea&lt;img src=x&gt;@example\.com/)
+  assert.match(page, /href="\/settings"[^>]*>Open Settings for that account/)
+  assert.ok(!/signed out/.test(page) && !page.includes('<img'), page)
+  assert.ok(!bar.includes('ada@example.com') && bar.includes('bea&lt;img'), bar)
+})
+
+Deno.test('a switch of accounts while a refused request is sorted out stops it, and the other account is left alone', async () => {
+  const refreshed = { access_token: 'ada-2', refresh_token: 'ada-r2', expires_in: 3600, user: { id: 'u-ada', email: 'ada@example.com' } }
+  for (const [method, path, button, msg] of [['GET', '/me/export', 'btn-export', 'export-msg'], ['DELETE', '/me', 'btn-delete-yes', 'delete-msg']]) {
+    // When the other tab signs in: while the first request is out, or while the token is renewed, which then works or doesn't.
+    for (const [when, renewed] of [['request', 200], ['renewal', 200], ['renewal', 400]] as const) {
+      const at = `${method}, switched during the ${when} (${renewed})`, store: Record<string, string> = {}
+      const other = () => { store.clyde_session_v1 = JSON.stringify(BEAS) }
+      const p = await open({ session: ADA, store, answer: (c) => {
+        if (c.path === path && c.method === method) {
+          if (when === 'request') other()
+          return c.token === 'ada-1' ? { status: 401 } : path === '/me' ? { data: { deleted: c.token.startsWith('bea') ? BEA.id : 'u-ada' } } : { res: streamed() }
+        }
+        if (c.path.startsWith('/auth/v1/token')) { other(); return { status: renewed, data: renewed === 200 ? refreshed : {} } }
+      } })
+      await p.press('btn-delete')
+      await p.press(button)
+      assert.deepEqual(p.sent(method, path).map((c) => c.token), ['ada-1'], `${at}: not sent again`)
+      assert.ok(!p.calls.some((c) => c.token.startsWith('bea')), `${at}: nothing goes out as the other account`)
+      assert.deepEqual(p.session(), BEAS, `${at}: its session is untouched`)
+      assert.match(errorIn(p.els[msg]), /different account/, at)
+      assert.equal(p.files.length, 0, at)
+    }
+  }
+})
+
+Deno.test('a renewal that ends after a sign-out does not sign back in', async () => {
+  const store: Record<string, string> = {}
+  const p = await open({ session: ADA, store, answer: (c) => {
+    if (c.path === '/me/export') return { status: 401 }
+    if (c.path.startsWith('/auth/v1/token')) { delete store.clyde_session_v1; return { data: { access_token: 'ada-2', refresh_token: 'ada-r2', user: { id: 'u-ada' } } } }
+  } })
+  await p.press('btn-export')
+  assert.equal(p.session(), null)
+  assert.equal(p.sent('GET', '/me/export').length, 1)
+})
