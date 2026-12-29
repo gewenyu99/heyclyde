@@ -358,6 +358,32 @@ test("the installer's sign-up emails stop at its share of the day, and the other
   assert.equal(await WAYS['app by email'](newEmail()), 'in')
 })
 
+test("the installer's share of a small daily total is rounded down, so the website keeps some", { skip: SKIP }, async () => {
+  try {
+    for (const [all, share] of [[1, 0], [2, 1], [3, 2]]) {
+      taken(0)
+      setSetting('new_email_daily_max', String(all))
+      // Settings are kept for a minute, so a fresh instance reads the new one.
+      const fresh = await startSibling(memory)
+      const send = async (path: string, body: object) => (await request('POST', `${fresh.url}${path}`, {
+        headers: { 'x-memory-proxy': PROXY, 'cf-ipcountry': 'US', 'x-memory-client': from() }, body, timeoutMs: 30_000,
+      })).status
+      const install = async () => {
+        const email = newEmail(), claim = `claim-${nonce()}${nonce()}`
+        assert.equal(await send('/install/check', { email, claim, computer: 'A laptop' }), 200)
+        return await send(`/auth/v1/otp?redirect_to=${encodeURIComponent(`${HOST}/install/approve?claim=${claim}`)}`, { email })
+      }
+      const website = () => send('/invite/signup', { email: newEmail(), turnstile: 'pass' })
+      try {
+        const got: number[] = []
+        for (let i = 0; i <= share; i++) got.push(await install())
+        assert.deepEqual(got, [...Array(share).fill(200), 429], `the installer's, of ${all}`)
+        assert.deepEqual([await website(), await website()], [200, 429], `the website's, of ${all}`)
+      } finally { await fresh.close() }
+    }
+  } finally { exec(`delete from memory.setting where name = 'new_email_daily_max';`) }
+})
+
 test("the site's sign-in form makes no account and says where to make one", { skip: SKIP }, async () => {
   taken(0)
   const email = newEmail(), r = await call('POST', `${SITE}/auth/v1/otp`, { body: { email, create_user: true, CREATE_USER: true } })

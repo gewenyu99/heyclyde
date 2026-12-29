@@ -6,13 +6,16 @@ type Call = { method: string; path: string; body: any; token: string }
 type Answer = (c: Call) => { status?: number; data?: unknown } | undefined
 const html = await (await worker.fetch(new Request('https://heyclyde.me/settings', { headers: { accept: 'text/html' } }), { PROXY_SECRET: 'test' })).text()
 const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(html)![1]
+const INVITE = 'clyde_pending_invite_v1'
 const settle = () => new Promise((r) => setTimeout(r, 20))
 const ADA = { access_token: 'ada-1', refresh_token: 'ada-r', user_id: 'u-ada', email: 'ada@example.com', expires_at: Date.now() + 600_000 }
 const BEA = { id: 'u-bea', email: 'bea@example.com' }
 
-/** Opens /settings as this browser, signed in as session, at an address ending in search and hash. */
-async function open(o: { session?: object | null; search?: string; hash?: string; answer?: Answer }) {
-  const store: Record<string, string> = o.session ? { clyde_session_v1: JSON.stringify(o.session) } : {}
+/** Opens /settings as this browser, signed in as session, at an address ending in search and hash. store: what the browser
+ * already keeps. */
+async function open(o: { session?: object | null; search?: string; hash?: string; answer?: Answer; store?: Record<string, string> }) {
+  const store = o.store ?? {}
+  if (o.session) store.clyde_session_v1 = JSON.stringify(o.session)
   const els: Record<string, any> = {}, calls: Call[] = []
   const el = (attrs: Record<string, string> = {}) => ({
     innerHTML: '', textContent: '', className: '', value: '', disabled: false, on: {} as Record<string, () => unknown>,
@@ -34,7 +37,8 @@ async function open(o: { session?: object | null; search?: string; hash?: string
   new Function('document', 'window', 'location', 'localStorage', 'sessionStorage', 'history', 'fetch', script)(document, { location }, location, storage(), storage(), history, fetch)
   await settle()
   return {
-    location, calls, els,
+    location, calls, els, store,
+    saved: () => store[INVITE] ?? '',
     session: () => JSON.parse(store.clyde_session_v1 ?? 'null'),
     redeems: () => calls.filter((c) => c.path === '/me/invite/redeem'),
     press: async (id: string) => { assert.ok(els[id]?.on.click, `#${id} is on the page`); await els[id].on.click(); await settle() },
@@ -73,7 +77,7 @@ Deno.test('an invite that ends nothing is applied without a question', async () 
 })
 
 const HASH = '#access_token=bea-1&refresh_token=bea-r&expires_in=3600'
-const userIs = (user: unknown, status = 200): Answer => (c) => c.path === '/auth/v1/user' ? { status, data: user } : undefined
+const userIs = (user: unknown, status = 200) => (c: Call) => c.path === '/auth/v1/user' ? { status, data: user } : undefined
 
 Deno.test('a sign-in link for another account asks before it replaces this one', async () => {
   const stay = await open({ session: ADA, search: '?invite=tea-invite', hash: HASH, answer: userIs(BEA) })
@@ -99,6 +103,48 @@ Deno.test('a sign-in link that can not be checked leaves the session as it is', 
     assert.equal(p.session().access_token, 'ada-1')
     assert.match(p.els['app-invite-banner'].textContent, /still signed in as ada@example\.com/)
   }
+})
+
+/** Whose link it is, and an invite that would apply to anyone. */
+const inviting = (user: unknown, status = 200): Answer => (c) => c.path === '/me/invite/redeem' ? { data: { redeemed: true, unlimited: true, label: 'Tea' } } : userIs(user, status)(c)
+
+Deno.test("a sign-in link that can not be checked keeps this account, and the link's invite isn't used", async () => {
+  for (const status of [401, 403, 503]) {
+    const p = await open({ session: ADA, search: '?invite=tea-invite&tab=1', hash: HASH, answer: inviting({}, status) })
+    assert.equal(p.session().access_token, 'ada-1')
+    assert.equal(p.redeems().length, 0, `${status}: no invite was used`)
+    assert.match(p.els['app-invite-banner'].textContent, /still signed in as ada@example\.com/)
+    assert.deepEqual([p.location.search, p.saved()], ['?tab=1', ''])
+    const again = await open({ store: p.store, search: p.location.search, answer: inviting({}) })
+    assert.equal(again.redeems().length, 0, `${status}: nor after a reload`)
+  }
+})
+
+Deno.test("reloading while the page asks about accounts doesn't use the link's invite", async () => {
+  const p = await open({ session: ADA, search: '?invite=tea-invite&tab=1', hash: HASH, answer: inviting(BEA) })
+  assert.ok(p.els['app-root'].innerHTML.includes('Switch accounts?'))
+  const again = await open({ store: { ...p.store }, search: p.location.search, hash: p.location.hash, answer: inviting(BEA) })
+  assert.equal(again.session().user_id, 'u-ada')
+  assert.equal(again.redeems().length, 0)
+  assert.deepEqual([p.location.search, p.saved()], ['?tab=1', ''])
+  // Answered instead, the invite goes to the account it came for.
+  await p.press('btn-switch-account')
+  assert.deepEqual(p.redeems().map((c) => [c.token, c.body]), [['bea-1', { code: 'tea-invite' }]])
+})
+
+Deno.test('staying signed in clears a saved invite and sends none', async () => {
+  const p = await open({ session: ADA, store: { [INVITE]: 'tea-invite' }, hash: HASH, answer: inviting(BEA) })
+  assert.equal(p.saved(), '', 'none is kept while the page asks')
+  // Another tab opened an invite meanwhile.
+  p.store[INVITE] = 'oolong-invite'
+  await p.press('btn-keep-account')
+  assert.deepEqual([p.session().access_token, p.saved(), p.redeems().length], ['ada-1', '', 0])
+})
+
+Deno.test('a sign-in link for the same account still brings its invite', async () => {
+  const p = await open({ session: ADA, search: '?invite=tea-invite', hash: '#access_token=ada-2', answer: inviting({ id: 'u-ada', email: 'ada@example.com' }) })
+  assert.deepEqual(p.redeems().map((c) => [c.token, c.body]), [['ada-2', { code: 'tea-invite' }]])
+  assert.equal(p.location.search, '')
 })
 
 Deno.test('a sign-in link signs in without a question when nobody is in, or for the same account', async () => {

@@ -157,7 +157,7 @@ The country comes from Cloudflare. The Worker at memory.heyclyde.me overwrites `
 
 - **5 emails an hour** to one person, from anywhere, whichever way they come in.
 - **5 sign-ins an hour** from one client address. The installer's question before its email counts apart, up to 20.
-- **30 emails a day** to new people, all together, or what the setting `new_email_daily_max` says. People already in aren't counted. The installer may send only while the day's total is under two thirds of that, 20 of the 30, and the rest is for the website and apps.
+- **30 emails a day** to new people, all together, or what the setting `new_email_daily_max` says. People already in aren't counted. The installer may send only while the day's total is under two thirds of that, rounded down (20 of the 30), and the rest is for the website and apps.
 - The website's sign-in form and the installer send through `/auth/v1/otp` on heyclyde.me, which the Worker hands to the function, so they share these counts.
 - A sign-up straight to the function, not through memory.heyclyde.me, is refused with 403 unless the email is allowlisted.
 - The website's form (`/invite`, POST `/invite/signup`) has the same limits and takes a Cloudflare Turnstile token too (R93). It answers only the Worker.

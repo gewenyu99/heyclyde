@@ -44,8 +44,9 @@ const MAX_EMAILS = 3;
 const MAX_PER_EMAIL = 5, MAX_PER_CLIENT = 5, MAX_CHECKS = 20;
 // Emails to new people in any 24 hours, all together: the setting new_email_daily_max, else this. People already in aren't counted.
 const NEW_EMAILS_A_DAY = 30;
-// The installer sends to new people only while the day's total is under this part of it. The rest is for the website and apps.
-const INSTALLER_SHARE = 2 / 3;
+// The installer sends to new people only while the day's total is under two thirds of it, rounded down so that some always
+// stay for the website and apps.
+const installerShare = (all: number) => Math.floor(all * 2 / 3);
 const EMAIL = /^[^\s@<>"]{1,64}@[^\s@<>"]{1,255}\.[^\s@<>"]{2,63}$/;
 // Each cookie carries its request's id in its name, so two tabs finish two sign-ins.
 // START_COOKIE is the browser that started a request's sign-in. Its hash is on the row, and the window's code comes from it and
@@ -342,13 +343,13 @@ async function standing(email: string, invited = false): Promise<{ fresh: boolea
 }
 
 /** Counts one try before it's made, so tries sent together can't pass a limit. unsent() takes back an email that didn't go
- * out. passed: this person came through sign-up's checks, which a free seat asks for. installer: it has INSTALLER_SHARE of the
+ * out. passed: this person came through sign-up's checks, which a free seat asks for. installer: it has installerShare of the
  * day's emails to new people. */
 async function counted(req: Request, kind: "email" | "provider" | "password" | "check", email: string,
   o: { fresh?: boolean; passed?: boolean; installer?: boolean } = {}): Promise<{ unsent: () => Promise<void> } | No> {
   try {
     const set = Number.parseInt(await setting("new_email_daily_max"), 10), all = set >= 0 ? set : NEW_EMAILS_A_DAY;
-    const daily = o.installer ? Math.ceil(all * INSTALLER_SHARE) : all;
+    const daily = o.installer ? installerShare(all) : all;
     const [r] = await root`select * from memory.reserve_email(${await clientKey(req)}, ${email}, ${kind}, ${Boolean(o.fresh)}, ${Boolean(o.passed)},
       ${MAX_PER_EMAIL}, ${kind === "check" ? MAX_CHECKS : MAX_PER_CLIENT}, ${daily})`;
     if (r.why === "address") return { state: "error", why: "Too many sign-in emails to that address in the last hour. Try again later.", status: 429 };

@@ -568,10 +568,12 @@ function sessionInHash() {
   return { access_token: tok, refresh_token: p.get('refresh_token') || '', expires_in: Number(p.get('expires_in') || 3600) };
 }
 
-// Keeps that sign-in. When this browser is signed in to another account already, it asks first.
+// Keeps that sign-in. When this browser is signed in to another account already, it asks first. An invite that came along
+// belongs to the link's account, so it's held here and given back only once that account is the one signed in.
 async function landSession(got) {
   var cur = readSession();
-  if (!cur) { writeSession(got); return; }
+  if (!cur) { writeSession(got); return ''; }
+  var invite = takeInvite();
   var user = null;
   try {
     var r = await fetch('/auth/v1/user', { headers: { authorization: 'Bearer ' + got.access_token } });
@@ -580,10 +582,10 @@ async function landSession(got) {
   if (!user || !user.id) {
     INV_BANNER_KIND = 'bad';
     INV_BANNER_MSG = "Clyde couldn't check that sign-in link, so you're still signed in as " + (cur.email || 'before') + '. To use another account, sign out first.';
-    return;
+    return '';
   }
   got.user = user;
-  if (cur.user_id ? cur.user_id === user.id : Boolean(cur.email) && cur.email === user.email) { writeSession(got); return; }
+  if (cur.user_id ? cur.user_id === user.id : Boolean(cur.email) && cur.email === user.email) { writeSession(got); return invite; }
   updateUserBar(cur);
   await new Promise(function(done) {
     root.innerHTML =
@@ -594,14 +596,14 @@ async function landSession(got) {
         '<button type="button" class="cl-btn" id="btn-switch-account">Switch to ' + esc(user.email || 'that account') + '</button></div>' +
       '</section>';
     document.getElementById('btn-keep-account').addEventListener('click', function() {
-      // An invite in that link was for the other account.
+      invite = '';
       savePendingInvite('');
-      dropInviteFromUrl();
       done();
     });
     document.getElementById('btn-switch-account').addEventListener('click', function() { writeSession(got); done(); });
   });
   root.innerHTML = '';
+  return invite;
 }
 
 var refreshInFlight = null;
@@ -779,6 +781,16 @@ function dropInviteFromUrl() {
   sp.delete('code');
   var qs = sp.toString();
   replaceUrl(location.pathname + (qs ? '?' + qs : ''));
+}
+
+// Takes the invite out of the address and storage, so a reload or a sign-in on this page doesn't find it.
+function takeInvite() {
+  var sp = new URLSearchParams(location.search);
+  var code = (sp.get('invite') || sp.get('code') || '').trim() || readPendingInvite();
+  savePendingInvite('');
+  dropInviteFromUrl();
+  if (view !== 'invite') afterSignIn = location.pathname + location.search;
+  return code;
 }
 
 // Redeems an invite and sets what the banner says. confirmed: the person agreed to end their paid plan for it.
@@ -3049,7 +3061,7 @@ async function renderSettings() {
 async function start() {
   if (view === 'callback') return finishProviderSignIn();
   var got = sessionInHash();
-  if (got) await landSession(got);
+  var held = got ? await landSession(got) : '';
   var s = readSession();
   updateUserBar(s);
   if (view === 'invite') return renderInvite();
@@ -3066,7 +3078,7 @@ async function start() {
       }
     } catch (e) {}
   }
-  var pendingInvite = urlInvite || readPendingInvite();
+  var pendingInvite = urlInvite || held || readPendingInvite();
   if (pendingInvite && (await redeemInvite(pendingInvite, false)) === null) return;
   renderInviteBanner();
   if (view === 'entries') return renderEntries();
