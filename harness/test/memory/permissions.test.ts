@@ -521,11 +521,12 @@ test('R70 quests and broadcasts respect agent realm and project permissions', { 
   assert.equal(start.status, 200, start.text)
   assert.ok(!start.text.includes(`#${qPenny}`) && !start.text.includes(`#${qAcme}`), start.text)
 
-  // Explicit claim_quest succeeds across the owner's own scopes with an advisory note.
+  // claim_quest refuses a quest whose result this agent couldn't read, before it starts, and says what to do next.
   const claimPenny = await hobbyClyde.send('claim_quest', { id: qPenny })
-  assert.equal(claimPenny.error, false, claimPenny.text)
-  assert.ok(claimPenny.text.includes('tagged for another agent/scope'), claimPenny.text)
-  assert.equal((await hobbyClyde.send('abandon_quest', { id: qPenny, reason: 'returning to board' })).error, false)
+  assert.equal(claimPenny.error, true, claimPenny.text)
+  assert.match(claimPenny.text, /personal note for pennywhistle, which r70-q-clyde can't read, so connect as an agent that can, or leave the quest for one\.$/)
+  assert.deepEqual(sql(`select state, claimed_by, lease_until from memory.quest where id = ${qPenny}`), [{ state: 'open', claimed_by: null, lease_until: null }])
+  assert.equal(sql(`select count(*)::int as n from memory.quest_note where quest_id = ${qPenny} and kind <> 'post'`)[0].n, 0)
   assert.equal((await hobbyClyde.send('claim_quest', { id: qClyde })).error, false)
 
   // Scoped broadcast to all reaches only matching hobby + clyde agents.

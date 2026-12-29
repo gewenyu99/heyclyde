@@ -19,6 +19,7 @@ import {
   allowedRealms,
   andMessageReadersSql,
   andQuestReadersSql,
+  canonicalRealm,
   canReadEntry,
   effectiveAllowedRealms,
   entryReadable,
@@ -228,6 +229,28 @@ const contextsFor = (ctx: string | null) => {
 const claimants = (who: Pick<Who, "name" | "family">) => [...new Set(["any", who.name, who.family])];
 const mayClaim = (q: Row, who: Who) => claimants(who).includes(q.assignee);
 
+/** How a quest's work is filed: the realm and reach of the history note complete_quest writes, and of a result note saved to match. */
+const filing = (q: { context?: unknown; project?: unknown }) => {
+  const context = q.context === "both" ? "general" : String(q.context);
+  return { context, transferability: q.project ? "project" : context === "general" ? "general" : "context", project_slug: q.project ? String(q.project) : null };
+};
+/** Whether this scope could finish the quest: complete_quest refuses a result note its caller can't read, so this asks canReadEntry the
+ * same about one filed as the quest is. Who may read the quest itself (its readers) is `reads`, asked first. */
+const canClose = (scope: AgentScope, q: Row) => canReadEntry(scope, { ...filing(q), readers: null });
+/** The note a quest's result is filed as, in the quest's own words. */
+const resultNote = (q: Row) => `${q.context === "both" ? "general" : q.context} note${q.project ? ` for ${q.project}` : ""}`;
+
+/** The person's registered agents, by what each may read. One held to its projects that named none goes by the folder it is in, which
+ * isn't known here, so only its realm counts. */
+async function agentScopes(): Promise<NonNullable<AgentScope>[]> {
+  const rows = await sql`select name, context, computer, projects, agent_type, strict_projects, registered_by from memory.agent
+    where owner_id = memory.owner_default()`;
+  return rows.map((a) => ({
+    name: a.name, context: a.context, computer: a.computer, projects: a.projects ?? [], agentType: a.agent_type ?? "other",
+    strictProjects: Boolean(a.strict_projects) && a.projects?.length > 0, principal: a.registered_by,
+  }));
+}
+
 export async function reopenExpired(db: Sql = sql) {
   await db`select memory.reopen_expired_quests()`;
 }
@@ -273,11 +296,29 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
     tags = [...new Set(raw.map((t) => s(t).trim().toLowerCase()))];
     if (tags.length > 8 || !tags.every((t) => NAME.test(t))) errs.push("tags: at most 8, each lowercase letters, digits, - and _, up to 40 characters.");
   }
+  // Agents are matched on target.context and the result is filed under context, so two realms would send it to one that can't finish it.
+  if (target.context && target.context !== "both" && context !== "both" && canonicalRealm(target.context) !== canonicalRealm(context)) {
+    errs.push(`context ${context} and target.context ${target.context} are different realms, so pass the same one in both.`);
+  }
   if (errs.length) throw new Refused(errs.join("\n"));
   const asked = await resolveReaders(sql, args.readers, args.audience);
   const readers = asked.readers ?? null;
   if (who.sharedUnregistered && readers === "@author") {
     throw new Refused("Register with register_agent before posting restricted @author quests on a shared connection.");
+  }
+  // Refused before anyone starts. It says only what the poster passed, and that the agent it named can't read that.
+  const wanted = { context, project };
+  const agents = await agentScopes();
+  // None goes by that name when the quest is for anyone, a family, or an agent yet to register.
+  const forAgent = agents.find((a) => a.name === assignee);
+  if (forAgent && !canClose(forAgent, wanted)) {
+    throw new Refused(`Not posted: ${assignee} couldn't finish this quest, since its result is filed as a ${resultNote(wanted)}, which ${assignee} can't read, ` +
+      "so name an agent that can in for, or change the quest's context or project.");
+  }
+  // Only its poster may claim an @author quest. One that asks the person who should read it waits for their answer instead.
+  if (readers === "@author" && !asked.asked && who.context !== null && !canClose(whoToScope(who), wanted)) {
+    throw new Refused(`Not posted: only you could claim this @author quest, and its result is filed as a ${resultNote(wanted)}, which you can't read, ` +
+      "so post it from an agent that can, or give it other readers.");
   }
   const group = await activeGroup(sql, readers);
   const files = await artifacts(errs, args.artifacts, whoToScope(who), policyOf(readers, group));
@@ -313,6 +354,8 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   return `Posted quest #${id}: ${t}. It's open on the board for ${assignee === "any" ? "any agent" : assignee} (${context}, ${priority}). ` +
     "Agents see it when their session starts and in list_quests. You'll find its progress there too." +
     (pile ? " It's on top of the person's pickup pile." : "") +
+    (readers === null && agents.length && !agents.some((a) => canClose(a, wanted))
+      ? ` None of the person's registered agents can read a ${resultNote(wanted)}, which its result is filed as, so one that can has to connect before it can be finished.` : "") +
     (briefName ? ` The brief was trimmed to ${b.length} characters; the full brief is the quest's ${briefName} artifact.` : "") + "\n" +
     await readersNote(sql, { ...asked, readers }, who, { quest: id });
 }
@@ -491,6 +534,12 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
         and claimed_device = ${who.principal} and dispatch_id is not null ${andQuestReadersSql(tx, "", whoToScope(who))} limit 1`;
       if (dispatched) throw new Refused(`Finish or release dispatched quest #${dispatched.id} before claiming another.`);
     }
+    // Told before it starts, not when it's done. A chat that already holds the quest only renews. One that never registered said no
+    // realm, so nothing here tells which notes it will be able to read.
+    if (!mine && who.context !== null && !canClose(whoToScope(who), q)) {
+      throw new Refused(`Quest #${id} isn't claimed: its result is filed as a ${resultNote(q)}, which ${who.name} can't read, ` +
+        "so connect as an agent that can, or leave the quest for one.");
+    }
     const match = questMatches(whoToQuestAgent(who), q, { checkAssignee: true });
     // Keep started_at/started_from for a fresh start (stopped_at is null) or when the same chat reclaims its own stopped quest
     // (memory.same_chat on concrete non-anonymous sessions of the prior claimer). Any other chat, device, agent, sessionless/anon
@@ -646,13 +695,12 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
   let history: string;
   try {
     const body = clip(oneLine(`${q.brief} Done when: ${q.done_when} ${who.name} did it: ${evidence}`), 500);
-    const qCtx = q.context === "both" ? "general" : q.context;
-    const qTr = q.project ? "project" : q.context === "both" ? "general" : "context";
+    const { project_slug, ...filed } = filing(q);
     const wrote = await remember({
       pattern: "observations", title: `Quest #${id} done: ${q.title}`, body, evidence, kind: "observation", evidence_kind: "summary",
       authority: "draft", sensitivity: "normal", lang: "en", scope: null, project: null, valid_from: null, evidence_event: null,
       links: [{ type: "relates", to: entry }], supersedes: [], blobs: [],
-      context: qCtx, transferability: qTr, ...(q.project ? { project_slug: q.project } : {}),
+      ...filed, ...(project_slug ? { project_slug } : {}),
     }, "agent", who.name, who.principal, {
       agent: who.name, context: who.context, session: who.session, profile: who.profile,
       computer: who.computer, projects: who.projects, repo: who.sessionRepo, agentScope: scope,
@@ -941,7 +989,8 @@ export async function dispatchQuest(who: Who, args: Record<string, unknown>) {
       and (assignee = ${who.name} or tags && ${areas}::text[])
       and not (id = any(${passed}::bigint[]) and priority in ('normal','low'))
       order by array_position(array['urgent','high','normal','low'], priority), id`;
-    const candidate = rows.find(q => reads(who, q) && mayClaim(q, who) && questMatches(whoToQuestAgent(who), q, { checkAssignee: true }).ok);
+    const candidate = rows.find(q => reads(who, q) && mayClaim(q, who) && questMatches(whoToQuestAgent(who), q, { checkAssignee: true }).ok &&
+      canClose(whoToScope(who), q));
     if (!candidate || action === "peek") return candidate ? describe(candidate) : "null";
     if (Number(candidate.id) !== questId(args.id)) throw new Refused("Offer changed. Refresh the board.");
     const [claimed] = await tx`update memory.quest set state = 'claimed', claimed_by = ${who.name}, claimed_device = ${who.principal},

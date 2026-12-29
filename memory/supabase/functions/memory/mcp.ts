@@ -369,8 +369,8 @@ export const TOOLS = [
       "tags: up to 8 lowercase words.\n" +
       "priority: urgent, high, normal (default) or low.\n" +
       "context: work, home, hobby, personal or both. Default: the agent's registered context.\n" +
-      "for: who this quest is intended for: any (default), claude, codex, or one agent's name.\n" +
-      "project, computer, agent_type: optional routing tags showing which agent this quest is likely for (all of your agents can still see and claim it).\n" +
+      "for: who this quest is intended for: any (default), claude, codex, or one agent's name. An agent that can't read the quest's context and project is refused, since it couldn't finish it.\n" +
+      "project, computer, agent_type: optional routing tags showing which agent this quest is likely for (all of your agents still see it).\n" +
       "target: optional routing object {types, harness, device_id, device, repo, context}.\n" +
       "artifacts: [{name, sha256}] of files Clyde already holds, like a plan saved with remember. get_entry lists them.\n" +
       "readers, audience: optional, as in remember. A quest some agents shouldn't see names an access group or @author, or " +
@@ -438,7 +438,8 @@ export const TOOLS = [
     description: "Takes a quest from the board, so no other agent works on it. The claim is a lease, 4 hours unless " +
       "lease_minutes says otherwise. Any Clyde tool this agent uses renews it, up to 8 hours past its last update_quest, and " +
       "if it runs out the quest goes back on the board. The reply " +
-      "has the brief, done_when, the artifacts and the latest notes. Only one chat can hold a quest, so claiming needs an MCP session.",
+      "has the brief, done_when, the artifacts and the latest notes. Only one chat can hold a quest, so claiming needs an MCP session. " +
+      "An agent that can't read the quest's context and project is refused, since complete_quest would refuse its result.",
     inputSchema: {
       type: "object", required: ["id"],
       properties: { id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 240") },
