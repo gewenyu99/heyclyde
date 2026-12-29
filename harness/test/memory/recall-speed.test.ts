@@ -11,7 +11,7 @@ import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
 import { waitFor } from '../helpers.ts'
 import { bearer, bedFor, marker } from './bed.ts'
-import { DATABASE_URL, exec, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
+import { DATABASE_URL, exec, SKIP, sql, startRealMemory, startSibling, stateNow, type RealMemory } from './server.ts'
 
 const STAGES = ['setup', 'embed', 'keyword', 'title', 'embed_wait', 'vector', 'graph', 'features', 'entries', 'judge', 'provenance', 'before_write']
 const MODEL = 'text-embedding-3-large'
@@ -38,30 +38,45 @@ async function serve(paramSet: string) {
 const retrieval = (reply: string) =>
   sql(`select latency_ms, degraded, context from memory.retrieval where id = '${/^retrieval ([0-9a-f-]{36})/.exec(reply)![1]}'`)[0]
 
-/** One embedding sync, to its end. */
+/** One embedding sync, to its end. One that never ends says what it was waiting for. */
 async function sync(url = memory.url) {
+  const from = Date.now(), calls = memory.openai.calls.length
   sql(`delete from memory.setting where name = 'embed_sync_status'`)
   const r = await request('POST', `${url}/embeddings/sync`, { headers: bearer(memory.cronSecret), timeoutMs: 30_000 })
   assert.equal(r.status, 202, r.text)
+  const asked = Date.now() - from
+  let polls = 0, last: unknown = null
   const done = await waitFor(() => {
+    polls++
     const [s] = sql(`select value from memory.setting where name = 'embed_sync_status'`)
     const v = s && JSON.parse(s.value)
+    last = v ?? null
     return v && !v.running ? v : null
-  }, 60_000, 'the embedding sync')
+  }, 60_000, 'the embedding sync').catch((err) => {
+    const sent = memory.openai.calls.slice(calls)
+    err.message += [`. The sync was asked for in ${asked} ms, and ${polls} looks over ${Date.now() - from} ms last saw ${last ? JSON.stringify(last) : 'no status, so no run started'}.`,
+      `The fake OpenAI got ${sent.length} calls${sent.length ? `, the last ${Date.now() - sent.at(-1)!.at!} ms ago, answered in ${sent.at(-1)!.ms ?? 'no'} ms` : ''}.`,
+      stateNow(), `the function's log ends: ${memory.log!().slice(-1500)}`].join('\n')
+    throw err
+  })
   assert.equal(done.error, null, done.error)
   return done.embedded as number
 }
 
 /** A TCP proxy to the test database. `statements` counts the Parse and simple Query messages clients send, and `bytes` what
- * Postgres sends back. */
-async function countingProxy() {
+ * Postgres sends back. With `lastWords`, nothing clients send after the message holding them arrives, on any connection: the function's
+ * process ended there, as far as the database can tell. */
+async function countingProxy(lastWords?: string) {
   const target = new URL(DATABASE_URL)
   const seen = { statements: 0, bytes: 0 }
+  let ended = false
   const server = net.createServer((client) => {
     const db = net.connect(Number(target.port || 5432), target.hostname)
     let pending = Buffer.alloc(0), started = false
     client.on('data', (chunk) => {
+      if (ended) return
       db.write(chunk)
+      if (lastWords && chunk.includes(lastWords)) ended = true
       pending = Buffer.concat([pending, chunk])
       for (;;) {
         // The startup message has a length and no type. Every later one has a type byte, then its length.
@@ -166,6 +181,23 @@ test('R87 a sync with nothing changed reads no note text', { skip: SKIP }, async
   } finally {
     exec(`delete from memory.entry where id like 'bulk-%'`)
   }
+})
+
+test('R87 a sync that says it is done has let go of its lease, so the next one runs even if its process ended there', { skip: SKIP }, async () => {
+  await sync()
+  const proxy = await countingProxy('"running":false')
+  const sibling = await startSibling(memory, { SUPABASE_DB_URL: proxy.url })
+  try {
+    assert.equal(await sync(sibling.url), 0)
+  } finally {
+    await sibling.close()
+    await proxy.close()
+  }
+  // Read before the next sync, which would wait out its whole minute for a run that never starts.
+  const [lease] = sql(`select value::timestamptz > now() as held, round(extract(epoch from value::timestamptz - now()))::int as seconds
+    from memory.setting where name = 'embed_sync_lease'`)
+  assert.equal(lease.held, false, `the finished sync still holds the lease, for ${lease.seconds} s more`)
+  assert.equal(await sync(), 0, 'the next sync runs')
 })
 
 test('R87 the sync still catches every change', { skip: SKIP }, async () => {

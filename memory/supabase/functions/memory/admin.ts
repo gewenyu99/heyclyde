@@ -863,8 +863,10 @@ export async function runEmbeddingSync(trigger: string): Promise<Row | null> {
     result = { error: `${(e as Error).name}: ${(e as Error).message}`.slice(0, 300) };
   }
   const done = { ...base, running: false, finished_at: new Date().toISOString(), ...result };
-  await status(done);
-  await root`update memory.setting set value = now()::text where name = 'embed_sync_lease'`;
+  // One statement, so whoever reads "running": false can start the next sync. In two, a process that ended between them left a lease
+  // nobody held, and every sync for the next five minutes did nothing.
+  await root`insert into memory.setting (name, value) values ('embed_sync_status', ${JSON.stringify(done)}), ('embed_sync_lease', now()::text)
+    on conflict (name) do update set value = excluded.value`;
   if (trigger === "console") await audit(sql, "embeddings.sync", "embeddings", null, result);
   return done;
 }

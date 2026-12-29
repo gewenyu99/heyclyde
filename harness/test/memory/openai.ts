@@ -18,6 +18,8 @@ const DIM = 1024
 
 export type FakeCall = {
   path: string; body: any; headers: Record<string, string | string[] | undefined>; tokens: number; api?: 'openai' | 'gemini'
+  /** When the call came in, as Date.now() has it. */
+  at?: number
   /** How long the caller stayed on the line, set once the call ends, and whether it hung up before the answer. */
   ms?: number; hungUp?: boolean
 }
@@ -111,6 +113,7 @@ export async function startFakeOpenAI(options: FakeOptions = {}): Promise<FakeOp
         headers: req.headers,
         tokens: out?.usage?.input_tokens ?? out?.usage?.total_input_tokens ?? out?.usage?.total_tokens ?? out?.usageMetadata?.totalTokenCount ?? 0,
         api: gemini ? 'gemini' : 'openai',
+        at: Date.now(),
       })
       const call = calls[calls.length - 1], from = performance.now()
       res.on('close', () => Object.assign(call, { ms: performance.now() - from, hungUp: !res.writableEnded }))

@@ -1,7 +1,8 @@
 /** Tier 3 support: the memory Edge Function under deno, on schema memory rebuilt from the migrations and the made-up tea vault. */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { appendFileSync, readdirSync } from 'node:fs'
+import { appendFileSync, readdirSync, readFileSync } from 'node:fs'
 import http from 'node:http'
+import { loadavg } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import net from 'node:net'
 import { join } from 'node:path'
@@ -41,6 +42,57 @@ function database(args: string[], tokens: Record<string, string> = {}): string {
 /** The rows of one SQL statement on the test database, for what no route shows: hashes, absences, seeded rows. */
 export function sql(statement: string): Record<string, any>[] {
   return JSON.parse(database(['sql', statement]))
+}
+
+/** For a failure that is about time: what the database is doing at this moment, who waits for whom, the embedding sync's lease and
+ * status, and how busy the machine is. It never throws, so the failure it explains is still the one reported. */
+export function stateNow(): string {
+  const lines: string[] = []
+  const from = performance.now()
+  try {
+    const busy = sql(`select pid, coalesce(nullif(application_name, ''), backend_type) as who, state, wait_event_type || ':' || wait_event as waits_on,
+        pg_blocking_pids(pid)::text as blocked_by, round(extract(epoch from clock_timestamp() - xact_start) * 1000)::int as open_ms,
+        round(extract(epoch from clock_timestamp() - query_start) * 1000)::int as query_ms, left(regexp_replace(query, '\\s+', ' ', 'g'), 160) as query
+      from pg_stat_activity where pid <> pg_backend_pid()
+        and ((datname = current_database() and state <> 'idle') or (backend_type <> 'client backend' and wait_event_type in ('IO', 'Lock', 'LWLock')))
+      order by xact_start nulls last limit 20`)
+    lines.push(`database: ${busy.length} busy connections, asked in ${Math.round(performance.now() - from)} ms`, ...busy.map((r) => `  ${JSON.stringify(r)}`))
+    const sync = sql(`select name, value, case when name = 'embed_sync_lease' then round(extract(epoch from value::timestamptz - now()))::int end as held_for_s
+      from memory.setting where name in ('embed_sync_lease', 'embed_sync_status') order by name`)
+    lines.push('embedding sync:', ...(sync.length ? sync.map((r) => `  ${JSON.stringify(r)}`) : ['  no lease and no status']))
+  } catch (err) {
+    lines.push(`the database didn't say, after ${Math.round(performance.now() - from)} ms: ${(err as Error).message.slice(0, 300)}`)
+  }
+  lines.push(`load average ${loadavg().map((n) => n.toFixed(2)).join(' ')}`)
+  // Linux says how long work stood still for want of the processor or the disk.
+  for (const what of ['cpu', 'io', 'memory']) {
+    try {
+      lines.push(`${what} pressure: ${readFileSync(`/proc/pressure/${what}`, 'utf8').trim().replaceAll('\n', ' | ')}`)
+    } catch {
+      // Not Linux, or a kernel without it.
+    }
+  }
+  return lines.join('\n')
+}
+
+/** Runs one request and reports how long it took, and the longest this process itself stood still meanwhile: near the whole time means
+ * the machine stopped, and near nothing means the wait was in the function or the database. */
+export async function timed<T>(work: () => Promise<T>): Promise<{ result: T; ms: number; stood: number }> {
+  const from = performance.now()
+  let last = from, stood = 0
+  const beat = () => {
+    const now = performance.now()
+    stood = Math.max(stood, now - last)
+    last = now
+  }
+  const timer = setInterval(beat, 10)
+  try {
+    const result = await work()
+    beat()
+    return { result, ms: Math.round(performance.now() - from), stood: Math.round(stood) }
+  } finally {
+    clearInterval(timer)
+  }
 }
 
 /** Runs one migration file from memory/supabase/migrations on the test database again. */
