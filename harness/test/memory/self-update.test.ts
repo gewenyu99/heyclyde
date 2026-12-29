@@ -705,10 +705,171 @@ test('two hook calls at once fetch once, and a live lock stops an update', async
       await new Promise((r) => setTimeout(r, 800))
       assert.equal(files(fake).length, fetched)
       assert.equal(versionOf(held), OLD)
+      assert.equal(existsSync(join(held.dir, 'update-failed')), false, 'waiting for another update is not a failed one')
     } finally {
       rmSync(held.home, { recursive: true, force: true })
     }
   } finally {
+    await cleanup(fake, c)()
+  }
+})
+
+// One update at a time, on any computer. Each test below puts two updates in an order that let both run when the lock
+// was mkdir(1) and find(1) alone. The order is held by files, not by luck, so on that lock each one fails every time.
+/** A PATH whose `name` runs `body` first. */
+function pathWith(c: Computer, name: string, body: string): string {
+  const bin = join(c.home, `bin-${name}`)
+  mkdirSync(bin)
+  writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+  return `${bin}:${process.env.PATH ?? ''}`
+}
+/** Says it got here, then waits for go(). It gives up after 20 seconds, so a failed test leaves no process behind. */
+const gate = (c: Computer) => ({
+  sh: `: > '${c.home}/paused'; n=0; while [ ! -e '${c.home}/go' ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done`,
+  reached: () => existsSync(join(c.home, 'paused')),
+  go: () => writeFileSync(join(c.home, 'go'), ''),
+})
+const started = (fake: Fake) => fake.hits.filter((h) => h === 'GET /install/files/manifest').length
+
+test('two updates at once run once where mkdir(1) looks before it creates, as on Ubuntu 26.04', async () => {
+  const fake = await fakeServer(NEW)
+  fake.delayMs = 100
+  const c = computer(fake.url, OLD)
+  // uutils mkdir 0.10.0: refuse a path that exists, else create it, and call a directory that appeared in between a success.
+  // Both callers look before either creates, which on a real computer takes luck.
+  const PATH = pathWith(c, 'mkdir', `case "$*" in *update.lock) ;; *) exec /bin/mkdir "$@" ;; esac
+[ -e "$1" ] && exit 1
+: > "${c.home}/looked.$$"
+n=0; while [ "$(ls "${c.home}" | grep -c '^looked')" -lt 2 ] && [ $n -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+/bin/mkdir "$1" 2>/dev/null || [ -d "$1" ]`)
+  try {
+    await Promise.all([runHook(c, '--update', [], c.hook, { PATH }), runHook(c, '--update', [], c.hook, { PATH })])
+    assert.equal(started(fake), 1, 'one update, not two')
+    assert.equal(versionOf(c), NEW)
+    await clean(c)
+  } finally {
+    await cleanup(fake, c)()
+  }
+})
+
+test('two updates that find the same dead lock run once', async () => {
+  const fake = await fakeServer(NEW)
+  fake.delayMs = 200
+  const c = computer(fake.url, OLD)
+  const lock = join(c.dir, 'update.lock')
+  mkdirSync(lock)
+  const old = new Date(Date.now() - 11 * 60_000)
+  utimesSync(lock, old, old)
+  const at = gate(c)
+  try {
+    // The first has seen that the lock is old and is about to remove it.
+    const slow = runHook(c, '--update', [], c.hook, { PATH: pathWith(c, 'rmdir', `${at.sh}\nexec /bin/rmdir "$@"`) })
+    await waitFor(() => at.reached() || started(fake) > 0, 10_000, 'the first to reach the lock')
+    // The second clears it, takes a lock of its own and starts. Then the first goes on to remove what is there now.
+    const second = runHook(c, '--update')
+    await waitFor(() => started(fake) > 0, 10_000, 'an update to start')
+    at.go()
+    await Promise.all([slow, second])
+    assert.equal(started(fake), 1, 'one update, not two')
+    assert.equal(versionOf(c), NEW)
+    await clean(c)
+  } finally {
+    at.go()
+    await cleanup(fake, c)()
+  }
+})
+
+test('an update still running after 10 minutes, as when the computer slept, keeps its lock', async () => {
+  const fake = await fakeServer(NEW)
+  fake.delayMs = 200
+  const c = computer(fake.url, OLD)
+  try {
+    const running = runHook(c, '--update')
+    await waitFor(() => started(fake) > 0, 10_000, 'the update to start')
+    const old = new Date(Date.now() - 11 * 60_000)
+    utimesSync(join(c.dir, 'update.lock'), old, old)
+    await runHook(c, '--update')
+    assert.equal(existsSync(join(c.dir, 'update-failed')), false, 'and the one it stopped has not failed')
+    await running
+    assert.equal(started(fake), 1, 'one update, not two')
+    assert.equal(versionOf(c), NEW)
+    await clean(c)
+  } finally {
+    await cleanup(fake, c)()
+  }
+})
+
+test('something the installer leaves running does not hold the lock after the update', async () => {
+  const fake = await fakeServer(NEW)
+  const c = computer(fake.url, OLD)
+  const pids = join(c.home, 'left-running')
+  const left = () => (existsSync(pids) ? readFileSync(pids, 'utf8').trim().split('\n').map(Number) : [])
+  // A release whose installer starts a process that outlives it. It ends by itself after two minutes if this test can't end it.
+  fake.override['install.sh'] = read('install.sh').replace('\n', `\nsleep 120 &\necho $! >> '${pids}'\n`)
+  try {
+    await runHook(c, '--update')
+    assert.equal(versionOf(c), NEW)
+    assert.equal(left().length, 1)
+    process.kill(left()[0], 0) // Throws unless it is still running.
+    // The next release comes out while it is.
+    fake.version = '20261103.1'
+    await runHook(c, '--update')
+    process.kill(left()[0], 0)
+    assert.equal(versionOf(c), '20261103.1', 'the next update runs')
+    assert.equal(existsSync(join(c.dir, 'update-failed')), false)
+    await clean(c)
+  } finally {
+    for (const pid of left()) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        // Already gone.
+      }
+    }
+    await cleanup(fake, c)()
+  }
+})
+
+test('an update killed while it installs keeps the next one out, and its installer finishes', async () => {
+  const fake = await fakeServer(NEW)
+  const c = computer(fake.url, OLD)
+  const at = gate(c)
+  const updater = join(c.home, 'updater')
+  fake.override['install.sh'] = read('install.sh').replace('\n', `\necho $PPID > '${updater}'\n${at.sh}\n`)
+  try {
+    const killed = runHook(c, '--update')
+    await waitFor(at.reached, 10_000, 'the installer to start')
+    process.kill(Number(readFileSync(updater, 'utf8')), 'SIGKILL')
+    assert.equal((await killed).code, null, 'the update is dead and its installer is not')
+    await runHook(c, '--update')
+    assert.equal(started(fake), 1, 'nothing installs beside it')
+    assert.equal(existsSync(join(c.dir, 'update-failed')), false)
+    assert.equal(versionOf(c), OLD)
+    at.go()
+    await waitFor(() => versionOf(c) === NEW, 10_000, 'the installer to finish')
+  } finally {
+    at.go()
+    await cleanup(fake, c)()
+  }
+})
+
+test('an update that reaches the lock after another has finished does nothing', async () => {
+  const fake = await fakeServer(NEW)
+  const c = computer(fake.url, OLD)
+  const at = gate(c)
+  try {
+    // The late one has read its own VERSION, the old one, and stops there until the other is done.
+    const late = runHook(c, '--update', [], c.hook, { PATH: pathWith(c, 'cat', `${at.sh}\nexec /bin/cat "$@"`) })
+    await waitFor(at.reached, 10_000, 'the late one to start')
+    await runHook(c, '--update')
+    assert.equal(versionOf(c), NEW)
+    at.go()
+    await late
+    assert.equal(started(fake), 1, 'the release is not fetched and installed again')
+    assert.equal(existsSync(join(c.dir, 'update-failed')), false, 'and nothing to do is not a failure')
+    await clean(c)
+  } finally {
+    at.go()
     await cleanup(fake, c)()
   }
 })

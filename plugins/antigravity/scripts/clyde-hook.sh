@@ -250,6 +250,25 @@ else:
     bot_slot = str(state.get("bot_slot") or "")
 regfile = sdir / (f"registered-{client}-{bot_slot}.json" if bot_slot else f"registered-{client}.json")
 
+# Made once register_agent has answered in this session. It is a file of its own because hooks running at once each write the whole
+# state file, so a key in there would be lost to whichever wrote last.
+here = sfile.with_suffix(".registered")
+def set_here(on):
+    try:
+        here.touch(mode=0o600) if on else here.unlink()
+    except OSError:
+        pass
+
+def answered(value, text):
+    """True when an MCP answer is no error and its first text matches."""
+    if isinstance(value, dict):
+        if value.get("isError") or value.get("error"):
+            return False
+        return answered(value.get("result", value.get("content", value.get("text"))), text)
+    if isinstance(value, list):
+        return bool(value) and answered(value[0], text)
+    return isinstance(value, str) and bool(re.match(text, value.strip()))
+
 def mark_registered():
     owed = state.pop("register_debt", None)
     shared_mode = bool(state.get("shared_connection")) or (isinstance(owed, dict) and bool(owed.get("shared")))
@@ -448,6 +467,10 @@ RECALL = "Clyde: new task. Call Clyde recall first if past decisions, preference
 
 if canon == "SessionStart":
     state["started"] = True
+    # A compacted conversation is the same session on the same MCP connection, so what it registered still holds. Any other start
+    # is a new connection (startup, resume) or an agent that no longer knows who it was (clear), and registers for itself.
+    if data.get("source") != "compact":
+        set_here(False)
     if phash:
         state["check_before_reply"] = not bool(GREET_RE.match(prompt.strip()))
     if cwd:
@@ -504,15 +527,7 @@ elif canon == "PostToolUse":
             response = unq(response.strip() if isinstance(response, str) else response)
             # Direct and legacy clients emit bare success events. On Orca require the actual Clyde receipt.
             if wrapped_clyde_tool and re.match(r"orca[_-]clyde[_-]", mcp_server, re.I):
-                def saved(value):
-                    if isinstance(value, dict):
-                        if value.get("isError") or value.get("error"):
-                            return False
-                        return saved(value.get("result", value.get("content", value.get("text"))))
-                    if isinstance(value, list):
-                        return bool(value) and saved(value[0])
-                    return isinstance(value, str) and re.match(r"^Remembered \S+\.(?:\s|$)", value.strip())
-                if data.get("isError") or not saved(response):
+                if data.get("isError") or not answered(response, r"Remembered \S+\.(?:\s|$)"):
                     response = {"isError": True}
         if not data.get("error") and not (isinstance(response, dict) and (response.get("isError") or response.get("error"))):
             state["check_before_reply"] = False
@@ -520,6 +535,10 @@ elif canon == "PostToolUse":
             receipt("saved")
     if is_clyde_tool(tname, "register_agent"):
         mark_registered()
+        # The two ways Clyde says so: a name that is new, and one it knows. Anything else is not a registration.
+        answer = unq(data.get("tool_response") or data.get("tool_result"))
+        if not data.get("error") and not str(data.get("agent_id") or "").strip() and answered(answer, r"(?:Registered|Welcome back,) \w"):
+            set_here(True)
     if is_clyde_tool(tname, "recall", "recall_more"):
         state.pop("debt", None)
         qw = words(" ".join(str(tinput.get(k) or "") for k in ("query", "task")))
@@ -691,8 +710,11 @@ elif canon == "SessionStart" and not state.get("subagent"):
         except OSError:
             pass
         state["shared_connection"] = True
-        state["register_debt"] = {"at": now, "shared": True}
-        parts.append(f"Clyde: this agent is not registered. Call Clyde {REGISTER} before anything else (other tools are refused until you do).")
+        if here.exists():
+            save_json(sfile, state)
+        else:
+            state["register_debt"] = {"at": now, "shared": True}
+            parts.append(f"Clyde: this agent is not registered. Call Clyde {REGISTER} before anything else (other tools are refused until you do).")
     elif registered is True and (not bot_slot or reg_scope == "slot"):
         if state.pop("shared_connection", None):
             save_json(sfile, state)
@@ -706,6 +728,7 @@ elif canon == "SessionStart" and not state.get("subagent"):
             except OSError:
                 pass
         if not regfile.exists():
+            set_here(False)
             state["register_debt"] = {"at": now}
             parts.append(f"Clyde: this agent is not registered. Call Clyde {REGISTER} before anything else (other tools are refused until you do).")
 if canon in ("SessionStart", "UserPromptSubmit") and not state.get("subagent") and not down and not ended:

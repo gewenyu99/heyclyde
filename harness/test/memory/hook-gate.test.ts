@@ -12,7 +12,7 @@ import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
-import { tempDir } from '../helpers.ts'
+import { tempDir, waitFor } from '../helpers.ts'
 import { CLYDE_HOOK_SH } from '../../../memory/proxy/hook.js'
 
 const dirs: string[] = []
@@ -649,6 +649,281 @@ test('Q129 hook honors shared scope, old-server fail-closed on bot slots, delete
   } finally {
     server.closeAllConnections()
     server.close()
+  }
+})
+
+// Item 126: Claude Code fires SessionStart again after it compacts a conversation, with source "compact" and the same session_id.
+// The session goes on, and so does its MCP connection, which is what the server ties a registration to.
+type Scope = 'shared' | 'slot' | 'slot-deleted' | 'client' | 'client-known' | 'down'
+async function scoped() {
+  const dir = realpathSync(tempDir('clyde-compact-'))
+  dirs.push(dir)
+  const script = join(dir, 'clyde-hook.sh')
+  writeFileSync(script, CLYDE_HOOK_SH)
+  chmodSync(script, 0o700)
+  const botDir = join(dir, '.orca', 'bots', 'eng')
+  mkdirSync(botDir, { recursive: true })
+  writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'uuid-eng-compact', name: 'Eng' }))
+  const at: { scope: Scope; now: number } = { scope: 'shared', now: T0 }
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      if (at.scope === 'down') res.writeHead(503)
+      else if ((req.url ?? '').startsWith('/hooks/SessionStart')) {
+        res.writeHead(200, { 'x-clyde-registered': at.scope === 'slot' || at.scope === 'client-known' ? '1' : '0', 'x-clyde-registered-scope': at.scope.split('-')[0] })
+      }
+      res.end('')
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const run = (event: string, payload: Record<string, unknown>, extra: Record<string, string> = {}) => new Promise<string>((resolve, reject) => {
+    const child = spawn(script, ['claude', event], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, CLYDE_CONFIG_DIR: join(dir, 'cfg'), CLYDE_HOOK_STATE_DIR: join(dir, 'state'), CLYDE_HOOK_NOW: String(at.now++), CLYDE_PASEO_AGENT: '', MEMORY_TOKEN: 'dev-tok', MEMORY_URL: url, NO_PROXY: '*', no_proxy: '*', ...extra },
+    })
+    let out = '', err = ''
+    child.stdout.on('data', (c) => { out += c })
+    child.stderr.on('data', (c) => { err += c })
+    child.on('error', reject)
+    child.on('close', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(`exit ${code}: ${err}`))))
+    child.stdin.end(JSON.stringify(payload))
+  })
+  const REG = { tool_name: 'mcp__clyde__register_agent', tool_input: {} }
+  return {
+    at, dir, botDir, run,
+    /** True when a SessionStart asks for a registration. */
+    asks: async (sid: string, source: string, extra: Record<string, unknown> = {}) => /not registered/.test(await run('SessionStart', { session_id: sid, source, ...extra })),
+    decide: async (sid: string) => {
+      const out = await run('PreToolUse', { session_id: sid, tool_name: 'Bash', tool_input: { command: 'ls' } })
+      return out ? JSON.parse(out).hookSpecificOutput?.permissionDecision ?? 'allow' : 'allow'
+    },
+    /** register_agent called and answered, as Claude Code reports it. */
+    register: async (sid: string, answer: Record<string, unknown> = { tool_response: [{ type: 'text', text: 'Registered eng.' }] }) => {
+      await run('PreToolUse', { session_id: sid, ...REG })
+      await run('PostToolUse', { session_id: sid, ...REG, ...answer })
+    },
+    tryRegister: (sid: string) => run('PreToolUse', { session_id: sid, ...REG }),
+    close: () => { server.closeAllConnections(); server.close() },
+  }
+}
+
+test('a session registered on a shared connection stays registered when its conversation is compacted', async () => {
+  const g = await scoped()
+  try {
+    assert.equal(await g.asks('c1', 'startup'), true)
+    assert.equal(await g.decide('c1'), 'deny')
+    await g.register('c1')
+    assert.equal(await g.decide('c1'), 'allow')
+    for (const time of ['first', 'second']) {
+      assert.equal(await g.asks('c1', 'compact'), false, `the ${time} compaction does not ask again`)
+      assert.equal(await g.decide('c1'), 'allow', `the next tool call after the ${time} compaction goes through`)
+    }
+    // Clyde not answering during a compaction forgets nothing.
+    g.at.scope = 'down'
+    assert.equal(await g.asks('c1', 'compact'), false)
+    g.at.scope = 'shared'
+    assert.equal(await g.asks('c1', 'compact'), false)
+    assert.equal(await g.decide('c1'), 'allow')
+    // It is that session's registration and no one else's.
+    assert.equal(await g.asks('c2', 'startup'), true)
+    assert.equal(await g.decide('c2'), 'deny')
+    assert.equal(await g.asks('c3', 'compact'), true, 'a session this computer never saw register')
+    assert.equal(await g.decide('c3'), 'deny')
+  } finally {
+    g.close()
+  }
+})
+
+// Claude Code runs the hooks of tool calls that finish together at the same time, and each writes the session's whole state file.
+test('a Clyde call that finishes beside register_agent does not undo the registration', async () => {
+  const g = await scoped()
+  // The other call's hook stops once it has read the state and is about to write it back, until the registration has landed. It
+  // gives up after 20 seconds, so a failed test leaves no process behind.
+  const lib = join(g.dir, 'lib'), paused = join(g.dir, 'paused'), go = join(g.dir, 'go')
+  mkdirSync(lib)
+  writeFileSync(join(lib, 'sitecustomize.py'), `import os, time
+real = os.replace
+def replace(a, b, **k):
+    open(${JSON.stringify(paused)}, "w").close()
+    end = time.time() + 20
+    while not os.path.exists(${JSON.stringify(go)}) and time.time() < end:
+        time.sleep(0.02)
+    return real(a, b, **k)
+os.replace = replace
+`)
+  try {
+    await g.asks('p1', 'startup')
+    await g.tryRegister('p1')
+    const beside = g.run('PostToolUse', { session_id: 'p1', tool_name: 'mcp__clyde__check_messages', tool_input: {}, tool_response: [{ type: 'text', text: 'No messages.' }] }, { PYTHONPATH: lib })
+    await waitFor(() => existsSync(paused), 10_000, 'the other call to have read the state')
+    await g.register('p1')
+    writeFileSync(go, '')
+    await beside
+    assert.equal(await g.asks('p1', 'compact'), false)
+    assert.equal(await g.decide('p1'), 'allow')
+  } finally {
+    writeFileSync(go, '')
+    g.close()
+  }
+})
+
+test('only the answer Clyde gives a registration counts as one', async () => {
+  const g = await scoped()
+  const text = (t: string) => [{ type: 'text', text: t }]
+  try {
+    const no: [string, Record<string, unknown>][] = [
+      ['no answer', {}],
+      ['an empty string', { tool_response: '' }],
+      ['an empty list', { tool_response: [] }],
+      ['an empty text', { tool_response: text('') }],
+      ['an error string', { tool_response: 'Error: timed out' }],
+      ['an error in a text block', { tool_response: text('Error: name is taken') }],
+      ['a refusal', { tool_response: text('eng is already registered by another credential. Pick a name of your own.') }],
+      ['isError as a string', { tool_response: '{"isError":true}' }],
+      ['isError as a string, around a good text', { tool_response: JSON.stringify({ isError: true, content: text('Registered eng.') }) }],
+      ['an error beside a good text', { error: 'timed out', tool_response: text('Registered eng.') }],
+    ]
+    for (const [i, [what, answer]] of no.entries()) {
+      await g.asks(`no-${i}`, 'startup')
+      await g.register(`no-${i}`, answer)
+      assert.equal(await g.asks(`no-${i}`, 'compact'), true, what)
+      assert.equal(await g.decide(`no-${i}`), 'deny', what)
+    }
+    // mcp.ts answers "Registered" to a new name and "Welcome back," to one it knows, and Claude Code passes the blocks on as they are.
+    const rest = 'eng: a work agent on claude-code. This connection is shared by multiple agents. Your notes and messages carry your name.'
+    const yes: [string, Record<string, unknown>][] = [
+      ['a new name', { tool_response: text(`Registered ${rest}`) }],
+      ['a known name', { tool_response: text(`Welcome back, ${rest}`) }],
+      ['plain text', { tool_response: `Registered ${rest}` }],
+      ['an MCP result', { tool_response: { content: text(`Welcome back, ${rest}`), isError: false } }],
+      ['an MCP result as a string', { tool_response: JSON.stringify({ content: text(`Registered ${rest}`) }) }],
+      ['tool_result', { tool_result: text(`Registered ${rest}`) }],
+    ]
+    for (const [i, [what, answer]] of yes.entries()) {
+      await g.asks(`yes-${i}`, 'startup')
+      await g.register(`yes-${i}`, answer)
+      assert.equal(await g.asks(`yes-${i}`, 'compact'), false, what)
+      assert.equal(await g.decide(`yes-${i}`), 'allow', what)
+    }
+  } finally {
+    g.close()
+  }
+})
+
+test('a registration the server has dropped does not come back when the connection becomes shared', async () => {
+  const g = await scoped()
+  try {
+    g.at.scope = 'client'
+    await g.asks('d1', 'startup')
+    await g.register('d1')
+    g.at.scope = 'client-known'
+    assert.equal(await g.asks('d1', 'compact'), false, 'the server knows it')
+    g.at.scope = 'client'
+    assert.equal(await g.asks('d1', 'compact'), true, 'and then it does not')
+    // Neither the debt running out nor another agent sharing the connection makes it registered.
+    g.at.now += 1201
+    assert.equal(await g.decide('d1'), 'allow')
+    g.at.scope = 'shared'
+    assert.equal(await g.asks('d1', 'compact'), true)
+    assert.equal(await g.decide('d1'), 'deny')
+  } finally {
+    g.close()
+  }
+})
+
+test('compaction is no way around registering on a shared connection', async () => {
+  const g = await scoped()
+  const stillGated = async (sid: string, why: string) => {
+    assert.equal(await g.asks(sid, 'compact'), true, why)
+    assert.equal(await g.decide(sid), 'deny', why)
+  }
+  try {
+    await g.asks('n1', 'startup')
+    await stillGated('n1', 'never registered')
+    // The gate lets go after 20 minutes. That is not a registration.
+    await g.asks('n2', 'startup')
+    g.at.now += 1201
+    assert.equal(await g.decide('n2'), 'allow')
+    await stillGated('n2', 'the debt ran out')
+    // Nor is an outage, which drops the debt.
+    g.at.scope = 'down'
+    await g.asks('n3', 'startup')
+    g.at.scope = 'shared'
+    assert.equal(await g.decide('n3'), 'allow')
+    await stillGated('n3', 'started while Clyde was down')
+    // Nor a register_agent that was refused, or never answered, or was a subagent's own.
+    await g.asks('n4', 'startup')
+    await g.register('n4', { tool_response: { isError: true, content: [{ type: 'text', text: 'name is taken' }] } })
+    await stillGated('n4', 'the call failed')
+    await g.asks('n5', 'startup')
+    await g.tryRegister('n5')
+    await stillGated('n5', 'the call never came back')
+    await g.asks('n6', 'startup')
+    await g.register('n6', { agent_id: 'sub-1', tool_response: [{ type: 'text', text: 'Registered sub.' }] })
+    await stillGated('n6', 'a subagent registered')
+  } finally {
+    g.close()
+  }
+})
+
+test('a resumed or cleared session on a shared connection registers again', async () => {
+  const g = await scoped()
+  try {
+    // A resume is a new process with a new MCP session, which the server has no agent for. A clear leaves an agent that no
+    // longer knows who it was. Claude Code gives a clear a new session_id; the same one is held to the same rule.
+    for (const [sid, source] of [['r1', 'resume'], ['r2', 'clear']] as const) {
+      await g.asks(sid, 'startup')
+      await g.register(sid)
+      assert.equal(await g.asks(sid, source), true, source)
+      assert.equal(await g.decide(sid), 'deny', source)
+      assert.equal(await g.asks(sid, 'compact'), true, `a compaction after the ${source} does not bring the old registration back`)
+      assert.equal(await g.decide(sid), 'deny')
+      await g.register(sid)
+      assert.equal(await g.asks(sid, 'compact'), false, `registered again after the ${source}`)
+      assert.equal(await g.decide(sid), 'allow')
+    }
+    // Resumed while Clyde was down, so nothing was asked then. The new connection is still no one's.
+    await g.asks('r4', 'startup')
+    await g.register('r4')
+    g.at.scope = 'down'
+    await g.asks('r4', 'resume')
+    g.at.scope = 'shared'
+    assert.equal(await g.asks('r4', 'compact'), true, 'a compaction after a resume that Clyde missed')
+    assert.equal(await g.decide('r4'), 'deny')
+    assert.equal(await g.asks('r3', 'clear'), true, 'a clear under a new session_id')
+    assert.equal(await g.decide('r3'), 'deny')
+  } finally {
+    g.close()
+  }
+})
+
+test('compaction on a connection of one agent, or a bot with its own slot, goes by the server as before', async () => {
+  const g = await scoped()
+  try {
+    g.at.scope = 'slot'
+    assert.equal(await g.asks('b1', 'startup', { cwd: g.botDir }), false)
+    assert.equal(await g.asks('b1', 'compact', { cwd: g.botDir }), false)
+    assert.equal(await g.decide('b1'), 'allow')
+    // Deleted on the server since: the next SessionStart asks, a compaction too, whatever this session registered.
+    await g.register('b1')
+    assert.equal(await g.asks('b1', 'startup', { cwd: g.botDir }), false)
+    g.at.scope = 'slot-deleted'
+    assert.equal(await g.asks('b1', 'compact', { cwd: g.botDir }), true)
+    assert.equal(await g.decide('b1'), 'deny')
+
+    g.at.scope = 'client'
+    assert.equal(await g.asks('o1', 'startup'), true)
+    assert.equal(await g.asks('o1', 'compact'), true, 'not registered yet')
+    await g.register('o1')
+    assert.equal(await g.asks('o1', 'compact'), false)
+    assert.equal(await g.decide('o1'), 'allow')
+    // A second agent registers and the connection becomes shared: this session registered itself, so it goes on.
+    g.at.scope = 'shared'
+    assert.equal(await g.asks('o1', 'compact'), false)
+    assert.equal(await g.decide('o1'), 'allow')
+    assert.equal(await g.asks('o2', 'startup'), true)
+  } finally {
+    g.close()
   }
 })
 

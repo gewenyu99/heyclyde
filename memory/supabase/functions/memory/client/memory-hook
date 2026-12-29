@@ -60,6 +60,34 @@ fetch() {
   curl -fsS -m 15 --proto '=https' --proto-redir '=https' "$1" -o "$2" 2>/dev/null && [ -s "$2" ]
 }
 
+# Take the update lock: 0 when it is ours, 3 when another update has it, anything else when it can't be had. The kernel's lock on
+# $dir (fd 9) is the one that counts: only one process gets it, it lasts however long the update takes, even over a sleep, and
+# it goes when the update does. The directory update.lock keeps out the updates of releases before this one, which know only
+# that, and is cleared after 10 minutes, when the run that left it is dead. It is made with the system call because mkdir(1) may
+# look first and create after: Ubuntu 26.04's told two updates at once that each had made it. A home that can't be locked, as on
+# some network disks, still has the directory.
+take_lock() {
+  python3 -I -c '
+import fcntl, os, sys, time
+lock = sys.argv[1]
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(3)
+except OSError:
+    pass
+try:
+    if time.time() - os.lstat(lock).st_mtime > 600:
+        os.rmdir(lock)
+except OSError:
+    pass
+try:
+    os.mkdir(lock)
+except FileExistsError:
+    sys.exit(3)
+' "$dir/update.lock" 2>/dev/null
+}
+
 # Returns 0 when this client is now at the manifest's version, 2 when there was nothing to do (another update is running, or
 # the release isn't newer than this one), and 1 for anything that went wrong.
 update() {
@@ -68,11 +96,14 @@ update() {
   case $src in https://?*) ;; *) return 1 ;; esac
   pub=$dir/signing-pub.pem
   [ -s "$pub" ] || return 1
-  # One update at a time. mkdir is atomic, and a lock older than 10 minutes belongs to a run that died.
-  find "$dir/update.lock" -maxdepth 0 -mmin +10 -exec rmdir {} \; 2>/dev/null
-  mkdir "$dir/update.lock" 2>/dev/null || return 2
+  # One update at a time. This shell holds $dir open on 9 until it exits, and the lock is on that.
+  exec 9<"$dir"
+  take_lock
+  case $? in 0) ;; 3) return 2 ;; *) return 1 ;; esac
   tmp=$(mktemp -d "$dir/update.XXXXXX") || { rmdir "$dir/update.lock"; return 1; }
   trap 'rm -rf "$tmp"; rmdir "$dir/update.lock" 2>/dev/null' EXIT
+  # Another update may have finished between this run reading its own VERSION and taking the lock. Then there is nothing to do.
+  [ "$(sed -n 's/^VERSION=//p' "$dir/memory-hook" | head -1)" = "$VERSION" ] || return 2
   # The manifest, signed once for the release. openssl dgst is the one signing command LibreSSL and OpenSSL share.
   fetch "$src/install/files/manifest" "$tmp/manifest" && fetch "$src/install/files/manifest.sig" "$tmp/manifest.b64" || return 1
   openssl base64 -d -A -in "$tmp/manifest.b64" -out "$tmp/manifest.sig" 2>/dev/null &&
@@ -97,7 +128,8 @@ update() {
   done
   openssl pkey -pubin -in "$tmp/signing-pub.pem" -noout 2>/dev/null || return 1
   [ "$(sed -n 's/^VERSION=//p' "$tmp/memory-hook" | head -1)" = "$release" ] || return 1
-  sh "$tmp/install.sh" --update >/dev/null 2>&1
+  # Without 9, the lock: anything the installer left running would hold it, and no update could run until that ended.
+  sh "$tmp/install.sh" --update >/dev/null 2>&1 9<&-
   # Done is the installed hook carrying the new version, whatever one client's config did on the way.
   [ "$(sed -n 's/^VERSION=//p' "$dir/memory-hook" | head -1)" = "$release" ]
 }

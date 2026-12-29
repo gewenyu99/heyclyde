@@ -572,6 +572,51 @@ test('Q129-6: hook registration status, board isolation, per-slot board_seen cur
   assert.ok(mB.text.includes(qBothTitle), `Bot A polling must not mask Bot B board_seen cursor: ${mB.text}`)
 })
 
+// Item 126: the real hook, server and MCP session together. A compaction keeps the MCP session, and with it the agent the server
+// knows; the hook has to agree, or it stops an agent the server would have answered by name.
+test('the hook lets a registered session on a shared connection go on after a compaction, as the server does', { skip: SKIP }, async () => {
+  const tok = newDevice(`q126-compact-${nonce()}`)
+  const [mine, other] = [`q126-mine-${nonce()}`, `q126-other-${nonce()}`]
+  await registerBot(tok, 'claude-code', { name: other })
+  const home = mkdtempSync(join(tmpdir(), 'clyde-compact-'))
+  const hook = (event: string, payload: Record<string, unknown>) => new Promise<string>((resolve, reject) => {
+    const child = spawn('sh', [join(repoRoot(), 'memory/supabase/functions/memory/client/clyde-hook.sh'), 'claude', event], {
+      env: { PATH: process.env.PATH ?? '', HOME: home, MEMORY_URL: memory.url, MEMORY_TOKEN: tok, CLYDE_PASEO_AGENT: '', NO_PROXY: '*', no_proxy: '*' },
+    })
+    let out = ''
+    child.stdout.on('data', (d) => { out += d })
+    child.on('error', reject)
+    child.on('close', () => resolve(out))
+    child.stdin.end(JSON.stringify(payload))
+  })
+  const bash = (sid: string) => hook('PreToolUse', { session_id: sid, tool_name: 'Bash', tool_input: { command: 'ls' } })
+  const REG = { tool_name: 'mcp__clyde__register_agent', tool_input: {} }
+  try {
+    const sid = `compact-${nonce()}`
+    await registerBot(tok, 'claude-code', { name: `q126-third-${nonce()}` })
+    assert.match(await hook('SessionStart', { session_id: sid, source: 'startup' }), /not registered/)
+    assert.match(await bash(sid), /"deny"/)
+    await hook('PreToolUse', { session_id: sid, ...REG })
+    const mcp = await registerBot(tok, 'claude-code', { name: mine })
+    await hook('PostToolUse', { session_id: sid, ...REG, tool_response: [{ type: 'text', text: `Registered ${mine}.` }] })
+
+    const compacted = await hook('SessionStart', { session_id: sid, source: 'compact' })
+    assert.match(compacted, /only memory/, 'the hook still answers')
+    assert.doesNotMatch(compacted, /not registered/)
+    assert.equal(await bash(sid), '')
+    assert.equal(agentOf(mcp.id), mine)
+    assert.equal((await mcp.send('recall', { query: 'oolong' })).blocks.length, 1, 'and the server has no registration to ask for')
+
+    // A resume opens a new MCP session, which the server does ask, so the hook does too.
+    const resumed = await open(tok, 'claude-code')
+    assert.equal(agentOf(resumed.id), null)
+    assert.match(await hook('SessionStart', { session_id: sid, source: 'resume' }), /not registered/)
+    assert.match(await bash(sid), /"deny"/)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 // Defect #7: Concurrent register_agent race (10 parallel registrations of Bot A and Bot B on same (principal, client))
 // must serialize cleanly via FOR UPDATE and preserve both slots & both agents.
 test('Q129-7: concurrent register_agent race preserves all slots and agents', { skip: SKIP }, async () => {
