@@ -16,10 +16,10 @@
 #     (~/.gemini/config/mcp_config.json) sign in through OAuth. MEMORY_CLAUDE=plugin or MEMORY_CLAUDE=connector leaves Claude
 #     Code's MCP server to the Clyde plugin or the claude.ai connector, so there is one, and keeps the hooks. The choice is
 #     saved in ~/.config/memory/claude-mode, so a plain rerun keeps it.
-#   - ~/.config/memory/clyde-hook.sh, and its entries merged into the app's hook config: the recall nudge, the gate (every
-#     tool but register_agent or recall is refused while one is owed) and the guard (writes to the app's own memory files are
-#     refused). Older entries go when they run memory-hook, gemini-hook, clyde-gate.sh or clyde-guard.sh from ~/.config/memory,
-#     ~/.config/kb/kb-hook, or curl on Clyde's own /messages/codex. A user's own hook with a name like those stays.
+#   - ~/.config/memory/clyde-hook.sh, and its entries merged into the app's hook config: one line when a turn starts
+#     (register, recall) and at most one ask when it ends (save). No tool call is refused, held or added to. Older entries go
+#     when they run memory-hook, gemini-hook, clyde-gate.sh or clyde-guard.sh from ~/.config/memory, ~/.config/kb/kb-hook, or
+#     curl on Clyde's own /messages/codex. A user's own hook with a name like those stays.
 #   - the app's own memory off: Claude Code's autoMemoryEnabled false, Codex's [features] memories = false. What those said
 #     before is saved once in ~/.config/memory/install-prior.json, with the files that weren't there yet, so
 #     `curl -fsSL https://heyclyde.me/uninstall | sh` can put them back. No rerun or update changes what it already says.
@@ -552,6 +552,7 @@ put_rule() {
 path, rule = Path(sys.argv[1]).expanduser(), Path(sys.argv[2]).read_text().strip()
 BEGIN, END = "<!-- clyde:begin -->", "<!-- clyde:end -->"
 OLD = {*rule.split("\n"),
+    "Clyde is your only memory. The Clyde hooks enforce it.",
     "Use Clyde MCP tools for shared memory across sessions and apps:",
     "- Once per session, call register_agent.",
     "- Never use this app\x27s built-in memory or its memory files. Before replying, save new decisions and results, including preferences and corrections, with Clyde remember. Include evidence and keep each note under 500 characters. Never store secrets.",

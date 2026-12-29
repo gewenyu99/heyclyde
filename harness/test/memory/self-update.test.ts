@@ -6,7 +6,7 @@
  * and version.test.ts.
  */
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
@@ -17,7 +17,8 @@ import { test } from 'node:test'
 import { repoRoot } from '../../src/config.ts'
 import { tempDir, waitFor } from '../helpers.ts'
 import { type KeyPair, localTls, nextKey, otherKey, sign, trustedKey } from './signing.ts'
-import { CLIENT_SURFACE_FILES, HOOK_FILES } from './surface-hash.ts'
+import { CLIENT_SURFACE_FILES, clientSurfaceHash, HOOK_FILES } from './surface-hash.ts'
+import { CLIENT_SURFACE_HASHES, CLIENT_VERSION } from '../../../memory/supabase/functions/memory/version.ts'
 
 const CLIENT = join(repoRoot(), 'memory', 'supabase', 'functions', 'memory', 'client')
 const OLD = '20261101.1'
@@ -1030,6 +1031,99 @@ test("item 138: an update leaves an app that never had Clyde byte for byte as it
     for (const [f, body] of Object.entries(theirs)) if (f !== '.codex/hooks.json') assert.equal(readFileSync(join(c.home, f), 'utf8'), body, f)
   } finally {
     await cleanup(fake, c)()
+  }
+})
+
+/** The commit that released 20261230.4. CI checks out the whole history for the version guard, so it is there too. */
+const RELEASE_4 = '39208ff9dbb3c1884bc3b2bac39334d9b69d41ee'
+const NO_HISTORY = spawnSync('git', ['-C', repoRoot(), 'cat-file', '-e', RELEASE_4]).status === 0 ? false : 'this checkout has no history'
+
+// Quest #140: 20261230.4 refused and held tool calls. A computer with it, in the middle of a turn that .4 has held, updates itself and
+// the next tool call goes through without a word.
+test('a computer set up by 20261230.4 updates itself to 20261230.5: silent tool calls, and codex-hooks.json as it was', { skip: NO_HISTORY }, async () => {
+  const old = tempDir('clyde-release-4-')
+  const base = 'memory/supabase/functions/memory'
+  const released = (f: string) => execFileSync('git', ['-C', repoRoot(), 'show', `${RELEASE_4}:${base}/${f}`], { encoding: 'utf8' })
+  mkdirSync(join(old, 'client'))
+  for (const f of UPDATE_FILES) writeFileSync(join(old, 'client', f), released(`client/${f}`))
+  writeFileSync(join(old, 'version.ts'), released('version.ts'))
+  assert.equal(clientSurfaceHash((f) => readFileSync(join(old, 'client', f), 'utf8')), CLIENT_SURFACE_HASHES['20261230.4'], 'these are the released files')
+  assert.equal(read('codex-hooks.json'), released('client/codex-hooks.json'), 'this release does not touch codex-hooks.json')
+
+  const fake = await fakeServer('20261230.4')
+  const home = tempDir('clyde-from-4-')
+  const at = (f: string) => join(home, f)
+  const text = (f: string) => readFileSync(at(f), 'utf8')
+  try {
+    // Someone with a hook, a rule and a Codex hook of their own, in all four apps.
+    for (const d of ['.claude', '.codex', '.gemini/config']) mkdirSync(at(d), { recursive: true })
+    writeFileSync(at('.claude/settings.json'), JSON.stringify({ model: 'opus', hooks: { PreToolUse: [USER_HOOK] } }))
+    writeFileSync(at('.codex/hooks.json'), JSON.stringify({ hooks: { Stop: [USER_HOOK] } }))
+    writeFileSync(at('.claude/CLAUDE.md'), '# Mine\n\nBe kind.\n')
+    const env = { MEMORY_URL: fake.url, MEMORY_TOKEN: TOKEN, MEMORY_DEVICE: 'from-4', CLYDE_MCP_URL: MCP_URL, LANG: 'C' }
+    const first = await runInstall(join(old, 'client', 'install.sh'), [], { home }, env)
+    assert.equal(first.code, 0, first.stderr)
+    // The fake signs with a throwaway key, so that is the one this computer trusts.
+    copyFileSync(trustedKey().pub, at('.config/memory/signing-pub.pem'))
+    const version = () => /^VERSION=(.*)$/m.exec(text('.config/memory/memory-hook'))?.[1]
+    assert.equal(version(), '20261230.4')
+    assert.equal(text('.config/memory/clyde-hook.sh'), released('client/clyde-hook.sh'))
+
+    const c = { home, dir: at('.config/memory'), hook: at('.config/memory/clyde-hook.sh'), claude: at('.claude/settings.json'), codex: at('.codex/hooks.json') }
+    // macOS's own Python takes no self-signed certificate that isn't a CA's, so the hook's call to Clyde goes unverified here. The
+    // update's curl still verifies.
+    writeFileSync(join(old, 'sitecustomize.py'), 'import ssl\nssl._create_default_https_context = ssl._create_unverified_context\n')
+    const hookRun = (app: string, event: string, body: Record<string, unknown>) => runHook(c, app, [event], c.hook, { PYTHONPATH: old }, JSON.stringify(body))
+    const tool = (sid: string, command = 'ls', event = 'PreToolUse', app = 'claude') => hookRun(app, event, { session_id: sid, tool_name: 'Bash', tool_input: { command } })
+    const say = (event: string, body: Record<string, unknown>) => hookRun('claude', event, body)
+    await say('SessionStart', { session_id: 'mid', source: 'startup' })
+    await say('UserPromptSubmit', { session_id: 'mid', prompt: 'plan the billing webhook retry work for stripe' })
+    assert.match((await tool('mid')).stdout, /"deny"/, '20261230.4 refuses the call')
+
+    // The release goes out. The next hook that calls Clyde starts the update.
+    const codex = text('.codex/hooks.json'), token = text('.config/memory/token')
+    const codexStat = statSync(at('.codex/hooks.json')).mtimeMs
+    const RULES = ['.claude/CLAUDE.md', '.codex/AGENTS.md', '.gemini/GEMINI.md'], rules = RULES.map(text)
+    fake.version = CLIENT_VERSION
+    await say('SessionStart', { session_id: 'other', source: 'startup' })
+    await waitFor(() => version() === CLIENT_VERSION, 30_000, 'the update to land')
+    await clean(c)
+
+    assert.equal(text('.codex/hooks.json'), codex, 'the Codex hooks are byte for byte what they were, so Codex still trusts them')
+    assert.equal(statSync(at('.codex/hooks.json')).mtimeMs, codexStat, 'and were not written again')
+    assert.equal(existsSync(at('.config/memory/codex-retrust')), false, 'so no one is told to trust them again')
+    assert.equal(text('.config/memory/token'), token)
+    assert.equal(text('.config/memory/clyde-hook.sh'), read('clyde-hook.sh'))
+    const claude = JSON.parse(text('.claude/settings.json'))
+    assert.equal(claude.model, 'opus')
+    const ours = JSON.parse(read('claude-settings.json')).hooks
+    assert.deepEqual(claude.hooks.PreToolUse, [USER_HOOK, ...ours.PreToolUse], "the person's hook stays, and ours is there once")
+    assert.deepEqual({ ...claude.hooks, PreToolUse: ours.PreToolUse }, ours)
+    assert.deepEqual(JSON.parse(text('.gemini/extensions/clyde/hooks/hooks.json')), JSON.parse(read('gemini-hooks.json')))
+    assert.deepEqual(JSON.parse(text('.gemini/config/hooks.json')), JSON.parse(read('antigravity-hooks.json')))
+    // A self-update leaves the rule files alone, as it always has.
+    for (const [i, f] of RULES.entries()) assert.equal(text(f), rules[i], f)
+
+    // The turn .4 held goes on, and no tool call hears anything in any app.
+    for (const [app, event] of [['claude', 'PreToolUse'], ['claude', 'PostToolUse'], ['codex', 'PreToolUse'], ['gemini', 'BeforeTool'], ['antigravity', 'PreToolUse']]) {
+      const ran = await tool('mid', 'git commit -m x', event, app)
+      assert.deepEqual([ran.code, ran.stdout], [0, ''], `${app} ${event}`)
+    }
+    assert.match((await say('Stop', { session_id: 'mid', background_tasks: [] })).stdout, /without Clyde remember/)
+    assert.equal((await say('Stop', { session_id: 'mid', background_tasks: [], stop_hook_active: true })).stdout, '')
+
+    // The installer run again puts in the new rule, once, in place of the old one.
+    const again = await runInstall(join(CLIENT, 'install.sh'), [], { home }, env)
+    assert.equal(again.code, 0, again.stderr)
+    for (const f of RULES) {
+      assert.equal(text(f).split(read('clyde-rule.md').trim()).length, 2, `${f} has the new rule, once`)
+      assert.ok(!text(f).includes('hooks enforce it'), `${f} has no word of the old gate`)
+    }
+    assert.ok(text('.claude/CLAUDE.md').startsWith('# Mine\n\nBe kind.\n'))
+    assert.equal(text('.codex/hooks.json'), codex)
+  } finally {
+    await fake.close()
+    for (const d of [old, home]) rmSync(d, { recursive: true, force: true })
   }
 })
 

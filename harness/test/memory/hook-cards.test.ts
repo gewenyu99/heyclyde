@@ -27,7 +27,8 @@ test('R78 every coding-app card carries its hook configs and registers first', (
       assert.ok(body.includes(esc(h.config)), `${card} lacks the ${app} hook config`)
       if (h.extra) assert.ok(body.includes(esc(h.extra[1])), `${card} lacks ${app}'s ${h.extra[0]}`)
       assert.ok(body.includes(esc(h.memory)), `${card} lacks how ${app}'s own memory goes off`)
-      assert.match(h.config, /"(PreToolUse|BeforeTool)"/, `${app}'s config has no gate`)
+      assert.match(h.config, /"(PreToolUse|BeforeTool)"/, `${app}'s config doesn't note tool calls`)
+      assert.ok(body.includes(esc(h.speaks)), `${card} lacks when Clyde speaks in ${app}`)
     }
   }
   for (const card of CHAT_CARDS) {

@@ -678,8 +678,8 @@ def empty(folder, mine):
     except OSError:
         return False
 
-# What stays at clyde-hook.sh while an app's config still runs it. The real one, with its token and server gone, would refuse
-# every tool the app calls until the agent registers, which it no longer can.
+# What stays at clyde-hook.sh while an app's config still runs it. The real one, with its token and server gone, would go on
+# asking the agent to register, which it no longer can.
 QUIET = """#!/bin/sh
 # Clyde is uninstalled. An app's hook config that couldn't be changed still runs this file, so it stays and does nothing.
 cat >/dev/null 2>&1

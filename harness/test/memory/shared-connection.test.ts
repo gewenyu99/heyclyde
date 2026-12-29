@@ -573,7 +573,7 @@ test('Q129-6: hook registration status, board isolation, per-slot board_seen cur
 })
 
 // Item 126: the real hook, server and MCP session together. A compaction keeps the MCP session, and with it the agent the server
-// knows; the hook has to agree, or it stops an agent the server would have answered by name.
+// knows; the hook has to agree, or it asks an agent to register that the server would have answered by name.
 test('the hook lets a registered session on a shared connection go on after a compaction, as the server does', { skip: SKIP }, async () => {
   const tok = newDevice(`q126-compact-${nonce()}`)
   const [mine, other] = [`q126-mine-${nonce()}`, `q126-other-${nonce()}`]
@@ -595,15 +595,16 @@ test('the hook lets a registered session on a shared connection go on after a co
     const sid = `compact-${nonce()}`
     await registerBot(tok, 'claude-code', { name: `q126-third-${nonce()}` })
     assert.match(await hook('SessionStart', { session_id: sid, source: 'startup' }), /not registered/)
-    assert.match(await bash(sid), /"deny"/)
+    assert.equal(await bash(sid), '')
     await hook('PreToolUse', { session_id: sid, ...REG })
     const mcp = await registerBot(tok, 'claude-code', { name: mine })
     await hook('PostToolUse', { session_id: sid, ...REG, tool_response: [{ type: 'text', text: `Registered ${mine}.` }] })
 
-    const compacted = await hook('SessionStart', { session_id: sid, source: 'compact' })
-    assert.match(compacted, /only memory/, 'the hook still answers')
-    assert.doesNotMatch(compacted, /not registered/)
+    assert.equal(await hook('SessionStart', { session_id: sid, source: 'compact' }), '', 'a compaction comes mid-turn, so it prints nothing')
     assert.equal(await bash(sid), '')
+    const next = await hook('UserPromptSubmit', { session_id: sid, prompt: 'plan the oolong tasting notes for the spring menu' })
+    assert.match(next, /Call recall\(/, 'the next turn starts as usual, in the words of the server')
+    assert.doesNotMatch(next, /not registered/)
     assert.equal(agentOf(mcp.id), mine)
     assert.equal((await mcp.send('recall', { query: 'oolong' })).blocks.length, 1, 'and the server has no registration to ask for')
 
@@ -611,7 +612,7 @@ test('the hook lets a registered session on a shared connection go on after a co
     const resumed = await open(tok, 'claude-code')
     assert.equal(agentOf(resumed.id), null)
     assert.match(await hook('SessionStart', { session_id: sid, source: 'resume' }), /not registered/)
-    assert.match(await bash(sid), /"deny"/)
+    assert.equal(await bash(sid), '')
   } finally {
     rmSync(home, { recursive: true, force: true })
   }

@@ -17,7 +17,7 @@
       }
     ]
   },
-  "Check Clyde memory requirements": {
+  "Note tool use": {
     "PreToolUse": [
       {
         "matcher": "invoke_subagent",
@@ -41,7 +41,7 @@
       }
     ]
   },
-  "Track Clyde memory calls": {
+  "Note tool results": {
     "PostToolUse": [
       {
         "matcher": "^(call_mcp_tool|(mcp_+)?(clyde|memory)[_:\\.].*)$",

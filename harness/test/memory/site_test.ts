@@ -298,16 +298,16 @@ Deno.test('the store pages', async () => {
   }
   const agentSetup = /<article[^>]*data-app="agent-setup"[\s\S]*?<\/article>/.exec(cards)?.[0] ?? ''
   assert.ok(agentSetup.includes('cl-sticky'), 'agent-setup wears a sticky-note card in the mosaic')
-  // R78 (like-vincent #83): register first, then the one command (MCP and sign-in), the hooks, the gate, confirm, restart.
+  // R78 (like-vincent #83): register first, then the one command (MCP and sign-in), the hooks, the hook check, confirm, restart.
   for (const w of [
     'Register first:', 'register_agent', 'curl -fsSL https://heyclyde.me/install | sh', 'remember', '~/.config/memory/token',
     'clyde-hook.sh', '~/.gemini/config/hooks.json', '~/.claude/settings.json', '~/.codex/hooks.json', '~/.gemini/extensions/clyde/hooks/hooks.json',
-    'Hooks (required):', 'Gate check:', 'Confirm:', 'Restart:', 'Paste into your coding agent',
+    'Hooks (required):', 'Hook check:', 'Confirm:', 'Restart:', 'Paste into your coding agent',
   ]) {
     assert.ok(agentSetup.includes(w), `mosaic agent-setup card covers ${w}`)
   }
-  const order = ['Register first:', 'Install:', 'Hooks (required):', 'Gate check:', 'Confirm:', 'Restart:'].map((w) => agentSetup.indexOf(w))
-  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'agent-setup walks register -> install -> hooks -> gate -> confirm -> restart in order')
+  const order = ['Register first:', 'Install:', 'Hooks (required):', 'Hook check:', 'Confirm:', 'Restart:'].map((w) => agentSetup.indexOf(w))
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'agent-setup walks register -> install -> hooks -> hook check -> confirm -> restart in order')
   const support = /<h2 id="support">[\s\S]*?<\/main>/.exec(docs)?.[0] ?? ''
   assert.ok(support.includes(`href="mailto:${SUPPORT}"`), '/docs#support: a mailto link to support')
   assert.ok(docs.includes('href="/privacy"'), '/docs points export and delete at the privacy policy')

@@ -1,19 +1,21 @@
 #!/bin/sh
-# clyde-hook.sh <client> <event>: Clyde's hook for Antigravity, Claude Code, Codex, and Gemini CLI. It makes Clyde the
-# agent's only memory, and the gate makes that stick:
-#   - Writes to the app's own memory files are always refused (PreToolUse, BeforeTool).
-#   - An agent this app hasn't registered owes a register_agent. Until it calls one, every other tool is refused.
-#   - A new task, folder switch or 20m+ idle gap asks for a recall. The first other tool call is refused once, with the
-#     choice: recall, or go on without it. Going on is the agent saying it has nothing to look up (ToolSearch stays open).
-#   - A turn that changed something is asked once at Stop to save. "Nothing to save." is a full answer, before or after.
-#   - A debt expires after 20 minutes, so an outage never locks a session.
-# Quick follow-ups, mid-turn Antigravity steps and subagents stay quiet. A prompt that is only what the app sent on its own
-# (a background task finishing, a system reminder) owes nothing, and a subagent's tool calls are never held. Always exits 0.
+# clyde-hook.sh <client> <event>: Clyde's hook for Antigravity, Claude Code, Codex, and Gemini CLI. Clyde speaks when a turn
+# starts and when it really ends, and never while the agent works:
+#   - A turn starts (SessionStart, UserPromptSubmit, BeforeAgent, PreInvocation): at most one line of context. It asks an agent
+#     that isn't registered to call register_agent, and on a new task or a changed scope it asks for a recall.
+#   - A tool call (PreToolUse, PostToolUse, BeforeTool, AfterTool): nothing. No call is refused or held, and nothing is printed.
+#     The hook only notes whether the turn changed something, and which Clyde tools ran.
+#   - A turn ends (Stop, AfterAgent): a turn that changed something and saved nothing is asked once to save. "Nothing to save."
+#     is a full answer, before or after. While background work still runs the turn isn't over, so the ask waits.
+# Quick follow-ups, a compaction, mid-turn Antigravity steps and subagents stay quiet. So does a prompt that is only what the app
+# sent on its own (a background task finishing, a system reminder). Always exits 0.
 client=${1:-claude}
 event=${2:-}
+# Whatever happens below, a tool call gets no output.
+case $event in PreToolUse|PostToolUse|BeforeTool|AfterTool) exec >/dev/null 2>&1 ;; esac
 fallback() {
   case "$client:$event" in
-    antigravity:Stop|antigravity:PreToolUse) printf '{"decision":"allow"}\n' ;;
+    antigravity:Stop) printf '{"decision":"allow"}\n' ;;
     antigravity:*|gemini:*|codex:Stop) printf '{}\n' ;;
   esac
   exit 0
@@ -43,7 +45,6 @@ CANON = {
     "PreCompact": "PreCompact", "SessionEnd": "SessionEnd",
 }
 canon = CANON.get(event, "")
-DEBT_TTL = 1200
 INSTALL = "curl -fsSL https://heyclyde.me/install | sh"
 SCOPE = "Call Clyde recall before acting when the request changes scope or you need information that memory could supply, even after a recent recall. Skip it when you judge you have what you need."
 SAVE = "When a turn makes a decision or a result another agent could use, save it with Clyde remember and its evidence. When it does not, end the reply with: Nothing to save. Stop asks once if a turn changed something and did neither."
@@ -57,15 +58,13 @@ WORK_MCP = re.compile(r"(?:^|[_:.])(?:create|update|delete|remove|send|post|publ
 STOP_SAVE = "Clyde: this turn changed something and ended without Clyde remember. Your full reply is already on screen, so do not repeat or summarize it. If it made a decision or a result another agent could use, call Clyde remember with the evidence, then end with one short line (Saved to Clyde.). If nothing new is worth keeping, that is a fine answer: end with one short line (Nothing to save.) and nothing else."
 # The agent said on its own that it has nothing to keep.
 DECLINED = re.compile(r"\b(?:nothing|no)\s+(?:new\s+|more\s+|else\s+)?(?:(?:is\s+|was\s+)?worth\s+(?:saving|remembering|keeping)|(?:need\s+)?to\s+(?:save|remember))\b", re.I)
-# Tool calls sent together with the refused one were not an answer to it.
-ASK_GAP = 2
 REGISTER = "register_agent (name, context, surface, description, computer, type, projects)"
 
 def emit(msg="", raw_json=""):
     if raw_json:
         print(raw_json)
     elif client == "antigravity":
-        if event in ("Stop", "PreToolUse"):
+        if event == "Stop":
             print(json.dumps({"decision": "allow"}))
         elif event in ("SessionStart", "PreInvocation") and msg:
             print(json.dumps({"injectSteps": [{"ephemeralMessage": msg}]}))
@@ -83,13 +82,6 @@ def emit(msg="", raw_json=""):
             print(msg)
     elif msg and event in ("SessionStart", "UserPromptSubmit"):
         print(msg)
-    sys.exit(0)
-
-def deny(reason):
-    if client in ("gemini", "antigravity"):
-        print(json.dumps({"decision": "deny", "reason": reason}))
-    else:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}))
     sys.exit(0)
 
 if not canon:
@@ -137,6 +129,10 @@ def save_json(p, obj):
                 os.unlink(tmp)
             except OSError:
                 pass
+
+# PostToolUse sends its event to Clyde from a second run of this script, so the tool call never waits for the network. That run
+# (CLYDE_HOOK_SEND) only sends: what there is to remember here was written down by the first.
+sending = canon == "PostToolUse" and os.environ.get("CLYDE_HOOK_SEND") == "1"
 
 sid = str(data.get("conversationId") or data.get("session_id") or data.get("conversation_id") or "default")
 wpaths = data.get("workspacePaths") or data.get("workspace_roots") or []
@@ -284,7 +280,7 @@ def receipt(outcome):
         save_json(sdir / ("paseo-" + paseo_agent + ".json"), {"at": now, "outcome": outcome})
 
 def mark_work():
-    """R16: only a turn that changed something owes a note. A refused tool never ran, so callers mark after the gates."""
+    """R16: only a turn that changed something owes a note."""
     if state.get("did_work") or is_clyde_tool(tname, *CLYDE_TOOLS):
         return
     cmd = " ".join(str(v if not isinstance(v, list) else " ".join(map(str, v))) for k, v in (tinput or {}).items()
@@ -293,6 +289,13 @@ def mark_work():
             or (re.match(r"mcp", tname, re.I) and WORK_MCP.search(tname))):
         state["did_work"] = True
         save_json(sfile, state)
+
+# A subagent works for a parent that does the asking and saving. Claude Code and Codex send agent_id with the session_id of the
+# parent. Antigravity gives it a conversation of its own that names the parent. It hears nothing, and only its work is noted.
+top = str(data.get("rootConversationId") or "")
+is_sub = bool(state.get("subagent") or str(data.get("agent_id") or "").strip() or (client == "antigravity" and top and top != sid))
+if is_sub and canon not in ("PreToolUse", "PostToolUse"):
+    emit()
 
 sub_file = sdir / "subagents.json"
 if canon == "PreToolUse":
@@ -305,100 +308,8 @@ if canon == "PreToolUse":
                 if not any(x.get("h") == h for x in items):
                     items.append({"h": h, "t": now})
         save_json(sub_file, {"items": items[-40:]})
-    # Never the memory files of the app itself: Claude Code auto memory, Codex memories, Antigravity knowledge, Gemini save_memory.
-    seen = []
-    for k, v in (tinput or {}).items():
-        if isinstance(v, str):
-            if re.search(r"path|file|command|cmd|target|notebook|cwd|dir", k, re.I):
-                seen.append(v)
-            elif re.search(r"patch|^input$", k, re.I):
-                seen += re.findall(r"(?m)^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", v)
-        elif isinstance(v, list) and re.search(r"command|cmd|args|path|file", k, re.I):
-            seen += [str(x) for x in v if isinstance(x, (str, int))]
-    bot_memory = False
-    if client == "antigravity":
-        # Resolve operands from this command, not the chat root. The project itself has a memory/ source tree.
-        import shlex
-        def local_path(base, value):
-            for home in ("~", "$HOME", "$" + "{HOME}"):
-                if value == home or value.startswith(home + "/"):
-                    value = str(Path.home()) + value[len(home):]
-                    break
-            return os.path.normpath(os.path.join(base, value))
-        base = local_path(cwd, str(tinput.get("Cwd") or tinput.get("cwd") or tinput.get("working_directory") or "."))
-        root = re.escape(str(Path.home() / ".orca" / "bots")) + r"/[^/]+/memory(?:/|$)"
-        def uses_bot_memory(arg):
-            if not is_tool(tname, *SHELL_TOOLS):
-                return re.match(root, local_path(base, arg), re.I)
-            # git -C applies to one command only. A prior cd, on the other hand, changes the shell directory.
-            try:
-                tokens = shlex.shlex(arg, posix=True, punctuation_chars=";&|()<>\n")
-                tokens.whitespace_split, tokens.whitespace, tokens.commenters = True, " \t\r", ""
-                words = list(tokens)
-            except ValueError:
-                words = arg.split()
-            here, cmd = base, []
-            for word in words + [";"]:
-                if not re.fullmatch(r"[;&|()\n]+", word):
-                    cmd.append(word)
-                    continue
-                # Check command words rather than matching text in a quoted commit message.
-                if any(os.path.basename(v).lower() == "orca" and cmd[i + 1:i + 3] == ["bot", "memory"] for i, v in enumerate(cmd)):
-                    return True
-                run_from = here
-                if len(cmd) >= 3 and os.path.basename(cmd[0]) == "git" and cmd[1] == "-C":
-                    run_from = local_path(here, cmd[2])
-                for index, v in enumerate(cmd):
-                    # The shell opens redirects before git changes directory.
-                    redirect = index and re.fullmatch(r"[&<>]+", cmd[index - 1])
-                    if re.match(root, local_path(here if redirect else run_from, v), re.I):
-                        return True
-                if len(cmd) == 2 and cmd[0] == "cd" and word in ("&&", ";", "\n"):
-                    here = local_path(here, cmd[1])
-                cmd = []
-            return False
-        bot_memory = any(uses_bot_memory(arg) for arg in seen)
-    if bot_memory or is_tool(tname, "save_memory") or re.search(
-            r"/\.claude/projects/[^ ]*/memory/|/\.claude/memory/|MEMORY\.md|/\.codex/memories|/\.gemini/antigravity/knowledge/",
-            " ".join(seen)):
-        deny("Clyde is the only memory for this agent, so the memory files of this app are off. Save it with Clyde remember, and recall from Clyde.")
-    # Antigravity discovers lazy tools by reading their schemas. This does not pay registration or recall.
-    if client == "antigravity" and tc.get("name") == tname == "read_file" and set(tinput) == {"file_path"}:
-        path = str(tinput["file_path"])
-        cache = re.escape(str(Path.home() / "Library/Application Support/orca/agy-sessions"))
-        schema = r"/[0-9a-f]{32}/mcp/orca_clyde_[0-9a-f]{8}/(?:instructions\.md|(?:register_agent|check_messages|recall|recall_more|feedback|remember)\.json)"
-        if re.fullmatch(cache + schema, path) and os.path.realpath(path) == path and os.path.isfile(path):
-            emit()
-    # R82: a subagent (Claude Code sends agent_id) works for a parent whose debts are its own. Only the guard above binds it.
-    if state.get("subagent") or str(data.get("agent_id") or "").strip():
-        mark_work()
-        emit()
-    if is_clyde_tool(tname, "register_agent"):
+    if is_clyde_tool(tname, "register_agent") and not is_sub:
         mark_registered()
-        emit()
-    discovery = "use call_mcp_tool with the listed Clyde server" if client == "antigravity" else "load it with ToolSearch if it is deferred"
-    owed = state.get("register_debt")
-    if isinstance(owed, dict):
-        shared_mode = bool(owed.get("shared"))
-        if now - float(owed.get("at", 0)) > DEBT_TTL or (not shared_mode and regfile.exists()):
-            state.pop("register_debt", None)
-            save_json(sfile, state)
-        elif tname != "ToolSearch":
-            deny(f"Register with Clyde first. Call Clyde {REGISTER} before anything else ({discovery}), then carry on.")
-    debt = state.get("debt")
-    if isinstance(debt, dict):
-        if is_clyde_tool(tname, "recall", "recall_more") or now - float(debt.get("at", 0)) > DEBT_TTL:
-            state.pop("debt", None)
-            save_json(sfile, state)
-        elif debt.get("asked") and now - float(debt["asked"]) >= ASK_GAP:
-            state.pop("debt", None)
-            save_json(sfile, state)
-        elif tname != "ToolSearch":
-            q = str(debt.get("query") or "").strip() or "this task"
-            if not debt.get("asked"):
-                debt["asked"] = now
-                save_json(sfile, state)
-            deny(f"New task: do you need anything Clyde may know? If so, call Clyde recall with query \"{q}\" ({discovery}). If you judge you do not, say so in a few words and make this call again. It will go through.")
     mark_work()
     emit()
 
@@ -409,9 +320,7 @@ phash = sha(prompt.strip()) if prompt.strip() else ""
 
 if canon == "UserPromptSubmit" and (data.get("stop_hook_active") or prompt.strip() in (SAVE, STOP_SAVE)):
     emit()
-if client == "antigravity":
-    if state.get("subagent"):
-        emit()
+if client == "antigravity" and canon != "PostToolUse":
     subs = [x for x in (load_json(sub_file).get("items") or []) if isinstance(x, dict) and now - float(x.get("t", 0)) < 300]
     if phash and any(x.get("h") == phash for x in subs):
         state["subagent"] = True
@@ -422,7 +331,8 @@ if client == "antigravity":
     if event == "PreInvocation":
         if not phash:
             emit()
-        if phash == state.get("last_prompt_hash", "") and (not cwd or cwd == state.get("cwd", "")):
+        # The same words are the same turn, whatever folder it has moved to since.
+        if phash == state.get("last_prompt_hash", ""):
             emit()
 
 STOP = {
@@ -460,16 +370,19 @@ def is_followup(text):
 local_msg = ""
 should_nudge = False
 pwords = []
+# A compaction comes in the middle of the work. What there is to say about it waits for the next prompt.
+compact = canon == "SessionStart" and data.get("source") == "compact"
 ONLY = "Clyde is the only memory for this agent: never use the built-in memory or memory files of this app."
-BUSY = "Clyde: Clyde is busy right now and did not answer, so nothing is blocked. Carry on without him. Check on him at https://memory.heyclyde.me/healthz or email support@heyclyde.me."
-SIGNED_OUT = f"Clyde: this computer is signed out of Clyde, so its hooks send nothing and block nothing. Tell the person once: to sign in again, run `{INSTALL}`."
-RECALL = "Clyde: new task. Call Clyde recall first if past decisions, preferences or results could matter, then feedback on what helped. If you judge you do not need it, say so in a few words and go on. The first other tool call asks you once."
+UNREGISTERED = f"Clyde: this agent is not registered. Call Clyde {REGISTER} before anything else."
+BUSY = "Clyde: Clyde is busy right now and did not answer. Carry on without him. Check on him at https://memory.heyclyde.me/healthz or email support@heyclyde.me."
+SIGNED_OUT = f"Clyde: this computer is signed out of Clyde, so its hooks send nothing. Tell the person once: to sign in again, run `{INSTALL}`."
+RECALL = "Clyde: new task. Call Clyde recall first if past decisions, preferences or results could matter, then feedback on what helped. If you judge you do not need it, say so in a few words and go on."
 
 if canon == "SessionStart":
     state["started"] = True
     # A compacted conversation is the same session on the same MCP connection, so what it registered still holds. Any other start
     # is a new connection (startup, resume) or an agent that no longer knows who it was (clear), and registers for itself.
-    if data.get("source") != "compact":
+    if not compact:
         set_here(False)
     if phash:
         state["check_before_reply"] = not bool(GREET_RE.match(prompt.strip()))
@@ -518,7 +431,7 @@ elif canon == "UserPromptSubmit":
     elif t and not followup:
         local_msg = SCOPE
         state["task_words"] = list(dict.fromkeys((state.get("task_words") or []) + pwords))[:24]
-elif canon == "PostToolUse":
+elif canon == "PostToolUse" and not sending:
     if is_clyde_tool(tname, "remember"):
         response = data.get("tool_response") or data.get("tool_result") or {}
         if client == "antigravity":
@@ -533,19 +446,19 @@ elif canon == "PostToolUse":
             state["check_before_reply"] = False
             state.pop("did_work", None)
             receipt("saved")
-    if is_clyde_tool(tname, "register_agent"):
+    if is_clyde_tool(tname, "register_agent") and not is_sub:
         mark_registered()
         # The two ways Clyde says so: a name that is new, and one it knows. Anything else is not a registration.
         answer = unq(data.get("tool_response") or data.get("tool_result"))
-        if not data.get("error") and not str(data.get("agent_id") or "").strip() and answered(answer, r"(?:Registered|Welcome back,) \w"):
+        if not data.get("error") and answered(answer, r"(?:Registered|Welcome back,) \w"):
             set_here(True)
     if is_clyde_tool(tname, "recall", "recall_more"):
-        state.pop("debt", None)
         qw = words(" ".join(str(tinput.get(k) or "") for k in ("query", "task")))
         if qw:
             state["task_words"] = list(dict.fromkeys(qw + (state.get("task_words") or [])))[:24]
 
-save_json(sfile, state)
+if not sending:
+    save_json(sfile, state)
 
 def read_txt(p):
     try:
@@ -602,6 +515,16 @@ status = ""
 registered = None
 reg_scope = ""
 if token and not ended and url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+    if canon == "PostToolUse" and not sending:
+        try:
+            with tempfile.TemporaryFile() as payload:
+                payload.write(raw.encode("utf-8", "replace"))
+                payload.seek(0)
+                subprocess.Popen(["sh", sys.argv[3], client, event], stdin=payload, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "CLYDE_HOOK_SEND": "1"})
+        except Exception:
+            pass
+        emit()
     git_remote = ""
     if hmode != "metadata" and canon == "SessionStart" and cwd and cwd != "/":
         try:
@@ -664,9 +587,7 @@ if token and not ended and url.startswith(("https://", "http://127.0.0.1", "http
         down = not ended
         if ended:
             save_json(ended_file, {"token": ended_as, "at": now})
-    if server_msg.startswith("{") and canon == "Stop" and client == "claude":
-        emit(raw_json=server_msg)
-    if not down and not ended and (canon == "SessionStart" or (canon == "UserPromptSubmit" and (should_nudge or server_msg))):
+    if not down and not ended and ((canon == "SessionStart" and not compact) or (canon == "UserPromptSubmit" and (should_nudge or server_msg))):
         try:
             msg_q = f"?slot={bot_slot}" if bot_slot else ""
             mreq = urllib.request.Request(f"{url}/messages/{client}{msg_q}", headers={"Authorization": f"Bearer {token}", **vheaders})
@@ -676,77 +597,89 @@ if token and not ended and url.startswith(("https://", "http://127.0.0.1", "http
         except Exception:
             pass
 
-# R16: Stop holds only a turn that changed something (did_work) and has not saved since.
-if canon == "Stop" and ("check_before_reply" in state or "did_work" in state):
+# R16: Stop holds only a turn that changed something (did_work) and has not saved since, and it holds it once.
+if canon == "Stop":
+    said = next((str(data[k]) for k in ("last_assistant_message", "prompt_response", "lastAssistantMessage") if data.get(k)), "")
+    declined = bool(DECLINED.search(said[-300:]))
+    # Claude Code lists what still runs in the background (a subagent, a shell), and Antigravity says when nothing does. Either
+    # one wakes the agent again, so this is a pause in the turn and not its end: what is owed stays owed.
+    tasks = data.get("background_tasks")
+    waiting = data.get("fullyIdle") is False or any(
+        not (isinstance(t, dict) and str(t.get("status") or "").lower() in ("completed", "failed", "killed", "stopped", "cancelled", "canceled"))
+        for t in (tasks if isinstance(tasks, list) else []))
+    if waiting and not declined:
+        emit()
     owed_save = state.pop("check_before_reply", False) and state.pop("did_work", False)
     state.pop("did_work", None)
     save_json(sfile, state)
-else:
-    owed_save = False
-said = next((str(data[k]) for k in ("last_assistant_message", "prompt_response", "lastAssistantMessage") if data.get(k)), "")
-if owed_save and not DECLINED.search(said[-300:]):
-    if not down and not ended and not data.get("stop_hook_active") and not state.get("subagent"):
+    if owed_save and not declined and not down and not ended and not data.get("stop_hook_active") and not data.get("continuationActive"):
         decision = {"antigravity": "continue", "gemini": "deny"}.get(client, "block")
         receipt("held")
         emit(raw_json=json.dumps({"decision": decision, "reason": STOP_SAVE}))
 
-parts = []
-owes_recall = False
-if (down or ended) and canon in ("SessionStart", "UserPromptSubmit"):
-    state.pop("debt", None)
-    state.pop("register_debt", None)
+if canon not in ("SessionStart", "UserPromptSubmit"):
+    emit()
+
+if server_msg.startswith("{"):
+    server_msg = ""
+if down or ended:
     state.pop("check_before_reply", None)
-    told = bool(state.get("told_signed_out"))
-    if ended:
-        state["told_signed_out"] = True
-    save_json(sfile, state)
-    if not state.get("subagent") and not (ended and told):
-        parts.append(SIGNED_OUT if ended else BUSY)
-elif canon == "SessionStart" and not state.get("subagent"):
-    if reg_scope == "shared":
+elif canon == "SessionStart":
+    shared = reg_scope == "shared"
+    if shared:
         try:
             if regfile.exists():
                 regfile.unlink()
         except OSError:
             pass
         state["shared_connection"] = True
-        if here.exists():
-            save_json(sfile, state)
-        else:
-            state["register_debt"] = {"at": now, "shared": True}
-            parts.append(f"Clyde: this agent is not registered. Call Clyde {REGISTER} before anything else (other tools are refused until you do).")
-    elif registered is True and (not bot_slot or reg_scope == "slot"):
-        if state.pop("shared_connection", None):
-            save_json(sfile, state)
-        save_json(regfile, {"at": now, "source": "server"})
+        unknown = not here.exists()
     else:
-        if state.pop("shared_connection", None):
-            save_json(sfile, state)
-        if registered is False and regfile.exists() and load_json(regfile).get("source") == "server":
+        state.pop("shared_connection", None)
+        if registered is True and (not bot_slot or reg_scope == "slot"):
+            save_json(regfile, {"at": now, "source": "server"})
+        elif registered is False and regfile.exists() and load_json(regfile).get("source") == "server":
             try:
                 regfile.unlink()
             except OSError:
                 pass
-        if not regfile.exists():
+        unknown = not regfile.exists()
+        if unknown:
             set_here(False)
-            state["register_debt"] = {"at": now}
-            parts.append(f"Clyde: this agent is not registered. Call Clyde {REGISTER} before anything else (other tools are refused until you do).")
-if canon in ("SessionStart", "UserPromptSubmit") and not state.get("subagent") and not down and not ended:
-    owes_recall = should_nudge or (canon == "UserPromptSubmit" and "recall" in server_msg and not server_msg.startswith("{"))
-    if owes_recall:
-        m = re.search(r"recall\(\"([^\"]*)\"\)", server_msg)
-        state["debt"] = {"at": now, "query": m.group(1) if m else " ".join(pwords[:5])}
-    if owes_recall or "register_debt" in state:
-        save_json(sfile, state)
-if server_msg and not server_msg.startswith("{"):
-    parts.append(server_msg)
-if local_msg and not down and not ended and not (server_msg and "recall" in server_msg and canon == "UserPromptSubmit"):
-    parts.append(local_msg)
-elif owes_recall:
-    parts.append("Clyde: if you judge you do not need that, say so in a few words and go on. The first other tool call asks you once.")
-if status == "expired" and failed_file.exists() and pinned and canon in ("SessionStart", "UserPromptSubmit"):
+    state.pop("register_debt", None)
+    if unknown:
+        state["register_debt"] = {"at": now, "shared": shared}
+owed = state.get("register_debt")
+if isinstance(owed, dict) and not owed.get("shared") and regfile.exists():
+    # Another session of this app has registered since.
+    state.pop("register_debt")
+    owed = None
+
+parts = []
+if compact:
+    # The server marked these messages as shown, so they are kept until they are.
+    if server_msg:
+        state["held_board"] = server_msg
+elif down or ended:
+    if not (ended and state.get("told_signed_out")):
+        parts.append(SIGNED_OUT if ended else BUSY)
+    if ended:
+        state["told_signed_out"] = True
+else:
+    server_asks = canon == "UserPromptSubmit" and "recall" in server_msg
+    if owed and (local_msg or server_asks):
+        parts.append(UNREGISTERED)
+    if local_msg and not server_asks:
+        parts.append(local_msg)
+        if should_nudge and pwords:
+            parts.append("A query to start from: " + " ".join(pwords[:5]) + ".")
+    parts += [server_msg, str(state.pop("held_board", None) or "")]
+save_json(sfile, state)
+if compact:
+    emit()
+if status == "expired" and failed_file.exists() and pinned:
     parts.append(f"Clyde: the Clyde client on this computer is out of date. Rerun `{INSTALL}`, which needs no new sign-in.")
-if inbox_msg:
-    parts.append(inbox_msg)
-emit("\n".join(parts))
-' "$client" "$event" || fallback
+parts.append(inbox_msg)
+# One line, whatever it is made of.
+emit(" ".join(" ".join(parts).split()))
+' "$client" "$event" "$0" || fallback

@@ -492,12 +492,12 @@ export const appLogo = (slug, size = 24) => {
 };
 
 // The hooks are what make Clyde stick (R78), so every coding app's card carries its own hook config in full: the file, the
-// entries, the gate and the memory-file guard, and the switch that turns the app's own memory off. Chat apps have no hooks,
+// entries, when Clyde speaks, and the switch that turns the app's own memory off. Chat apps have no hooks,
 // and their cards say so.
 const HOOKS_BY = Object.fromEntries(HOOK_APPS.map((h) => [h.app, h]));
 export const hookCfg = (app, where) => {
   const h = HOOKS_BY[app];
-  return `<div class="hook-note"><span class="k">${esc(h.app)} hooks (required):</span> ${esc(h.memory)} ${esc(h.blocks)}</div>` +
+  return `<div class="hook-note"><span class="k">${esc(h.app)} hooks (required):</span> ${esc(h.memory)} ${esc(h.speaks)}</div>` +
     copyPre(where ?? h.where, h.config) + (h.extra ? copyPre(h.extra[0], h.extra[1]) : "");
 };
 const REGISTER = (who) => `<li><span><span class="k">Register first:</span> ${who} <code>register_agent</code> (name, context, surface, description, computer, type, projects) before anything else.`;
@@ -512,10 +512,10 @@ export const CHAT_CARDS = ["claude-ai", "grok", "chatgpt"];
 const APPS = [
   {
     id: "agent-setup", logo: "agent-setup", name: "Let your agent set it up", sub: "Claude Code, Codex, Antigravity, and Gemini CLI", tag: "Full setup", sticky: true,
-    body: `<ol class="steps">${REGISTER("The agent calls")} The hooks refuse every other tool until it does.</span></li>
+    body: `<ol class="steps">${REGISTER("The agent calls")} The hooks remind it when a turn starts until it does.</span></li>
 <li><span><span class="k">Install:</span> Paste the prompt below into your coding agent. It runs <code>${INSTALL}</code>, which connects Clyde as <code>clyde</code> in every coding app, signs in with an email link, installs <code>${HOOK_PATH}</code>, merges the hooks, and turns off each app's own memory.</span></li>
 <li><span><span class="k">Hooks (required):</span> The prompt carries every app's hook config, shown below, and the agent checks each file holds them once.</span></li>
-<li><span><span class="k">Gate check:</span> A new task's first tool call is refused once, so the agent calls <code>recall</code> or goes on without it, and writes to the app's own memory files are always refused.</span></li>
+<li><span><span class="k">Hook check:</span> A new task's prompt brings one line that asks for a <code>recall</code>. Tool calls run with nothing refused and nothing added.</span></li>
 <li><span><span class="k">Confirm:</span> After the restart, the agent registers, calls <code>recall</code>, and saves a first note with <code>remember</code> so a note ID returns.</span></li>
 <li><span><span class="k">Restart:</span> Restart every app (in ChatGPT desktop, open <span class="k">Settings → Coding → Hooks → User config</span> and click <span class="k">Trust all</span>, or run <code>/hooks</code> once in Codex CLI).</span></li></ol>
 ${copyPre("Paste into your coding agent", AGENT_SETUP_PROMPT)}
@@ -533,7 +533,7 @@ ${NO_HOOKS("Claude on the web")} into <span class="k">Settings → Profile → P
   },
   {
     id: "antigravity", logo: "antigravity", name: "Antigravity", sub: "Desktop App, IDE, and CLI", tag: "MCP + hooks",
-    body: `<ol class="steps">${REGISTER("The agent calls")} The hooks refuse every other tool until it does.</span></li>
+    body: `<ol class="steps">${REGISTER("The agent calls")} The hooks remind it when a turn starts until it does.</span></li>
 <li><span><span class="k">Install:</span> Run <code>${INSTALL}</code>. It merges <code>clyde</code> into <code>~/.gemini/config/mcp_config.json</code>, installs <code>${HOOK_PATH}</code>, and merges the hooks below into <code>~/.gemini/config/hooks.json</code>.</span></li>
 <li><span><span class="k">Login:</span> Refresh <span class="k">MCP Servers</span> in Antigravity, click the sign-in link in your email, and type the code from the window that asked.</span></li>
 <li><span><span class="k">Hooks (required):</span> These exact entries, once each. By hand: install the script with the second command and merge them yourself, removing any hard per-step hook.</span></li>
@@ -566,10 +566,10 @@ ${hookCfg("Claude Code", "Your client's hook config (Claude Code format)")}`,
   },
   {
     id: "claude-code", logo: "claude-code", name: "Claude Code and Codex", sub: "Claude Code (CLI and the desktop app's Code tab) and Codex (CLI and app)", tag: "CLI + hooks",
-    body: `<ol class="steps">${REGISTER("In each app, the agent calls")} The hooks refuse every other tool until it does.</span></li>
+    body: `<ol class="steps">${REGISTER("In each app, the agent calls")} The hooks remind it when a turn starts until it does.</span></li>
 <li><span><span class="k">MCP &amp; login:</span> Run the one command below, open the email sign-in link and type the code from your terminal. It connects Clyde's MCP server as <code>clyde</code>, installs <code>${HOOK_PATH}</code>, merges the hooks, and turns off each app's own memory. On a work machine, run <code>${WORK_INSTALL}</code> instead, so no prompt text is sent.</span></li>
 <li><span><span class="k">Hooks (required):</span> These exact entries, once each. By hand: install the script with the second command and merge them yourself.</span></li>
-<li><span><span class="k">Gate:</span> On a new task the first call of a tool other than <code>recall</code> is refused once, so the agent recalls or goes on without it, and writes to the app's own memory files are always refused.</span></li>
+<li><span><span class="k">When Clyde speaks:</span> One line when a turn starts, and at most one ask when it ends, if the turn changed something and saved nothing. Tool calls are never refused or held.</span></li>
 <li><span><span class="k">Confirm:</span> After the restart, the agent registers, calls <code>recall</code>, and saves a first note with <code>remember</code> so a note ID returns.</span></li>
 <li><span><span class="k">Restart:</span> Restart Claude Code. In ChatGPT desktop open <span class="k">Settings → Coding → Hooks → User config</span> and click <span class="k">Trust all</span> (or run <code>/hooks</code> once in Codex CLI).</span></li></ol>
 ${copyBox(INSTALL, "Copy Claude Code and Codex installer command")}${copyBox(HOOK_INSTALL, "Copy hook script install command")}
@@ -578,7 +578,7 @@ ${hookCfg("Codex")}`,
   },
   {
     id: "gemini", logo: "gemini", name: "Gemini app and CLI", sub: "gemini.google.com and Gemini CLI", tag: "App + hooks",
-    body: `<ol class="steps">${REGISTER("Gemini calls")} In Gemini CLI the hooks refuse every other tool until it does.</span></li>
+    body: `<ol class="steps">${REGISTER("Gemini calls")} In Gemini CLI the hooks remind it when a turn starts until it does.</span></li>
 <li><span><span class="k">MCP:</span> On web, open <span class="k">Settings → Connected Apps</span> and add the URL (Google AI Ultra or US account). In Gemini CLI, run <code>${INSTALL}</code>, which installs the <code>clyde</code> extension with its hooks.</span></li>
 <li><span><span class="k">Login:</span> Click the one-time sign-in link in your email and type the code from the window that asked.</span></li>
 <li><span><span class="k">Hooks:</span> Gemini on the web has no hook system, so Clyde's server instructions carry it there. Gemini CLI's hooks are required: these exact entries, in the extension or in <code>~/.gemini/settings.json</code>, never both.</span></li>
@@ -598,7 +598,7 @@ ${NO_HOOKS("ChatGPT")} into <span class="k">Settings → Personalization → Cus
   },
   {
     id: "antigravity-cloud", logo: "antigravity", name: "Antigravity cloud", sub: "Headless cloud environments", tag: "Token + hooks",
-    body: `<ol class="steps">${REGISTER("The cloud agent calls")} The hooks refuse every other tool until it does.</span></li>
+    body: `<ol class="steps">${REGISTER("The cloud agent calls")} The hooks remind it when a turn starts until it does.</span></li>
 <li><span><span class="k">MCP &amp; login:</span> Run the installer on a local machine first, copy <code>~/.config/memory/token</code> to cloud secrets (never git), and add <code>mcp_config.json</code>.</span></li>
 <li><span><span class="k">Hooks (required):</span> Install the script with the command below and add these exact entries as <code>.agents/hooks.json</code>.</span></li>
 <li><span><span class="k">Confirm:</span> The cloud agent calls <code>recall</code> and saves a first note with <code>remember</code> to confirm the token works.</span></li>

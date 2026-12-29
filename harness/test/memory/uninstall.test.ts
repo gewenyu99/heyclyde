@@ -482,25 +482,26 @@ test("i: a planted json.py in the folder it runs from is not loaded, and with no
   assert.deepEqual(Object.keys(tree(c.h)), ['json.py'])
 })
 
-test('j: clyde-hook.sh no longer stops an app from writing its own memory files', async () => {
+test('j: clyde-hook.sh never stops an app from writing its own memory files, and no longer runs once Clyde is off', async () => {
   const c = home()
   await install(c)
-  /** What the app would run before a tool call, from its own hook config, and whether any of it refuses the call. */
-  const refused = async (config: string, file: string) => {
+  /** How many hooks of Clyde's the app runs before a tool call, from its own hook config. None may say a word. */
+  const ran = async (config: string, file: string) => {
     const hooks = existsSync(join(c.h, config)) ? json(c.h, config).hooks ?? {} : {}
-    let no = false
+    let n = 0
     for (const g of hooks.PreToolUse ?? []) {
       for (const x of g.hooks) {
         const r = await run('sh', ['-c', x.command], c, {}, JSON.stringify({ session_id: 's', cwd: c.h, tool_name: 'Write', tool_input: { file_path: join(c.h, file), content: 'x' } }))
-        no ||= r.stdout.includes('memory files of this app are off')
+        assert.equal(r.stdout, '', x.command)
+        n++
       }
     }
-    return no
+    return n
   }
   const claude = ['.claude/settings.json', '.claude/projects/p/memory/MEMORY.md'] as const, codex = ['.codex/hooks.json', '.codex/memories/note.md'] as const
-  assert.deepEqual([await refused(...claude), await refused(...codex)], [true, true])
+  assert.deepEqual([await ran(...claude), await ran(...codex)], [1, 1])
   await uninstall(c)
-  assert.deepEqual([await refused(...claude), await refused(...codex)], [false, false])
+  assert.deepEqual([await ran(...claude), await ran(...codex)], [0, 0])
   assert.ok(!existsSync(join(c.h, '.config')))
 })
 

@@ -193,12 +193,12 @@ export const GUIDES = [
     title: "Why does Claude Code forget my project every session?",
     h1: "Why does Claude Code forget my project every session?",
     description: "Each Claude Code session starts with an empty context plus CLAUDE.md. How to make it recall last week's decisions before it guesses.",
-    answer: "Every Claude Code session starts with an empty context. It reads CLAUDE.md and its own memory files, and that's about it. Clyde adds a recall at the start of each task: its hooks make the agent search your notes before it acts, so last week's decision comes back without you retyping it.",
+    answer: "Every Claude Code session starts with an empty context. It reads CLAUDE.md and its own memory files, and that's about it. Clyde adds a recall at the start of each task: its hooks ask the agent to search your notes before it acts, so last week's decision comes back without you retyping it.",
     body: `<h2>What's going on</h2>
 <p>When a session ends, what the agent learned ends with it, unless someone wrote it into a file. Most of the time nobody did, so the next session asks how to deploy the repo again.</p>
 <h2>What Clyde changes</h2>
 <ol><li>One command connects Clyde and installs the hooks: ${CMD}</li>
-<li>On a new task, the hooks refuse every other tool until the agent calls ${code("recall")}. Quick follow-ups like "push it" don't trigger one.</li>
+<li>When a new task starts, the hooks ask the agent to call ${code("recall")} first. They never stop a tool call. Quick follow-ups like "push it" don't trigger one.</li>
 <li>What the agent figures out, it saves with ${code("remember")}, so the next session gets it.</li></ol>
 <p>The same command sets up Codex, Gemini CLI and Antigravity, so they share what Claude Code learns.</p>
 <h2>Next</h2>
@@ -325,11 +325,11 @@ ${'<div class="cl-sticky cl-sticky--tilt note"><p>Recall hands back a small pack
     body: `<h2>The steps</h2>
 <ol><li>Run ${CMD}, open the sign-in link in your email and type the code from your terminal.</li>
 <li>Restart each app. Codex also wants ${code("/hooks")} once, to trust the hooks.</li>
-<li>The agent's first Clyde call is ${code("register_agent")}. Until it registers, the hooks refuse every other tool.</li>
+<li>The agent's first Clyde call is ${code("register_agent")}. Until it registers, the hooks remind it when a turn starts.</li>
 <li>Ask it to save a first note. It should give you back a note ID.</li></ol>
 <p>Rerunning the command updates Clyde's files without duplicating entries, and changes nothing when you're already up to date.</p>
 <h2>What the hooks do</h2>
-<p>On a new task the agent has to recall before it acts. Writes to the app's own memory files are refused, so there's one memory, not five. On a work computer, run ${code(WORK_INSTALL)} instead. It sends session IDs, folder paths and tool names, without your prompts or tool output.</p>
+<p>They ask for a recall when a new task starts, and once for a note when a turn that changed something ends without one. In between they stay quiet and never stop a tool call. The installer turns off the app's own memory where there's a switch, so there's one memory, not five. On a work computer, run ${code(WORK_INSTALL)} instead. It sends session IDs, folder paths and tool names, without your prompts or tool output.</p>
 <p>Every hook config, file by file, is on <a href="/docs#hooks">the docs page</a>. Then try ${link("save-and-recall", "saving and recalling a note")}.</p>`,
     faq: [
       ["Can my agent set it up for me?", "Yes. The docs page has a prompt to paste into your coding agent that runs the setup and checks every hook."],
