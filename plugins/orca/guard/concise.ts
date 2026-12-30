@@ -11,7 +11,8 @@ import {
   compactOutput,
   CONCISE_MARKER,
   evidenceDirFor,
-  extractFindings,
+  findKeyLines,
+  keyLinesTitle,
   shouldBypassBashCompaction,
 } from "../core/concise.ts";
 
@@ -22,6 +23,9 @@ type HookPayload = {
   tool_response?: unknown;
   error?: string;
 };
+
+/** What Claude Code leaves where it cut a long error, before any hook sees it. */
+const ALREADY_CUT_RE = /\[[\d,]+ (?:characters|chars|lines) truncated\]/;
 
 type TextBlock = { type: "text"; text: string; [key: string]: unknown };
 
@@ -57,16 +61,19 @@ export function processConciseHook(
       evidenceDir,
     });
     if (!res.compacted || !res.id || !res.evidencePath) return null;
-    const keyLines = extractFindings(rawError, true, 5, 450);
+    const { lines: keyLines, total: keyTotal } = findKeyLines(rawError, true, 5, 450), cut = ALREADY_CUT_RE.test(rawError);
+    const inspect = cut ? "Inspect the snippet" : "Inspect full error";
     const statusLabel = exitCode !== undefined
       ? `exit ${exitCode}, ${res.totalChars.toLocaleString("en-US")} chars`
       : `${res.totalChars.toLocaleString("en-US")} chars`;
     const parts = [
-      `${CONCISE_MARKER} ${toolName} failed (${statusLabel}). Full error saved: ${res.evidencePath}`,
-      ...(keyLines.length ? [`Key failures:\n${keyLines.join("\n")}`] : []),
+      `${CONCISE_MARKER} ${toolName} failed (${statusLabel}${cut ? " left" : ""}). ${cut
+        ? "Error snippet saved (Claude Code already truncated output before the hook saw it; the end may be missing)"
+        : "Full error saved"}: ${res.evidencePath}`,
+      ...(keyLines.length ? [`${keyLinesTitle("Key failures", keyLines.length, keyTotal)}\n${keyLines.join("\n")}`] : []),
       isBash
-        ? `Inspect full error: ./desk output ${res.id} --tail 80 (or --grep PATTERN / --full). For noisy failing commands, prefer: ./desk run -- <command>`
-        : `Inspect full error: ./desk output ${res.id} --tail 80 (or --grep PATTERN / --full).`,
+        ? `${inspect}: ./desk output ${res.id} --tail 80 (or --grep PATTERN / --full). For noisy failing commands, prefer: ./desk run -- <command>`
+        : `${inspect}: ./desk output ${res.id} --tail 80 (or --grep PATTERN / --full).`,
     ];
     return {
       hookSpecificOutput: {
@@ -93,8 +100,8 @@ export function processConciseHook(
     const res = compactOutput({
       text: stdout,
       stderr,
-      exitCode: 0,
-      isError: false,
+      // An interrupted command never got to its exit code.
+      ...(rec.interrupted === true ? { status: "interrupted", isError: true } : { exitCode: 0, isError: false }),
       toolName: "Bash",
       command,
       maxChars,

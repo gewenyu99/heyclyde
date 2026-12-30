@@ -28,6 +28,8 @@ export type EvidenceMeta = {
   tool: string;
   command?: string;
   exitCode?: number;
+  /** How it ended when there's no exit code to go by, such as "interrupted". */
+  status?: string;
   isError: boolean;
   createdAt: string;
   totalChars: number;
@@ -44,6 +46,8 @@ export type CompactInput = {
   stderr?: string;
   exitCode?: number;
   isError?: boolean;
+  /** Said in place of an exit code when there is none, such as "interrupted". */
+  status?: string;
   toolName?: string;
   command?: string;
   maxChars?: number;
@@ -176,8 +180,13 @@ export function sliceWindowSafe(text: string, offset: number, limit: number): { 
 }
 
 /** Extracts high-signal failure/summary/warning lines with 1-based line numbers, capped and deduplicated. */
-export function extractFindings(text: string, isError: boolean, maxLines = isError ? 10 : 5, maxChars = isError ? 900 : 450): string[] {
-  if (!text || maxLines <= 0 || maxChars <= 0) return [];
+export function extractFindings(text: string, isError: boolean, maxLines?: number, maxChars?: number): string[] {
+  return findKeyLines(text, isError, maxLines, maxChars).lines;
+}
+
+/** The same lines, and how many different ones there are in all, so a capped list can say what it leaves out. */
+export function findKeyLines(text: string, isError: boolean, maxLines = isError ? 10 : 5, maxChars = isError ? 900 : 450): { lines: string[]; total: number } {
+  if (!text || maxLines <= 0 || maxChars <= 0) return { lines: [], total: 0 };
   const rawLines = text.split(/\r?\n/);
   const errors: string[] = [];
   const summaries: string[] = [];
@@ -190,6 +199,8 @@ export function extractFindings(text: string, isError: boolean, maxLines = isErr
     const norm = trimmed.replace(/\s+/g, " ");
     if (seen.has(norm)) return;
     seen.add(norm);
+    // The rest are only counted.
+    if (bucket.length >= maxLines) return;
     const clipped = norm.length > 180 ? `${sliceHeadSafe(norm, 179, false)}…` : norm;
     bucket.push(`L${idx + 1}: ${clipped}`);
   };
@@ -211,7 +222,6 @@ export function extractFindings(text: string, isError: boolean, maxLines = isErr
     if (ERROR_LINE_RE.test(line)) push(errors, i, line);
     else if (SUMMARY_LINE_RE.test(line)) push(summaries, i, line);
     else if (WARN_LINE_RE.test(line)) push(warnings, i, line);
-    if (errors.length >= maxLines * 2 && summaries.length >= maxLines) break;
   }
 
   const ordered = isError ? [...errors, ...summaries, ...warnings] : [...summaries, ...errors, ...warnings];
@@ -224,8 +234,11 @@ export function extractFindings(text: string, isError: boolean, maxLines = isErr
     out.push(item);
     used += add;
   }
-  return out;
+  return { lines: out, total: seen.size };
 }
+
+/** "Key findings:", or "Key findings (9 of 60):" when some are left out. */
+export const keyLinesTitle = (name: string, shown: number, total: number) => (total > shown ? `${name} (${shown} of ${total}):` : `${name}:`);
 
 function ensurePrivateDir(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -330,6 +343,12 @@ function splitMcpEnvelope(text: string): { pinnedHead: string; pinnedTail: strin
   };
 }
 
+/** Keeps the start of a text and says so when the rest had to go. */
+function clipMarked(text: string, room: number): string {
+  const note = "\n[... cut to fit ...]";
+  return text.length <= room ? text : room > note.length ? sliceHeadSafe(text, room - note.length, false) + note : "";
+}
+
 /** Compacts noisy tool output into a bounded concise preview while saving 100% raw output privately on disk. */
 export function compactOutput(input: CompactInput): CompactResult {
   const maxChars = clampMaxChars(input.maxChars);
@@ -380,7 +399,7 @@ export function compactOutput(input: CompactInput): CompactResult {
   const totalBytes = Buffer.byteLength(combined, "utf8");
   const totalLines = countLines(combined);
   const isError = Boolean(input.isError || (input.exitCode !== undefined && input.exitCode !== 0));
-  const findings = extractFindings(combined, isError);
+  const { lines: findings, total: findingsTotal } = findKeyLines(combined, isError);
 
   if (totalChars <= maxChars && !externalOnlyPath) {
     return { compacted: false, text: combined, totalChars, totalBytes, totalLines, findings };
@@ -400,6 +419,7 @@ export function compactOutput(input: CompactInput): CompactResult {
           tool: input.toolName ?? "tool",
           ...(input.command ? { command: input.command.slice(0, 500) } : {}),
           ...(input.exitCode !== undefined ? { exitCode: input.exitCode } : {}),
+          ...(input.status !== undefined ? { status: input.status } : {}),
           isError,
           totalChars,
           totalBytes,
@@ -435,6 +455,7 @@ export function compactOutput(input: CompactInput): CompactResult {
           tool: input.toolName ?? "tool",
           ...(input.command ? { command: input.command.slice(0, 500) } : {}),
           ...(input.exitCode !== undefined ? { exitCode: input.exitCode } : {}),
+          ...(input.status !== undefined ? { status: input.status } : {}),
           isError,
           totalChars: stderr.length,
           totalBytes: Buffer.byteLength(stderr, "utf8"),
@@ -461,13 +482,13 @@ export function compactOutput(input: CompactInput): CompactResult {
     }
   }
 
-  const statusTag = input.exitCode !== undefined
+  const statusTag = input.status !== undefined ? input.status : input.exitCode !== undefined
     ? `exit ${input.exitCode}${isError ? " (FAILED)" : ""}`
     : isError ? "FAILED" : "ok";
   const toolTag = input.toolName ? ` ${input.toolName}` : "";
   const streamDetail = stdout && stderr
     ? `stdout ${stdout.length.toLocaleString("en-US")} + stderr ${stderr.length.toLocaleString("en-US")} chars`
-    : `${totalChars.toLocaleString("en-US")} chars`;
+    : `${stdout ? "" : "stderr "}${totalChars.toLocaleString("en-US")} chars`;
   const reportedBytes = externalSizeBytes ?? totalBytes;
   const sizeNote = externalSizeBytes !== undefined
     ? `${reportedBytes.toLocaleString("en-US")} bytes on disk; preview ${totalChars.toLocaleString("en-US")} chars`
@@ -493,8 +514,8 @@ export function compactOutput(input: CompactInput): CompactResult {
   if (avail < 80) {
     // Extremely tight budget: put `./desk output <id>` before long file paths so retrieval ID is never clipped off.
     const minimal = externalOnlyPath
-      ? `${header}\nFull output: ${externalOnlyPath}`
-      : `${header}\nInspect: ./desk output ${id}\nFull output: ${evidencePath}`;
+      ? `${header}\noutput omitted — full output: ${externalOnlyPath}`
+      : `${header}\noutput omitted — Inspect: ./desk output ${id}${stderrPath ? " [--stderr]" : ""}\nFull output: ${evidencePath}`;
     return {
       compacted: true,
       text: sliceHeadSafe(minimal, maxChars, false),
@@ -537,36 +558,36 @@ export function compactOutput(input: CompactInput): CompactResult {
   if (isError && stdout && stderr) {
     const stdoutReserve = Math.min(stdout.length + 40, Math.floor(remaining * 0.55));
     const stderrBudget = Math.min(Math.max(Math.floor(remaining * 0.35), remaining - stdoutReserve), Math.max(900, remaining - stdoutReserve));
-    if (stderrBudget >= 80) {
-      const label = "Stderr:\n";
-      const excerpt = stderr.length <= stderrBudget - label.length
-        ? stderr.trimEnd()
-        : sliceTailSafe(stderr, stderrBudget - label.length, true).trim();
-      if (excerpt) {
-        stderrBlock = `${label}${excerpt}`;
-        remaining -= stderrBlock.length + 2;
-      }
+    const label = "Stderr:\n", cutNote = (n: number) => `[... omitted ${n.toLocaleString("en-US")} chars of stderr ...]`;
+    if (stderr.length <= stderrBudget - label.length) {
+      if (stderr.trim()) stderrBlock = `${label}${stderr.trimEnd()}`;
+    } else {
+      // The note counts toward the budget. Without room for an excerpt it stands alone.
+      const room = stderrBudget - label.length - cutNote(stderr.length).length - 1;
+      const excerpt = room >= 40 ? sliceTailSafe(stderr, room, true).trimEnd() : "";
+      const omitted = stderr.trimEnd().length - excerpt.length;
+      stderrBlock = excerpt ? `${label}${cutNote(omitted)}\n${excerpt}` : `${label}${cutNote(stderr.length)}`;
     }
+    if (stderrBlock) remaining = Math.max(0, remaining - stderrBlock.length - 2);
     workBody = stdout;
   }
 
   // Allocate head + tail preview from remaining budget (reserve space for separator & findings).
   const findingsMax = findings.length ? Math.min(Math.floor(remaining * (isError ? 0.25 : 0.16)), isError ? 800 : 420) : 0;
+  const counted = `Key findings: ${findingsTotal} matching lines in the full output.`;
   let findingsBlock = "";
+  const kept: string[] = [];
   if (findingsMax >= 60) {
-    const kept: string[] = [];
-    let len = "Key findings:\n".length;
+    let len = keyLinesTitle("Key findings", findings.length, findingsTotal + 1).length + 1;
     for (const f of findings) {
       if (len + f.length + 1 > findingsMax) break;
       kept.push(f);
       len += f.length + 1;
     }
-    if (kept.length) {
-      findingsBlock = `Key findings:\n${kept.join("\n")}`;
-    }
+    findingsBlock = kept.length ? `${keyLinesTitle("Key findings", kept.length, findingsTotal)}\n${kept.join("\n")}` : counted;
   }
 
-  const sepNoteReserve = 70;
+  const sepNoteReserve = 100;
   const bodyBudget = Math.max(0, remaining - (findingsBlock ? findingsBlock.length + 2 : 0) - sepNoteReserve);
   const headShare = isError ? 0.35 : input.preserveMcpHeaders ? 0.65 : 0.55;
   const headBudget = Math.floor(bodyBudget * headShare);
@@ -583,19 +604,24 @@ export function compactOutput(input: CompactInput): CompactResult {
       bodySection = sliceHeadSafe(workBody, bodyBudget, false);
     } else {
       const omitted = workBody.length - head.length - tail.length;
-      const mid = `\n… [omitted ${omitted.toLocaleString("en-US")} chars; see full output below] …\n`;
+      // Here stderr follows stdout, so whatever the tail doesn't reach of it is cut.
+      const cutErr = stderr && workBody === combined ? Math.min(omitted, Math.max(0, stderr.length - tail.length)) : 0;
+      const ofErr = !cutErr ? "" : cutErr === omitted ? " of stderr" : `, ${cutErr.toLocaleString("en-US")} of them stderr`;
+      const mid = `\n… [omitted ${omitted.toLocaleString("en-US")} chars${ofErr}; see full output below] …\n`;
       bodySection = `${head}${mid}${tail}`;
     }
   }
 
   // Drop findings block if every finding line is already visible verbatim in head/tail/stderr.
-  if (findingsBlock) {
+  if (kept.length) {
     const shown = `${pinnedHead}\n${stderrBlock}\n${bodySection}\n${pinnedTail}`;
-    const novel = findingsBlock.split("\n").slice(1).filter((line) => {
+    const novel = kept.filter((line) => {
       const textOnly = line.replace(/^L\d+:\s*/, "").replace(/…$/, "");
       return textOnly.length >= 8 && !shown.includes(textOnly.slice(0, Math.min(textOnly.length, 60)));
     });
-    findingsBlock = novel.length ? `Key findings:\n${novel.join("\n")}` : "";
+    // With every listed line already in view, others may still be cut, so their number stays.
+    const capped = findingsTotal > kept.length;
+    findingsBlock = novel.length ? `${keyLinesTitle("Key findings", novel.length, capped ? findingsTotal : 0)}\n${novel.join("\n")}` : capped ? counted : "";
   }
 
   sections.push(header);
@@ -616,12 +642,12 @@ export function compactOutput(input: CompactInput): CompactResult {
     const room = maxChars - headFixed.length - tailFixed.length - 4;
     const middleParts = [stderrBlock, findingsBlock, bodySection].filter(Boolean);
     if (room >= 0) {
-      const clippedMid = sliceHeadSafe(middleParts.join("\n\n"), room, false);
+      const clippedMid = clipMarked(middleParts.join("\n\n"), room);
       preview = clippedMid ? `${headFixed}\n\n${clippedMid}\n\n${tailFixed}` : `${headFixed}\n\n${tailFixed}`;
     } else {
       const mustKeep = header.length + footer.length + 4;
       const fallbackRoom = Math.max(0, maxChars - mustKeep);
-      const fallbackMid = sliceHeadSafe([pinnedHead, ...middleParts, pinnedTail].filter(Boolean).join("\n\n"), fallbackRoom, false);
+      const fallbackMid = clipMarked([pinnedHead, ...middleParts, pinnedTail].filter(Boolean).join("\n\n"), fallbackRoom);
       preview = fallbackMid ? `${header}\n\n${fallbackMid}\n\n${footer}` : sliceHeadSafe(`${header}\n${footer}`, maxChars, false);
     }
   }
@@ -820,28 +846,35 @@ function unwrapEnvPrefix(words: { text: string }[]): { text: string }[] {
   return words.slice(i);
 }
 
-/** True when a Bash command is retrieving saved evidence, running `./desk run`, or explicitly opting out of compaction. */
+/** The options of a `./desk run`, up to the command it runs. */
+function runOptions(args: { text: string }[]): { json: boolean; maxChars?: number } {
+  let json = false, maxChars: number | undefined;
+  for (let i = 0; i < args.length && args[i].text !== "--" && args[i].text !== "--sh"; i++) {
+    if (args[i].text === "--json") json = true;
+    else if (args[i].text === "--max-chars") maxChars = clampMaxChars(args[++i]?.text);
+    else if (args[i].text === "--cwd") i++;
+  }
+  return { json, ...(maxChars === undefined ? {} : { maxChars }) };
+}
+
+/** True when a Bash command's output should reach the chat as it is: saved evidence read on purpose, what `./desk run` already
+ * shortened, or an explicit opt-out. What a later command in a pipeline prints is shortened like any other output. */
 export function shouldBypassBashCompaction(command: string, output: string, evidenceDir: string): boolean {
   if (process.env.CLYDE_RAW_OUTPUT === "1") return true;
   if (/^\s*(?:(?:export\s+)?CLYDE_RAW_OUTPUT=1(?:\s|$|[;&|])|(?:env\s+)?(?:[A-Za-z_]\w*=\S+\s+)*CLYDE_RAW_OUTPUT=1\s)/.test(command)) return true;
-  if (CONCISE_HEADER_RE.test(output)) return true;
-  if (!command.trim()) return false;
+  const shortened = CONCISE_HEADER_RE.test(output);
+  if (!command.trim()) return shortened;
   try {
     const parsed = commands(command).filter((c) => c.words.length > 0 && c.words[0].text !== "cd");
-    if (!parsed.length) return false;
-    const isDeskConciseCall = (rawWords: { text: string }[]) => {
+    if (!parsed.length) return shortened;
+    /** The words after `./desk`, or after the script it stands for. */
+    const deskArgs = (rawWords: { text: string }[]): { text: string }[] => {
       const words = unwrapEnvPrefix(rawWords);
-      if (!words.length) return false;
+      if (!words.length) return [];
       const bin = basename(words[0].text).toLowerCase();
-      if (bin === "desk") return words[1]?.text === "output" || words[1]?.text === "run";
-      if (RUNTIME_BINS.has(bin)) {
-        const botIdx = words.findIndex((w, idx) => idx > 0 && /(?:^|\/)core\/bot\.ts$/i.test(w.text));
-        if (botIdx > 0) {
-          const sub = words[botIdx + 1]?.text;
-          return sub === "output" || sub === "run";
-        }
-      }
-      return false;
+      if (bin === "desk") return words.slice(1);
+      const botIdx = RUNTIME_BINS.has(bin) ? words.findIndex((w, idx) => idx > 0 && /(?:^|\/)core\/bot\.ts$/i.test(w.text)) : -1;
+      return botIdx > 0 ? words.slice(botIdx + 1) : [];
     };
     const isEvidenceReadCall = (rawWords: { text: string }[]) => {
       const words = unwrapEnvPrefix(rawWords);
@@ -855,14 +888,21 @@ export function shouldBypassBashCompaction(command: string, output: string, evid
         return /(?:^|~\/|\/)\.clyde\/orca\/tool-output(?:\/|$)/.test(w.text);
       });
     };
-    const first = parsed[0];
-    if (isDeskConciseCall(first.words) || isEvidenceReadCall(first.words)) {
-      return parsed.slice(1).every((c) => c.stdin && "pipe" in c.stdin && PIPE_FILTERS.has(basename(c.words[0].text).toLowerCase()));
+    const first = parsed[0], [sub, ...args] = deskArgs(first.words);
+    if (sub?.text === "run") {
+      if (parsed.length > 1) return false;
+      const { json, maxChars } = runOptions(args);
+      return shortened || json || /^Exit code \d/.test(output) || (maxChars !== undefined && output.length <= maxChars);
+    }
+    if (shortened) return true;
+    if (sub?.text === "output" || isEvidenceReadCall(first.words)) {
+      return parsed.length === 1 || (output.length <= DEFAULT_MAX_CHARS
+        && parsed.slice(1).every((c) => c.stdin && "pipe" in c.stdin && PIPE_FILTERS.has(basename(c.words[0].text).toLowerCase())));
     }
   } catch {
     // Unparseable command falls back safely to non-bypass (do not accidentally disable compaction).
   }
-  return false;
+  return shortened;
 }
 
 /** Recognizes Clyde's own MCP tool names across direct, plugin, and slotted Orca bridge registrations. */
