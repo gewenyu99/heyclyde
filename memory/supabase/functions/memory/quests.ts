@@ -31,6 +31,7 @@ import { bindingCandidateAgents, parseSlot, resolveSlotBinding, uniqueStrings } 
 import { fromPile } from "./pile.ts";
 import { onlyYou, startable } from "./pile-rules.ts";
 import { parseQuestTarget, type QuestAgent, questMatches } from "./quest.ts";
+import { appendRecord, checkpoint, encodeRecord, given, history as recordHistory, type Progress } from "./quest-record.ts";
 
 /** The agent calling: the name it writes under, its client family (claude, codex or its own client name), its credential, its
  * MCP session, and its registered context and permission scope, if it has one. */
@@ -101,10 +102,11 @@ const REOPENED = "If this is the chat that claimed it, reopened, call recall onc
 /** Who has a claimed quest, to a caller that doesn't hold it. */
 const claimedBy = (who: Who, q: Row) => named(who, q) ? `another ${q.claimed_by} chat until ${hhmm(q.lease_until)}. ${REOPENED}` : `${q.claimed_by} until ${hhmm(q.lease_until)}.`;
 
-/** The quest's row, locked, with whether this chat is the one its claim names. */
-async function locked(tx: Sql, id: number, who: Who): Promise<Row | undefined> {
+/** The quest's row, with whether this chat is the one its claim names. Locked unless told otherwise, and then to the end of the request: a
+ * request is one transaction, and a begin inside it only a savepoint (db.ts). */
+async function locked(tx: Sql, id: number, who: Who, lock = true): Promise<Row | undefined> {
   const [q] = await tx`select q.*, memory.same_chat(q.claimed_by, q.claimed_session, ${who.session}) as same_chat
-    from memory.quest q where q.id = ${id} for update of q`;
+    from memory.quest q where q.id = ${id} ${lock ? tx`for update of q` : tx``}`;
   return q;
 }
 
@@ -237,6 +239,10 @@ const filing = (q: { context?: unknown; project?: unknown }) => {
 /** Whether this scope could finish the quest: complete_quest refuses a result note its caller can't read, so this asks canReadEntry the
  * same about one filed as the quest is. Who may read the quest itself (its readers) is `reads`, asked first. */
 const canClose = (scope: AgentScope, q: Row) => canReadEntry(scope, { ...filing(q), readers: null });
+/** Whether a quest's record is within the projects this scope is held to (strict_projects). Its realm doesn't count: a quest is open to all the
+ * person's agents unless it has readers, and list_quests {context: "all"} shows it to them. */
+const inProjects = (scope: AgentScope, q: Row) =>
+  canReadEntry(scope, { context: "general", transferability: q.project ? "project" : "general", project_slug: q.project, readers: null });
 /** The note a quest's result is filed as, in the quest's own words. */
 const resultNote = (q: Row) => `${q.context === "both" ? "general" : q.context} note${q.project ? ` for ${q.project}` : ""}`;
 
@@ -429,8 +435,35 @@ export async function openDeviceBoard(args: Record<string, unknown>, principal: 
   return JSON.stringify({ quests, after: rows.length > limit ? quests.at(-1)!.id : null });
 }
 
+// Access always goes through the parent quest. A free-text note, even from
+// the holder, never becomes a record event by looking like one.
+async function progress(tx: Sql, id: number): Promise<Progress[]> {
+  return await tx<Progress[]>`select record_no as version, author, body from memory.quest_note
+    where owner_id = memory.owner_default() and quest_id = ${id} and record_no is not null order by record_no`;
+}
+
+async function readRecord(who: Who, args: Record<string, unknown>) {
+  const id = questId(args.record);
+  const scope = whoToScope(who);
+  // The name alone doesn't distinguish two chats of the same agent. Resume
+  // must agree with the board even if the lease expired while the chat slept.
+  await reopenExpired();
+  return await sql.begin(async tx => {
+    const [q] = await tx`select q.*, memory.same_chat(q.claimed_by, q.claimed_session, ${who.session}) as same_chat,
+      q.lease_until > clock_timestamp() as active from memory.quest q where q.owner_id = memory.owner_default() and q.id = ${id}
+      ${andQuestReadersSql(tx, "q", scope)} for share of q`;
+    if (!q || !reads(who, q) || !inProjects(scope, q)) throw new Refused(`No quest #${id}.`);
+    const rows = await progress(tx, id);
+    const view = !given(args.after)
+      ? { goal: q.title, done_when: q.done_when, ...checkpoint(rows) }
+      : { version: rows.length, ...recordHistory(rows, args.after, args.limit ?? 3) };
+    return JSON.stringify({ quest: id, state: q.state, owner: q.claimed_by, heldHere: holds(who, q) && !!q.active, ...view });
+  });
+}
+
 /** list_quests */
 export async function listQuests(who: Who, args: Record<string, unknown>) {
+  if (given(args.record)) return await readRecord(who, args);
   const show = s(args.show).trim().toLowerCase() || "open";
   if (!SHOWS.includes(show)) throw new Refused("show must be open, mine, done or all.");
   const ctxArg = s(args.context).trim().toLowerCase();
@@ -496,10 +529,12 @@ async function briefing(db: Sql, q: Row) {
     const name = on.filter((x) => x.sha256 === f.sha256).reduce((n, x) => maskLayers(n, x.layers), String(f.name));
     return !masked.has(f.sha256) ? [{ ...f, name }] : masked.get(f.sha256) ? [{ ...f, ...masked.get(f.sha256)!, name }] : [];
   });
-  const notes = await db`select author, kind, body, created_at from memory.quest_note where quest_id = ${q.id} order by id desc limit 5`;
+  const notes = await db`select author, kind, body, created_at from memory.quest_note where quest_id = ${q.id} and record_no is null order by id desc limit 5`;
+  const [latest] = await db`select record_no from memory.quest_note where quest_id = ${q.id} and record_no is not null order by record_no desc limit 1`;
   return [
     `Brief: ${q.brief}`,
     `Done when: ${q.done_when}`,
+    ...(latest ? [`Clyde record v${latest.record_no}. Resume with list_quests {record: ${q.id}}.`] : []),
     ...(files.length ? ["Artifacts (open with get_blob):", ...files.map((f) => `- ${f.name}: ${f.sha256} (${f.size} bytes)`)] : []),
     ...(notes.length ? ["Latest notes:", ...notes.reverse().map((n) => `- ${hhmm(n.created_at)} ${n.author} ${n.kind}${n.body ? `: ${clip(oneLine(n.body), 300)}` : ""}`)] : []),
   ].join("\n");
@@ -574,8 +609,8 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
 }
 
 /** The quest, locked, when this agent holds its claim. Otherwise a refusal that says who does. */
-async function held(tx: Sql, id: number, who: Who) {
-  const q = await locked(tx, id, who);
+async function held(tx: Sql, id: number, who: Who, lock = true) {
+  const q = await locked(tx, id, who, lock);
   if (!q || !reads(who, q)) throw new Refused(`No quest #${id}.`);
   if (holds(who, q)) return q;
   if (q.state === "claimed") throw new Refused(named(who, q) ? `Quest #${id} is claimed by ${claimedBy(who, q)}` : `Quest #${id} is claimed by ${q.claimed_by}, not you.`);
@@ -644,6 +679,40 @@ async function noting(tx: Sql, id: number, who: Who) {
   throw new Refused(`Quest #${id} is ${q.state}.`);
 }
 
+async function heldRecord(tx: Sql, id: number, who: Who, lock: boolean) {
+  const q = await held(tx, id, who, lock);
+  // It holds the claim, so it knows the quest. claim_quest let it in unregistered, or it registered as something else since.
+  if (!canClose(whoToScope(who), q)) {
+    throw new Refused(`Quest #${id}'s record is kept with its result, a ${resultNote(q)}, which ${who.name} can't read. Register with register_agent as an agent that can.`);
+  }
+  const [lease] = await tx`select lease_until > clock_timestamp() as active from memory.quest where id = ${id}`;
+  if (!lease?.active) throw new Refused("The quest lease expired. Reclaim before updating the record.");
+}
+
+async function recordProgress(who: Who, id: number, note: string, raw: unknown) {
+  const body = encodeRecord(raw, note);
+  const change = async (tx: Sql, lock: boolean) => {
+    await heldRecord(tx, id, who, lock);
+    return appendRecord(await progress(tx, id), body, who.name);
+  };
+  // Once without a lock: a retry is answered and a stale or wrong update refused before anything is screened, and nobody waits for the quest
+  // while the judge reads. Then again under the lock, since another update may have won meanwhile.
+  let saved = await change(sql, false);
+  if (!saved.duplicate) {
+    await judged(body, "added");
+    saved = await sql.begin(async (tx) => {
+      const now = await change(tx, true);
+      if (now.duplicate) return now;
+      await tx`insert into memory.quest_note (quest_id, author, device, kind, body, record_no)
+        values (${id}, ${who.name}, ${who.principal}, 'progress', ${body}, ${now.saved})`;
+      await tx`update memory.quest set lease_until = now() + make_interval(mins => lease_minutes), updated_at = now() where id = ${id}`;
+      return now;
+    });
+  }
+  const { duplicate, now: { version, rev, coverage, readyForReview } } = saved;
+  return JSON.stringify({ quest: id, saved: saved.saved, duplicate, version, rev, coverage, readyForReview });
+}
+
 /** update_quest: from the claimer, a progress note, which renews the lease. From any other agent, a comment that leaves the
  * lease, state and claimer alone, so an agent can add what it knows without taking the quest. */
 export async function updateQuest(who: Who, args: Record<string, unknown>) {
@@ -653,6 +722,7 @@ export async function updateQuest(who: Who, args: Record<string, unknown>) {
   const note = redactText(field(errs, args.note, "note", 2000))[0];
   if (errs.length) throw new Refused(errs.join("\n"));
   await reopenExpired();
+  if (given(args.record)) return await recordProgress(who, id, note, args.record);
   await sql.begin(async (tx) => await noting(tx, id, who));
   await judged(note, "added");
   return await sql.begin(async (tx) => {
@@ -668,6 +738,15 @@ export async function updateQuest(who: Who, args: Record<string, unknown>) {
       where id = ${id} returning lease_until`;
     return `Noted on quest #${id}. Your lease now runs until ${hhmm(l.lease_until)}.`;
   });
+}
+
+async function readyToClose(tx: Sql, id: number, who: Who) {
+  const q = await held(tx, id, who);
+  const rows = await progress(tx, id);
+  if (rows.length && !checkpoint(rows).readyForReview) {
+    throw new Refused(`Record needs current evidence and all checks resolved. Read list_quests {record: ${id}}.`);
+  }
+  return q;
 }
 
 /** complete_quest: evidence, the entry the work produced, and a history note memory writes, linked to that entry. */
@@ -690,7 +769,7 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
   }
   if (errs.length) throw new Refused(errs.join("\n"));
   await reopenExpired();
-  const q = await sql.begin(async (tx) => await held(tx, id, who));
+  const q = await sql.begin(async (tx) => await readyToClose(tx, id, who));
   // The history note goes through remember, so it's judged, redacted, embedded and carries this agent's provenance.
   let history: string;
   try {
@@ -713,7 +792,7 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
     throw new Refused(`Not completed: ${err.message.charAt(0).toLowerCase()}${err.message.slice(1)}`);
   }
   return await sql.begin(async (tx) => {
-    await held(tx, id, who);
+    await readyToClose(tx, id, who);
     await tx`update memory.quest set state = 'done', evidence = ${evidence}, result_entry = ${entry}, history_entry = ${history},
       dispatch_id = null, dispatch_run = null, lease_until = null, closed_at = now(), updated_at = now() where id = ${id}`;
     await tx`insert into memory.quest_note (quest_id, author, device, kind, body) values (${id}, ${who.name}, ${who.principal}, 'done', ${evidence})`;
