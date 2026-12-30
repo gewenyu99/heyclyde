@@ -418,6 +418,101 @@ test('graph neighborhood', { skip: SKIP }, async () => {
   }
 })
 
+test('graph map: every note without its body, links by position, and co_used only once two sessions agree', { skip: SKIP }, async () => {
+  const A = createOwner('map-a')
+  const B = createOwner('map-b')
+  const p = `map-${nonce()}`
+  exec(`insert into memory.entry (owner_id, id, pattern, kind, title, body, authority, scope, evidence)
+    select '${A.id}', '${p}-' || g, 'observations', 'observation', 'Node ' || g, 'Secret body ' || g, 'observed', 'global', 'Test.' from generate_series(0, 350) g;
+    insert into memory.entry (owner_id, id, pattern, kind, title, body, authority, scope, evidence)
+    values ('${B.id}', '${p}-b', 'observations', 'observation', 'B node', 'B.', 'observed', 'global', 'Test.');
+    insert into memory.link (owner_id, src, dst, type, weight) values ('${A.id}', '${p}-1', '${p}-2', 'relates', 1), ('${A.id}', '${p}-1', '${p}-3', 'co_used', 0.1),
+      ('${A.id}', '${p}-1', '${p}-4', 'co_used', 0.2), ('${A.id}', '${p}-5', '${p}-6', 'supersedes', 1);
+    insert into memory.co_use (owner_id, src, dst, sessions, uses) values ('${A.id}', '${p}-1', '${p}-3', array['s1'], 1), ('${A.id}', '${p}-1', '${p}-4', array['s1', 's2'], 2);`)
+
+  const r = await request('GET', `${memory.url}/me/graph?view=map&center=${p}-7`, { headers: bearer(A.signInJwt()), timeoutMs: 30_000 })
+  assert.equal(r.status, 200, r.text)
+  const g = JSON.parse(r.text) as { center: string; total_notes: number; nodes: { id: string }[]; edge_types: string[]; links: [number, number, number, number][] }
+  assert.equal(g.nodes.length, 351, 'no 300-note cap')
+  assert.equal(g.total_notes, 351)
+  assert.equal(g.nodes[0].id, `${p}-7`, 'the note asked for is always there')
+  assert.ok(!r.text.includes('Secret body') && !r.text.includes(`${p}-b`))
+  assert.deepEqual(g.links.map(([a, b, t, w]) => [g.nodes[a].id, g.edge_types[t], g.nodes[b].id, w]), [
+    [`${p}-1`, 'co_used', `${p}-4`, 0.2], [`${p}-1`, 'relates', `${p}-2`, 1], [`${p}-5`, 'supersedes', `${p}-6`, 1],
+  ])
+  const none = await request('GET', `${memory.url}/me/graph?view=map&center=${p}-b`, { headers: bearer(A.signInJwt()), timeoutMs: 30_000 })
+  assert.equal(none.status, 404)
+})
+
+test('graph map: a forgotten note, its links and its place in the count are gone until it is restored', { skip: SKIP }, async () => {
+  const A = createOwner('map-forgot-a')
+  const B = createOwner('map-forgot-b')
+  const p = `mapf-${nonce()}`
+  const note = (owner: string, id: string, title: string, sensitivity = 'normal') =>
+    `('${owner}', '${p}-${id}', 'observations', 'observation', ${title}, 'Hidden body ${id}', 'observed', 'global', 'Test.', '${sensitivity}')`
+  exec(`insert into memory.entry (owner_id, id, pattern, kind, title, body, authority, scope, evidence, sensitivity) values
+      ${note(A.id, 'kept', `'Kept' || chr(10) || chr(27) || repeat('k', 5000)`)}, ${note(A.id, 'gone', `'Forgotten title'`)},
+      ${note(A.id, 'private', `'Own private title'`, 'private')}, ${note(A.id, 'confidential', `'Own confidential title'`, 'confidential')},
+      ${note(B.id, 'theirs', `'Another person''s title'`)};
+    insert into memory.access_group (owner_id, name, decided_by, created_by) values ('${A.id}', 'mapped', 'human', 'owner');
+    update memory.entry set readers = 'mapped' where owner_id = '${A.id}' and id = '${p}-private';
+    insert into memory.link (owner_id, src, dst, type, weight) values ('${A.id}', '${p}-kept', '${p}-gone', 'relates', 1), ('${A.id}', '${p}-kept', '${p}-private', 'relates', 1);
+    insert into memory.forgotten_entry (owner_id, forget_group_id, entry_id, actor) values
+      ('${A.id}', gen_random_uuid(), '${p}-gone', 'owner'), ('${B.id}', gen_random_uuid(), '${p}-kept', 'owner');`)
+  const map = async (owner: typeof A, center = '') => {
+    const r = await request('GET', `${memory.url}/me/graph?view=map${center && `&center=${p}-${center}`}`, { headers: bearer(owner.signInJwt()), timeoutMs: 30_000 })
+    return { status: r.status, text: r.text, body: JSON.parse(r.text) as { total_notes: number; nodes: { id: string; title: string }[]; links: number[][] } }
+  }
+  const ids = (m: Awaited<ReturnType<typeof map>>) => m.body.nodes.map((n) => n.id.slice(p.length + 1)).sort()
+
+  const seen = await map(A)
+  assert.equal(seen.status, 200, seen.text)
+  assert.deepEqual(ids(seen), ['confidential', 'kept', 'private'], "the owner's own private, confidential and group-locked notes are theirs to see")
+  assert.equal(seen.body.total_notes, 3)
+  assert.equal(seen.body.links.length, 1)
+  assert.ok(!/Forgotten title|Hidden body|Another person/.test(seen.text) && !seen.text.includes(`${p}-gone`), seen.text)
+  const title = seen.body.nodes.find((n) => n.id === `${p}-kept`)!.title
+  assert.equal(title, `Kept ${'k'.repeat(295)}`, 'one line, 300 characters at most')
+  assert.deepEqual(ids(await map(B)), ['theirs'])
+
+  const asked = await map(A, 'gone')
+  assert.equal(asked.status, 404)
+  assert.ok(!asked.text.includes('Forgotten title'))
+
+  exec(`update memory.forgotten_entry set restored_at = now() where owner_id = '${A.id}' and entry_id = '${p}-gone'`)
+  const back = await map(A, 'gone')
+  assert.equal(back.body.nodes[0].id, `${p}-gone`)
+  assert.equal(back.body.total_notes, 4)
+  assert.equal(back.body.links.length, 2)
+})
+
+test('graph map: notes of a forgotten project name no project until it is restored', { skip: SKIP }, async () => {
+  const A = createOwner('map-project-a')
+  const B = createOwner('map-project-b')
+  const secret = `buy-the-teahouse-quietly-${nonce()}`
+  const other = `open-plan-${nonce()}`
+  const note = (owner: string, id: string, project: string, pattern = 'observations') =>
+    `('${owner}', '${id}', '${pattern}', 'observation', 'Made-up title', 'B.', 'observed', 'global', 'Test.', '${project}')`
+  exec(`insert into memory.entry (owner_id, id, pattern, kind, title, body, authority, scope, evidence, project) values
+      ${note(A.id, secret, secret, 'projects')}, ${note(A.id, other, other, 'projects')}, ${note(B.id, secret, secret, 'projects')},
+      ${note(A.id, 'member-1', secret)}, ${note(A.id, 'member-2', secret)}, ${note(A.id, 'elsewhere', other)}, ${note(B.id, 'member-1', secret)};
+    insert into memory.forgotten_entry (owner_id, forget_group_id, entry_id, actor) values ('${A.id}', gen_random_uuid(), '${secret}', 'owner');`)
+  const projects = async (owner: typeof A) => {
+    const r = await request('GET', `${memory.url}/me/graph?view=map`, { headers: bearer(owner.signInJwt()), timeoutMs: 30_000 })
+    assert.equal(r.status, 200, r.text)
+    const { nodes } = JSON.parse(r.text) as { nodes: { id: string; project: string | null }[] }
+    return { text: r.text, of: Object.fromEntries(nodes.map((n) => [n.id, n.project])) }
+  }
+
+  const hidden = await projects(A)
+  assert.deepEqual(hidden.of, { [other]: other, 'member-1': null, 'member-2': null, elsewhere: other })
+  assert.ok(!hidden.text.includes(secret), 'the id of a forgotten project spells out its title')
+  assert.deepEqual((await projects(B)).of, { [secret]: secret, 'member-1': secret }, "one owner's forget changes nothing for another")
+
+  exec(`update memory.forgotten_entry set restored_at = now() where owner_id = '${A.id}' and entry_id = '${secret}'`)
+  assert.deepEqual((await projects(A)).of, { [secret]: secret, [other]: other, 'member-1': secret, 'member-2': secret, elsewhere: other })
+})
+
 // ----------------------------------------------------------------------------------------------------- R65 (#70)
 
 test('revoke an app', { skip: SKIP }, async () => {
