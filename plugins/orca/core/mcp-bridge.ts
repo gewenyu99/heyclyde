@@ -450,33 +450,36 @@ export async function connectBotClyde(
   const slot = detectBotSlot(folder, botsRoot);
   if (!slot) throw new Error(`Could not derive a Clyde bot slot for ${botName} (${folder}).`);
 
-  const wrapper = installBridge(home, runtime, pluginDir);
-  const existing = await orca(["bot", "tools", "--bot", botName]);
-  if (!existing.ok) throw new Error(`orca bot tools: ${existing.error}`);
-  let hasInheritedClyde = hasInheritedClydeTool(existing.result);
-  const active = activeClydeTool(existing.result, slot);
-  if (active) {
-    return { attached: false, alreadyConnected: true, slot, wrapper, toolName: active.name, hasInheritedClyde };
-  }
+  // The worker and a setup can both reach a new bot at once, and the second would add a second tool under another name.
+  return await openHome(join(home.dir, "connecting")).locked(async () => {
+    const wrapper = installBridge(home, runtime, pluginDir);
+    const existing = await orca(["bot", "tools", "--bot", botName]);
+    if (!existing.ok) throw new Error(`orca bot tools: ${existing.error}`);
+    let hasInheritedClyde = hasInheritedClydeTool(existing.result);
+    const active = activeClydeTool(existing.result, slot);
+    if (active) {
+      return { attached: false, alreadyConnected: true, slot, wrapper, toolName: active.name, hasInheritedClyde };
+    }
 
-  const command = `${quoteCommandArg(wrapper)} --slot ${slot}`;
-  const candidates = clydeToolCandidates(existing.result, slot);
-  let lastError = "";
-  for (let i = 0; i < candidates.length; i++) {
-    const toolName = candidates[i];
-    const added = await orca(["bot", "tools", "add", command, "--name", toolName, "--bot", botName]);
-    if (added.ok) {
-      return { attached: true, alreadyConnected: false, slot, wrapper, toolName, hasInheritedClyde };
+    const command = `${quoteCommandArg(wrapper)} --slot ${slot}`;
+    const candidates = clydeToolCandidates(existing.result, slot);
+    let lastError = "";
+    for (let i = 0; i < candidates.length; i++) {
+      const toolName = candidates[i];
+      const added = await orca(["bot", "tools", "add", command, "--name", toolName, "--bot", botName]);
+      if (added.ok) {
+        return { attached: true, alreadyConnected: false, slot, wrapper, toolName, hasInheritedClyde };
+      }
+      lastError = added.error;
+      if (toolName.toLowerCase() === "clyde" && /already has a tool named clyde|which this bot gets too/i.test(lastError)) {
+        hasInheritedClyde = true;
+      }
+      if (!isNameCollisionError(lastError) || i === candidates.length - 1) {
+        throw new Error(`orca bot tools add: ${lastError}`);
+      }
     }
-    lastError = added.error;
-    if (toolName.toLowerCase() === "clyde" && /already has a tool named clyde|which this bot gets too/i.test(lastError)) {
-      hasInheritedClyde = true;
-    }
-    if (!isNameCollisionError(lastError) || i === candidates.length - 1) {
-      throw new Error(`orca bot tools add: ${lastError}`);
-    }
-  }
-  throw new Error(`orca bot tools add: ${lastError || "no available tool name"}`);
+    throw new Error(`orca bot tools add: ${lastError || "no available tool name"}`);
+  });
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {

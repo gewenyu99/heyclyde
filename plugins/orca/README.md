@@ -102,6 +102,7 @@ Switch to the **Bots** tab beside the wall to see every Orca bot in one view:
 - **Claims vs live chats:** Clyde compares board quest claims against live bot chats (and live desk chats) so a live chat never shows as stopped, even if its lease lapsed.
 - **Partial failures:** if a bot's chats, items, or tools can't be read, that bot shows the exact error instead of rendering as empty.
 - **Overload rule:** `OVERLOAD_RULE` in `core/bots.ts` marks a bot overloaded when it has `3+` items not started (`planned`) or its oldest not-started item has waited `30+` minutes. Change those two numbers in `core/bots.ts` to tune it. It only suggests — it never starts a chat, moves an item, or creates a bot.
+- **New bots:** a bot you make in Orca gets its own `orca_clyde` connection within a few seconds, with no sign-in, once Clyde is connected on this computer. The worker looks at `~/.orca/bots` (`core/newbots.ts`). Bots that were there before this feature stay as they are; connect one with `~/.clyde/orca/clyde-mcp --connect "<bot>"`. A connection you remove stays removed.
 - **Engineer setup & icons:** `bot/ENGINEER-SOUL.md` is the generic engineer `SOUL.md` template (repo, limits, what needs the owner's yes, and `## My checklist`), and `bot/icons/` ships three hard-hat Clyde engineer icons (`engineer-yellow.png`, `engineer-green.png`, `engineer-red.png`) to upload manually in Bot settings.
 
 Clyde's bot (and only Clyde's bot — quest chats are refused by the guard) can run these desk commands:

@@ -11,6 +11,7 @@ import { setup } from "./core/bot.ts";
 import { type Clyde, connectClyde } from "./core/clyde.ts";
 import { type Home, installScripts, openHome } from "./core/home.ts";
 import { json } from "./core/json.ts";
+import { newBots } from "./core/newbots.ts";
 import { botOf, showChat, showWall } from "./core/place.ts";
 import { sheetPath } from "./core/prompt.ts";
 import { checkouts, cloneRepo, homeless, reposOf } from "./core/repos.ts";
@@ -41,6 +42,8 @@ const LOG = 60_000;
 const SAID = 1200;
 /** How often the status bar reads the board by itself. An open wall reads it every 30 seconds, and the bar follows along. */
 const NEWS_MS = 5 * 60_000;
+/** How often the bots folder is checked for a new bot. That reads a few small files, and asks Orca nothing until there is one. */
+const NEW_BOTS_MS = 2_000;
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
 const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handlers: T): T =>
@@ -553,6 +556,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       console.error("guardFolder:", e);
     }
   }
+  const greet = newBots({ orca: orcaCli, home });
+  void greet();
+  setInterval(() => void greet(), NEW_BOTS_MS).unref?.();
   // The bar says what went wrong by itself.
   const look = () => void answers["wall.read"]().catch(() => {});
   look();
