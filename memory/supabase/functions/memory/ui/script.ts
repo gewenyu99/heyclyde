@@ -184,33 +184,38 @@ function realLinks(links) {
 }
 function cleanProv(m) {
   return m && m.provenance
-    ? String(m.provenance).replace(/(?:^|\s+)on\s+oauth:\S+/gi, "").replace(/\s*\(you wrote this\)/gi, "").trim()
+    ? String(m.provenance).replace(/(?:^|\s+)on\s+oauth:\S+/gi, "").replace(/\s*\(you wrote this\)/gi, "").replace(/\s*\((?:work|home|hobby|personal|both)\)\s*$/i, "")
+      .replace(/\s+in\s+repo:(?:\S*\/)?(\S+)/i, ", about $1").replace(/^from /, "From ").trim()
     : "";
 }
 var KIND_CHIP = { fact: "cl-chip--ok", wen: "cl-chip--carbon", plan: "cl-chip--warn" };
+var KIND_WORD = { fact: "Fact", wen: "From you", plan: "Plan" };
+// How far a note has proved itself, in words. The number behind it means nothing to someone reading a card.
+function trust(m) { var c = Number(m.confidence || 0); return c >= 0.8 ? "Trusted" : c >= 0.4 ? "Likely right" : c >= 0.15 ? "Not proven yet" : "Rarely used"; }
+function trialWord(m) { return m.chance ? "New, try " + m.chance + " of 3" : "New, being tried out"; }
+var LINK_WORD = { supports: ["Backs up", "Backed up by"], contradicts: ["Disagrees with", "Disagrees with"], derived_from: ["Comes from", "Led to"], relates: ["Related to", "Related to"],
+  part_of: ["Part of", "Includes"], corrects: ["Corrects", "Corrected by"], supersedes: ["Replaces", "Replaced by"], co_used: ["Often used with", "Often used with"] };
+function linkWord(l) { var w = LINK_WORD[l.type] || ["Linked to", "Linked from"]; return w[l.dir === "to" ? 0 : 1]; }
 function notableMark(m) {
-  if (m.superseded_by) return h("span", { class: "cl-state cl-state--superseded", text: "superseded" });
-  if (m.private) return h("span", { class: "cl-chip", text: "private" });
-  if (m.trial) return h("span", { class: "cl-state cl-state--trial", text: "on trial" + (m.chance ? " · " + m.chance + " of 3" : "") });
-  if (Number(m.confidence || 0) < 0.15) return h("span", { class: "cl-state cl-state--dormant", text: "dormant" });
+  if (m.superseded_by) return h("span", { class: "cl-state cl-state--superseded", text: "Replaced" });
+  if (m.private) return h("span", { class: "cl-chip", text: "Private" });
+  if (m.trial) return h("span", { class: "cl-state cl-state--trial", text: trialWord(m) });
   if (m.kind === "wen" || m.kind === "fact" || m.kind === "plan") {
-    return h("span", { class: "cl-chip " + (KIND_CHIP[m.kind] || ""), text: m.kind });
+    return h("span", { class: "cl-chip " + (KIND_CHIP[m.kind] || ""), text: KIND_WORD[m.kind] });
   }
   return null;
 }
 function sumMark(m) {
-  if (m.superseded_by) return h("span", { class: "cl-state cl-state--superseded", text: "superseded" });
-  if (m.private) return h("span", { class: "cl-chip", text: "private" });
-  if (m.trial) return h("span", { class: "cl-state cl-state--trial", text: "on trial" + (m.chance ? " · " + m.chance + " of 3" : "") });
-  if (Number(m.confidence || 0) < 0.15) return h("span", { class: "cl-state cl-state--dormant", text: "dormant" });
+  if (m.superseded_by) return h("span", { class: "cl-state cl-state--superseded", text: "Replaced" });
+  if (m.private) return h("span", { class: "cl-chip", text: "Private" });
+  if (m.trial) return h("span", { class: "cl-state cl-state--trial", text: trialWord(m) });
   return null;
 }
 function entryState(m) {
   var out = [];
-  if (m.superseded_by) out.push(h("span", { class: "cl-state cl-state--superseded", text: "superseded" }));
-  else if (m.trial) out.push(h("span", { class: "cl-state cl-state--trial", text: "on trial" + (m.chance ? " · " + m.chance + " of 3" : "") }));
-  else if (Number(m.confidence || 0) < 0.15) out.push(h("span", { class: "cl-state cl-state--dormant", text: "dormant" }));
-  if (m.private) out.push(h("span", { class: "cl-chip", text: "private" }));
+  if (m.superseded_by) out.push(h("span", { class: "cl-state cl-state--superseded", text: "Replaced" }));
+  else if (m.trial) out.push(h("span", { class: "cl-state cl-state--trial", text: trialWord(m) }));
+  if (m.private) out.push(h("span", { class: "cl-chip", text: "Private" }));
   return out.length ? h("div", { class: "c-row" }, out) : null;
 }
 function linksList(links) {
@@ -218,7 +223,7 @@ function linksList(links) {
   if (!list.length) return null;
   return h("ul", { class: "c-links" }, list.map(function (l) {
     return h("li", null, icon("link"),
-      h("span", { class: "cl-muted cl-mono", text: (l.dir === "to" ? "" : "from ") + l.type }),
+      h("span", { class: "cl-muted c-rel", text: linkWord(l) }),
       h("span", null, richText(l.title)));
   }));
 }
@@ -233,17 +238,18 @@ function artChips(list, openable) {
 }
 function entryFoot(m) {
   var parts = [];
-  var k = m.kind && m.kind !== "observation" ? String(m.kind) : "";
-  if (m.verified === false) k = k ? k + " · unverified" : "unverified";
-  if (k) parts.push(k);
-  if (m.confidence !== null && m.confidence !== undefined) parts.push(Math.round(Number(m.confidence) * 100) + "%");
+  if (KIND_WORD[m.kind]) parts.push(KIND_WORD[m.kind]);
+  if (m.verified === false) parts.push("Not checked");
+  if (m.confidence !== null && m.confidence !== undefined) parts.push(trust(m));
   var prov = cleanProv(m);
   if (prov) parts.push(prov);
-  if (m.valid_from) parts.push(m.valid_from);
+  if (m.valid_from) parts.push(dayWord(m.valid_from));
   return parts.length ? h("div", { class: "c-meta-foot", text: parts.join(" · ") }) : null;
 }
+// A day in words, with no place to break it.
+function dayWord(d) { var x = new Date(String(d) + "T12:00:00"); return isNaN(x) ? String(d) : x.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" }).replace(/ /g, "\u00a0"); }
 function recallFoot(m) {
-  var parts = [cleanProv(m), m.valid_from].filter(Boolean);
+  var parts = [cleanProv(m), m.valid_from && dayWord(m.valid_from)].filter(Boolean);
   return parts.length ? h("div", { class: "c-meta-foot", text: parts.join(" · ") }) : null;
 }
 function say(el, text, tone) {
@@ -273,7 +279,7 @@ function syncOpenBtn(btn, m, isOpen) {
 function openLocal(btn, m, holder, card) {
   holder.textContent = ""; holder.setAttribute("data-loaded", "1");
   holder.hidden = false; syncOpenBtn(btn, m, true);
-  var body = card.querySelector(".cl-memory__body"); if (body) body.className = "cl-memory__body is-open";
+  var body = card.querySelector(".cl-memory__body"); if (body) body.className = "cl-memory__body c-clamp4 is-open";
   add(holder, entryDetail(m, false));
   resized();
 }
@@ -282,7 +288,7 @@ function openEntry(btn, m, holder, card) {
     holder.hidden = !holder.hidden;
     syncOpenBtn(btn, m, !holder.hidden);
     var body = card.querySelector(".cl-memory__body");
-    if (body) body.className = "cl-memory__body" + (holder.hidden ? "" : " is-open");
+    if (body) body.className = "cl-memory__body c-clamp4" + (holder.hidden ? "" : " is-open");
     resized();
     return;
   }
@@ -301,7 +307,7 @@ function openEntry(btn, m, holder, card) {
     holder.hidden = false; syncOpenBtn(btn, m, true);
     if (d && d.entry) {
       var body = card.querySelector(".cl-memory__body");
-      if (body) { body.textContent = ""; add(body, richText(d.entry.body)); body.className = "cl-memory__body is-open"; }
+      if (body) { body.textContent = ""; add(body, richText(d.entry.body)); body.className = "cl-memory__body c-clamp4 is-open"; }
       add(holder, entryDetail(d.entry, true));
     } else add(holder, h("p", { class: "c-text", text: textOf(r) }));
     resized();
@@ -393,6 +399,22 @@ function artifactView(a, startOpen, onFlip, embedded, onOpenFocus) {
   return { el: file, hasBody: hasBody, isOpen: function () { return open; }, setOpen: setOpen, info: info, dl: dl };
 }
 
+// A long text shows its first lines whole, and the rest behind More.
+function longText(value) {
+  var isExp = false, bodyEl = h("p", { class: "cl-memory__body c-clamp4" }, richText(value));
+  var more = h("button", { class: "c-body-more", type: "button", hidden: true, "aria-expanded": "false", onclick: function () {
+    isExp = !isExp; bodyEl.className = "cl-memory__body c-clamp4" + (isExp ? " is-open" : "");
+    more.setAttribute("aria-expanded", String(isExp)); more.textContent = isExp ? "Less" : "More"; more.hidden = false; resized();
+  } }, "More");
+  function sync() {
+    if (isExp || !bodyEl.isConnected) return;
+    var hide = bodyEl.className.indexOf("is-open") >= 0 || bodyEl.scrollHeight <= bodyEl.clientHeight + 2;
+    if (more.hidden !== hide) { more.hidden = hide; resized(); }
+  }
+  if (typeof ResizeObserver === "function") new ResizeObserver(sync).observe(bodyEl);
+  setTimeout(sync, 0);
+  return [bodyEl, more];
+}
 // ---------- compact items & list cap ----------
 function memoryItem(m, opts) {
   opts = opts || {};
@@ -402,7 +424,7 @@ function memoryItem(m, opts) {
   var sum = h("button", { class: "c-sum", type: "button", "aria-expanded": "false", onclick: function () { setOpen(true, true); } },
     mark, opts.saved ? h("span", { class: "c-sep", text: "·" }) : null,
     h("span", { class: "c-sum__title" }, richText(m.title)),
-    opts.recall ? h("span", { class: "cl-memory__conf", text: Math.round(Number(m.confidence || 0) * 100) + "%" }) : null,
+    opts.recall ? h("span", { class: "cl-memory__conf", text: trust(m) }) : null,
     icon("more"));
   var full = h("div", { class: "c-full", hidden: true });
   if (opts.recall) {
@@ -410,45 +432,25 @@ function memoryItem(m, opts) {
     var openBtn = h("button", { class: GH + "c-open", type: "button", "aria-expanded": "false", "aria-label": "Details for " + (m.title || "note"), onclick: function () { openEntry(openBtn, m, holder, card); } }, "Details");
     var acts = h("span", { class: "c-mem-actions" },
       notableMark(m),
-      h("span", { class: "cl-memory__conf", text: Math.round(Number(m.confidence || 0) * 100) + "%" }),
+      h("span", { class: "cl-memory__conf", text: trust(m) }),
       openBtn, fold);
     full.appendChild(h("div", { class: "cl-memory__top" }, h("h3", { class: "cl-memory__title" }, richText(m.title)), acts));
-    if (m.body) full.appendChild(h("p", { class: "cl-memory__body" }, richText(m.body)));
-    if (m.quote) full.appendChild(h("p", { class: "c-quote" }, "Wen: “", richText(m.quote), "”"));
+    if (m.body) add(full, longText(m.body));
+    if (m.quote) full.appendChild(h("p", { class: "c-quote" }, "You said: “", richText(m.quote), "”"));
     if (m.artifacts && m.artifacts.length) full.appendChild(artChips(m.artifacts, false));
     var rf = recallFoot(m); if (rf) full.appendChild(rf);
     full.appendChild(holder);
   } else if (opts.saved) {
     full.appendChild(h("h3", { class: "cl-memory__title" }, richText(m.title)));
-    if (m.body) {
-      var bText = String(m.body);
-      var bodyEl = h("p", { class: "cl-memory__body c-clamp4" }, richText(bText));
-      full.appendChild(bodyEl);
-      var isExp = false;
-      var bMore = h("button", { class: "c-body-more", type: "button", hidden: true, "aria-expanded": "false", onclick: function () {
-        isExp = bodyEl.classList.toggle("is-open");
-        bMore.setAttribute("aria-expanded", String(isExp));
-        bMore.textContent = isExp ? "Less" : "More";
-        bMore.hidden = false;
-        resized();
-      } }, "More");
-      var syncMore = function () {
-        if (isExp || !bodyEl.isConnected) return;
-        var nextHidden = bodyEl.scrollHeight <= bodyEl.clientHeight + 2;
-        if (bMore.hidden !== nextHidden) { bMore.hidden = nextHidden; resized(); }
-      };
-      full.appendChild(bMore);
-      if (typeof ResizeObserver === "function") new ResizeObserver(syncMore).observe(bodyEl);
-      setTimeout(syncMore, 0);
-    }
+    if (m.body) add(full, longText(m.body));
     var ln = linksList(m.links); if (ln) full.appendChild(ln);
     if (m.artifacts && m.artifacts.length) full.appendChild(artChips(m.artifacts, true));
   } else {
     var es = entryState(m); if (es) full.appendChild(es);
     full.appendChild(h("h3", { class: "cl-memory__title" }, richText(m.title)));
     if (m.body) full.appendChild(h("p", { class: "cl-memory__body is-open" }, richText(m.body)));
-    if (m.quote) full.appendChild(h("p", { class: "c-quote" }, "Wen: “", richText(m.quote), "”"));
-    if (m.superseded_by) full.appendChild(h("p", { class: "c-text" }, "Superseded by ", h("code", { class: "c-code", text: m.superseded_by }), "."));
+    if (m.quote) full.appendChild(h("p", { class: "c-quote" }, "You said: “", richText(m.quote), "”"));
+    if (m.superseded_by) full.appendChild(h("p", { class: "c-text" }, m.replaced_by ? ["Replaced by “", richText(m.replaced_by), "”."] : "A newer note replaced this one."));
     var eln = linksList(m.links); if (eln) full.appendChild(eln);
     if (m.artifacts && m.artifacts.length) full.appendChild(artChips(m.artifacts, true));
     var ef = entryFoot(m); if (ef) full.appendChild(ef);
@@ -486,19 +488,18 @@ function recallCard(d) {
     rows.forEach(function (r) { r.setOpen(want); });
     sync(); resized();
   }, true) : null;
-  var headTxt = items.length
-    ? items.length + (d.page === "more" ? (items.length === 1 ? " more memory" : " more memories") : (items.length === 1 ? " memory" : " memories")) + (d.query ? " for “" + d.query + "”" : "")
-    : (d.page === "more" ? "more" : "recall") + (d.query ? " · “" + d.query + "”" : "");
+  var n = items.length, headTxt = n ? n + (d.page === "more" ? " more " : " ") + (n === 1 ? "note" : "notes") : d.page === "more" ? "No more notes" : "No notes";
   var s = sheet(headTxt, toggle), dk = desk();
-  dk.classList.add("c-recall-scroll");
+  // What was searched for has a line of its own, whole, so a narrow chat cuts none of it.
+  if (d.query) s.appendChild(h("div", { class: "c-query" }, longText("Searched for “" + d.query + "”")));
   if (d.degraded) {
     var deg = String(d.degraded), hasEmbed = /embed/i.test(deg), hasFilter = /filter/i.test(deg), hasFeat = /features/i.test(deg);
-    var chips = [hasEmbed && "Keyword-only", hasFilter && "Unfiltered", hasFeat && "Partial ranking"].filter(Boolean);
-    var chip = chips.length ? chips.join(" · ") : "Partial ranking";
-    var msgTxt = hasEmbed && !hasFilter && !hasFeat ? "Keyword search fallback active."
-      : hasFilter && !hasEmbed && !hasFeat ? "Relevance filter failed, so results are unfiltered."
-      : [hasEmbed && "Keyword search fallback active", hasFilter && "relevance filter failed, so results are unfiltered", hasFeat && "some ranking signals failed"].filter(Boolean).join("; ") + ".";
-    if (!hasEmbed && !hasFilter && !hasFeat) msgTxt = "Some ranking signals failed, so results use partial scoring.";
+    var chips = [hasEmbed && "Matched by words only", hasFilter && "Not filtered", hasFeat && "Order may be off"].filter(Boolean);
+    var chip = chips.length ? chips.join(" · ") : "Order may be off";
+    var msgTxt = hasEmbed && !hasFilter && !hasFeat ? "Search by meaning didn't answer, so notes that say it in other words may be missing."
+      : hasFilter && !hasEmbed && !hasFeat ? "The check for what fits didn't answer, so some of these may not."
+      : [hasEmbed && "Notes that say it in other words may be missing.", hasFilter && "Some of these may not fit.", hasFeat && "The best ones may not be first."].filter(Boolean).join(" ");
+    if (!hasEmbed && !hasFilter && !hasFeat) msgTxt = "The best ones may not be first.";
     dk.appendChild(h("div", { class: "c-banner" }, h("span", { class: "cl-chip cl-chip--warn", text: chip }), h("span", { text: msgTxt })));
   }
   if (!items.length) {
@@ -550,7 +551,14 @@ function recallCard(d) {
   refresh(); sync();
   return s;
 }
+function savedCard(d) {
+  var s = sheet(h("span", { class: "c-what" }, h("span", { class: "c-saved", text: "Saved" })), null), dk = desk(), x = d.saved || {};
+  dk.appendChild(h("article", { class: "cl-memory" }, x.title ? h("h3", { class: "cl-memory__title" }, richText(x.title)) : null,
+    h("p", { class: "c-text", text: x.readers ? "Who can read it: " + x.readers : "Clyde saved this note." })));
+  s.appendChild(dk); return s;
+}
 function entryCard(d, saved) {
+  if (saved && !d.entry) return savedCard(d);
   var m = d.entry || {};
   var item = null, toggle = toggleBtn(function (want) { if (item) item.setOpen(want); });
   var mid;
@@ -708,6 +716,174 @@ function agentCard(d) {
   s.appendChild(dk);
   return s;
 }
+// ---------- answers: who may read what, and what agents asked to forget or erase ----------
+// Every button carries the receipt the server signed for it (approvals.ts). It goes back with the press, and the answer brings the card as
+// it is now, so nothing here decides what happened. What can't be undone asks twice, in place.
+var DANGER = SM + "c-danger ";
+function many(n, one, more) { n = Number(n) || 0; return n + " " + (n === 1 ? one : more || one + "s"); }
+function refreshCard(name, id) {
+  if (st.busy) return;
+  hold(true);
+  callTool("card_view", id ? { card: name, id: id } : { card: name }).then(function (r) { hold(false); drawn(r); }, lost);
+}
+function hold(on) {
+  st.busy = on;
+  var all = root.querySelectorAll("button, select, input");
+  for (var i = 0; i < all.length; i++) {
+    if (on) { all[i].setAttribute("data-was", all[i].disabled ? "1" : "0"); all[i].disabled = true; }
+    else if (all[i].hasAttribute("data-was")) { all[i].disabled = all[i].getAttribute("data-was") === "1"; all[i].removeAttribute("data-was"); }
+  }
+}
+function tell(text, tone) { var el = root.querySelector(".c-answer"); if (el) { say(el, text, tone); el.className += " c-answer"; if (el.scrollIntoView) el.scrollIntoView({ block: "nearest" }); } }
+function drawn(r) {
+  var d = cardOf(r);
+  if (!d || d.error || d.unread) { tell(textOf(r).split("\n")[0] || "Couldn't read the card again. Try again.", !!(d && d.answer && d.answer.ok)); return; }
+  show(r);
+  if (d.answer) tell(d.answer.text, d.answer.ok);
+}
+function lost(e) {
+  hold(false);
+  if (isNoIpc(e)) { noIpc = true; tell("Buttons can't send from this card right now. Ask your agent to show it again, or use the link below.", "muted"); return; }
+  tell("No clear answer came back, so this may have gone through or not. Press Refresh to see what is there now.", false);
+}
+function press(card, action, more) {
+  if (st.busy || !action) return;
+  var args = { card: card, approval_receipt: action.approval_receipt }, k;
+  for (k in more || {}) args[k] = more[k];
+  hold(true); tell("Sending…", "muted");
+  callTool("card_approval", args).then(function (r) { hold(false); drawn(r); }, lost);
+}
+function btn(label, cls, onclick, aria) { return h("button", { class: cls.trim(), type: "button", "aria-label": aria || null, onclick: onclick }, label); }
+// The second press is a button of its own, in place of the first.
+function twice(label, question, yes, onyes, aria) {
+  var box = h("span", { class: "c-twice" });
+  function first(focus) { box.textContent = ""; box.className = "c-twice"; var b = btn(label, DANGER, second, aria); box.appendChild(b); if (focus) b.focus(); resized(); }
+  function second() {
+    box.textContent = ""; box.className = "c-twice is-sure";
+    var back = btn("Go back", GH, function () { first(true); });
+    add(box, [h("span", { class: "c-sure", role: "alert", text: question }), btn(yes, DANGER + "c-danger--go", onyes), back]);
+    back.focus(); resized();
+  }
+  first(false); return box;
+}
+function fact(label, body) { return body ? h("div", { class: "c-fact" }, h("span", { class: "cl-label", text: label }), h("div", { class: "c-row" }, body)) : null; }
+function pill(text, note, off) { return h("span", { class: "c-pill" + (off ? " is-off" : ""), title: note ? text + ": " + note : null }, h("span", { text: text }), note ? h("small", { text: note }) : null); }
+function fold(label, build) {
+  var box = h("div", { class: "c-desk", hidden: true }), made = false;
+  var b = h("button", { class: GH + "c-more", type: "button", "aria-expanded": "false", onclick: function () {
+    if (!made) { add(box, build()); made = true; }
+    box.hidden = !box.hidden; b.setAttribute("aria-expanded", String(!box.hidden)); resized();
+  } }, label, icon("more"));
+  return [b, box];
+}
+function pageFoot(d) {
+  return h("div", { class: "c-foot" }, d.can_answer ? btn("Refresh", GH, function () { refreshCard(d.card); }) : null,
+    h("button", { class: GH + "c-ext", type: "button", onclick: function () { openLink(d.page); } }, "Open on heyclyde.me", icon("open")));
+}
+function answerSheet(what, d) {
+  var s = sheet(what, null);
+  s.appendChild(h("p", { class: "c-say c-answer", role: "status", "aria-live": "polite", hidden: true }));
+  if (!d.can_answer) {
+    var q = d.asked;
+    if (q) s.appendChild(h("div", { class: "c-desk" }, h("article", { class: "c-ask is-waiting" }, h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: q.title }), h("span", { class: "cl-chip cl-chip--warn", text: "Waiting for you" })),
+      q.text ? h("p", { class: "c-does", text: q.text }) : null, q.why ? fact("Why", h("span", { text: q.why })) : null)));
+    s.appendChild(h("div", { class: "cl-empty" }, h("p", { class: "cl-empty__title", text: "This is yours to decide." }),
+      h("p", { class: "cl-empty__text", text: "In Orca, open Clyde's wall and choose Approvals. Anywhere else, sign in on heyclyde.me." })));
+    s.appendChild(pageFoot(d));
+  }
+  return s;
+}
+// A chat card takes a no. A yes is given signed in, in Orca's Approvals tab or on the website, and each card says so.
+var YES_ELSEWHERE = "To say yes, open Approvals on Clyde's wall in Orca, or sign in on heyclyde.me.";
+function askItem(d, o) {
+  return h("article", { class: "c-ask is-waiting" + (o.permanent ? " is-permanent" : ""), "data-ask": o.id }, h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: o.title }), h("span", { class: "cl-chip cl-chip--warn", text: "Waiting for you" })),
+    o.text ? h("p", { class: "c-does", text: o.text }) : null, o.facts, h("p", { class: "c-text", text: YES_ELSEWHERE }), h("div", { class: "c-row c-acts" }, o.reject));
+}
+function askedBy(x) { return fact("Asked by", h("span", { text: x.by + (x.created_at ? ", " + when(x.created_at) : "") })); }
+function rejectBtn(card, action, name) { return action ? btn("Reject", SM + "c-reject", function () { press(card, action); }, "Reject: " + name) : null; }
+/** What a yes in the chat just opened: the note, whose agents can read it, and where to take that back. */
+function openedCard(d) {
+  var s = sheet("Access", null), x = d.opened;
+  s.appendChild(h("div", { class: "c-desk" }, h("article", { class: "c-ask", "data-opened": "" }, h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: x.title }), h("span", { class: "cl-chip cl-chip--ok", text: "Opened" })),
+    h("p", { class: "c-does", text: "Open to agents on " + x.place + "." }), h("p", { class: "c-text", text: "Take it back in Clyde's Approvals tab or at heyclyde.me/access." }))));
+  s.appendChild(pageFoot(d));
+  return s;
+}
+function accessCard(d) {
+  if (d.opened) return openedCard(d);
+  var s = answerSheet("Access", d);
+  if (!d.can_answer) return s;
+  var dk = desk();
+  (d.requests || []).forEach(function (r) {
+    dk.appendChild(askItem(d, { id: r.id, title: r.agent + " asks to read " + many(r.notes, "locked note"), text: (r.notes === 1 ? "It stays" : "They stay") + " locked unless you open " + (r.notes === 1 ? "it" : "them") + " to agents on " + r.place + ".",
+      facts: [fact("Why", h("span", { text: r.why })), askedBy(r)], reject: rejectBtn("access", r.reject, r.agent) }));
+  });
+  (d.joins || []).forEach(function (r) {
+    dk.appendChild(askItem(d, { id: r.id, title: "Add to " + r.group, text: "Lets agents on these read what is saved to " + r.group + ".",
+      facts: [fact("Would add", r.members.map(function (m) { return pill(m.text, m.note, m.off); })), fact("Why", h("span", { text: r.why })), askedBy(r)], reject: rejectBtn("access", r.reject, r.group) }));
+  });
+  (d.groups || []).forEach(function (g) {
+    dk.appendChild(askItem(d, { id: g.id, title: "New group: " + g.name, text: "Paused until you approve. Its agents can't read these notes yet.",
+      facts: [fact("Notes", h("span", { text: g.about && g.about.length ? "About " + g.about.join(", ") : "Anything your agents save to this group" })),
+        fact("Members", g.members.length ? g.members.map(function (m) { return pill(m.text, m.note, m.off); }) : h("span", { text: "No one yet" })), g.why ? fact("Why", h("span", { text: g.why })) : null, askedBy(g)],
+      reject: g.reject ? twice("Reject", "Reject " + g.name + "? Notes saved to it stay locked.", "Reject it", function () { press("access", g.reject, { permanent: true }); }, "Reject group " + g.name) : null }));
+  });
+  if (!dk.childNodes.length) dk.appendChild(h("div", { class: "cl-empty" }, h("p", { class: "cl-empty__title", text: "Nothing waits for you." }), h("p", { class: "cl-empty__text", text: "When an agent asks to read locked notes, you hear about it here." })));
+  s.appendChild(dk);
+  if (d.active) s.appendChild(h("p", { class: "c-say is-muted", text: many(d.active, "active group") + ". See and change " + (d.active === 1 ? "it" : "them") + " on heyclyde.me." }));
+  if (d.more) s.appendChild(h("p", { class: "c-say is-muted", text: d.more + " more wait. They show up as you answer these." }));
+  s.appendChild(pageFoot(d));
+  return s;
+}
+
+function requestTitle(r) {
+  var some = many(r.notes, "note");
+  return r.kind === "forget" ? "Forget " + some : r.mode === "entry" ? "Erase " + some : "Erase words from " + some;
+}
+function noteLine(n) { return h("li", null, h("span", { text: n.title || (n.private ? "A private note" : n.archived ? "An archived note" : "A note this app can't read") }), n.archived && n.title ? h("small", { text: "archived" }) : null); }
+function requestItem(r, d) {
+  var forget = r.kind === "forget", title = requestTitle(r), c = r.counts || {}, them = r.notes === 1 ? "it" : "them";
+  var el = h("article", { class: "c-ask is-waiting" + (forget ? "" : " is-permanent"), "data-request": r.id });
+  add(el, [h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: title }), h("span", { class: "cl-chip " + (forget ? "cl-chip--ok" : "cl-chip--bad"), text: forget ? "Can be undone" : "Permanent" })),
+    h("p", { class: "c-text", text: "Asked for by " + r.by + ", " + when(r.created_at) + (r.reason ? ". Reason: " + r.reason : "") + (r.expires_at ? ". Ends by itself " + when(r.expires_at) : "") + "." })]);
+  if (r.closed) { el.appendChild(h("div", { class: "c-row c-acts" }, btn("Look at it", SM, function () { refreshCard("cleanup", r.id); }, "Look at: " + title))); return el; }
+  var reject = rejectBtn("cleanup", r.cancel, title);
+  if (r.failed) { add(el, [h("p", { class: "c-warn is-bad", text: r.failed }), h("div", { class: "c-row c-acts" }, reject)]); return el; }
+  var counts = [many(c.notes, "note"), c.archived ? c.archived + " archived" : "", c.files ? many(c.files, "file") : "", c.messages ? many(c.messages, "message") : "", c.quests ? many(c.quests, "quest") : "", c.quest_files ? many(c.quest_files, "quest file") : ""].filter(Boolean);
+  add(el, [h("p", { class: "c-does", text: forget ? "Your agents would stop seeing " + (r.notes === 1 ? "this note" : "these notes") + ". You could bring " + them + " back."
+      : r.mode === "spans" ? "These words would be replaced with [redacted] in every copy Clyde keeps."
+      : (r.notes === 1 ? "This note" : "These notes") + " would be deleted from Clyde with " + (r.notes === 1 ? "its" : "their") + " files, and what quotes " + them + " cleaned up." }),
+    fact("Changes", h("span", { text: counts.join(" · ") })),
+    r.word_count ? fact("Words", r.words ? r.words.map(function (w) { return pill(w); }) : h("span", { text: many(r.word_count, "word or phrase", "words or phrases") + ". Another app asked, so they aren't shown in this chat." })) : null,
+    r.fields ? fact("In", h("span", { text: r.fields })) : null]);
+  var list = r.list || [], top = list.slice(0, 5), rest = list.slice(5), left = r.notes - list.length;
+  if (top.length) el.appendChild(h("ul", { class: "c-notes" }, top.map(noteLine)));
+  if (rest.length) add(el, fold("Show " + rest.length + " more", function () { return h("ul", { class: "c-notes" }, rest.map(noteLine), left > 0 ? h("li", { text: "and " + left + " more" }) : null); }));
+  if (r.warnings && r.warnings.length) add(el, fold(many(r.warnings.length, "thing") + " to know", function () { return h("ul", { class: "c-notes" }, r.warnings.map(function (w) { return h("li", { text: w }); })); }));
+  if (!forget) el.appendChild(h("p", { class: "c-warn is-bad" }, h("strong", { text: "Permanent." }), " Nobody could bring this back, and neither could a backup restored into Clyde."));
+  add(el, [h("p", { class: "c-text", text: YES_ELSEWHERE }), h("div", { class: "c-row c-acts" }, reject)]);
+  return el;
+}
+function jobItem(r) {
+  return h("article", { class: "c-ask" + (r.stopped ? " is-waiting" : "") }, h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: requestTitle(r) }), h("span", { class: "cl-chip " + (r.stopped ? "cl-chip--bad" : "cl-chip--carbon"), text: r.stopped ? "Needs you" : "Under way" })),
+    h("p", { class: "c-text", text: r.stopped ? "It doesn't go on by itself. Look at it on heyclyde.me." : "The notes are done. Messages, logs and archived copies follow in the background." }),
+    r.problem ? h("p", { class: "c-warn" + (r.stopped ? " is-bad" : ""), text: r.problem }) : null);
+}
+function cleanupCard(d) {
+  var s = answerSheet("Clean up", d);
+  if (!d.can_answer) return s;
+  var dk = desk();
+  if (d.archive) dk.appendChild(h("p", { class: "c-warn", text: d.archive.lost ? many(d.archive.lost, "file") + " of older notes can't be read, so nothing can be forgotten or erased yet. Look at it on heyclyde.me." : "File storage isn't answering, so archived notes can't be read now. Press Refresh in a few minutes." }));
+  d.jobs.filter(function (j) { return j.stopped; }).forEach(function (j) { dk.appendChild(jobItem(j)); });
+  d.requests.forEach(function (r) { dk.appendChild(requestItem(r, d)); });
+  d.jobs.filter(function (j) { return !j.stopped; }).forEach(function (j) { dk.appendChild(jobItem(j)); });
+  if (!dk.childNodes.length) dk.appendChild(h("div", { class: "cl-empty" }, h("p", { class: "cl-empty__title", text: "Nothing waits for you." }), h("p", { class: "cl-empty__text", text: "When an agent asks to forget or erase notes, you hear about it here." })));
+  s.appendChild(dk);
+  var undo = [d.masks ? "Words are hidden in " + many(d.masks, "place") : "", d.forgotten ? many(d.forgotten, "forgotten set") + " of notes can come back" : ""].filter(Boolean);
+  if (undo.length) s.appendChild(h("p", { class: "c-say is-muted", text: undo.join(". ") + ". Undo either on heyclyde.me." }));
+  s.appendChild(pageFoot(d));
+  return s;
+}
 function errorCard(d) {
   var s = sheet("", null);
   var lbl = d.label || (/^Error:/i.test(String(d.error || "")) ? "Error" : "Refused");
@@ -717,14 +893,20 @@ function errorCard(d) {
   return s;
 }
 function failed(text, label) { root.textContent = ""; root.appendChild(errorCard({ error: text, label: label })); resized(); }
+// A reply with no card data is written for the agent, ids and all, so the person gets a line of their own where one says it.
+function plainFor(result) {
+  if (KIND === "remembered") return "Saved to Clyde.";
+  if (KIND === "entry" && /^No entry /.test(textOf(result))) return "Clyde has no such note for this agent.";
+  return textOf(result);
+}
 function show(result) {
   var d = cardOf(result);
   root.textContent = "";
   st = { data: d, verdicts: {}, sent: false, busy: false, vote: null };
-  if (!d) { var s = sheet("", null); s.appendChild(h("div", { class: "c-desk" }, h("p", { class: "c-text", text: textOf(result) }))); root.appendChild(s); resized(); return; }
+  if (!d) { var s = sheet("", null); s.appendChild(h("div", { class: "c-desk" }, h("p", { class: "c-text c-pad", text: plainFor(result) }))); root.appendChild(s); resized(); return; }
   var el = d.error ? errorCard(d) : d.card === "recall" ? recallCard(d) : d.card === "entry" ? entryCard(d, false)
     : d.card === "remembered" ? entryCard(d, true) : d.card === "artifact" ? artifactCard(d) : d.card === "quests" ? questsCard(d)
-    : d.card === "agent" ? agentCard(d) : null;
+    : d.card === "agent" ? agentCard(d) : d.card === "access" ? accessCard(d) : d.card === "cleanup" ? cleanupCard(d) : null;
   root.appendChild(el || h("p", { class: "c-text", text: textOf(result) }));
   root.setAttribute("data-ready", d.card);
   resized();

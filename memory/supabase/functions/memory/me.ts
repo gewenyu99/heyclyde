@@ -997,7 +997,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       "confidence_log", "mcp_session", "mcp_client", "retrieval", "shadow_retrieval", "feedback",
       "message", "message_delivery", "board_seen", "quest", "quest_note", "quest_blob",
       "judge_cache", "upload", "event", "burst", "usage", "admin_audit", "access_group",
-      "entry_access_policy", "entry_grant", "principal_policy", "grant_audit",
+      "entry_access_policy", "principal_policy", "access_request", "entry_grant", "access_denial", "grant_audit",
     ] as const;
     const enc = new TextEncoder();
     let cancelled = false;

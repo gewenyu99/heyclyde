@@ -12,13 +12,15 @@ export const CARDS: Record<string, string> = {
   artifact: "A preview of a file a Clyde memory holds",
   quests: "Clyde's quest board: list, claim and complete",
   agent: "The agent identity Clyde knows this app as",
+  access: "What agents ask to read: requests for locked notes and access groups, to say no to, and where to say yes",
+  cleanup: "What agents asked to forget or erase, to say no to, and where to say yes",
 };
 
 /** The card a tool's result renders as, by tool. A tool not named here has no card. */
 export const CARD_OF: Record<string, string> = {
   recall: "recall", recall_more: "recall", get_entry: "entry", get_blob: "artifact", remember: "remembered",
   list_quests: "quests", post_quest: "quests", claim_quest: "quests", update_quest: "quests", complete_quest: "quests",
-  abandon_quest: "quests", register_agent: "agent",
+  abandon_quest: "quests", register_agent: "agent", access_group: "access", amnestics: "cleanup", forget: "cleanup", redact: "cleanup",
 };
 
 const SITE_ONLY_CSS =

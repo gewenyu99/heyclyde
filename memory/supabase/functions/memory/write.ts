@@ -548,13 +548,14 @@ async function insert(db: Sql, e: Row) {
     if (e.readersGroup) await db`insert into memory.entry_grant (entry_id, source) values (${e.id}, ${`group:${e.readersGroup}`})`;
   }
   // The trigger grants by the group's name as it is now. A replacement gets what the old note has: the same group, even one that is
-  // gone, and the credentials the owner let in one by one, if every note it replaces lets them in.
+  // gone, and the credentials the owner let in one by one, if every note it replaces lets them in. A yes to a request opened the note that
+  // was asked for and not what replaces it.
   if (e.keepsPolicyOf?.length) {
     await db`update memory.entry_access_policy n set group_id = o.group_id from memory.entry_access_policy o
       where n.owner_id = memory.owner_default() and n.entry_id = ${e.id} and o.owner_id = n.owner_id and o.entry_id = ${e.keepsPolicyOf[0]}`;
     await db`delete from memory.entry_grant where owner_id = memory.owner_default() and entry_id = ${e.id}`;
     await db`insert into memory.entry_grant (entry_id, source) select ${e.id}, source from memory.entry_grant
-      where owner_id = memory.owner_default() and entry_id = any(${e.keepsPolicyOf}::text[]) group by source having count(*) = ${e.keepsPolicyOf.length}`;
+      where owner_id = memory.owner_default() and entry_id = any(${e.keepsPolicyOf}::text[]) and access_request_id is null group by source having count(*) = ${e.keepsPolicyOf.length}`;
   }
   const all: [string, string][] = [
     ...(e.project ? [["part_of", e.project] as [string, string]] : []),

@@ -8,6 +8,7 @@ import { agentFiles } from "../masks.ts";
 import { provenanceLines, type Viewer } from "../provenance.ts";
 import { fetchEntries, redact } from "../search.ts";
 import { TRIAL_CHANCES } from "../trial.ts";
+import { redactText } from "../redact.ts";
 import { CARD_OF } from "./cards.ts";
 
 /** The agent a card says it acted as, for the identity badge every card carries. */
@@ -35,7 +36,7 @@ export function memoryCard(raw: Row, trial = false, chancesLeft: number | null =
     project_slug: row.project_slug ?? null,
     kind: row.kind ?? "observation", confidence: Number(Number(row.confidence ?? 0).toFixed(2)), verified: row.verified !== false,
     authority: row.authority ?? null, unreviewed: row.authority === "draft", scope: row.scope ?? null, valid_from: day(row.valid_from),
-    provenance: row.provenance ?? null, superseded_by: row.superseded_by ?? null, private: priv,
+    provenance: row.provenance ?? null, superseded_by: row.superseded_by ?? null, replaced_by: row.superseded_title ? String(row.superseded_title) : null, private: priv,
     quote: !priv && row.evidence && row.evidence_kind === "quote" ? clip(row.evidence, 400) : null,
     artifacts: priv ? [] : ((row.artifacts ?? []) as Row[]).map((a) => ({ name: String(a.name), kind: String(a.kind), size: Number(a.size) })),
     trial, chance: trial && chancesLeft !== null ? TRIAL_CHANCES - chancesLeft : null,
@@ -73,10 +74,13 @@ async function recallCard(c: CardCall) {
 }
 
 /** get_entry and remember: one memory in full, with its links and its artifacts' hashes, so the card can open them. */
-async function entryCard(id: string, viewer: Viewer, agentScope: AgentScope = null) {
+/** `wrote`: this very call saved the note, so its card shows the agent what it just sent, also when the note is for another realm, project or
+ * computer than the agent's own and no later read gives it back. Who a restricted note is for still holds, and so does every wall for what it
+ * links to. */
+async function entryCard(id: string, viewer: Viewer, agentScope: AgentScope = null, wrote = false) {
   if (!id) return null;
   const rows = await withProvenance([id], viewer, agentScope);
-  if (!(id in rows) || !canReadEntry(agentScope, rows[id])) return null;
+  if (!(id in rows) || !(wrote ? entryReadable(agentScope, rows[id]) : canReadEntry(agentScope, rows[id]))) return null;
   const card = memoryCard(rows[id]);
   const linkRows = await sql`select 'to' as dir, l.type, l.dst as other, e.title, e.id, e.readers,
         e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
@@ -173,7 +177,11 @@ export async function cardData(c: CardCall): Promise<Record<string, unknown> | n
   let data: Record<string, unknown> | null = null;
   if (card === "recall") data = await recallCard(c);
   else if (card === "entry") data = await entryCard(String(c.args.id ?? ""), c.viewer, c.agentScope ?? null);
-  else if (card === "remembered") data = await entryCard(/^Remembered (\S+)\./.exec(c.text)?.[1] ?? "", c.viewer, c.agentScope ?? null);
+  else if (card === "remembered") {
+    data = await entryCard(/^Remembered (\S+)\./.exec(c.text)?.[1] ?? "", c.viewer, c.agentScope ?? null, true)
+      // Saved for others only: the title the agent sent, cleaned as the note's was, and who can read it.
+      ?? { saved: { title: clip(redactText(String(c.args.title ?? ""))[0], 200), readers: c.text.split("\n").find((l) => l.startsWith("Visible to: "))?.slice("Visible to: ".length) ?? null } };
+  }
   else if (card === "artifact") data = await artifactCard(c);
   else if (card === "quests") data = await questsCard(c);
   else if (card === "agent") data = await agentCard(c);

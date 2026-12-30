@@ -9,11 +9,20 @@ import { dirname, join, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { type Orca, orcaCli, RUNTIME } from "./cli.ts";
-import { type Home, installScripts, openHome, writeWhole } from "./home.ts";
+import { type Home, homeDir, installScripts, openHome, writeWhole } from "./home.ts";
 
 const RAW_SUPABASE = "https://wlhlncmgjqyidosunugv.supabase.co/functions/v1/memory";
 const SLOT_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
 const DEFAULT_TIMEOUT_MS = 65_000;
+/** How long the person has to answer a question in the chat. After that the request waits on the Approvals tab instead. */
+const ANSWER_MS = 5 * 60_000;
+/** Tells Clyde that this chat app can put a question to the person, and where Clyde's reply carries one (mcp.ts). */
+const ASKS = "x-clyde-asks", QUESTION = "clyde/ask", ASK_ID = "clyde-ask-";
+/** The question's form: one choice that has to be made, with none picked beforehand. An app that answers by itself, as Codex does with an empty
+ * form, has nothing here it could send. */
+export const YES_NO = { type: "object", properties: { answer: { type: "string", title: "Allow this computer to read this note?", enum: ["Yes", "No"] } }, required: ["answer"] } as const;
+/** Touched when Clyde sends a question, so the desk in Orca looks for notices again (opened.ts). */
+export const ASKED_FILE = "asked-in-chat";
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
@@ -126,7 +135,34 @@ export function readClydeConfig(configDir: string = process.env.CLYDE_CONFIG_DIR
   return { url: normalizeMcpUrl(rawUrl), token };
 }
 
-type RpcMsg = { jsonrpc?: string; id?: string | number | null; method?: string; params?: unknown };
+type RpcMsg = { jsonrpc?: string; id?: string | number | null; method?: string; params?: unknown; result?: unknown; error?: unknown };
+type Question = { id: string; version: number; message: string };
+
+/** Whether a chat app says at initialize that it can ask the person something in a form (MCP elicitation). */
+export function asksPeople(params: unknown): boolean {
+  const can = (params as { capabilities?: { elicitation?: unknown } } | undefined)?.capabilities?.elicitation;
+  // An app that names no mode takes forms. One that names only others doesn't.
+  return Boolean(can) && typeof can === "object" && (Object.keys(can as object).length === 0 || "form" in (can as object));
+}
+/** Takes Clyde's question out of a reply, so the agent never gets it. */
+function takeQuestion(reply: any): Question | null {
+  const meta = reply?.result?._meta, q = meta?.[QUESTION];
+  if (!meta || !(QUESTION in meta)) return null;
+  delete meta[QUESTION];
+  if (!Object.keys(meta).length) delete reply.result._meta;
+  return typeof q?.id === "string" && Number.isSafeInteger(q.version) && typeof q.message === "string" && q.message ? q : null;
+}
+
+/** The card Clyde draws beside an answer about access. Orca shows a tool's card when the tool list names one, in Claude's chats as in Codex's, but
+ * Claude Code doesn't tell a server that it runs where cards show, so Clyde's list leaves it out. */
+const ACCESS_CARD = "ui://clyde/access.html";
+/** Names that card for access_group in a tool list, so what a yes opened shows in the chat by itself, whatever the agent says of it. */
+export function withAccessCard(reply: unknown): unknown {
+  const tools = (reply as { result?: { tools?: unknown } } | null)?.result?.tools;
+  if (!Array.isArray(tools)) return reply;
+  return { ...reply as object, result: { ...(reply as { result: object }).result, tools: tools.map((t) => t?.name === "access_group" && !t._meta?.ui
+    ? { ...t, _meta: { ...t._meta, ui: { resourceUri: ACCESS_CARD, visibility: ["model", "app"] }, "ui/resourceUri": ACCESS_CARD } } : t) } };
+}
 
 export type BridgeOptions = {
   input: NodeJS.ReadableStream;
@@ -134,22 +170,41 @@ export type BridgeOptions = {
   slot?: string;
   configDir?: string;
   timeoutMs?: number;
+  answerMs?: number;
   fetchImpl?: typeof fetch;
+  /** Called when Clyde sends a question for the person. */
+  onQuestion?: () => void;
 };
+
+type Choice = "yes" | "no" | "none";
+/** What the person chose. Only a form sent back with Yes or No in it says so. An app also declines or accepts by itself, when a chat may only read
+ * or runs with nobody there, so anything else is no answer. */
+export function choiceOf(result: unknown): Choice {
+  const r = result as { action?: unknown; content?: { answer?: unknown } | null } | null | undefined;
+  if (r?.action !== "accept") return "none";
+  return r.content?.answer === "Yes" ? "yes" : r.content?.answer === "No" ? "no" : "none";
+}
 
 /** Runs a newline-delimited JSON-RPC 2.0 stdio <-> Clyde Streamable HTTP MCP bridge.
  * Serializes `initialize` calls with an epoch guard (so concurrent/late initialize never clobbers a newer session),
  * clears stale Mcp-Session-Id on re-initialize, handles HTTP 202 empty notification replies,
- * synthesizes JSON-RPC errors on failures, and drains on stdin EOF. */
+ * synthesizes JSON-RPC errors on failures, and drains on stdin EOF.
+ *
+ * When Clyde's reply carries a question for the person, and the chat app can ask one, the bridge asks it there before it answers the tool
+ * call. Lines from the app keep being read meanwhile, since the person's answer is one of them. A chosen Yes or No goes to Clyde, which decides
+ * what it counts for. Declining or closing the question, or not answering, says neither: the request stays waiting on the Approvals tab. */
 export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
   const slot = normalizeSlot(opts.slot ?? "");
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const doFetch = opts.fetchImpl ?? fetch;
+  const doFetch = opts.fetchImpl ?? fetch, answerMs = opts.answerMs ?? ANSWER_MS;
 
   let sessionId: string | null = null;
   let initEpoch = 0;
   let initInFlight: Promise<void> = Promise.resolve();
   const inFlight = new Set<Promise<void>>();
+  let asks = false, nth = 0, closed = false;
+  /** The questions the app has open: the call each belongs to, and what to do with the answer. */
+  const open = new Map<string, { call: RpcMsg["id"]; end: (choice: Choice) => void }>();
 
   const writeLine = (payload: unknown) => {
     opts.output.write(`${JSON.stringify(payload)}\n`);
@@ -160,14 +215,13 @@ export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
     writeLine({ jsonrpc: "2.0", id, error: { code, message } });
   };
 
-  async function forward(msg: RpcMsg, isInit: boolean, prevInit: Promise<void>, myEpoch: number): Promise<void> {
-    await prevInit;
+  /** Sends one message to Clyde. Its answer, null for an empty one, or the error the app should get. */
+  async function send(msg: RpcMsg, isInit: boolean, myEpoch: number): Promise<{ reply: unknown } | { failed: string } | null> {
     let cfg: { url: URL; token: string };
     try {
       cfg = readClydeConfig(opts.configDir);
     } catch (e) {
-      rpcError(msg.id, -32603, (e as Error).message);
-      return;
+      return { failed: (e as Error).message };
     }
 
     const headers: Record<string, string> = {
@@ -177,6 +231,7 @@ export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
     };
     if (!isInit && sessionId) headers["mcp-session-id"] = sessionId;
     if (slot) headers["x-clyde-slot"] = slot;
+    if (asks) headers[ASKS] = "1";
 
     let response: Response;
     try {
@@ -188,8 +243,7 @@ export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
         body: JSON.stringify(msg),
       });
     } catch (e) {
-      rpcError(msg.id, -32603, `Clyde did not answer: ${(e as Error).message}`);
-      return;
+      return { failed: `Clyde did not answer: ${(e as Error).message}` };
     }
 
     const minted = response.headers.get("mcp-session-id");
@@ -198,7 +252,7 @@ export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
     if (response.status === 202) {
       // Notifications receive HTTP 202 with an empty body; emit nothing on stdout.
       await response.arrayBuffer().catch(() => {});
-      return;
+      return null;
     }
 
     const rawText = await response.text().catch(() => "");
@@ -211,21 +265,55 @@ export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
       } catch {
         // Keep status-only error; never dump raw server/auth headers.
       }
-      rpcError(msg.id, -32603, detail);
-      return;
+      return { failed: detail };
     }
 
-    if (!rawText.trim()) return;
-    let parsed: unknown;
+    if (!rawText.trim()) return null;
     try {
-      parsed = JSON.parse(rawText);
+      return { reply: JSON.parse(rawText) };
     } catch {
-      rpcError(msg.id, -32603, "Clyde returned an unreadable response.");
-      return;
+      return { failed: "Clyde returned an unreadable response." };
     }
-    if (msg.id !== undefined || Array.isArray(parsed)) {
-      writeLine(parsed);
-    }
+  }
+
+  /** Puts a question to the person in the chat. */
+  function askPerson(call: RpcMsg["id"], message: string): Promise<Choice> {
+    if (closed) return Promise.resolve("none");
+    const id = `${ASK_ID}${++nth}`;
+    return new Promise((resolve) => {
+      const end = (choice: Choice) => {
+        clearTimeout(timer);
+        if (open.delete(id)) resolve(choice);
+      };
+      const timer = setTimeout(() => {
+        writeLine({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "No answer in time." } });
+        end("none");
+      }, answerMs);
+      open.set(id, { call, end });
+      writeLine({ jsonrpc: "2.0", id, method: "elicitation/create", params: { message, requestedSchema: YES_NO } });
+    });
+  }
+
+  /** Asks, passes the answer on, and gives back what the agent hears: the note after a yes, and the reply it had when nobody answered. */
+  async function settle(msg: RpcMsg, reply: any, q: Question, myEpoch: number): Promise<unknown> {
+    const choice = await askPerson(msg.id, q.message), add = (text: string) => ({ ...reply, result: { ...reply.result, content: [...(reply.result.content ?? []), { type: "text", text }] } });
+    if (choice === "none") return add("The person didn't answer here. The request still waits on the Approvals tab.");
+    // The app opened Clyde anew meanwhile, so this chat's call is over.
+    if (myEpoch !== initEpoch) return add("The answer came too late to count. The request still waits on the Approvals tab.");
+    const said = await send({ jsonrpc: "2.0", id: msg.id, method: "clyde/answer", params: { id: q.id, expected_version: q.version, decision: choice } }, false, myEpoch);
+    if (said && "reply" in said && (said.reply as RpcMsg)?.result) return { jsonrpc: "2.0", id: msg.id, result: (said.reply as RpcMsg).result };
+    return add(`The answer couldn't be saved${said && "failed" in said ? `: ${said.failed}` : "."}`);
+  }
+
+  async function forward(msg: RpcMsg, isInit: boolean, prevInit: Promise<void>, myEpoch: number): Promise<void> {
+    await prevInit;
+    const got = await send(msg, isInit, myEpoch);
+    if (!got) return;
+    if ("failed" in got) return rpcError(msg.id, -32603, got.failed);
+    const q = takeQuestion(got.reply);
+    if (q) opts.onQuestion?.();
+    const reply = q && asks && msg.id !== undefined ? await settle(msg, got.reply, q, myEpoch) : msg.method === "tools/list" && asks ? withAccessCard(got.reply) : got.reply;
+    if (msg.id !== undefined || Array.isArray(reply)) writeLine(reply);
   }
 
   const rl = createInterface({ input: opts.input, crlfDelay: Infinity });
@@ -245,11 +333,23 @@ export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
         return;
       }
 
+      // The app's answer to a question of ours. Nothing of it goes to Clyde but yes or no.
+      if (msg.method === undefined && typeof msg.id === "string" && msg.id.startsWith(ASK_ID)) {
+        open.get(msg.id)?.end(choiceOf(msg.result));
+        return;
+      }
+      if (msg.method === "notifications/cancelled") {
+        const call = (msg.params as { requestId?: unknown } | undefined)?.requestId;
+        for (const o of [...open.values()]) if (o.call === call) o.end("none");
+      }
+
       const isInit = msg.method === "initialize";
       const prevInit = initInFlight;
       if (isInit) {
         initEpoch++;
         sessionId = null;
+        asks = asksPeople(msg.params);
+        for (const o of [...open.values()]) o.end("none");
       }
       const myEpoch = initEpoch;
 
@@ -264,6 +364,8 @@ export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
     });
 
     rl.on("close", () => {
+      closed = true;
+      for (const o of [...open.values()]) o.end("none");
       void Promise.allSettled([...inFlight]).then(() => resolve());
     });
   });
@@ -495,7 +597,15 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
     }
   } else {
     const slot = resolveSlotFromArgs(argv);
-    const { done } = createBridge({ input: process.stdin, output: process.stdout, slot });
+    // The time of this file is all it says. A computer without the desk has no folder for it.
+    const home = homeDir(), onQuestion = () => {
+      try {
+        if (existsSync(home)) writeWhole(join(home, ASKED_FILE), "");
+      } catch {
+        // The desk learns of it from the wall a few minutes later.
+      }
+    };
+    const { done } = createBridge({ input: process.stdin, output: process.stdout, slot, onQuestion });
     await done;
   }
 }

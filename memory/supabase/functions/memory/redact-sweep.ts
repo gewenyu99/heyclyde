@@ -625,11 +625,13 @@ const LOGS: Record<string, LogTable> = {
   // Not logs, but a reason stands in them as grant_audit has it. Their names and tags stay: agents and rules go by those.
   access_group: { text: { reason: 500 }, whole: true },
   principal_policy: { text: { reason: 500 }, whole: true },
+  access_request: { text: { reason: 500 }, json: ["entry_ids", "granted"], whole: true },
+  access_group_join_request: { text: { reason: 500 }, whole: true },
 };
 /** What a table's rows are gone through by. */
 const keyOf = (table: string) => table === "principal_policy" ? "principal" : "id";
 /** The tables whose rows the owner still changes while a sweep is at them. */
-const REASONS = new Set(["access_group", "principal_policy"]);
+const REASONS = new Set(["access_group", "principal_policy", "access_request", "access_group_join_request"]);
 
 const holds = (r: JobRules, s: string) => r.words.some((w) => s.includes(w)) || r.secrets.some((w) => standing(s, w).length > 0) || r.names.some((n) => s.includes(n)) || quotes(r, s);
 
@@ -734,7 +736,7 @@ export const findIn = (r: JobRules): string[] | null =>
   ])];
 async function logPage(db: Sql, name: string, owner: string, find: string[] | null, after: string | number | null): Promise<{ rows: Row[]; last: boolean }> {
   const limit = find ? LOG_PAGE : LOG_PAGE / 5, key = keyOf(name);
-  const past = key === "principal" ? db`and t.principal > ${after}` : ["retrieval", "grant_audit", "access_group"].includes(name) ? db`and t.id > ${after}::uuid` : db`and t.id > ${after}::bigint`;
+  const past = key === "principal" ? db`and t.principal > ${after}` : ["retrieval", "grant_audit", "access_group", "access_request", "access_group_join_request"].includes(name) ? db`and t.id > ${after}::uuid` : db`and t.id > ${after}::bigint`;
   const rows = await db`select t.* from ${db("memory." + name)} t where t.owner_id = ${owner}::uuid
       ${after === null ? db`` : past}
       ${find ? db`and exists (select 1 from unnest(${find}::text[]) n where strpos(to_jsonb(t)::text, n) > 0)` : db``}
@@ -1087,6 +1089,11 @@ const expire = async () => {
     where state = 'pending_confirmation' and expires_at < now()`;
   await root`update memory.redact_job set state = 'canceled', target_ids_temp = null, spans_temp = null, candidate_blob_shas_temp = null, finished_at = now()
     where state = 'pending_confirmation' and expires_at < now()`;
+  // A used receipt is refused for its age from here on, so its nonce has done its work (approvals.ts).
+  await root`delete from memory.card_approval_use where expires_at < now()`.catch((e) => console.error("used receipts:", e));
+  // A ref lasts minutes, and a day's count starts over with the next look (locked.ts).
+  await root`delete from memory.access_hint where created_at < now() - interval '1 day'`.catch((e) => console.error("access hints:", e));
+  await root`delete from memory.access_hint_probe where started_at < now() - interval '1 day'`.catch((e) => console.error("access hint count:", e));
 };
 
 /** Everything that waits, for every owner: confirmed redacts, masked copies to make, files to delete. One owner's failure never stops the
@@ -1145,7 +1152,7 @@ export async function exportRules(db: Sql, owner: string): Promise<ExportRules |
 
 /** The tables whose rows may quote a note, which a restore blanks unless the export was made after the last redact. */
 export const MAY_QUOTE = new Set(["message", "quest", "quest_note", "feedback", "retrieval", "shadow_retrieval", "event", "admin_audit", "confidence_log", "grant_audit",
-  "access_group", "principal_policy"]);
+  "access_group", "principal_policy", "access_request"]);
 /** One line of an export. The mark goes on each line that needs it, since a restore may load a backup in pieces and in several calls. */
 export const exportLine = (table: string, row: Row, rules: ExportRules | null) =>
   JSON.stringify({ table, row, ...(rules && MAY_QUOTE.has(table) ? { export: rules.mark } : {}) }) + "\n";
@@ -1189,7 +1196,7 @@ const blank = (r: Row, cols: string[]) => Object.fromEntries(cols.filter((c) => 
 /** Rows of the tables that hang on a note, which a restore must skip with it, by the columns that name one. */
 const CHILD: Record<string, string[]> = { entry_blob: ["entry_id"], entry_provenance: ["entry_id"], link: ["src", "dst"], co_use: ["src", "dst"], feedback: ["entry_id"] };
 /** Who may read a note, archived ones too. These rows come before the notes, so what is there yet says nothing. */
-const ACCESS = new Set(["entry_access_policy", "entry_grant"]);
+const ACCESS = new Set(["entry_access_policy", "entry_grant", "access_denial"]);
 
 /** Keeps what was erased or scrubbed from coming back with an older backup. Rows go in through filter() a table at a time, and settle() makes
  * the agents' copies once a chunk has landed. An owner with no tombstone is loaded as ever. */
@@ -1269,6 +1276,11 @@ export class RestoreGuard {
     if (table === "grant_audit") {
       const target = r.target_type === "entry" && erased(r.target_id) ? { target_id: REPLACEMENT } : {};
       return { ...r, ...target, ...(old(r.created_at) ? { ...blank(r, ["reason"]), old_state: null, new_state: null } : {}) };
+    }
+    // A request keeps its place and what else it asked for, as when the note was erased.
+    if (table === "access_request") {
+      const kept = (list: unknown, id: (x: unknown) => unknown) => Array.isArray(list) ? list.filter((x) => !erased(id(x))) : [];
+      r = { ...r, entry_ids: kept(r.entry_ids, (x) => (x as Row)?.id), granted: kept(r.granted, (x) => x) };
     }
     // What was decided stays, and the why goes.
     if (REASONS.has(table)) return old(r.created_at) ? { ...r, ...blank(r, ["reason"]) } : r;
@@ -1389,6 +1401,10 @@ export async function dropPolicies(db: Sql, owner: string, ids: string[]) {
     where p.owner_id = ${owner}::uuid and p.entry_id = any(${ids}::text[]) and p.readers is not null
       and m.owner_id = p.owner_id and m.about = p.entry_id and (m.readers, m.readers_group) is distinct from (p.readers, p.group_id)`;
   await db`delete from memory.entry_access_policy where owner_id = ${owner}::uuid and entry_id = any(${ids}::text[])`;
+  // What was found of it and never opened, and a no about it. A request that named it keeps its place and can't be approved.
+  await db`delete from memory.access_denial where owner_id = ${owner}::uuid and entry_id = any(${ids}::text[])`;
+  await db`delete from memory.access_hint h where h.owner_id = ${owner}::uuid
+    and exists (select 1 from jsonb_array_elements(h.entry_ids) x where x->>'id' = any(${ids}::text[]))`;
 }
 
 /** The masks of a deleted note, and what they made of it. Its masks quote its words. */

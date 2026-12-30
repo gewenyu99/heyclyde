@@ -135,6 +135,13 @@ export function seatsForAll(seats = 1000): void {
     update memory.plan set seats = ${seats} where id = 'free';`)
 }
 
+/** The same as the owner of Supabase's own schemas, which postgres can't create a table in. */
+export function execAsSupabase(statements: string): void {
+  const url = new URL(DATABASE_URL)
+  url.username = 'supabase_admin'
+  database(['exec', statements], { SUPABASE_DB_URL: url.href })
+}
+
 /** The same in a session of its own that this test doesn't wait for, such as one that holds a lock. `done` settles when it ends. */
 export function background(statements: string): { done: Promise<void> } {
   const child = spawn(DENO, ['run', '-A', NO_NODE_MODULES, DATABASE, 'exec', statements], {
@@ -269,10 +276,11 @@ export async function startRealMemory(extraEnv: Record<string, string> = {}, opt
 }
 
 /** A second function process on the same database and fakes as `memory`, as another Edge Function instance would be. It
- * shares nothing in memory with the first. close() stops only it. */
-export async function startSibling(memory: RealMemory, extraEnv: Record<string, string | undefined> = {}): Promise<{ url: string; close: () => Promise<void>; log: () => string }> {
+ * shares nothing in memory with the first. close() stops only it. `entry` is another version's index.ts, for one that serves during a
+ * release or after a way back. */
+export async function startSibling(memory: RealMemory, extraEnv: Record<string, string | undefined> = {}, entry = FUNCTION): Promise<{ url: string; close: () => Promise<void>; log: () => string }> {
   const port = await freePort()
-  const child = spawn(DENO, ['run', '-A', NO_NODE_MODULES, FUNCTION], {
+  const child = spawn(DENO, ['run', '-A', NO_NODE_MODULES, entry], {
     env: { ...memory.env, ...extraEnv, DENO_SERVE_ADDRESS: `tcp:127.0.0.1:${port}` },
     stdio: ['ignore', 'pipe', 'pipe'],
   })

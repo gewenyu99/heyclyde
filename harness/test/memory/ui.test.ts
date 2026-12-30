@@ -57,7 +57,7 @@ test('R67 only card-rendering clients get cards', () => {
 })
 
 test('R67 cards are self-contained', () => {
-  assert.equal(Object.keys(CARDS).length, 6)
+  assert.equal(Object.keys(CARDS).length, 8)
   for (const card of Object.keys(CARDS)) {
     const html = cardHtml(card)
     assert.equal((html.match(/(src|href)\s*=\s*["']?https?:/gi) ?? []).length, 0, `${card} fetches nothing`)
@@ -66,7 +66,7 @@ test('R67 cards are self-contained', () => {
     assert.equal(r.contents[0].mimeType, UI_MIME)
     assert.equal((r.contents[0]._meta.ui as any).csp?.connectDomains, undefined, `${card} connects nowhere`)
   }
-  assert.equal(uiResources().length, 6)
+  assert.equal(uiResources().length, 8)
   assert.equal(readUiResource('ui://clyde/nope.html', null), null)
 })
 
@@ -99,7 +99,8 @@ test('R67 cards stay lean, drop noise, and escape everything', { skip: NO_CHROME
     assert.ok(f.text.includes('<b class="injected">'), `${id} shows the markup as text`)
   }
   for (const id of ['recall', 'entry'] as const) {
-    assert.match(report.frames[id].text, /\d+%/, `${id} shows confidence percentage`)
+    assert.match(report.frames[id].text, /Trusted|Likely right|Not proven yet/, `${id} says how far a note has proved itself`)
+    assert.doesNotMatch(report.frames[id].text, /\d%|\b(FACT|WEN|dormant|superseded|on trial|supports|part_of)\b|repo:|Wen:/, `${id} keeps the inner words out`)
     assert.ok(!report.frames[id].text.includes('% confidence'), `${id} drops verbose confidence label`)
     assert.ok(!report.frames[id].text.includes('unreviewed'), `${id} drops unreviewed label`)
     assert.ok(!report.frames[id].text.includes('agent-filed'), `${id} drops agent-filed label`)
@@ -114,11 +115,12 @@ test('R67 cards stay lean, drop noise, and escape everything', { skip: NO_CHROME
     assert.ok(!rem.text.includes(noise), `remembered omits "${noise}"`)
   }
   assert.deepEqual(rem.buttons, ['Open', 'Collapse'], 'remembered has only Open and one collapse toggle')
-  assert.ok(report.frames.entry.text.includes('The version guard'), 'entry shows real supports link')
+  assert.match(report.frames.entry.text, /Backs up\s+The version guard/, 'entry shows a link in words')
+  assert.match(report.frames.recall.text, /You said: “Never deploy without the guard/, 'a quote is the reader\'s own words')
   for (const noise of ['Notes by ', 'oauth:', 'you wrote this', 'Copy id']) {
     assert.ok(!report.frames.entry.text.includes(noise), `entry strips "${noise}"`)
   }
-  assert.ok(report.frames.entry.text.includes('from codex in repo:like-vincent (work)'), 'entry keeps clean provenance')
+  assert.ok(/From codex, about [\w-]+ · /.test(report.frames.entry.text), 'entry keeps clean provenance')
   assert.equal(report.frames.agent.memoryPadding, null, 'agent card has no .cl-memory wrapper')
   assert.equal(report.xss, 0)
   // Compact stays one click away.
@@ -156,11 +158,11 @@ test('a recall card with no query names none', { skip: NO_CHROME }, () => {
     result: { content: [{ type: 'text', text: 'results' }], _meta: { 'clyde/card': { ...base, ...card } } } })
   const report = run([frame('named', { query: 'deploys' }), frame('packet', { query: '' }), frame('more', { query: '', page: 'more' }), frame('empty', { query: '', items: [] })])
   const text = (id: string) => report.frames[id].text as string
-  assert.ok(text('named').includes('3 memories for “deploys”'), text('named'))
-  assert.match(text('packet'), /3 memories(?! for)/)
-  assert.match(text('more'), /3 more memories(?! for)/)
+  assert.match(text('named'), /3 notes[\s\S]*Searched for “deploys”/)
+  assert.match(text('packet'), /^3 notes/)
+  assert.match(text('more'), /^3 more notes/)
   assert.ok(text('empty').includes('Nothing in Clyde matches that yet.'), text('empty'))
-  for (const id of ['packet', 'more', 'empty']) assert.doesNotMatch(text(id), /“”|undefined|null/, id)
+  for (const id of ['packet', 'more', 'empty']) assert.doesNotMatch(text(id), /Searched for|“”|undefined|null/, id)
 })
 
 test('R67 multi-item cards cap at top three by default with a show-more button', { skip: NO_CHROME }, () => {
@@ -298,9 +300,9 @@ test('Round 1B: MCP card button targets, degraded fallback copy, and Open in Cly
     { id: 'entry-open', card: 'entry', html: cardHtml('entry'), theme: 'dark', result: FIXTURES.entry, width: 375, clicks: ['button.c-ext'] },
     { id: 'rem-card', card: 'remembered', html: cardHtml('remembered'), theme: 'light', result: FIXTURES.remembered, width: 375, clicks: ['button.c-ext'] },
   ])
-  assert.ok(report.frames['recall-deg'].text.includes('Keyword search fallback active.'), 'plain-English degraded banner')
+  assert.ok(report.frames['recall-deg'].text.includes('notes that say it in other words may be missing.'), 'plain-English degraded banner')
   assert.ok(!report.frames['recall-deg'].text.includes('embed_timeout'), 'raw degraded code kept out of visible text')
-  assert.ok(report.frames['recall-filter'].text.includes('Relevance filter failed, so results are unfiltered.'), 'filter degraded banner explains unfiltered results')
+  assert.ok(report.frames['recall-filter'].text.includes('some of these may not.'), 'filter degraded banner explains unfiltered results')
   assert.ok(!report.frames['recall-filter'].text.includes('filter_failed'), 'raw filter_failed code kept out of visible text')
   for (const id of ['recall-deg', 'entry-open', 'rem-card'] as const) {
     assert.ok(!report.frames[id].buttons.includes('Copy id'), `${id} drops Copy id`)
@@ -330,7 +332,7 @@ test('lean card interactions: long body More/Less, safe inline code XSS, collaps
   assert.ok(report.sizes['rem-long-open'].height > report.sizes['rem-long'].height, 'expanding long body grows height')
   assert.equal(report.frames['recall-360-collapsed'].compactItems, 3, 'recall collapses all 3 rows at 360px')
   assert.equal(report.frames['recall-360-collapsed'].overflow, false, 'collapsed recall fits 360px')
-  assert.ok(report.frames['recall-360-collapsed'].text.includes('on trial'), 'collapsed recall keeps state label legible at 360px')
+  assert.ok(report.frames['recall-360-collapsed'].text.includes('New, try 2 of 3'), 'collapsed recall keeps state label legible at 360px')
   assert.equal(report.calls.length, 0, 'whitespace-only quest completion does not call complete_quest')
   assert.match(report.frames['quest-empty-submit'].text, /Add evidence showing done-when holds/, 'empty quest submit shows inline validation error')
 
@@ -349,10 +351,33 @@ test('lean card interactions: long body More/Less, safe inline code XSS, collaps
     { id: 'recall-more-empty', card: 'recall', html: cardHtml('recall'), theme: 'light', result: moreEmpty, width: 640 },
     { id: 'art-pdf', card: 'artifact', html: cardHtml('artifact'), theme: 'dark', result: pdfArt, width: 375 },
   ])
-  assert.match(report2.frames['recall-dual'].text, /keyword-only\s*·\s*unfiltered/i, 'dual degraded banner keeps both chips')
-  assert.ok(report2.frames['recall-more'].text.includes('3 more memories for') && !report2.frames['recall-more'].text.includes('more for 3'), 'recall_more uses clean grammar')
+  assert.match(report2.frames['recall-dual'].text, /Matched by words only\s*·\s*Not filtered/, 'dual degraded banner keeps both chips')
+  assert.ok(/^3 more notes[\s\S]*Searched for “deploy”/.test(report2.frames['recall-more'].text), 'recall_more uses clean grammar')
   assert.ok(report2.frames['recall-more-empty'].text.includes('Nothing more in Clyde matches that.'), 'empty recall_more states no more matches')
   assert.ok(report2.frames['art-pdf'].text.includes('expires in 10 minutes') && report2.frames['art-pdf'].buttons.includes('Download') && !report2.frames['art-pdf'].buttons.includes('Expand'), 'binary artifact card shows expiry and omits dead toggle')
+})
+
+test('a recall card cuts no line on a phone: no inner scroll, the whole search, and long notes behind More', { skip: NO_CHROME }, () => {
+  assert.doesNotMatch(CARD_CSS, /c-recall-scroll|\.c-desk\{[^}]*max-height/)
+  const long = structuredClone(FIXTURES.recall) as any, card = long._meta['clyde/card'], query = 'which day of the week did we settle on for the harbor timetable and who has the last word on it when the ferry crew disagrees'
+  Object.assign(card, { query, items: [1, 2, 3, 4, 5].map((n) => ({ ...card.items[1], id: `e-${n}`, title: `A title of a usual length for note number ${n} in the list`, body: 'It leaves at seven. '.repeat(20) })) })
+  const list = [320, 375, 720].flatMap((width) => (['light', 'dark'] as const).map((theme): Frame => ({ id: `w${width}-${theme}`, card: 'recall', html: cardHtml('recall'), theme, result: long, width })))
+  const r = run(list)
+  for (const f of list) {
+    const got = r.frames[f.id]
+    assert.equal(got.overflow, false, f.id)
+    assert.ok(got.text.includes('Show 2 more') && (f.width! > 500 || got.buttons.includes('More')), f.id)
+    assert.ok(got.text.includes(query.slice(0, 90)), f.id)
+  }
+})
+
+test('a reply with no card data shows the person no ids', { skip: NO_CHROME }, () => {
+  const plain = (id: string, card: string, text: string): Frame => ({ id, card, html: cardHtml(card), theme: 'light', width: 375, result: { content: [{ type: 'text', text }] } })
+  const r = run([plain('saved', 'remembered', 'Remembered observations-harbor-a1b2c3.\nVisible to: all your agents.'), plain('none', 'entry', 'No entry observations-harbor-a1b2c3.')])
+  assert.match(r.frames.saved.text, /Saved to Clyde\./)
+  for (const id of ['saved', 'none']) assert.doesNotMatch(r.frames[id].text, /a1b2c3/)
+  const own = run([{ id: 'own', card: 'remembered', html: cardHtml('remembered'), theme: 'light', width: 375, result: { content: [], _meta: { 'clyde/card': { card: 'remembered', version: 1, saved: { title: 'Harbor gate', readers: 'the agents in access group graders.' } } } } }])
+  assert.match(own.frames.own.text, /Saved[\s\S]*Harbor gate[\s\S]*Who can read it: the agents in access group graders\./)
 })
 
 test('Round 3: card CSS contracts and transient get_entry / get_blob retries recover cleanly', () => {

@@ -17,6 +17,7 @@ const UI = 'io.modelcontextprotocol/ui', MIME = 'text/html;profile=mcp-app', KEY
 const CARD_TOOLS: Record<string, string> = {
   recall: 'recall', recall_more: 'recall', get_entry: 'entry', get_blob: 'artifact', remember: 'remembered', list_quests: 'quests',
   post_quest: 'quests', claim_quest: 'quests', update_quest: 'quests', complete_quest: 'quests', abandon_quest: 'quests', register_agent: 'agent',
+  access_group: 'access', amnestics: 'cleanup', forget: 'cleanup', redact: 'cleanup',
 }
 const DENO = process.env.MEMORY_TEST_DENO || 'deno'
 
@@ -82,23 +83,27 @@ test('R67 a UI client gets the card links and resources', { skip: SKIP }, async 
   assert.ok(s.init.capabilities.extensions?.[UI], JSON.stringify(s.init.capabilities))
   const tools = (await s.rpc('tools/list')).result.tools as any[]
   const linked = tools.filter((t) => t._meta?.ui?.resourceUri)
-  assert.equal(linked.length, 12)
+  assert.equal(linked.length, 16)
   for (const t of linked) {
     assert.equal(t._meta.ui.resourceUri, `ui://clyde/${CARD_TOOLS[t.name]}.html`, t.name)
     assert.equal(t._meta['openai/outputTemplate'], t._meta.ui.resourceUri, t.name)
   }
-  const plain = tools.filter((t) => !(t.name in CARD_TOOLS))
-  // 7 plain tools, plus blame and search_archive (R85), access_group, move_quest, amnestics, forget and redact, which have no card.
-  assert.equal(plain.length, 14)
+  // What only a card calls: listed here, kept from the model, and never listed for a coding app (the next test).
+  const own = tools.filter((t) => ['card_view', 'card_approval'].includes(t.name))
+  assert.equal(own.length, 2)
+  for (const t of own) assert.deepEqual([t._meta.ui, t._meta['openai/visibility']], [{ visibility: ['app'] }, 'private'], t.name)
+  const plain = tools.filter((t) => !(t.name in CARD_TOOLS) && !own.includes(t))
+  // 7 plain tools, plus blame and search_archive (R85) and move_quest, which have no card.
+  assert.equal(plain.length, 10)
   for (const t of plain) assert.equal(t._meta, undefined, t.name)
   const resources = (await s.rpc('resources/list')).result.resources as any[]
-  assert.equal(resources.length, 6)
+  assert.equal(resources.length, 8)
   for (const r of resources) assert.equal(r.mimeType, MIME, r.uri)
 })
 
 test('R67 resources/read serves each card', { skip: SKIP }, async () => {
   const s = await ui()
-  for (const card of ['recall', 'entry', 'remembered', 'artifact', 'quests', 'agent']) {
+  for (const card of ['recall', 'entry', 'remembered', 'artifact', 'quests', 'agent', 'access', 'cleanup']) {
     const uri = `ui://clyde/${card}.html`
     const r = (await s.rpc('resources/read', { uri })).result
     assert.equal(r.contents.length, 1, card)
@@ -119,6 +124,7 @@ test('R67 code clients see the pre-R67 initialize and tools', { skip: SKIP }, as
     }, client)
     const listed = (await s.rpc('tools/list')).result.tools as any[]
     assert.deepEqual(listed, tools, client)
+    assert.equal(listed.length, 26, client)
     assert.equal(listed.filter((t) => '_meta' in t).length, 0, client)
     same++
   }

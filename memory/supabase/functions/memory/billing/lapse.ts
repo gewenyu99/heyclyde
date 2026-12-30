@@ -17,10 +17,17 @@ const FROM = "Clyde <clyde@send.heyclyde.me>";
 
 /** Owned tables ordered child-to-parent across FKs so deleting an owner leaves zero rows anywhere. */
 export const OWNED_DELETE_ORDER = [
+  "card_approval_use",
   "grant_audit",
   "principal_policy",
   "entry_grant",
   "entry_access_policy",
+  "access_hint",
+  "access_hint_probe",
+  "access_denial",
+  "access_request",
+  "access_group_join_request",
+  "account_access_setting",
   "access_group",
   "agent_binding",
   "board_seen",

@@ -545,6 +545,8 @@ export async function fetchEntries(db: Sql, ids: string[], agentScope: AgentScop
       (select string_agg(l.src, ', ' order by l.src)
         from memory.link l join memory.entry_agent_live s2 on s2.owner_id = l.owner_id and s2.id = l.src
         where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes' ${entryWhereSql(db, "s2", agentScope)}) as superseded_by,
+      (select s2.title from memory.link l join memory.entry_agent_live s2 on s2.owner_id = l.owner_id and s2.id = l.src
+        where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes' ${entryWhereSql(db, "s2", agentScope)} order by s2.created_at desc, l.src desc limit 1) as superseded_title,
       (select jsonb_agg(jsonb_build_object('name', x.name, 'kind', x.kind, 'size', x.size) order by x.name)
         from ${agentFiles(db)} x where x.owner_id = e.owner_id and x.entry_id = e.id) as artifacts,
       e.project is null or e.project = e.id or exists (select 1 from memory.entry_agent_live pr

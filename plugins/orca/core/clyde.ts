@@ -20,7 +20,8 @@ function setting(dir: string, file: string): string {
   return value;
 }
 
-export function connectClyde(dir = process.env.CLYDE_CONFIG_DIR || join(homedir(), ".config/memory")): Clyde {
+/** `chats` is told what Clyde says beside each answer: whether chats may ask the person about locked notes (opened.ts). */
+export function connectClyde(dir = process.env.CLYDE_CONFIG_DIR || join(homedir(), ".config/memory"), chats?: (on: boolean) => void): Clyde {
   let session: Promise<string> | undefined;
   async function rpc(method: string, params: object, id?: string) {
     const url = new URL(setting(dir, "url").replace(/\/$/, "") + "/mcp");
@@ -34,10 +35,12 @@ export function connectClyde(dir = process.env.CLYDE_CONFIG_DIR || join(homedir(
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(10_000),
-      headers: { authorization: `Bearer ${setting(dir, "token")}`, "content-type": "application/json", ...(id ? { "mcp-session-id": id } : {}) },
+      headers: { authorization: `Bearer ${setting(dir, "token")}`, "content-type": "application/json", ...(id ? { "mcp-session-id": id } : {}), ...(chats ? { "x-clyde-notices": "1" } : {}) },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     }).catch(lost);
     if (!response.ok) throw new Error(`Clyde answered with HTTP ${response.status}.`);
+    const may = response.headers.get("x-clyde-notices");
+    if (may === "on" || may === "off") chats?.(may === "on");
     const body = await response.json().catch(lost) as { error?: { message: string }; result?: { isError?: boolean; content?: { text?: string }[] } };
     const text = body.result?.content?.[0]?.text ?? "";
     if (body.error || body.result?.isError) throw new Error(body.error?.message || text || "Clyde refused the call.");
