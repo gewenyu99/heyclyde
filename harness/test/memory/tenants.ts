@@ -78,6 +78,10 @@ begin
     values ('Seed', 'seed', 'seed', 'seed-agent', 'seed-device', 'seed-a') returning id into qid;
   insert into memory.quest_blob (quest_id, name, sha256) values (qid, 'seed.txt', ${sha(1)});
   insert into memory.quest_note (quest_id, author, kind) values (qid, 'seed-agent', 'post');
+  -- One event of a quest record, where the schema has them.
+  if exists (select 1 from pg_attribute where attrelid = 'memory.quest_note'::regclass and attname = 'record_no' and not attisdropped) then
+    insert into memory.quest_note (quest_id, author, kind, body, record_no) values (qid, 'seed-agent', 'progress', '{"base":0,"rev":"r1"}', 1);
+  end if;
   insert into memory.upload (sha256, principal, size, media_type) values (${sha(2)}, 'seed-device', 4, 'text/plain');
   -- R48's backfill test seeds the schema from before access groups.
   if to_regclass('memory.access_group') is not null then

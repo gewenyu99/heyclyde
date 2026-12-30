@@ -4,6 +4,18 @@ import { ORCA } from "./cli.ts";
 import { bare, type Launch } from "./wall.ts";
 
 export const sheetPath = (quest: number) => `.clyde/quest-${quest}.clyde`;
+export const QUEST_RECORD_CHECK_COUNT = 258;
+
+/** Agent-only Clyde quest-record bookkeeping rules for ADHDao quest runs. */
+export function questRecordGuidance(quest: number): string {
+  return [
+    `Only when you run this quest in ADHDao agent mode: keep all ADHDao bookkeeping in Clyde on quest #${quest}. Without ADHDao, skip this step and start no record. Never create or rewrite local NOW.md, IDEAS.md, DECISIONS.md, EVIDENCE.md, or coverage files, and never keep a duplicate local ledger.`,
+    `- Read the compact checkpoint (goal, owner, heldHere, version, rev, last decision/idea/evidence, next, risk, coverage gaps) with list_quests({record: ${quest}}). When heldHere is present and false, reclaim or stop rather than writing stale updates. Add after: 0 to page through history (limit 1-10, follow after until null).`,
+    `- Record progress deltas with update_quest({id: ${quest}, note: 'short summary', record: {base: <current version>, rev: 'r1', source: 'turn-1', ...}}). Every write requires base (matching current version), rev, source, and note (2,000 chars combined; split checks into batches if needed). The first write requires stage, next, and risk. Send only changed fields (stage, next, risk, decision, idea, evidence, checks); owner and goal come from your claim and quest. Retry a lost reply with the exact same input.`,
+    `- Check rows use "<ID> supported|contradicted|open|irrelevant|skip <evidence or reason>" (only skip accepts families or ranges; amend existing results by ID). Starting a new rev requires from: '<oldRev>' with a fresh rev and clears checks and evidence. Never invent check results or skips; once a record starts, complete_quest requires current-rev evidence and all ${QUEST_RECORD_CHECK_COUNT} checks resolved.`,
+    `- Preserve observer checks, independent reviews (fresh prover and breaker), privacy (no secrets or private user data in notes or records), and existing authority boundaries.`,
+  ].join("\n");
+}
 
 /** Where the quest's other repos are. A path on the sheet starts with the repo's name, so a click opens the right file. */
 const others = (more: Launch["more"] = []) => (more.length ? `
@@ -22,14 +34,15 @@ export function questPrompt(launch: Pick<Launch, "id" | "quest" | "title" | "mor
 ${cat}
 
 Plan before you change anything. Write the steps you'll take as the sheet's "plan", named after the stages of the skill you follow, then end your turn. The person comments on steps and presses Start. Both arrive here as messages. Work that is one step needs no plan.
-3. Do the work in ${launch.more?.length ? "these workspaces" : "this workspace"} until done_when holds. Where a step splits into separate parts, like causes to test, reviews or sources to read, run one agent for each at the same time, if your app can. Update the plan on the sheet each time a step or an agent finishes. Keep each step's log as you go: write the whole output of a command to a file in .clyde/logs and name it in the log. When a step is done, move its blocks into it, so the person can open it later.
-4. Show the work on a sheet, not in the chat. Write ${sheet} as JSON. Keep these quest and launch values. Replace the sample title and steps with your own. Give each step a "name" and a "state" of "next" until Start.
+3. ${questRecordGuidance(launch.quest)}
+4. Do the work in ${launch.more?.length ? "these workspaces" : "this workspace"} until done_when holds. Where a step splits into separate parts, like causes to test, reviews or sources to read, run one agent for each at the same time, if your app can. Update the plan on the sheet each time a step or an agent finishes. Keep each step's log as you go: write the whole output of a command to a file in .clyde/logs and name it in the log. When a step is done, move its blocks into it, so the person can open it later.
+5. Show the work on a sheet, not in the chat. Write ${sheet} as JSON. Keep these quest and launch values. Replace the sample title and steps with your own. Give each step a "name" and a "state" of "next" until Start.
 {"kind": "sheet", "quest": ${launch.quest}, "launch": ${JSON.stringify(launch.id)}, "title": "What needs doing", "plan": [{"id": "first", "name": "Check the problem", "state": "next"}, {"id": "second", "name": "Verify the result", "state": "next"}], "blocks": []}
 
 Use the guide for blocks. The person reads code as lines with values, not as paragraphs. Once it exists, open it once with: ${ORCA} file open ${sheet}
-5. A question goes on the sheet as a decision block, never in the chat, because the person works from the sheet. Then end your turn. The answer arrives here as a message. Don't end a turn with nothing on the sheet to press while the quest is open. Go on, or ask.
-6. Nothing leaves this computer without the person's click. That covers pushes, pull requests, comments, messages, releases, deploys and any write to an online service. Reading and fetching are fine. When you need one, commit the work first, put the exact command on the sheet as an action block, and end your turn. ${guarded ? "A guard stops such commands until then. If it stops you, don't look for another way." : "No guard checks this chat, so the rule is yours to keep: never push, post, publish or deploy without the person's yes."}
-7. When done_when holds and nothing waits on the sheet, save what the work produced with Clyde's remember, then close the quest with complete_quest, id ${launch.quest}, the evidence and that note's id as entry_id.
+6. A question goes on the sheet as a decision block, never in the chat, because the person works from the sheet. Then end your turn. The answer arrives here as a message. Don't end a turn with nothing on the sheet to press while the quest is open. Go on, or ask.
+7. Nothing leaves this computer without the person's click. That covers pushes, pull requests, comments, messages, releases, deploys and any write to an online service. Reading and fetching are fine. When you need one, commit the work first, put the exact command on the sheet as an action block, and end your turn. ${guarded ? "A guard stops such commands until then. If it stops you, don't look for another way." : "No guard checks this chat, so the rule is yours to keep: never push, post, publish or deploy without the person's yes."}
+8. When done_when holds and nothing waits on the sheet, save what the work produced with Clyde's remember, then close the quest with complete_quest, id ${launch.quest}, the evidence and that note's id as entry_id.
 
 If you can't finish, give the quest back with abandon_quest, id ${launch.quest}, and the reason.`;
 }

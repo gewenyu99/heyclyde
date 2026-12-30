@@ -8,6 +8,7 @@ import * as limits from "./billing/limits.ts";
 import { config } from "./config.ts";
 import { asTenant, sql } from "./db.ts";
 import * as pile from "./pile.ts";
+import { given } from "./quest-record.ts";
 import * as quests from "./quests.ts";
 import { blameEntry } from "./archive.ts";
 import * as cleanup from "./cleanup.ts";
@@ -423,7 +424,8 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        show: str("open (default), mine, done, all or board (signed-in desktop board)"), after:int("Cursor for desktop board pages"), tag: str("One tag"), context: str("work, home, hobby, personal, both or all"),
+        show: str("open (default), mine, done, all or board (signed-in desktop board)"), after:int("Board cursor, or record history after this version (0 for first page, limit 1–10)"), tag: str("One tag"), context: str("work, home, hobby, personal, both or all"),
+        record: int("One quest ID for its current ADHDao checkpoint and check gaps. Add after for event history."),
         project: str("Optional project slug filter"),
         limit: int("1 to 50, default 20"),
       },
@@ -460,7 +462,20 @@ export const TOOLS = [
       "it's a comment: the lease, state and claimer stay as they are. A closed quest takes no notes.",
     inputSchema: {
       type: "object", required: ["id", "note"],
-      properties: { id: int("The quest's id"), note: str("Progress, or a comment, up to 2000 characters") },
+      properties: {
+        id: int("The quest's id"), note: str("Progress, or a comment, up to 2000 characters"),
+        record: {
+          type: "object", required: ["base", "rev", "source"], additionalProperties: false,
+          description: "ADHDao agent mode only. Claim holder sends changes with progress (2000 chars combined). Start with stage, risk, next. Completion needs current evidence and all checks resolved. Resume via list_quests with record.",
+          properties: {
+            base: int("Current record version, initially 0"), rev: str("Work revision"), from: str("Previous revision only when changing rev. Resets checks and evidence."),
+            source: str("Source turn or event reference"), stage: str("Current stage"), risk: str("Remaining risk"), next: str("Next check"),
+            idea: str("Proposal, status and revisit reason"), decision: str("Choice, why, dependencies or correction"),
+            evidence: str("Claim, scope, test, result, control and artifact reference"),
+            checks: { type: "array", items: str("ID supported|contradicted|open|irrelevant|skip evidence or reason. Only skip accepts families and ranges.") },
+          },
+        },
+      },
     },
   },
   {
@@ -1069,6 +1084,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   dismiss_messages: (c) => service.dismissMessages(mailboxes(c), c.args.ids, c.scope),
   post_quest: (c) => quests.postQuest(questor(c), c.args),
   list_quests: (c) => {
+    if (given(c.args.record) && given(c.args.show)) throw new Refused("Use record without show.");
     if(c.args.show !== "board")return quests.listQuests(questor(c),c.args);
     if (!atDesk(c)) throw new Refused("The shared board requires the signed-in desktop device.");
     return quests.openDeviceBoard(c.args, c.principal);
@@ -1549,23 +1565,32 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         const caller = { agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client, sharedUnregistered, sharedProfiles: known.sharedProfiles };
         currentScope = await callerScope(caller);
         leaseHolder = nameOf(caller);
-        if (!sharedUnregistered) {
+        const renew = async () => {
+          if (sharedUnregistered) return;
           try {
             held = await quests.renewLeases(leaseHolder, principal, sid, currentScope);
           } catch (e) {
             console.error(e);
           }
-        }
+        };
         cards = known.ui || requestWantsUi(msg.params, userAgent);
         badge = badgeOf(known);
         const args = msg.params?.arguments ?? {};
+        // A renewal locks the quest until the request ends, so a record write, which waits for the judge, renews once it's through.
+        const renewsLater = name === "update_quest" && given(args.record);
+        if (!renewsLater) await renew();
+        // A record is machine-readable. Keep any lease warning in a separate
+        // content item and don't interpret references in evidence as card IDs.
+        const recordCall = (name === "list_quests" || name === "update_quest") && given(args.record);
+        if (recordCall) cards = false;
         let justRegistered: Profile | null = null;
-        const text = await run({
+        const running = run({
           session: sid, rawSession: session, client: known.client, slot: known.slot, slotInvalid: known.slotInvalid, agent: known.agent, sessionRepo: known.sessionRepo,
           principal, physicalDevice: isComputer(who), keepWords: savesWords(who, known.client), args, note: installNote(who), entitlement: who.entitlement,
           scope: currentScope, sharedUnregistered, own: known.found, archive, asksInChat: asksInChat && known.found && isComputer(who), onQuestion: (q) => { question = q; },
           onRegistered: (p) => { justRegistered = p; },
         });
+        const text = await (renewsLater ? running.finally(renew) : running);
         // R67: the text is what it always was. A card-rendering client also gets the card's data, in _meta, which the
         // model never reads. A registration's card shows the agent it just became (including on stateless shared OAuth calls).
         if (cards && name === "register_agent") {
@@ -1581,6 +1606,11 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         // What a remember just wrote is granted to its writer only now.
         if (cards && name === "remember") currentScope = await callerScope(caller);
         const meta = cards ? await card({ tool: name, args, text, error: false, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope }) : null;
+        if (recordCall) {
+          const warning = (await warn("")).trim();
+          if (warning) nudge.push({ type: "text", text: warning });
+          return result(id, { content: [{ type: "text", text }, ...nudge] });
+        }
         // The approval cards show what this call made, so they are drawn once it is committed (laterCards).
         if (cards && approvals.CARD_FOR[name]) later.push({ id, card: approvals.CARD_FOR[name], focus: approvals.focusOf(name, args, text), badge, scope: currentScope, chat: known.found && known.ui, client: known.client, asked: approvals.askedIn(name, args, nameOf(caller), principal.startsWith("oauth:") ? "this app" : principal) });
         const looked = known.agent ? missed(name, args, text) : null, locked = looked ? await hintFor(currentScope, looked) : null;

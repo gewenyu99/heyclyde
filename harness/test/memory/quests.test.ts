@@ -192,6 +192,122 @@ test('R47 claim, update and complete a quest', { skip: SKIP }, async () => {
   assert.equal(countOf('link', `src = '${q.history_entry}' and dst = '${entry}' and type = 'relates'`), 1)
 })
 
+test('ADHDao records belong to the claiming chat, survive retries, and gate only participating quests', { skip: SKIP }, async () => {
+  const lead = await agent('r47-record')
+  const reviewer = await agent('r47-audit')
+  const id = await post(lead)
+  const change = { base: 0, rev: 'r1', source: 'turn-1', risk: 'outdated links', stage: 'reproduce', next: 'test the new link' }
+  const args = { id, note: 'Found one outdated link.', record: change }
+  const read = async (extra = {}) => {
+    const reply = await lead.send('list_quests', { record: id, ...extra })
+    assert.equal(reply.error, false, reply.text)
+    return JSON.parse(reply.text)
+  }
+  assert.equal((await lead.send('update_quest', args)).error, true, 'cannot write until claimed')
+  assert.equal((await lead.send('claim_quest', { id })).error, false)
+  assert.equal((await reviewer.send('update_quest', args)).error, true)
+  assert.equal((await reviewer.send('update_quest', { id, note: JSON.stringify(change) })).error, false)
+  assert.equal((await read()).version, 0, 'ordinary comments cannot inject a record')
+  const blocked = await lead.send('update_quest', { ...args, record: { ...change, decision: FAKE_REFUSE } })
+  assert.equal(blocked.error, true)
+  assert.equal(notes(id, 'progress'), 0)
+  const [a, b] = await Promise.all([lead.send('update_quest', args), lead.send('update_quest', args)])
+  assert.equal(a.error, false, a.text)
+  assert.equal(b.error, false, b.text)
+  assert.deepEqual([a, b].map(r => JSON.parse(r.text).duplicate).sort(), [false, true])
+  assert.equal(notes(id, 'progress'), 1)
+  assert.equal((await lead.send('update_quest', { ...args, note: 'different write' })).error, true)
+  const again = await lead.send('claim_quest', { id })
+  assert.match(again.text, /Clyde record v1/)
+  const record = await read()
+  assert.equal(record.owner, 'r47-record')
+  assert.equal(record.heldHere, true)
+  assert.equal(JSON.parse((await reviewer.send('list_quests', { record: id })).text).heldHere, false)
+  assert.equal(record.next, change.next)
+  assert.equal(record.coverage.total, 258)
+  const entry_id = await entryBy(lead)
+  const complete = () => lead.send('complete_quest', { id, entry_id, evidence: 'All 22 links returned 200. Run 34.' })
+  const early = await complete()
+  assert.equal(early.error, true)
+  assert.match(early.text, /checks resolved/)
+  assert.equal(quest(id).state, 'claimed')
+  const checks = [...'ABCDEGLNPRSTUX'].map(f => f + ' skip isolated text fixture, no runtime or service change')
+  const result = await lead.send('update_quest', { id, note: 'Validated links.', record: {
+    base: 1, rev: 'r1', source: 'turn-3', evidence: '22 responses from fixture 34. Old link returned 404.', checks,
+  } })
+  assert.equal(result.error, false, result.text)
+  assert.equal((await read()).readyForReview, true)
+  assert.equal((await read({ after: 0, limit: 1 })).after, 1)
+  assert.equal((await read({ after: 1 })).events[0].source, 'turn-3')
+  const done = await complete()
+  assert.equal(done.error, false, done.text)
+  assert.equal((await read()).state, 'done')
+  assert.equal((await lead.send('update_quest', args)).error, true, 'closed quests are immutable')
+})
+
+test('ADHDao record survives a handoff without giving the old holder write access', { skip: SKIP }, async () => {
+  const original = await agent('r47-original')
+  const replacement = await agent('r47-replacement')
+  const id = await post(original)
+  assert.equal((await original.send('claim_quest', { id })).error, false)
+  const record = { base: 0, rev: 'r1', source: 'turn-1', stage: 'design', risk: 'lost reply', next: 'retry' }
+  const args = { id, note: 'try twice', record }
+  assert.equal((await original.send('update_quest', args)).error, false)
+  sql(`update memory.quest set lease_until = now() - interval '1 minute' where id = ${id}`)
+  const expired = JSON.parse((await original.send('list_quests', { record: id })).text)
+  assert.deepEqual([expired.state, expired.owner, expired.heldHere, expired.version], ['open', null, false, 1])
+  assert.equal((await original.send('update_quest', args)).error, true)
+  const claim = await replacement.send('claim_quest', { id })
+  assert.equal(claim.error, false, claim.text)
+  assert.match(claim.text, /Clyde record v1/)
+  const update = { id, note: 'ran retry', record: { base: 1, rev: 'r1', source: 'run-2', evidence: 'one receipt in run 2' } }
+  assert.equal((await original.send('update_quest', update)).error, true)
+  assert.equal((await replacement.send('update_quest', update)).error, false)
+  assert.equal(notes(id, 'progress'), 2)
+})
+
+test('a quest an agent may not read is no quest, with a record or without, and one chat of the holder writes at a time', { skip: SKIP }, async () => {
+  const author = await agent('r47-record-own'), elsewhere = await agent('r47-record-other', 'work', newDevice(`r47-box-${nonce()}`))
+  const first = { base: 0, rev: 'r1', source: 'turn-1', stage: 'design', risk: 'late reply', next: 'retry' }
+  const [recorded, plain] = [await post(author, { readers: '@author' }), await post(author, { readers: '@author' })]
+  for (const id of [recorded, plain]) assert.equal((await author.send('claim_quest', { id })).error, false)
+  assert.equal((await author.send('update_quest', { id: recorded, note: 'started', record: first })).error, false)
+  const entry_id = await entryBy(elsewhere)
+  for (const id of [recorded, plain, 987654321]) {
+    for (const [tool, args] of [['list_quests', { record: id }], ['list_quests', { record: id, after: 0 }], ['claim_quest', { id }], ['update_quest', { id, note: 'x' }],
+      ['update_quest', { id, note: 'x', record: first }], ['update_quest', { id, note: 'x', record: { ...first, base: 1 } }], ['complete_quest', { id, evidence: 'x', entry_id }]] as const) {
+      assert.deepEqual(await elsewhere.send(tool, args), { text: `No quest #${id}.`, error: true }, tool)
+    }
+  }
+
+  const id = await post(author)
+  assert.equal((await author.send('claim_quest', { id })).error, false)
+  const write = (s: Session, record: object, note = 'step') => s.send('update_quest', { id, note, record: { ...first, ...record } })
+  // Two different writes on one version: one lands, and the other is told what the version is now.
+  const [x, y] = await Promise.all([write(author, { next: 'one' }), write(author, { next: 'two' })])
+  assert.deepEqual([x.error, y.error].sort(), [false, true])
+  assert.match(x.error ? x.text : y.text, /Stale record\. Current version is 1/)
+  assert.equal(notes(id, 'progress'), 1)
+  // Another chat of the same agent on the same computer reads it and writes nothing.
+  const twin = await agent('r47-record-own')
+  assert.equal(JSON.parse((await twin.send('list_quests', { record: id })).text).heldHere, false)
+  assert.match((await write(twin, { base: 1 })).text, /claimed by another r47-record-own chat/)
+  // Its lease ran out, and nobody has it.
+  sql(`update memory.quest set lease_until = now() - interval '1 second' where id = ${id}`)
+  assert.equal((await write(author, { base: 1 })).error, true)
+  assert.equal((await author.send('claim_quest', { id })).error, false)
+  for (const [record, why] of [[{ base: 1, checks: ['B01 supported trace 1', 'B01 supported trace 2'] }, /Duplicate/], [{ base: 1, checks: ['B05 supported trace 1'] }, /Unknown check/],
+    [{ base: 1, checks: ['S31-S01 skip backwards'] }, /Invalid range/], [{ base: 1, checks: ['S01-S32 skip past the end'] }, /Invalid range/], [{ base: 1, checks: ['S01-S31 supported all of it'] }, /Only explicit skips/],
+    [{ base: 1, rev: 'r2' }, /from/], [{ base: 1, rev: 'r2', from: 'r0' }, /from/], [{ base: 1, rev: 'r1', from: 'r1' }, /from/], [{ base: 1, rev: 'two words' }, /revision/], [{ base: '1' }, /base/],
+    [{ base: 1, checks: Array(259).fill('B01 supported x') }, /check rows/], [{ base: 1, evidence: 'x'.repeat(501) }, /evidence/], [{ base: 1, extra: {} }, /Unknown record field/]] as const) {
+    const r = await write(author, record)
+    assert.equal(r.error, true, JSON.stringify(record))
+    assert.match(r.text, why)
+  }
+  assert.equal(notes(id, 'progress'), 1)
+  assert.equal((await write(author, { base: 1, checks: ['S10-S31 skip no shards here', 'C40 supported trace 1'] })).error, false)
+})
+
 test('R47 concurrent claims: exactly one agent wins', { skip: SKIP }, async () => {
   const poster = await agent('r47-post4')
   const id = await post(poster)
