@@ -29,6 +29,7 @@ import { reopenExpired } from "./quests.ts";
 import { redactText } from "./redact.ts";
 import { exportBlob, exportLine, exportRow, exportRules } from "./redact-sweep.ts";
 import { sha256 } from "./embed.ts";
+import { CO_USE_SESSIONS } from "./core/ranking.ts";
 import { forgetGraph } from "./search.ts";
 import { agentName } from "./service.ts";
 
@@ -45,6 +46,8 @@ const PRIORITIES = new Set(["urgent", "high", "normal", "low"]);
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]+/g;
 const MAX_JSON_BODY = 64 * 1024;
 const DORMANT_CUTOFF = 0.15;
+const MAP_NODES = 6000;
+const MAP_TITLE_CHARS = 300;
 
 async function readJsonObject(req: Request): Promise<Record<string, unknown> | null> {
   const len = Number(req.headers.get("content-length") ?? 0);
@@ -602,6 +605,31 @@ export async function handle(req: Request, path: string, owner: string): Promise
       if (!ID.test(center)) return json({ error: "That isn't an entry id." }, 400);
       const [hit] = await sql`select id from memory.entry where id = ${center}`;
       if (!hit) return json({ error: `No entry ${center}.` }, 404);
+    }
+
+    if (url.searchParams.get("view") === "map") {
+      const forgotten = sql`select f.entry_id from memory.forgotten_entry f where f.owner_id = e.owner_id and f.restored_at is null`;
+      const notForgotten = sql`not exists (${forgotten} and f.entry_id = e.id)`;
+      const rememberedProject = sql`case when not exists (${forgotten} and f.entry_id = e.project) then e.project end`;
+      const [[{ total }], found, rows] = await Promise.all([
+        sql`select count(*)::int as total from memory.entry e where ${notForgotten}`,
+        sql`select e.id, e.title, e.pattern, ${rememberedProject} as project, e.confidence from memory.entry e where ${notForgotten}
+          order by (e.id = ${center}) desc, e.created_at desc nulls last, e.id limit ${MAP_NODES}`,
+        sql`select l.src, l.dst, l.type, coalesce(l.weight, 1) as weight from memory.link l
+          where l.src <> l.dst and (l.type <> 'co_used' or exists (select 1 from memory.co_use c
+            where c.owner_id = l.owner_id and c.src = l.src and c.dst = l.dst and cardinality(c.sessions) >= ${CO_USE_SESSIONS}))
+          order by l.type, l.src, l.dst`,
+      ]);
+      if (center && found[0]?.id !== center) return json({ error: `No entry ${center}.` }, 404);
+      const nodes = found.map((n) => ({ ...n, title: cleanLine(n.title, MAP_TITLE_CHARS) }));
+      const at = new Map(found.map((n, i) => [String(n.id), i])), types: string[] = [], links: number[][] = [];
+      for (const l of rows) {
+        const a = at.get(String(l.src)), b = at.get(String(l.dst));
+        if (a === undefined || b === undefined) continue;
+        if (types.at(-1) !== l.type) types.push(String(l.type));
+        links.push([a, b, types.length - 1, Math.round(Number(l.weight) * 100) / 100]);
+      }
+      return json({ view: "map", center: center || null, total_notes: Number(total ?? nodes.length), nodes, edge_types: types, links });
     }
 
     const links = await sql`select src, dst, type, weight from memory.link order by weight desc nulls last, type, src, dst`;

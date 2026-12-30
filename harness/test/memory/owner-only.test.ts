@@ -92,6 +92,7 @@ const readDoors = (p: Person): [string, string, string, string, unknown?][] => [
   ['messages', 'GET', '/messages/claude', p.device],
   ...['entries', `entries/${p.note}`, 'graph', 'agents', 'devices', 'quests', 'apps', 'usage', 'onboarding', 'messages/needs-human', 'cleanup'].map((x) =>
     [`/me/${x}`, 'GET', `/me/${x}`, p.own] as [string, string, string, string]),
+  ['the graph map', 'GET', '/me/graph?view=map', p.own],
   ['export', 'GET', '/me/export', p.own],
 ]
 /** The ones that write or delete. Only for people who should be refused. */
