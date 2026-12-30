@@ -266,7 +266,7 @@ Static files on the `memory-proxy` Worker, built with Preact and htm vendored as
 | Sign in, sign up, consent | Supabase Auth, `/oauth/*` |
 | Memories | `GET /me/entries?q=&kind=&agent=&device=&project=&context=&state=` |
 | Memory detail | `GET /me/entries/<id>` with artifacts, links, provenance, confidence history. `PATCH`, `POST .../prune`, `POST .../supersede`, `DELETE` |
-| Graph | `GET /me/graph?center=<id>&depth=2`, 300 nodes at most |
+| Graph | `GET /me/graph?view=map`: the title (300 characters at most) and links of every note that isn't forgotten, grouped into topics on the page (`memory/proxy/graph-layout.js`): by project, and by subject for notes filed under no project (`notes-<agent>`). `GET /me/graph?center=<id>&depth=2` is one note's neighborhood, 300 nodes at most |
 | Quests | `GET /me/quests`, `POST /me/quests`, abandon |
 | Agents and devices | `GET /me/agents`, `PATCH /me/agents/<nickname>`, `DELETE /me/devices/<id>` |
 | Connected apps | `GET /me/apps` (OAuth clients and grants), revoke |

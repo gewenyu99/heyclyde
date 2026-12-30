@@ -617,7 +617,7 @@ Deno.test('mobile nav, workspace accessibility, and accurate docs hook claims', 
 
   const graph = (await get('https://heyclyde.me/graph')).html
   assert.ok(graph.includes('aria-current="page"'), 'active workspace nav link marks aria-current="page"')
-  assert.ok(graph.includes('role="group" aria-label="Note neighborhood graph"'), 'graph SVG exposes interactive links with role="group"')
+  assert.ok(graph.includes('role="group" aria-label="Map of your notes by topic"'), 'the graph map is a named group')
   assert.ok(graph.includes('role="status" aria-live="polite"'), 'graph status announces updates politely')
   assert.ok(graph.includes('Connect new agent') && graph.includes('View agents'), 'workspace header exposes Connect new agent and View agents actions')
   assert.ok(graph.includes('/auth/v1/logout?scope=local'), 'browser sign-out uses local scope so MCP sessions stay active')
