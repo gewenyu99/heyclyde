@@ -971,7 +971,7 @@ Deno.test('Round 3: concurrent refreshSession deduplication, shared invite banne
   const appScript = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(appHtml)?.[1] ?? ''
   assert.ok(appHtml.includes('<div id="app-invite-banner" class="is-hidden"></div>'), 'workspace shell renders shared invite banner container')
   assert.ok(appHtml.includes('.gr-chip-btn[data-edge-type]:not(.is-on){text-decoration:line-through}') && !appHtml.includes('.gr-chip-btn:not(.is-on){opacity:.48'), '/graph toggled-off chips drop opacity:.48 and scope line-through to edge buttons')
-  assert.ok(appHtml.includes('.gr-node:focus-visible circle.gr-vis{stroke:var(--cl-ink)') && appHtml.includes('.gr-node:focus-visible circle.gr-hit{stroke:var(--cl-carbon)'), 'graph node focus ring contrasts against decisions blue')
+  assert.ok(appHtml.includes('.gr-map:focus-visible{outline:none;box-shadow:inset 0 0 0 2px var(--cl-carbon)}') && appHtml.includes('.gr-row:focus-visible'), 'the graph map and its rows show keyboard focus')
   assert.ok(appHtml.includes('a.cl-chip--warn') || appHtml.includes('Replaced by'), 'entry view renders superseded chip')
 
   // Helper to run APP_JS with stateful DOM + localStorage + focus tracking
@@ -1176,6 +1176,7 @@ Deno.test('Round 3: concurrent refreshSession deduplication, shared invite banne
 
   // 5. Graph recenter focus + search error outside role="listbox"
   const hGraph = makeHarness('graph', '', {
+    search: '?center=n-1',
     session: { access_token: 'at-1', refresh_token: 'rt-1', user_id: 'u-1', email: 'a@example.com', expires_at: Date.now() + 600_000 },
     fetchImpl: async (url: string) => {
       if (url.includes('/me/entries?q=')) {
@@ -1200,7 +1201,7 @@ Deno.test('Round 3: concurrent refreshSession deduplication, shared invite banne
   assert.equal(hGraph.els['g-results'].innerHTML, '', 'role="listbox" #g-results does not contain role="alert" on error')
   await hGraph.els['g-recenter'].listeners.click[0]()
   await new Promise((r) => setTimeout(r, 25))
-  assert.equal(hGraph.getActive(), hGraph.els['g-ins-title'], 'graph recenter moves focus to #g-ins-title')
+  assert.equal(hGraph.getActive(), hGraph.els['g-ins-title'], 'Zoom to note moves focus to #g-ins-title')
 
   // 6. Sign-in #pw-form sets aria-invalid + aria-describedby="sign-msg" on #s-email and clears on input
   const hSign = makeHarness('entries', '', {
