@@ -557,6 +557,10 @@ class Problem extends Error {
     super(message);
   }
 }
+/** Who gave the owner's answer. The page at /me leaves it out. A chat card (approvals.ts) names itself, and `claim` uses up its receipt inside
+ * the transaction that makes the change, before anything is looked at. Both happen, or neither. */
+export type By = { actor: string; app?: string; claim?: () => Promise<void> };
+const PAGE: By = { actor: "admin" };
 const stale = () => new Problem(409, "stale_job_state: this changed since you looked at it. Look again, then confirm.");
 const json = (body: unknown, code = 200) => Response.json(body, { status: code });
 
@@ -599,16 +603,23 @@ export async function handle(req: Request, path: string, owner: string): Promise
     }
     return json({ error: "No such endpoint." }, 404);
   } catch (e) {
-    if (e instanceof Problem) return json({ error: e.message, ...e.more }, e.status);
-    if (e instanceof Refused) return json({ error: e.message }, e.message === BUSY ? 409 : e.message.startsWith("Not found") ? 404 : 400);
-    if (e instanceof Unreadable) {
-      const lost = e.batches.filter((b) => b.fault !== "storage");
-      return lost.length
-        ? json({ error: `${lost.length} archived ${lost.length === 1 ? "batch" : "batches"} can't be read, so nobody can say what is in ${lost.length === 1 ? "it" : "them"}: ${lost.map((b) => b.sha256).join(", ")}.`, failed_batches: e.batches }, 409)
-        : json({ error: "File storage isn't answering, so the archive can't be read. Try again in a few minutes.", failed_batches: e.batches }, 503);
-    }
-    throw e;
+    const said = answerOf(e);
+    if (!said) throw e;
+    return json({ error: said.error, ...said.more }, said.status);
   }
+}
+
+/** What the owner is told when a step was refused, or null for an error that is nobody's answer. */
+export function answerOf(e: unknown): { status: number; error: string; more: Row } | null {
+  if (e instanceof Problem) return { status: e.status, error: e.message, more: e.more };
+  if (e instanceof Refused) return { status: e.message === BUSY ? 409 : e.message.startsWith("Not found") ? 404 : 400, error: e.message, more: {} };
+  if (e instanceof Unreadable) {
+    const lost = e.batches.filter((b) => b.fault !== "storage");
+    return lost.length
+      ? { status: 409, error: `${lost.length} archived ${lost.length === 1 ? "batch" : "batches"} can't be read, so nobody can say what is in ${lost.length === 1 ? "it" : "them"}: ${lost.map((b) => b.sha256).join(", ")}.`, more: { failed_batches: e.batches } }
+      : { status: 503, error: "File storage isn't answering, so the archive can't be read. Try again in a few minutes.", more: { failed_batches: e.batches } };
+  }
+  return null;
 }
 
 async function body(req: Request): Promise<Row> {
@@ -624,7 +635,7 @@ async function body(req: Request): Promise<Row> {
   throw new Problem(400, "Body must be a JSON object.");
 }
 
-const listMasks = (owner: string) =>
+export const listMasks = (owner: string) =>
   asTenant(owner, async () => ({
     masks: await sql`select m.id, m.entry_id, e.title, m.fields, m.spans, m.applied_by, m.reason_code, m.created_at from memory.amnestic_mask m
       left join memory.entry e on e.owner_id = m.owner_id and e.id = m.entry_id
@@ -650,10 +661,11 @@ const revert = (owner: string, id: string) =>
     return { reverted: id };
   });
 
-const audit = (action: string, target: string, after: Row) =>
-  sql`insert into memory.admin_audit (action, target, before, after) values (${action}, ${target}, null, ${sql.json(after)})`;
+const audit = (action: string, target: string, after: Row, by = PAGE) =>
+  sql`insert into memory.admin_audit (action, target, before, after, actor)
+    values (${action}, ${target}, null, ${sql.json(by.app ? { ...after, app: by.app } : after)}, ${by.actor})`;
 
-const listForgotten = (owner: string) =>
+export const listForgotten = (owner: string) =>
   asTenant(owner, async () => ({
     groups: await sql`select f.forget_group_id as id, min(f.forgotten_at) as forgotten_at, min(f.actor) as requested_by, min(f.reason_code) as reason_code,
         jsonb_agg(jsonb_build_object('id', f.entry_id, 'title', e.title) order by f.entry_id) as entries
@@ -671,7 +683,7 @@ const restore = (owner: string, group: string) =>
     return { restored: back.map((r) => r.entry_id) };
   });
 
-const listRequests = (owner: string) =>
+export const listRequests = (owner: string) =>
   asTenant(owner, async () => ({
     requests: await sql`select request_id as id, 'forget' as kind, null as mode, state, entry_count as notes, reason_code, requested_by, created_at, expires_at, finished_at
         from memory.cleanup_request where owner_id = memory.owner_default()
@@ -699,7 +711,7 @@ const askOf = (r: Row) => ({ kind: r.kind, mode: r.mode, spans: (r.spans_temp?.s
 
 /** A request as the owner sees it. While it waits, the chain and its hash are worked out from the notes as they are now, so confirming that
  * hash confirms what was on the page. */
-async function view(owner: string, id: string): Promise<Row> {
+export async function view(owner: string, id: string): Promise<Row> {
   const now = await asTenant(owner, () => find(id));
   if (now.state !== "pending_confirmation" || expired(now)) return { ...base(now), entries: [] };
   return await withArchive(owner, async (raw, files) => {
@@ -829,12 +841,14 @@ async function ask(owner: string, b: Row): Promise<Row> {
   return await view(owner, id);
 }
 
-const cancel = (owner: string, id: string) =>
+export const cancel = (owner: string, id: string, by = PAGE, expected: string | null = null) =>
   asTenant(owner, async () => {
+    await by.claim?.();
     const r = await find(id, true);
+    if (expected !== null && r.chain_hash !== expected) throw stale();
     if (r.state !== "pending_confirmation") throw new Problem(409, `stale_job_state: this is ${r.state}, so it can't be canceled.`);
     await end(r);
-    await audit(`${r.kind}_cancel`, `${r.kind}:${id}`, {});
+    await audit(`${r.kind}_cancel`, `${r.kind}:${id}`, {}, by);
     return { id, state: "canceled" };
   });
 /** Cancels a waiting request and drops what it named. */
@@ -867,7 +881,7 @@ const faultsOf = async (owner: string, batches: Batch[]) =>
     ? batches.map((x) => ({ sha256: x.sha256, fault: "storage" })) : faultsIn(await readBatches(owner, batches));
 
 /** The batches that can't be read, for the owner's page: they stop every forget and redact, whether one is waiting or not. */
-const unreadable = async (owner: string) => ({ failed_batches: await faultsOf(owner, await asTenant(owner, () => listBatches(sql))) });
+export const unreadable = async (owner: string) => ({ failed_batches: await faultsOf(owner, await asTenant(owner, () => listBatches(sql))) });
 
 /** Gives up archived batches nobody can read, which then go for good with whatever they held. Until then they stop every forget and redact, so
  * this needs no request. Each is read once more first: one that reads, or that Storage only won't give right now, stays. */

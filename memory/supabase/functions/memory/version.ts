@@ -13,7 +13,7 @@
 // current version, no two versions share a hash, and no entry that main already has changed. After a bump, add an entry
 // with the hash the failing test prints. deploy.sh runs that guard before it deploys.
 export const CLIENT_VERSION = "20261230.5";
-export const SERVER_VERSION = "20261229.2";
+export const SERVER_VERSION = "20261230.1";
 
 /** Every client version that was released, oldest first, with the day it was. A client is expired only when it is behind
  * a version released more than the cutoff ago, so a new release can never expire a client on the day it ships.
@@ -79,6 +79,7 @@ export const CLIENT_SURFACE_HASHES: Record<string, string> = {
 
 /** SHA-256 of the MCP tools and server instructions at each server version. Entries are never edited or removed. */
 export const SERVER_SURFACE_HASHES: Record<string, string> = {
+  "20261230.1": "9e05d11f79c4a295942d39ffb8ffdea859d76191800be57528554a40a7d27e26",
   "20261229.2": "22c830e2db341a55153d25610c470a4796dfcc3300ba36506f11f6dec294ce6e",
   "20261229.1": "614fa6bc4607e3a790ce6a117dbf610f95f7d84ee40fbb95b3b27537f534fc8e",
   "20261228.2": "01644a69cb3e0dc19bc0a6dfae8e5e4d8c139589f0883ba7f92ba911f9d7bcb5",

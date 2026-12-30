@@ -309,7 +309,7 @@ export function renderEntry(row: Row, links: Row[], blobs: Row[] = [], ownerLabe
     out.push("", `Evidence (${who}): “${row.evidence}”`);
   }
   out.push("", `Source: ${row.source_title} ${row.source_uri ?? ""}`.trimEnd());
-  if (row.superseded_by) out.push(`Replaced by: ${row.superseded_by}`);
+  if (row.superseded_by) out.push(`Replaced by: ${row.superseded_title ? `${row.superseded_title} (${row.superseded_by})` : row.superseded_by}`);
   if (links.length) out.push("", "Links:", ...links.map((l) => `- ${l.dir} ${l.type} ${l.other}: ${l.title}`));
   if (blobs.length && row.sensitivity === "private") {
     out.push("", `Blobs: ${blobs.length}, private. Ask ${ownerLabel}.`);

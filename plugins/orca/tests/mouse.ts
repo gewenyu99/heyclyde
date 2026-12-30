@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Owner } from "../core/owner.ts";
 import type { Quest } from "../core/wall.ts";
 import { desk } from "../worker.ts";
 import { fakeClyde, fakeOrca, onlyJson, tempDir, tempHome } from "./fakes.ts";
@@ -29,9 +30,11 @@ function checkout(slug: string) {
   writeFileSync(join(git, "config"), `[remote "origin"]\n\turl = https://github.com/${slug}.git\n`);
 }
 
-export async function openWall(page = join(dirname(fileURLToPath(import.meta.url)), "../page")) {
+/** With a `policy`, the page is held to that Content-Security-Policy. */
+export async function openWall(page = join(dirname(fileURLToPath(import.meta.url)), "../page"), policy = "") {
   const out = build(page), proc = spawn(chrome!, ["--headless", "--remote-debugging-port=0", "--hide-scrollbars", "--allow-file-access-from-files", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
-  writeFileSync(join(out, "wall.html"), readFileSync(join(page, "index.html"), "utf8").replace('<script type="module" src="desk.ts"></script>', `<script>${BRIDGE}</script><script src="desk.js"></script>`));
+  writeFileSync(join(out, "wall.html"), readFileSync(join(page, "index.html"), "utf8").replace('<script type="module" src="desk.ts"></script>', `<script>${BRIDGE}</script><script src="desk.js"></script>`)
+    .replace(/<head>/i, (m) => (policy ? `${m}<meta http-equiv="Content-Security-Policy" content="${policy}">` : m)));
   const url = await new Promise<string>((ok, no) => {
     let said = "";
     proc.stderr!.on("data", (d) => (said += d, /ws:\/\/\S+/.test(said) && ok(/ws:\/\/\S+/.exec(said)![0])));
@@ -50,9 +53,13 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
     return result.value;
   };
   let busy = 0;
+  const errors: string[] = [];
   socket.onmessage = async ({ data }) => {
     const m = JSON.parse(String(data));
     if (m.id) return answers.get(m.id)?.(m), void answers.delete(m.id);
+    if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text);
+    if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") errors.push(m.params.args.map((x: any) => x.value ?? x.description).join(" "));
+    if (m.method === "Log.entryAdded" && m.params.entry.level === "error") errors.push(m.params.entry.text);
     if (m.method !== "Runtime.bindingCalled") return;
     const [n, name, input] = JSON.parse(m.params.payload);
     busy++;
@@ -65,7 +72,7 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
   const clone = (slug: string) => new Promise<void>((ok, no) => void clones.set(slug, (error) => (error ? no(new Error(error)) : (checkout(slug), ok()))));
   const { targetId } = await send("Target.createTarget", { url: "about:blank" });
   sessionId = (await send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
-  await send("Page.enable"), await send("Runtime.enable"), await send("Runtime.addBinding", { name: "toWorker" });
+  await send("Page.enable"), await send("Runtime.enable"), await send("Log.enable"), await send("Runtime.addBinding", { name: "toWorker" });
 
   /** Waits until the page and the worker have nothing left to say to each other. */
   const settle = async () => {
@@ -92,10 +99,10 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
   };
   return {
     /** A new board, drawn at this size. */
-    async show(quests: Quest[], { repos = ["acme/kettle", "acme/toaster"], width = 1512, height = 982, orca = fakeOrca(), home = tempHome(), stored = {} as Record<string, any> } = {}) {
+    async show(quests: Quest[], { repos = ["acme/kettle", "acme/toaster"], width = 1512, height = 982, orca = fakeOrca(), home = tempHome(), stored = {} as Record<string, any>, owner = undefined as Owner | undefined } = {}) {
       computer(repos);
       const clyde = fakeClyde(quests), host = { storage: { get: async (k: string) => structuredClone(stored[k] ?? null), set: async (k: string, v: unknown) => void (stored[k] = structuredClone(v)), delete: async (k: string) => void delete stored[k] }, host: { call: async () => {} }, panels: { post: () => {} } };
-      worker = desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, clone }) as typeof worker;
+      worker = desk(host as any, { clyde: clyde.clyde, orca: orca.orca, home, clone, ...(owner ? { owner } : {}) }) as typeof worker;
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
       await go("wall.html", ".wall [data-bin]");
       return clyde;
@@ -136,6 +143,8 @@ export async function openWall(page = join(dirname(fileURLToPath(import.meta.url
     /** What went wrong, only when the person can see it. */
     says: (): Promise<string> => js(`(() => { const e = document.querySelector('[role=status]'), b = e.getBoundingClientRect(); return b.height && b.top >= 0 && b.bottom <= innerHeight ? e.innerText : ""; })()`),
     broke: (): Promise<string[]> => js("broke"),
+    /** Every error the browser itself wrote down since the wall opened: exceptions, console.error and what a policy refused. */
+    errors,
     picture: async (file: string) => writeFileSync(file, Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64")),
     close: () => (proc.removeAllListeners("exit"), socket.close(), proc.kill()),
   };

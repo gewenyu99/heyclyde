@@ -6,7 +6,7 @@ import { decodeBase64, encodeBase64 } from "jsr:@std/encoding@1/base64";
 import * as store from "./blobs.ts";
 import { budget, OverBudget } from "./budget.ts";
 import { config } from "./config.ts";
-import { afterCommit, asTenant, currentOwner, forgetSecret, later, root, type Row, type Sql, sql } from "./db.ts";
+import { afterCommit, asTenant, currentOwner, forgetSecret, later, root, type Row, type Sql, sql, wen } from "./db.ts";
 import { TABLES } from "./export.ts";
 import { contentSha, entryText, sha256, syncEmbeddings } from "./embed.ts";
 import { forgetParamSet, type Params, ParamError, paramSet, resolveParams } from "./params.ts";
@@ -1171,6 +1171,16 @@ async function fillKinds(tx: Sql, rows: Row[]) {
   for (const r of rows) r.kind ??= store.kindOf(types.get(r.sha256) ?? "application/octet-stream", String(r.name ?? ""));
 }
 
+/** These grants without the ones a yes wrote that isn't a yes here any more, or no longer for that note. The requests are in by now, and one
+ * that was here already kept its answer: a yes the person took back since the backup stays taken back. */
+async function stillGranted(tx: Sql, rows: Row[]): Promise<Row[]> {
+  const ids = [...new Set(rows.filter((r) => r.access_request_id).map((r) => String(r.access_request_id)))];
+  if (!ids.length) return rows;
+  const main = await wen(), yes = new Map((await tx`select owner_id::text as owner, id::text as id, granted from memory.access_request where id = any(${ids}::uuid[]) and state = 'yes' order by id for share`)
+    .map((r) => [`${r.owner}:${r.id}`, new Set(r.granted as string[])]));
+  return rows.filter((r) => !r.access_request_id || yes.get(`${r.owner_id ?? main}:${r.access_request_id}`)?.has(String(r.entry_id)));
+}
+
 /** Load rows in /export's NDJSON shape, {table, row} per line, in one transaction. A row whose key is taken is skipped,
  * so a chunk sent twice lands once. bytea comes as {base64}. Restores a backup without database credentials.
  * The export walks a live database table by table, so a row can name one written after its table went out. Such a row can't
@@ -1215,7 +1225,7 @@ async function importRows(req: Request) {
     // What the owner erased or scrubbed since this backup stays out, so its tombstones load first.
     const guard = new RestoreGuard(tx, from);
     for (const [table, all] of groups) {
-      const rows = await guard.filter(table, all);
+      let rows = await guard.filter(table, all);
       if (!rows.length) {
         counts[table] ??= 0;
         continue;
@@ -1226,6 +1236,11 @@ async function importRows(req: Request) {
       }
       if (table === "blob") for (const r of rows.sort((a, b) => String(a.sha256) < String(b.sha256) ? -1 : 1)) await placeImportedBlob(tx, r);
       if (table === "entry_blob") await fillKinds(tx, rows);
+      if (table === "entry_grant") {
+        const kept = await stillGranted(tx, rows);
+        if (kept.length < rows.length) skipped[table] = (skipped[table] ?? 0) + rows.length - kept.length;
+        rows = kept;
+      }
       for (let i = 0; i < rows.length; i += 500) {
         const chunk = rows.slice(i, i + 500);
         const write = (some: Row[]) => tx.savepoint((sp) => importInto(sp, table, some, fresh));

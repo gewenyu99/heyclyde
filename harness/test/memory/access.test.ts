@@ -84,7 +84,9 @@ test('a note with no readers is open to every agent, as before, and says so', { 
   const { author, other } = await trio()
   const m = marker()
   const w = ok(await author.send('remember', note(`${m} open note`, { body: `${m} everyone may read this.` })))
-  assert.equal(lastLine(w), 'Visible to: all your agents.')
+  // Saved by an agent registered for work, with nothing said of who it's for, so it is for work.
+  assert.equal(lastLine(w), 'Visible to: your work agents, and those registered for both.')
+  assert.equal(lastLine(ok(await author.send('remember', note(`${m} for all`, { context: 'general' })))), 'Visible to: all your agents.')
   const id = idOf(w)
   assert.equal(sql(`select readers from memory.entry where id = '${id}'`)[0].readers, null)
   assert.match(ok(await other.send('recall', { query: m })), new RegExp(id))

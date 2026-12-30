@@ -1,12 +1,13 @@
 // Access groups: which of the person's agents may read a note or a quest. An item is open to all of them while its readers
 // is null. A readers value names a group (members are selectors: core/access.ts) or @author. The rule itself is entryReadable,
 // questReadable and their SQL (permissions.ts); this file works out what is granted to the caller, and runs the access_group
-// tool, which only proposes. The person decides, signed in to their own account (access-owner.ts): no agent accepts a group,
+// tool, which only proposes and asks. The person decides, signed in to their own account (access-owner.ts): no agent accepts a group,
 // applies one or reads through one that is still a proposal.
 import { type Row, type Sql, sql } from "./db.ts";
+import * as asks from "./access-asks.ts";
 import { AUTHOR_ONLY, GROUP_RE, MAX_TAGS, parseMembers, TAG_RE } from "./core/access.ts";
 import { type CeilingProfile, SHARED_UNREGISTERED_NAME, sharedUnregisteredScope } from "./core/binding.ts";
-import type { AgentScope } from "./permissions.ts";
+import { type AgentScope, canReadEntry } from "./permissions.ts";
 import { redactText } from "./redact.ts";
 import { Refused } from "./core/write-rules.ts";
 
@@ -106,6 +107,16 @@ export async function visibleLine(db: Sql, readers: string | null, writer: Calle
   return `Visible to: the agents in access group ${readers}${mine ? "" : ". You aren't in it, so you can't read this back"}.`;
 }
 
+/** Who an open note reaches: everyone, unless it was saved for one part of the person's life or one computer. It says so too when the writer is
+ * outside that itself, as when an agent registered for work saves something personal. */
+async function openLine(db: Sql, id: string, scope: AgentScope): Promise<string> {
+  const [e] = await db`select id, readers, category, context, transferability, project_slug, access_project, computer, pattern, scope from memory.entry_agent_live where id = ${id}`;
+  if (!e || e.transferability === "general") return "Visible to: all your agents.";
+  const realm = e.context === "general" ? null : e.context === "home" || e.context === "personal" ? "home and personal" : String(e.context);
+  const who = e.transferability === "computer" ? `your ${realm ? `${realm} ` : ""}agents on ${e.computer}` : realm ? `your ${realm} agents, and those registered for both` : "all your agents";
+  return `Visible to: ${who}${e.transferability === "project" ? ", but not agents kept to other projects" : ""}.${canReadEntry(scope, e) ? "" : " You aren't one of them, so you can't read this back."}`;
+}
+
 /** What a remember or post_quest asked for in readers and audience: the readers value to store (undefined when none was
  * asked for, so a replacement keeps the old note's), and whether the agent asked and still waits on the person. A topic never
  * picks a group: "ask" keeps the item to its writer until the person decides. */
@@ -129,14 +140,14 @@ export async function resolveReaders(db: Sql, raw: unknown, audienceRaw: unknown
 
 /** The lines after a remember or post_quest reply: what to ask the person, then who can read it. */
 export async function readersNote(db: Sql, r: { readers: string | null; asked: boolean; audience?: string },
-  writer: Caller, item: { entry?: string; quest?: number }) {
+  writer: Caller, item: { entry?: string; quest?: number }, scope: AgentScope = null) {
   const lines: string[] = [];
   if (r.asked) {
     lines.push(`Ask the person who should read notes about ${r.audience}, and propose a grouping: access_group ` +
       `{action: "propose", name, members, topic_tags: ["${r.audience}"], reason} gives you the question to put to them. ` +
       `Only they can confirm it and open ${item.entry ? `entry ${item.entry}` : `quest #${item.quest}`} to it, signed in to their own Clyde account at ${ACCESS_PAGE}`);
   }
-  lines.push(await visibleLine(db, r.readers, writer, r.asked));
+  lines.push(r.readers === null && item.entry ? await openLine(db, item.entry, scope) : await visibleLine(db, r.readers, writer, r.asked));
   return lines.join("\n");
 }
 
@@ -154,15 +165,24 @@ function groupName(raw: unknown): string {
   return name;
 }
 
-/** access_group {action: list | propose}. */
-export async function accessGroup(who: Caller, args: Record<string, unknown>): Promise<string> {
+/** What asking for access needs besides: whether the caller is a registered agent, and how a question reaches the chat (access-asks.ts). */
+export type Asking = { registered: boolean; quarantined: boolean; chat: Parameters<typeof asks.requestAccess>[2] };
+
+/** access_group {action: list | propose | request_access | request_join}. */
+export async function accessGroup(who: Caller, args: Record<string, unknown>, asking: Asking): Promise<string> {
   const action = s(args.action).trim().toLowerCase();
   if (action === "list") return await list(sql, who);
   if (action === "propose") return await propose(sql, who, args);
+  const asker = { name: who.name, principal: who.principal, known: asking.registered && !who.anonymous, quarantined: asking.quarantined };
+  if (action === "request_access") return await asks.requestAccess(asker, args, asking.chat);
+  if (action === "request_join") {
+    const [me] = await sql`with ${callerSql(sql, who.principal)} select selectors from me`;
+    return await asks.requestJoin(asker, args, { selectors: me.selectors });
+  }
   if (action === "accept" || action === "apply") {
     throw new Refused(`Only the person can ${action} an access group, signed in to their own Clyde account. Nothing changed.`);
   }
-  throw new Refused("action must be list or propose.");
+  throw new Refused("action must be list, propose, request_access or request_join.");
 }
 
 /** The confirmed groups the caller is in and the proposals it made, by name. Who else is in one, and what it's about, is the
@@ -203,7 +223,8 @@ async function propose(db: Sql, who: Caller, args: Record<string, unknown>) {
     const [same] = who.anonymous ? [] : await db`select 1 from memory.access_group where owner_id = memory.owner_default() and name = ${name}
       and deleted_at is null and decided_by = 'proposed' and created_by = ${who.name} and created_principal = ${who.principal}
       and members = ${db.json(members)} and topic_tags = ${topics}::text[] and reason = ${reason}`;
-    if (!same) throw new Refused(`Access group ${name} is taken: the person decided it, or another agent proposed it. Propose another name.`);
+    if (!same) throw new Refused(`Access group ${name} is taken: the person decided it, or another agent proposed it. Propose another name.` +
+      ((await group(db, name))?.decided_by === "human" ? ' To ask for members to be added to a confirmed group, use action "request_join".' : ""));
   } else await audit(db, `agent:${who.name}@${who.principal}`, "group", String(row.id), "propose", null,
     { name, members, topic_tags: topics, decided_by: "proposed", revocation_epoch: Number(row.revocation_epoch) }, reason);
   const what = topics.length ? `notes and quests about ${topics.join(", ")}` : "some notes and quests";

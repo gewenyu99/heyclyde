@@ -23,7 +23,7 @@ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca plugins/orca/c
 ## Where Clyde shows up in Orca
 
 - **The status bar** says the one thing that needs you most, like "Clyde: 1 waits for you". Click it for the wall. It reads the board every 5 minutes, and along with the wall while that's open.
-- **The wall** opens as a tab beside the bot's chat, or in a place of its own while Clyde isn't a bot. Switch between **Wall** and **Bots** at the top of the tab. On Bots, press what waits on you, or a bot's name, to open its Home and answer.
+- **The wall** opens as a tab beside the bot's chat, or in a place of its own while Clyde isn't a bot. Switch between **Wall**, **Bots** and **Approvals** at the top of the tab. On Bots, press what waits on you, or a bot's name, to open its Home and answer.
 - **The command palette** has "Clyde: open the wall" and "Clyde: talk to Clyde".
 - **Themes.** "Clyde paper" and "Clyde night" color Orca and its terminals like the desk. Pick them in Orca's Settings.
 
@@ -63,6 +63,18 @@ Two quests from the pile run at once. One that waits for you frees its place, up
 | STOPPED EARLY | The chat let go before it was done, its claim ran out, or you put it back. While its chat is still open, **Carry on** on the note or the sheet gives the quest back to that chat, with its workspace and your comments. Other answers wait until the chat has claimed it again. |
 | DIDN'T START | Ten minutes went by without a claim. |
 | COULDN'T CONFIRM | Orca's answer was lost and no chat was found. Look in Orca before you start another. |
+
+## Approvals
+
+Some things only you may decide: locked notes an agent asks to read, computers or apps to add to an access group, a new group, and notes or words an agent wants to forget or erase. The **Approvals** tab lists them, with a yes and a no for each. Its label says how many wait. Rejecting a new group and a permanent erase ask a second time.
+
+A yes to a locked note lets in every agent on the computer that asked, since Clyde can't tell the agents on one computer apart. **Opened access** lists what you opened, and **Take back** locks it again on the next read. After a no, that computer isn't asked about again for that note.
+
+**Yes in the chat** is off until you turn it on, with one press here or on heyclyde.me/access. While it is off, your agents hear nothing about locked notes. Once it is on, an agent whose search matches a locked note hears that something is locked, and one of your bots that asks for a single note can ask you right in its chat, on your phone too, with a Yes and a No. It works for bots with Clyde's own connection (`./desk bots setup`) whose agent can show the question. Claude Code and Codex chats in Orca can, in full access too. A chat that may only read shows no question, and neither does either app run by itself with nobody there, so the request waits on this tab. Skipping or closing the question answers nothing. After a Yes, Clyde's own card in the chat names the note, the computer and where to take it back. An answer in a chat comes in on this computer's own connection, so it isn't proof that it was you, as a signed-in answer here is. Each title shown to a chat and each Yes there is listed under Opened access, and a desktop notice tells you of it, also before you sign in here. The notice doesn't say which note. While the switch is off, Clyde doesn't look for notices. Turned on from your phone, it notices within about five minutes, or as soon as you open this tab or a bot asks.
+
+Everything on this tab takes your own sign-in, never this computer's Clyde token: write your Clyde email, copy the link from the email Clyde sends, and paste it. Copy it without opening it, since it works once. The sign-in stays in the plugin's memory and is never written to disk, so you sign in again after Orca restarts. **Sign out** ends it sooner. The bot can't answer these for you.
+
+The tab works only in an installed plugin. While Clyde runs from a development folder, or a development copy sits beside the installed one, it is off. Answer at `heyclyde.me/access` and `heyclyde.me/cleanup` instead.
 
 ## Sheets
 

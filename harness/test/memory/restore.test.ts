@@ -14,8 +14,9 @@ import { test } from 'node:test'
 import { gzipSync } from 'node:zlib'
 import { repoRoot } from '../../src/config.ts'
 import { request } from '../../src/request.ts'
-import { bearer, sha256 } from './bed.ts'
+import { bearer, idOf, sha256 } from './bed.ts'
 import { tableCounts } from './billing.ts'
+import { bedOf, newOwner } from './cleanup-bed.ts'
 import { exec, SKIP, sql, startStorageBed, type RealMemory } from './server.ts'
 import { GLOBAL_TABLES, NOT_EXPORTED, OWNED_TABLES, seedEveryTable, WEN_ID } from './tenants.ts'
 
@@ -173,6 +174,69 @@ test('a full export restores into an empty database with every table\'s rows the
     assert.deepEqual(await late('late'), [200, { imported: { entry: 1, link: 1 }, withheld: 1 }])
     exec(`delete from memory.redact_tombstone where owner_id = '${entry.row.owner_id}';`)
     assert.deepEqual(await late('later'), [200, { imported: { entry: 1, link: 1 }, skipped: { link: 1 } }])
+  } finally {
+    await second.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('after a restore, a note opened by a yes is still listed, and one press takes it back', { skip: SKIP }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clyde-restore-')), word = 'leaves at seven'
+  let backup = '', id = '', no = '', refused = '', first = await startStorageBed(), o: ReturnType<typeof newOwner>
+  const devices = ['desk', 'lap'].map((name) => ({ name, token: `tok-${randomBytes(16).toString('hex')}` }))
+  const on = async (memory: RealMemory, i: number) => bedOf(memory).open({ id: o.id, token: devices[i].token }, { client: `${devices[i].name}-app`, name: `${devices[i].name}-agent` })
+  const log = async (memory: RealMemory) => (await bedOf(memory).me(o, 'GET', '/me/access/groups')).data
+  try {
+    o = newOwner('restored')
+    exec(devices.map((d) => `insert into memory.device (name, token_sha256, owner_id) values ('${d.name}', '${sha256(d.token)}', '${o.id}');`).join('') +
+      `insert into memory.access_group (owner_id, name, members, decided_by, created_by) values ('${o.id}', 'coaches', '["principal:desk"]', 'human', 'seed');
+      insert into memory.account_access_setting (owner_id, in_chat_yes_enabled) values ('${o.id}', true);`)
+    const writer = await on(first, 0), reader = await on(first, 1), me = bedOf(first).me
+    const save = async (title: string, body: string) => idOf((await writer.send('remember', { pattern: 'observations', title, body, evidence: 'Tier 3 made it.', readers: 'coaches' })).text)
+    const ask = async (x: string) => {
+      const ref = /ref: "([0-9a-f-]{36})"/.exec(JSON.parse((await reader.send('get_entry', { id: x })).raw).result.content.map((c: { text: string }) => c.text).join('\n'))![1]
+      await reader.send('access_group', { action: 'request_access', ref, reason: 'To plan the trip.' })
+      return (await me(o, 'GET', '/me/access/groups')).data.access_requests[0]
+    }
+    id = await save('Harbor timetable', `The ferry ${word}.`), no = await save('Pier keys', 'Under the mat.')
+    const yes = await ask(id)
+    assert.equal((await me(o, 'POST', `/me/access/requests/${yes.id}/approve`, { expected_version: yes.version })).status, 200)
+    const not = await ask(no)
+    refused = not.id
+    assert.equal((await me(o, 'POST', `/me/access/requests/${refused}/reject`, { expected_version: not.version })).status, 200)
+    assert.ok((await reader.send('get_entry', { id })).text.includes(word))
+    const own = (await bedOf(first).exported(o)).rows
+    assert.deepEqual([own.access_request?.length, own.access_denial?.length, own.account_access_setting], [2, 1, undefined], "the person's own export has them too")
+    const out = await exported(first, first.adminToken)
+    assert.equal(out.code, 0, out.err)
+    assert.ok(!out.out.includes('account_access_setting'))
+    backup = out.out
+  } finally {
+    await first.close()
+  }
+  const second = await startStorageBed()
+  try {
+    empty()
+    const plain = join(dir, 'memory.ndjson.gz'), file = `${plain}.enc`
+    writeFileSync(plain, gzipSync(backup))
+    assert.equal((await run('openssl', ['enc', '-aes-256-cbc', '-pbkdf2', '-iter', '600000', '-salt', '-pass', 'env:KEY', '-in', plain, '-out', file], { KEY: 'drill' })).code, 0)
+    const back = await run('python3', [script('restore.py'), file, '--to', second.url], { MEMORY_ADMIN_TOKEN: second.adminToken, MEMORY_BACKUP_KEY: 'drill' })
+    assert.equal(back.code, 0, `${back.err}\n${second.log!().slice(-3000)}`)
+
+    const reader = await on(second, 1), p = await log(second)
+    assert.ok((await reader.send('get_entry', { id })).text.includes(word), 'still open')
+    assert.equal(p.in_chat_yes, false, 'and answering in the chat is off again')
+    const row = p.access_log.find((l: { state: string }) => l.state === 'yes')
+    assert.deepEqual([row.notes, row.principal, p.access_log.length], [[{ title: 'Harbor timetable' }], 'lap', 2])
+    assert.ok(!(await reader.send('get_entry', { id: no })).raw.includes('is locked'), 'the no is remembered')
+    assert.equal((await bedOf(second).me(o!, 'POST', `/me/access/requests/${row.id}/revoke`, { expected_version: row.version })).status, 200)
+    assert.ok(!(await reader.send('get_entry', { id })).text.includes(word), 'locked on the next read')
+    assert.deepEqual(sql(`select source from memory.entry_grant where owner_id = '${o!.id}' and source like 'principal:%'`), [])
+    // The same backup again, over the store as it is now: what was taken back since stays taken back.
+    const over = await run('python3', [script('restore.py'), file, '--to', second.url], { MEMORY_ADMIN_TOKEN: second.adminToken, MEMORY_BACKUP_KEY: 'drill' })
+    assert.equal(over.code, 0, `${over.err}\n${second.log!().slice(-3000)}`)
+    assert.ok(!(await reader.send('get_entry', { id })).text.includes(word), 'still locked')
+    assert.equal((await log(second)).access_log.find((l: { id: string }) => l.id === row.id).state, 'taken_back')
   } finally {
     await second.close()
     rmSync(dir, { recursive: true, force: true })

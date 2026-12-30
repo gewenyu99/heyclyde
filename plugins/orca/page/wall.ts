@@ -3,6 +3,7 @@ import { agentFor, startsHere, bare, claimVersion, type Bin, Board, missingFor, 
 import { needText } from "../core/need.ts";
 import { type Answer, visible } from "../core/sheet.ts";
 import type { BotsData, WallData } from "../core/views.ts";
+import { approvalsView } from "./approvals.ts";
 import { botsNews, drawBots } from "./bots.ts";
 import { basket, spikeFoot, spikeTip } from "./doodles.ts";
 import { ask, clock, day, face, h, svg } from "./dom.ts";
@@ -22,14 +23,25 @@ const START_MS = 120_000;
 const BOTS_MS = 60_000;
 
 export function showWall(root: HTMLElement): () => void {
-  let activeTab: "wall" | "bots" = new URLSearchParams(location.search).get("view") === "bots" ? "bots" : "wall";
+  type Tab = "wall" | "bots" | "approvals";
+  const asked = new URLSearchParams(location.search).get("view");
+  let activeTab: Tab = asked === "bots" || asked === "approvals" ? asked : "wall";
   let viewGen = 0, botsReq = 0, botsData: BotsData | null = null, botsAt = 0, botsError = "";
-  const age = h("span", { class: "age" }), says = h("div", { class: "told", role: "status" }), body = h("div", { class: activeTab === "bots" ? "bots" : "wall" });
+  const age = h("span", { class: "age" }), says = h("div", { class: "told", role: "status" }), body = h("div", { class: activeTab });
   const news = h("div", { class: "news" }), talk = h("button", { class: "lift", hidden: true, onclick: () => (board.value?.bot ? act("bot.chat", {})() : makeBot()) });
   const wallTab = h("button", { role: "tab", "data-view": "wall", "aria-selected": String(activeTab === "wall"), onclick: () => switchTab("wall") }, "Wall");
   const botsTab = h("button", { role: "tab", "data-view": "bots", "aria-selected": String(activeTab === "bots"), onclick: () => switchTab("bots") }, "Bots");
-  const tabs = h("nav", { class: "tabs", role: "tablist", "aria-label": "Clyde views" }, wallTab, botsTab);
+  const yesTab = h("button", { role: "tab", "data-view": "approvals", "aria-selected": String(activeTab === "approvals"), onclick: () => switchTab("approvals") }, "Approvals");
+  const tabs = h("nav", { class: "tabs", role: "tablist", "aria-label": "Clyde views" }, wallTab, botsTab, yesTab);
   root.replaceChildren(h("div", { class: "top" }, face(), news, tabs, h("div", { class: "side" }, talk, age)), says, body);
+
+  /** What waits for the person's yes. The tab says how many, whichever view is open. */
+  const yeses = approvalsView(body, () => activeTab === "approvals", ({ lead, rest, at, error, waiting }) => {
+    yesTab.textContent = waiting ? `Approvals (${waiting})` : "Approvals";
+    if (activeTab !== "approvals") return;
+    news.replaceChildren(h("b", null, lead), rest ? h("span", null, rest) : "");
+    age.className = `age${at && error ? " old" : ""}`, age.title = error, age.textContent = !at ? "" : error ? `Read at ${clock(at)}. Clyde can't be reached now.` : `Read at ${clock(at)}`;
+  }, (text) => tell(text));
 
   let open: number | null = null, dragging = false;
   /** Whether the trash shows what's in it, and the last quest thrown there, until something else moves. */
@@ -50,7 +62,7 @@ export function showWall(root: HTMLElement): () => void {
     else if (board.value) talk.hidden = false, talk.textContent = board.value.bot ? "Talk to Clyde" : "Make Clyde a bot";
   });
 
-  function switchTab(next: "wall" | "bots") {
+  function switchTab(next: Tab) {
     if (next === activeTab) return;
     activeTab = next;
     viewGen++;
@@ -58,8 +70,12 @@ export function showWall(root: HTMLElement): () => void {
     tell();
     wallTab.setAttribute("aria-selected", String(next === "wall"));
     botsTab.setAttribute("aria-selected", String(next === "bots"));
-    body.className = next === "bots" ? "bots" : "wall";
-    if (next === "bots") {
+    yesTab.setAttribute("aria-selected", String(next === "approvals"));
+    body.className = next;
+    if (next === "approvals") {
+      yeses.draw();
+      void yeses.refresh();
+    } else if (next === "bots") {
       drawBotsView();
       void refreshBots();
     } else {
@@ -414,10 +430,15 @@ export function showWall(root: HTMLElement): () => void {
     if (input) input.focus({ preventScroll: true }), input.setSelectionRange(at0.from, at0.to);
   }
 
-  const look = () => document.hidden || void (activeTab === "bots" ? refreshBots() : board.refresh());
+  const look = () => document.hidden || void (activeTab === "bots" ? refreshBots() : activeTab === "approvals" ? yeses.refresh() : board.refresh());
   const timer = setInterval(look, 30_000);
   document.addEventListener("visibilitychange", look);
-  if (activeTab === "bots") {
+  // Once by itself, so the tab says what waits before it is opened.
+  void yeses.refresh();
+  if (activeTab === "approvals") {
+    yeses.draw();
+    void board.refresh();
+  } else if (activeTab === "bots") {
     drawBotsView();
     void refreshBots();
   } else {

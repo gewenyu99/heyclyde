@@ -17,15 +17,18 @@ import { sheetPath } from "./core/prompt.ts";
 import { checkouts, cloneRepo, homeless, reposOf } from "./core/repos.ts";
 import { type Ask, codeOf, openList, serve } from "./core/relay.ts";
 import { justAnswered, needOf, questionKey, REPLY, replyMessage, stampNow, stillAsked, unanswered, type Waits } from "./core/need.ts";
+import { askedAt, connectOpened, openedNotices, openedWatch } from "./core/opened.ts";
+import { CHAT, connectOwner, type Owner, type OwnerAnswer } from "./core/owner.ts";
 import { type Answer, type Answers, type File, hides, planVersion, readFile } from "./core/sheet.ts";
 import { carryOn, findChats, findStarts, MOVED_ON, readBoard, readChats, start } from "./core/start.ts";
-import type { BotsData, SheetData, WallData } from "./core/views.ts";
+import type { ApprovalsData, BotsData, SheetData, WallData } from "./core/views.ts";
 import { bare, canCarryOn, claimVersion, latest, type Launch, launchOf, newsOf, type Quest, repoIn, stampOf, wallOf } from "./core/wall.ts";
 import { botHooksUpToDate, guardFolder } from "./core/workspace.ts";
 
 /** The tours on this computer: whether one's server answers, and showing one in the browser. */
 export type Web = { up: (url: string) => Promise<boolean>; show: (url: string) => Promise<void> };
-type Parts = { clyde: Clyde; orca: Orca; home: Home; web?: Web; clone?: (slug: string) => Promise<unknown> };
+type Parts = { clyde: Clyde; orca: Orca; home: Home; owner?: Owner; web?: Web; clone?: (slug: string) => Promise<unknown>; /** The folder this plugin runs from. */ folder?: string;
+  /** Told whenever the person's switch for being asked in the chat was read or pressed. */ chats?: (on: boolean) => void };
 
 const LOCAL = new Set(["127.0.0.1", "localhost"]);
 const browser: Web = {
@@ -53,13 +56,26 @@ const plain = <T extends Record<string, (input: any) => Promise<unknown>>>(handl
 /** Ends every answer the bot gives, so the chat knows who pressed. */
 const FOR_THEM = "\n\n(Clyde's bot answered this for the person, who told it to handle this quest.)";
 
-export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, web = browser, clone = cloneRepo }: Parts) {
+export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, { clyde, orca: cli, home, owner = connectOwner(), web = browser, clone = cloneRepo, folder = import.meta.dirname, chats }: Parts) {
   /** Clones that run, as null, and the ones that failed, with why. */
   const clones = new Map<string, string | null>();
   const must = async (args: string[], timeoutMs?: number) => {
     const reply = await cli(args, timeoutMs);
     if (!reply.ok) throw new Error(reply.error);
     return reply.result;
+  };
+  let isInstalled = false;
+  /** Approvals are on only in an installed plugin. Anything but a clear answer from `orca plugin list` counts as a development folder. The list
+   * may also hold another publisher's plugin with this one's id, so the folder this runs from says which entry is Clyde's own. */
+  const installed = async () => {
+    if (isInstalled) return;
+    const { id, name } = JSON.parse(readFileSync(join(import.meta.dirname, "orca-plugin.json"), "utf8")) as { id: string; name: string };
+    type Listed = { pluginKey: string; name?: string; isDev?: boolean; source?: { contentHash?: string } };
+    const listed = ((await must(["plugin", "list"])).plugins as Listed[] | undefined)?.filter((p) => p.pluginKey.endsWith(`.${id}`)) ?? [];
+    const own = listed.some((p) => p.isDev === false && p.pluginKey === basename(dirname(folder)) && p.source?.contentHash === basename(folder));
+    const another = (p: Listed) => own && p.isDev === true && typeof p.name === "string" && p.name !== name;
+    if (!listed.length || !listed.every((p) => p.isDev === false || another(p))) throw new Error("Approvals are off while Clyde runs from a development folder. Install the plugin, or answer at heyclyde.me/access and heyclyde.me/cleanup.");
+    isInstalled = true;
   };
   /** A name or id from the page, never something the CLI would read as a flag. */
   const plainWord = (v: unknown, label: string) => {
@@ -360,6 +376,33 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
     async "bot.setup"() {
       return { said: await setup({ orca: cli, home }, "Clyde") };
     },
+    /** What only the person may decide. Their own sign-in answers it, never this computer's token (owner.ts), and only in an installed plugin. */
+    async "approvals.read"(): Promise<ApprovalsData> {
+      await installed();
+      const got = await owner.read();
+      if (got.chat !== null) chats?.(got.chat);
+      return got;
+    },
+    async "approvals.send"({ email }: { email?: unknown }) {
+      await installed();
+      await owner.send(email);
+      return {};
+    },
+    async "approvals.enter"({ words }: { words?: unknown }) {
+      await installed();
+      await owner.enter(words);
+      return {};
+    },
+    async "approvals.out"() {
+      await owner.out();
+      return {};
+    },
+    async "approvals.answer"({ id, version, yes, sure }: OwnerAnswer) {
+      await installed();
+      const got = await owner.answer({ id, version, yes: yes === true, sure: sure === true });
+      if (got.ok && id === CHAT) chats?.(yes === true);
+      return got;
+    },
     async "bots.read"(): Promise<BotsData> {
       return await readBots({ clyde, orca: cli, home });
     },
@@ -537,7 +580,9 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
 export default function activate(orca: OrcaWorkerApi): void {
   const home = openHome();
   installScripts(dirname(fileURLToPath(import.meta.url)), home.app);
-  const answers = desk(orca, { clyde: connectClyde(), orca: orcaCli, home });
+  const opened = openedWatch({ look: openedNotices({ read: connectOpened(), storage: orca.storage, show: async (title, body) => void await orca.host.call("notifications.show", { title, body }) }) });
+  const chats = (on: boolean) => void opened.say(on);
+  const answers = desk(orca, { clyde: connectClyde(undefined, chats), orca: orcaCli, home, chats });
   for (const [name, answer] of Object.entries(answers)) orca.panels.handle(name, answer as Parameters<typeof orca.panels.handle>[1]);
   // The bot's answers come in through the desk's folder. One look at a time.
   let looking = false;
@@ -556,6 +601,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       console.error("guardFolder:", e);
     }
   }
+  void opened.start();
+  // A look at a file, not at Clyde: the bridge touches it when a question comes for the person.
+  let asked = askedAt(home.dir);
+  setInterval(() => {
+    const at = askedAt(home.dir);
+    if (at !== asked) asked = at, chats(true);
+  }, 5_000).unref?.();
   const greet = newBots({ orca: orcaCli, home });
   void greet();
   setInterval(() => void greet(), NEW_BOTS_MS).unref?.();

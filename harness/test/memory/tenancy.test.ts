@@ -57,7 +57,7 @@ test('R48: every owned table has owner_id and forced RLS', { skip: SKIP }, () =>
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where n.nspname = 'memory' and c.relkind in ('r', 'p') order by 1`)
   const owned = tables.filter((r) => !GLOBAL_TABLES.includes(r.t))
-  assert.deepEqual(owned.map((r) => r.t).sort(), [...OWNED_TABLES].sort(), 'the owned tables are exactly the 46: the 31 of R48, access_group, the 4 of its hardening and the ten of amnestics, forget and redact')
+  assert.deepEqual(owned.map((r) => r.t).sort(), [...OWNED_TABLES].sort(), 'the owned tables are exactly the 53: the 31 of R48, access_group, the 4 of its hardening, the ten of amnestics, forget and redact, the used card receipts, and the 6 of asking for access')
   const lacking = owned.filter((r) => !(r.rls && r.forced && r.owner_id && r.policy))
   assert.deepEqual(lacking, [], 'every owned table has owner_id uuid not null, RLS, forced RLS and a memory_tenant policy')
   const views = sql(`select c.relname as v, coalesce(c.reloptions, '{}') as options from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -106,6 +106,21 @@ test('R48: memory_tenant sees only its owner', { skip: SKIP }, () => {
   }
   const appUpdate = asTenant(A, `update memory.account set oauth_apps = coalesce(oauth_apps, '{}'::jsonb) where owner_id = '${A}'::uuid`)
   assert.ok(Array.isArray(appUpdate), `memory_tenant may update oauth_apps: ${JSON.stringify(appUpdate)}`)
+})
+
+// A card receipt works once because its nonce stays. No request may change one, or delete one whose receipt could still be used.
+test('used card receipts: one owner never sees or uses up another\'s, and a tenant deletes only expired ones', { skip: SKIP }, () => {
+  const jti = randomUUID(), old = randomUUID()
+  const use = (owner: string, id: string, until: string) => asTenant(owner, `insert into memory.card_approval_use (jti, kind, expires_at) values ('${id}', 'forget_confirm', now() + interval '${until}') returning owner_id`)
+  assert.deepEqual(use(A, jti, '1 hour'), [{ owner_id: A }])
+  assert.deepEqual(use(B, jti, '1 hour'), [{ owner_id: B }], 'the same nonce of another owner is another nonce')
+  assert.equal((use(A, jti, '1 hour') as { code: string }).code, '23505')
+  use(A, old, '-1 hour')
+  assert.deepEqual(asTenant(A, `select jti from memory.card_approval_use where owner_id = '${B}'`), [])
+  assert.equal((asTenant(A, `insert into memory.card_approval_use (owner_id, jti, kind, expires_at) values ('${B}', '${randomUUID()}', 'x', now())`) as { code: string }).code, '42501')
+  assert.equal((asTenant(A, `update memory.card_approval_use set expires_at = now()`) as { code: string }).code, '42501')
+  assert.deepEqual(asTenant(A, `delete from memory.card_approval_use where jti in ('${jti}', '${old}') returning jti`), [{ jti: old }])
+  assert.equal(sql(`select count(*)::int as n from memory.card_approval_use where jti = '${jti}'`)[0].n, 2)
 })
 
 // ----------------------------------------------------------------------------------------------------- R49

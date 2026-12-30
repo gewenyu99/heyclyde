@@ -23,6 +23,7 @@ import {
   normalizeSlot,
   readClydeConfig,
   resolveSlotFromArgs,
+  withAccessCard,
 } from "../core/mcp-bridge.ts";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -611,4 +612,142 @@ test("createBridge serializes overlapping initialize calls so an earlier slow in
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** A bridge between a stand-in chat app and a stand-in Clyde whose access_group reply carries a question. */
+async function asking(opts: { capabilities?: object; answerMs?: number; refuse?: boolean } = {}) {
+  const dir = tempDir("clyde-ask-"), seen: { method: string; params: any; asks: string | undefined }[] = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c)).on("end", () => {
+      const msg = JSON.parse(Buffer.concat(chunks).toString("utf8")), asks = req.headers["x-clyde-asks"] as string | undefined;
+      seen.push({ method: msg.method, params: msg.params, asks });
+      const say = (result: unknown, status = 200) => (res.writeHead(status, { "content-type": "application/json", "mcp-session-id": "s1" }), res.end(JSON.stringify(status === 200 ? { jsonrpc: "2.0", id: msg.id, result } : { jsonrpc: "2.0", id: msg.id, error: { code: -32003, message: "Answering in the chat is off." } })));
+      if (msg.id === undefined) return (res.writeHead(202), res.end());
+      if (msg.method === "clyde/answer") return opts.refuse ? say(null, 403) : say({ content: msg.params.decision === "yes" ? [{ type: "text", text: "Opened." }, { type: "text", text: "The ferry leaves at seven." }] : [{ type: "text", text: "The person said no." }] });
+      if (msg.params?.name === "access_group") return say({ content: [{ type: "text", text: "Asked the person." }], _meta: { "clyde/ask": { id: "r-1", version: 1, message: 'Coach asked to read "Timetable".' } } });
+      say(msg.method === "tools/call" ? { content: [{ type: "text", text: "quick" }] } : { protocolVersion: "2025-06-18" });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  writeFileSync(join(dir, "url"), `http://127.0.0.1:${(server.address() as any).port}`), writeFileSync(join(dir, "token"), "t");
+  const input = new PassThrough(), output = new PassThrough(), lines: any[] = [];
+  const { done } = createBridge({ input, output, configDir: dir, answerMs: opts.answerMs });
+  const write = (msg: object) => void input.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  /** Waits for a line that fits, and fails rather than hang when the bridge is stuck. */
+  const line = async (fits: (l: any) => boolean) => {
+    for (const until = Date.now() + 3_000; Date.now() < until; await new Promise((r) => setTimeout(r, 5))) {
+      lines.push(...readJsonLines(output));
+      const at = lines.findIndex(fits);
+      if (at >= 0) return lines.splice(at, 1)[0];
+    }
+    throw new Error(`no such line came: ${JSON.stringify(lines)}`);
+  };
+  write({ id: 1, method: "initialize", params: { capabilities: opts.capabilities ?? { elicitation: {} } } });
+  await line((l) => l.id === 1);
+  const ask = () => write({ id: 2, method: "tools/call", params: { name: "access_group", arguments: { action: "request_access" } } });
+  const close = async () => {
+    input.end();
+    await done;
+    server.close(), server.closeAllConnections();
+    rmSync(dir, { recursive: true, force: true });
+  };
+  return { seen, lines, write, line, ask, close, texts: (l: any) => l.result.content.map((c: any) => c.text) };
+}
+const question = (l: any) => l.method === "elicitation/create";
+const answers = (seen: { method: string; params: any }[]) => seen.filter((s) => s.method === "clyde/answer").map((s) => s.params);
+
+test("a question goes to the person while the tool call waits, and a yes answers that call with the note", async () => {
+  const b = await asking();
+  b.ask();
+  const q = await b.line(question);
+  assert.deepEqual(q.params, { message: 'Coach asked to read "Timetable".', requestedSchema: { type: "object", properties: { answer: { type: "string", title: "Allow this computer to read this note?", enum: ["Yes", "No"] } }, required: ["answer"] } });
+  assert.ok(!JSON.stringify(q.params).includes("default"), "neither is picked beforehand");
+  // The app is still being read: other calls come and go before the person answers.
+  b.write({ id: 3, method: "tools/call", params: { name: "recall", arguments: {} } });
+  assert.deepEqual(b.texts(await b.line((l) => l.id === 3)), ["quick"]);
+  assert.equal(b.lines.some((l) => l.id === 2), false, "the call that asked hasn't been answered yet");
+  b.write({ id: q.id, result: { action: "accept", content: { answer: "Yes" } } });
+  const r = await b.line((l) => l.id === 2);
+  assert.deepEqual(b.texts(r), ["Opened.", "The ferry leaves at seven."]);
+  assert.deepEqual(answers(b.seen), [{ id: "r-1", expected_version: 1, decision: "yes" }]);
+  assert.ok(!b.seen.some((s) => s.method === undefined), "the app's answer itself isn't sent on");
+  b.write({ id: q.id, result: { action: "accept", content: { answer: "Yes" } } });
+  b.write({ id: 4, method: "ping" });
+  await b.line((l) => l.id === 4);
+  assert.equal(answers(b.seen).length, 1, "a second yes to the same question is nobody's");
+  await b.close();
+});
+
+test("only a chosen No is a no: an app that declines, accepts an empty form or fails by itself leaves the request waiting", async () => {
+  const no = await asking();
+  no.ask();
+  no.write({ id: (await no.line(question)).id, result: { action: "accept", content: { answer: "No" } } });
+  assert.deepEqual(no.texts(await no.line((l) => l.id === 2)), ["The person said no."]);
+  assert.equal(answers(no.seen)[0].decision, "no");
+  await no.close();
+  for (const reply of [{ result: { action: "decline" } }, { result: { action: "decline", content: { answer: "No" } } }, { result: { action: "accept" } }, { result: { action: "accept", content: {} } }, { result: { action: "accept", content: null } },
+    { result: { action: "accept", content: { answer: "yes" } } }, { result: { action: "accept", content: { answer: true } } }, { result: { action: "accept", content: { answer: ["Yes"] } } }, { result: { action: "cancel", content: { answer: "Yes" } } }, { result: { action: "cancel" } }, { error: { code: -32601, message: "Method not found" } }, { result: {} }, { result: { action: "ACCEPT" } }, { result: { action: true } }, null]) {
+    const b = await asking({ answerMs: reply ? undefined : 60 });
+    b.ask();
+    const { id } = await b.line(question);
+    if (reply) b.write({ id, ...reply });
+    const r = await b.line((l) => l.id === 2);
+    assert.deepEqual(b.texts(r), ["Asked the person.", "The person didn't answer here. The request still waits on the Approvals tab."], JSON.stringify(reply));
+    assert.deepEqual(answers(b.seen), []);
+    assert.equal(r.result._meta, undefined);
+    if (!reply) assert.equal((await b.line((l) => l.method === "notifications/cancelled")).params.requestId, id);
+    await b.close();
+  }
+});
+
+test("an app that can't ask is never asked, and never sees the question", async () => {
+  for (const capabilities of [{}, { elicitation: { url: {} } }, { elicitation: true }]) {
+    const b = await asking({ capabilities });
+    b.ask();
+    const r = await b.line((l) => l.id === 2);
+    assert.deepEqual(r.result, { content: [{ type: "text", text: "Asked the person." }] });
+    assert.ok(b.seen.every((s) => s.asks === undefined));
+    assert.ok(!b.lines.some(question));
+    await b.close();
+  }
+  const can = await asking({ capabilities: { elicitation: { form: {}, url: {} } } });
+  can.ask();
+  can.write({ id: (await can.line(question)).id, result: { action: "decline" } });
+  await can.line((l) => l.id === 2);
+  assert.equal(can.seen.find((s) => s.method === "tools/call")!.asks, "1");
+  await can.close();
+});
+
+test("a question ends with the call it belongs to, with a new session, and with the app", async () => {
+  const b = await asking();
+  b.ask();
+  const q = await b.line(question);
+  b.write({ method: "notifications/cancelled", params: { requestId: 2 } });
+  await b.line((l) => l.id === 2);
+  b.write({ id: q.id, result: { action: "accept", content: { answer: "Yes" } } });
+  b.ask();
+  await b.line(question);
+  b.write({ id: 9, method: "initialize", params: { capabilities: { elicitation: {} } } });
+  await b.line((l) => l.id === 9);
+  b.ask();
+  await b.line(question);
+  await b.close();
+  assert.deepEqual(answers(b.seen), []);
+});
+
+test("the tool list names Clyde's own card for access, so a chat app that shows cards draws what a yes opened", () => {
+  const list = { jsonrpc: "2.0", id: 1, result: { tools: [{ name: "recall" }, { name: "access_group", description: "x" }], nextCursor: "n" } }, card = { ui: { resourceUri: "ui://clyde/access.html", visibility: ["model", "app"] }, "ui/resourceUri": "ui://clyde/access.html" };
+  assert.deepEqual(withAccessCard(list), { ...list, result: { tools: [{ name: "recall" }, { name: "access_group", description: "x", _meta: card }], nextCursor: "n" } });
+  const named = { result: { tools: [{ name: "access_group", _meta: { ui: { resourceUri: "ui://clyde/other.html" } } }] } };
+  assert.deepEqual(withAccessCard(named), named, "one the server names itself stays");
+  for (const other of [null, { error: {} }, { result: {} }]) assert.deepEqual(withAccessCard(other), other);
+});
+
+test("a yes Clyde doesn't take is said as it is", async () => {
+  const b = await asking({ refuse: true });
+  b.ask();
+  b.write({ id: (await b.line(question)).id, result: { action: "accept", content: { answer: "Yes" } } });
+  assert.deepEqual(b.texts(await b.line((l) => l.id === 2)), ["Asked the person.", "The answer couldn't be saved: Answering in the chat is off."]);
+  await b.close();
 });

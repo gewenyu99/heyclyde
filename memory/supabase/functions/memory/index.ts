@@ -259,9 +259,13 @@ async function route(req: Request, time: (entry: string) => void): Promise<Respo
       const asked = tenant && !tenant.console ? await archiveFirst(req, path, who, tenant.owner) : req;
       // What amnestics, forget and redact need of the archive is read before the request's transaction opens, since Storage may be slow.
       const archive = tenant && (path === "/mcp" || path === "/mcp/") && !who.denied ? await cleanup.archiveAhead(asked, tenant.owner) : null;
-      const res = tenant
-        ? await asTenant(tenant.owner, () => serve(asked, url, path, who, archive), { console: tenant.console, timings })
-        : await serve(req, url, path, who);
+      // A chat card's own call, and the approval cards a call leaves behind, run outside the request's transaction (approvals.ts).
+      const chat = tenant && !tenant.console && (path === "/mcp" || path === "/mcp/") ? tenant.owner : null, cards: mcp.LaterCard[] = [];
+      const done = chat ? await mcp.cardCall(asked, who, chat) : null;
+      const answered = done ?? (tenant
+        ? await asTenant(tenant.owner, () => serve(asked, url, path, who, archive, cards), { console: tenant.console, timings })
+        : await serve(req, url, path, who));
+      const res = chat ? await mcp.laterCards(answered, cards, who, chat) : answered;
       if (!who.denied && who.entitlement?.plan.open && !(path === "/me" && req.method === "DELETE")) {
         const declared = res.headers.get("content-length");
         let bytes = declared !== null ? Number(declared) : 0;
@@ -275,14 +279,14 @@ async function route(req: Request, time: (entry: string) => void): Promise<Respo
   }
 }
 
-async function serve(req: Request, url: URL, path: string, who: Principal, archive: cleanup.Archive | null = null): Promise<Response> {
+async function serve(req: Request, url: URL, path: string, who: Principal, archive: cleanup.Archive | null = null, cards: mcp.LaterCard[] = []): Promise<Response> {
   const m = req.method;
 
   if (path === "/healthz") {
     await sql`select 1`;
     return json({ ok: true, arms: await servingArms(sql).catch(() => config.arms), version: SERVER_VERSION, client_version: CLIENT_VERSION });
   }
-  if (path === "/mcp" || path === "/mcp/") return mcp.handle(req, who, archive);
+  if (path === "/mcp" || path === "/mcp/") return mcp.handle(req, who, archive, cards);
   // Whether a new person would get a free seat, for the site (the Worker keeps the answer for a minute).
   if (m === "GET" && path === "/seats") return json({ seats: await seatState() });
   if (path.startsWith("/billing/")) return billing.handle(req, path, url, await viaProxy(req));
@@ -396,7 +400,7 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
 // runs on another origin.
 const CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type, mcp-session-id, mcp-protocol-version, x-memory-client-version, x-memory-update-failed, x-clyde-slot",
+  "access-control-allow-headers": "authorization, content-type, mcp-session-id, mcp-protocol-version, x-memory-client-version, x-memory-update-failed, x-clyde-slot, x-clyde-asks",
   "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "access-control-expose-headers": "mcp-session-id, retry-after, x-rows, www-authenticate, x-memory-version, x-memory-client-latest, x-memory-client-status, x-clyde-registered, x-clyde-registered-scope, server-timing",
 };

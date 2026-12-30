@@ -44,8 +44,13 @@ export const TABLES: Record<string, [Scope, ...string[]]> = {
   // Who may read a note goes before it, so no restored note is open for a moment.
   access_group: ["own", "owner_id", "id"],
   entry_access_policy: ["own", "owner_id", "entry_id"],
-  entry_grant: ["own", "owner_id", "entry_id", "source"],
   principal_policy: ["own", "owner_id", "principal"],
+  // What an agent asked to read and the person answered, which is where a yes is taken back. The switch for answering in the chat stays out,
+  // so it is off after a restore.
+  access_request: ["own", "owner_id", "created_at", "id"],
+  // After the requests, since a grant names the one whose yes it is.
+  entry_grant: ["own", "owner_id", "entry_id", "source"],
+  access_denial: ["own", "owner_id", "credential", "entry_id"],
   grant_audit: ["own", "owner_id", "created_at", "id"],
   entry: ["own", "owner_id", "id"],
   link: ["own", "owner_id", "src", "dst", "type"],

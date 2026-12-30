@@ -6,16 +6,23 @@ import type { Principal } from "./auth.ts";
 import type { Verdict } from "./billing/entitlement.ts";
 import * as limits from "./billing/limits.ts";
 import { config } from "./config.ts";
-import { sql } from "./db.ts";
+import { asTenant, sql } from "./db.ts";
 import * as pile from "./pile.ts";
 import * as quests from "./quests.ts";
 import { blameEntry } from "./archive.ts";
 import * as cleanup from "./cleanup.ts";
 import * as access from "./access.ts";
+import { Answer, type Credential } from "./access-answer.ts";
+import * as asks from "./access-asks.ts";
+import { principals } from "./access-owner.ts";
+
+import * as approvals from "./approvals.ts";
 import * as deep from "./deep.ts";
+import { asksOn, hintFor, type Looked } from "./locked.ts";
 import * as service from "./service.ts";
-import { CARD_KEY as CARD, readUiResource, requestWantsUi, UI_EXTENSION, uiResources, uiTools, wantsUi } from "./ui/apps.ts";
+import { CARD_KEY as CARD, isAppTool, readUiResource, requestWantsUi, UI_EXTENSION, uiResources, uiTools, wantsUi } from "./ui/apps.ts";
 import { type Badge, cardData } from "./ui/data.ts";
+import { forgetGraph } from "./search.ts";
 import { clientStatus, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
 import {
@@ -505,15 +512,19 @@ export const TOOLS = [
       "propose {name, members, topic_tags, reason}: drafts a group and returns the question to put to the person word for word. " +
       "Nobody reads through it until they confirm it. members are selectors for what Clyde itself verified: " +
       "principal:<computer name, as a note's provenance shows it, or oauth:client id>, device:<id>, or role:<tag> for a tag the " +
-      "person gave. An agent's own name, type or harness can't be one. Only the agent that proposed a group, on this credential, can change its proposal.",
+      "person gave. An agent's own name, type or harness can't be one. Only the agent that proposed a group, on this credential, can change its proposal.\n" +
+      "request_access {ref, reason}: asks the person to open the locked notes a search found, by the ref in its reply. A yes opens those notes " +
+      "to every agent on this computer or app, and the person can take it back. A no is remembered.\n" +
+      "request_join {name, members, reason}: asks the person to add members to a group they confirmed. Left out, members is this computer or app.",
     inputSchema: {
       type: "object", required: ["action"],
       properties: {
-        action: { type: "string", enum: ["list", "propose"], description: "list or propose" },
+        action: { type: "string", enum: ["list", "propose", "request_access", "request_join"], description: "list, propose, request_access or request_join" },
+        ref: str("For request_access: the ref at the end of a search or get_entry reply"),
         name: str("The group: 1 to 40 lowercase letters, digits and dashes"),
         members: { type: "array", items: { type: "string" }, description: "Up to 50 selectors, like principal:work-laptop or role:reviewer" },
         topic_tags: { type: "array", items: { type: "string" }, description: "Up to 8 topics to tell the person about, like evals" },
-        reason: str("Why these agents, in a sentence the person reads"),
+        reason: str("Why, in a sentence the person reads"),
       },
     },
   },
@@ -634,7 +645,13 @@ type Call = {
   own: boolean;
   /** The archive as it was read before this request began, for the tools that need it whole. */
   archive: cleanup.Archive | null;
+  /** Whether the app says it can put a question to the person in the chat (ASKS), and where one goes. */
+  asksInChat: boolean;
+  onQuestion?: (q: asks.ChatQuestion) => void;
 };
+/** The header Clyde's own bridge (plugins/orca/core/mcp-bridge.ts) sends when the chat app it runs in can ask the person, and the _meta a question
+ * goes out in. The bridge takes it out of the reply before the agent gets it. */
+const ASKS = "x-clyde-asks", QUESTION = "clyde/ask", NOTICES = "x-clyde-notices";
 const s = (v: unknown, fallback = "") => typeof v === "string" ? v : fallback;
 /** The caller's scope: its registered profile's R70 rules, and what the owner's answers open to its credential. An agent that never
  * registered said no realm, so it reads what is general and its own (unregisteredScope). On a connection registered agents share, it
@@ -1036,7 +1053,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       ...(r.similar ? [nearDupLine(r.similar)] : []),
       ...r.blobs.map((b: { name: string; sha256: string; kind: string; size: number }) => `Blob ${b.name}: ${b.sha256} (${b.kind}, ${b.size} bytes)`),
       "Keyword search finds it now. Vector search finds it after the next embedding sync.",
-      await access.readersNote(sql, { ...asked, readers: r.readers, asked: asked.asked && r.readers === access.AUTHOR_ONLY }, { name: me, principal: c.principal, anonymous: c.scope?.anonymous }, { entry: r.id }),
+      await access.readersNote(sql, { ...asked, readers: r.readers, asked: asked.asked && r.readers === access.AUTHOR_ONLY }, { name: me, principal: c.principal, anonymous: c.scope?.anonymous }, { entry: r.id }, c.scope),
     ].join("\n");
   },
   feedback: ({ session, args }) => service.agentFeedback(session, args),
@@ -1078,7 +1095,9 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   amnestics: (c) => cleanup.amnesticsTool(asker(c)),
   forget: (c) => cleanup.forgetTool(asker(c)),
   redact: (c) => cleanup.redactTool(asker(c)),
-  access_group: (c) => access.accessGroup({ name: nameOf(c), principal: c.principal, anonymous: c.scope?.anonymous }, c.args),
+  access_group: (c) => access.accessGroup({ name: nameOf(c), principal: c.principal, anonymous: c.scope?.anonymous }, c.args, {
+    registered: Boolean(c.agent) && !c.sharedUnregistered, quarantined: Boolean(c.scope?.quarantined), chat: { can: c.asksInChat, ask: (q) => c.onQuestion?.(q) },
+  }),
 };
 
 type RpcMessage = { jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
@@ -1151,16 +1170,12 @@ type SessionInfo = {
 
 /** The client name a session gave at initialize, and the agent it is. A session opened under another credential is no one:
  * its id is not a bearer token. Shared connections never guess when unregistered or stateless, and unregistered callers
- * never impersonate a registered agent name or escape bound-app/stateless/malformed-slot ceilings. */
+ * never impersonate a registered agent name or escape bound-app/stateless/malformed-slot ceilings. A call with no session draws no cards
+ * because another chat of the same app does. */
 async function sessionOf(session: string | null, principal: string, reqSlot: { slot: string; invalid: boolean }): Promise<SessionInfo> {
   if (!session) {
     const live = await principalLiveProfiles(principal);
     if (principal.startsWith("oauth:")) {
-      // Only whether the app draws cards comes from its newest chat. That chat's name would open its @author notes to this caller.
-      const [latest] = await sql`select ui from memory.mcp_client
-        where owner_id = memory.owner_default() and principal = ${principal}
-        order by created_at desc limit 1`;
-      const ui = latest?.ui === true;
       if (live.length === 1 && !reqSlot.invalid) {
         // Verify slot compatibility when any binding on this OAuth principal uses explicit slots.
         const bindings = await sql`select client, agent, agents, registered_session, slots from memory.agent_binding
@@ -1173,14 +1188,14 @@ async function sessionOf(session: string | null, principal: string, reqSlot: { s
         if (!slotMismatch) {
           // The client it registered from, unless it did from more than one.
           const clients = uniqueStrings(bindings.filter((b) => bindingCandidateAgents(b).includes(live[0].name)).map((b) => b.client));
-          return { found: false, client: clients.length === 1 ? clients[0] : null, slot: reqSlot.slot, slotInvalid: false, agent: live[0], shared: false, sharedProfiles: [], sessionRepo: null, ui };
+          return { found: false, client: clients.length === 1 ? clients[0] : null, slot: reqSlot.slot, slotInvalid: false, agent: live[0], shared: false, sharedProfiles: [], sessionRepo: null, ui: false };
         }
-        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: false, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui };
+        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: false, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui: false };
       }
       if (live.length >= 1) {
-        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui };
+        return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui: false };
       }
-      return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: false, sharedProfiles: [], sessionRepo: null, ui };
+      return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: false, sharedProfiles: [], sessionRepo: null, ui: false };
     }
     if (live.length >= 1) {
       return { found: false, client: null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid, agent: null, shared: true, sharedProfiles: live, sessionRepo: null, ui: false };
@@ -1306,10 +1321,123 @@ const savesWords = (who: Principal, client: string | null) =>
 
 const QUEST_TOOLS = new Set(["dispatch_quest", "move_quest", "start_quest", "restart_quest", "post_quest", "list_quests", "claim_quest", "update_quest", "complete_quest", "abandon_quest"]);
 
+/** An approval card to add to a reply once the request's transaction is over. */
+export type LaterCard = { id: RpcMessage["id"]; card: approvals.CardName; focus: string | null; badge: Badge; scope: AgentScope; /** Made in a chat that draws cards, by the name it gave. */ chat: boolean; client: string | null; asked: approvals.Asked | null };
+
+/** What the model is told when the card beside its reply has buttons. */
+const ANSWER_HERE = "The person can say no on the card shown with this reply. To say yes, they open Approvals on Clyde's wall in Orca, or sign in on heyclyde.me.";
+
+/** Adds the approval cards to an /mcp answer. Only a client that draws cards has any, so every other answer goes out as it was. */
+export async function laterCards(res: Response, later: LaterCard[], who: Principal, owner: string): Promise<Response> {
+  if (!later.length || !res.ok) return res;
+  const body = await res.json(), web = later.find((c) => c.chat), signedIn = web ? await approvals.appOf(who, owner, web.client) : null;
+  for (const c of later) {
+    const reply = (Array.isArray(body) ? body : [body]).find((r) => r?.id === c.id && r?.result && !r.result._meta?.[CARD]);
+    if (!reply) continue;
+    const app = c.chat ? signedIn : null;
+    try {
+      const data = await approvals.cardFor(c.card, { owner, app, scope: c.scope, badge: c.badge, asked: c.asked }, { focus: c.focus });
+      reply.result._meta = { ...reply.result._meta, [CARD]: data };
+      if (app) reply.result.content.push({ type: "text", text: ANSWER_HERE });
+    } catch (e) {
+      // The reply's text says all that matters.
+      console.error(e);
+    }
+  }
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  return Response.json(body, { status: res.status, headers });
+}
+
+const MAX_CARD_CALL = 64 * 1024;
+/** A card's own call (card_view, card_approval), or null for any other request, which goes the usual way. It has no transaction of its own
+ * while it runs: what it changes opens one that also uses up the receipt, and an erase reads the archive between two. */
+export async function cardCall(req: Request, who: Principal, owner: string): Promise<Response | null> {
+  if (req.method !== "POST" || who.denied || Number(req.headers.get("content-length") ?? 0) > MAX_CARD_CALL) return null;
+  let msg: RpcMessage;
+  try {
+    msg = JSON.parse(await req.clone().text());
+  } catch {
+    return null;
+  }
+  const name = msg?.params?.name, args = msg?.params?.arguments ?? {};
+  if (msg?.method !== "tools/call" || !isAppTool(name)) return null;
+  const session = req.headers.get("mcp-session-id"), reqSlot = parseSlot(req.headers.get("x-clyde-slot")), principal = who.device ?? who.role;
+  const known = await asTenant(owner, () => sessionOf(session, principal, reqSlot));
+  // A client that draws no cards never heard of these, and the usual way tells it so.
+  if (session && !known.found || !(known.ui || requestWantsUi(msg.params, req.headers.get("user-agent")))) return null;
+  await limits.burst(who.entitlement);
+  const say = (text: string, isError: boolean, data?: Record<string, unknown>) =>
+    Response.json(result(msg.id, { content: [{ type: "text", text }], ...(isError ? { isError } : {}), ...(data ? { _meta: { [CARD]: data } } : {}) }));
+  const which = args?.card;
+  if (which !== "access" && which !== "cleanup") return say("card must be access or cleanup.", true);
+  const scope = await asTenant(owner, () => callerScope({
+    agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client, sharedUnregistered: !known.agent && known.shared, sharedProfiles: known.sharedProfiles,
+  }));
+  // Buttons are for a chat that said at initialize that it draws cards, in that chat. Saying so on one request isn't enough.
+  const app = known.found && known.ui ? await approvals.appOf(who, owner, known.client) : null, viewer = { owner, app, scope, badge: badgeOf(known) };
+  const refused = () => say(`This connection can't answer for the person. They can at ${approvals.PAGES[which as approvals.CardName]}`, true);
+  if (!app) return refused();
+  const answer = name === "card_approval" ? await approvals.perform(owner, app, args) : undefined;
+  // The app was blocked while this press was on its way, so it gets no card either.
+  if (answer?.code === "blocked") return refused();
+  let data: Record<string, unknown> | undefined;
+  try {
+    data = await approvals.cardFor(which, viewer, { focus: typeof args.id === "string" ? args.id : null, answer });
+  } catch (e) {
+    // The answer stands without the card. Asked only to draw one, there is nothing else to say.
+    console.error(e);
+    if (!answer) return say("Clyde couldn't draw this card right now. Try again in a minute.", true);
+    data = { card: which, version: 1, badge: viewer.badge, page: approvals.PAGES[which as approvals.CardName], can_answer: true, answer, unread: true };
+  }
+  return say(answer?.text ?? "Clyde card.", answer ? !answer.ok : false, data);
+}
+
+/** What a reading tool looked for and didn't find, for the line on what is locked (locked.ts). Null when it found something. A recall whose
+ * every result fell below the relevance bar found nothing. */
+function missed(tool: string, args: Record<string, unknown>, text: string): Looked | null {
+  if (tool === "get_entry") return text === `No entry ${s(args.id)}.` ? { tool, id: s(args.id).trim() } : null;
+  const none = tool === "recall" ? text.includes(service.EMPTY_PACKET) || text.includes(service.WEAK_HEAD) : tool === "search_archive" && text.startsWith("No archive matches for ");
+  return none ? { tool: tool as "recall" | "search_archive", query: s(args.query), filter: recallFilter(args) } : null;
+}
+
+/** clyde/answer: the person's answer to a question put to them in the chat (asks.answerInChat). A yes comes back with the note, so the agent
+ * goes on at once. A refusal is the HTTP answer. */
+async function chatAnswer(msg: RpcMessage, who: Principal, known: SessionInfo | null, session: string | null) {
+  const principal = who.device ?? who.role;
+  try {
+    const a = await asks.answerInChat({ principal, computer: isComputer(who) && Boolean(known?.found) }, msg.params ?? {},
+      async () => await principals(who.owner!) as unknown as Credential[]);
+    if (!a.yes) return result(msg.id, { content: [{ type: "text", text: "The person said no." }] });
+    if (who.owner) forgetGraph(who.owner);
+    const scope = await callerScope({ agent: known!.agent, sessionRepo: known!.sessionRepo, principal, client: known!.client, sharedUnregistered: !known!.agent && known!.shared, sharedProfiles: known!.sharedProfiles });
+    // The note was within every other wall of the agent that asked. Another agent on this computer may have others, and searches for itself.
+    const note = scope && canReadId(scope, a.entry) ? await service.getEntry(session!, a.entry, { device: principal, agent: scope.name }, scope).catch((e) => {
+      if (e instanceof Refused) return null;
+      throw e;
+    }) : null;
+    // Clyde's own card says what opened, so the person doesn't depend on what the agent makes of it.
+    const data = { card: "access", version: 1, badge: badgeOf(known!), page: approvals.PAGES.access, can_answer: false, opened: { title: a.title, place: principal } };
+    return result(msg.id, { content: [{ type: "text", text: asks.openedNotice(a, principal) }, ...(note ? [{ type: "text", text: note }] : [])], _meta: { [CARD]: data } });
+  } catch (e) {
+    if (!(e instanceof Answer)) throw e;
+    throw new limits.Limited(Response.json(error(msg.id, -32003, e.message), { status: e.status }));
+  }
+}
+const canReadId = (scope: NonNullable<AgentScope>, id: string) => Boolean(scope.granted?.has(id));
+
 /** `at` is the request's session as it was read. A tools/call may change it, so the next one in a batch reads it again. */
-async function answer(msg: RpcMessage, session: string | null, at: { known: SessionInfo | null }, minted: { id?: string }, who: Principal, userAgent: string | null, reqSlot: { slot: string; invalid: boolean }, archive: cleanup.Archive | null) {
+async function answer(msg: RpcMessage, session: string | null, at: { known: SessionInfo | null }, minted: { id?: string }, who: Principal, userAgent: string | null, reqSlot: { slot: string; invalid: boolean }, archive: cleanup.Archive | null, later: LaterCard[], asksInChat: boolean) {
   const id = msg.id;
   switch (msg.method) {
+    // Two methods of Clyde's own apps, which no tool list has: an agent's tools don't lead here.
+    case "clyde/answer":
+    case "clyde/opened": {
+      if (who.denied) throw new limits.Limited(who.denied);
+      await limits.burst(who.entitlement);
+      if (msg.method === "clyde/opened") return result(id, isComputer(who) ? await asks.openedInChat() : { enabled: false, opened: [], shown: [] });
+      return await chatAnswer(msg, who, at.known ??= session ? await sessionOf(session, who.device ?? who.role, reqSlot) : null, session);
+    }
     case "initialize": {
       const asked = msg.params?.protocolVersion;
       const sid = crypto.randomUUID();
@@ -1403,7 +1531,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         }
       };
       let nudge: { type: string; text: string }[] = [];
-      let cards = false, badge: Badge | null = null, currentScope: AgentScope = null;
+      let cards = false, badge: Badge | null = null, currentScope: AgentScope = null, question: asks.ChatQuestion | null = null;
       try {
         const known = at.known ?? await sessionOf(session, principal, reqSlot);
         at.known = null;
@@ -1435,7 +1563,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         const text = await run({
           session: sid, rawSession: session, client: known.client, slot: known.slot, slotInvalid: known.slotInvalid, agent: known.agent, sessionRepo: known.sessionRepo,
           principal, physicalDevice: isComputer(who), keepWords: savesWords(who, known.client), args, note: installNote(who), entitlement: who.entitlement,
-          scope: currentScope, sharedUnregistered, own: known.found, archive,
+          scope: currentScope, sharedUnregistered, own: known.found, archive, asksInChat: asksInChat && known.found && isComputer(who), onQuestion: (q) => { question = q; },
           onRegistered: (p) => { justRegistered = p; },
         });
         // R67: the text is what it always was. A card-rendering client also gets the card's data, in _meta, which the
@@ -1453,7 +1581,11 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         // What a remember just wrote is granted to its writer only now.
         if (cards && name === "remember") currentScope = await callerScope(caller);
         const meta = cards ? await card({ tool: name, args, text, error: false, session: sid, viewer: { device: principal, agent: badge.name }, badge, agentScope: currentScope }) : null;
-        return result(id, { content: [{ type: "text", text: await warn(await remind(text)) }, ...nudge], ...meta });
+        // The approval cards show what this call made, so they are drawn once it is committed (laterCards).
+        if (cards && approvals.CARD_FOR[name]) later.push({ id, card: approvals.CARD_FOR[name], focus: approvals.focusOf(name, args, text), badge, scope: currentScope, chat: known.found && known.ui, client: known.client, asked: approvals.askedIn(name, args, nameOf(caller), principal.startsWith("oauth:") ? "this app" : principal) });
+        const looked = known.agent ? missed(name, args, text) : null, locked = looked ? await hintFor(currentScope, looked) : null;
+        const extra = question ? { _meta: { ...meta?._meta, [QUESTION]: question } } : meta;
+        return result(id, { content: [{ type: "text", text: await warn(await remind(text)) }, ...(locked ? [{ type: "text", text: locked }] : []), ...nudge], ...extra });
       } catch (e) {
         if (!(e instanceof Refused)) console.error(e);
         const text = e instanceof Refused ? e.message : `Error: ${(e as Error).message}`;
@@ -1468,7 +1600,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
   }
 }
 
-export async function handle(req: Request, who: Principal, archive: cleanup.Archive | null = null): Promise<Response> {
+export async function handle(req: Request, who: Principal, archive: cleanup.Archive | null = null, later: LaterCard[] = []): Promise<Response> {
   if (req.method === "GET") return new Response(null, { status: 405, headers: { allow: "POST, DELETE" } });
   if (req.method === "DELETE") return new Response(null, { status: 200 });
   if (req.method !== "POST") return new Response(null, { status: 405 });
@@ -1499,7 +1631,7 @@ export async function handle(req: Request, who: Principal, archive: cleanup.Arch
   for (const msg of messages) {
     let reply;
     try {
-      reply = await answer(msg, session, at, minted, who, userAgent, reqSlot, archive);
+      reply = await answer(msg, session, at, minted, who, userAgent, reqSlot, archive, later, req.headers.get(ASKS) === "1");
     } catch (e) {
       if (e instanceof limits.Limited) return e.response;
       throw e;
@@ -1509,6 +1641,8 @@ export async function handle(req: Request, who: Principal, archive: cleanup.Arch
   const headers: Record<string, string> = minted.id ? { "mcp-session-id": minted.id } : {};
   // A client that sends prompts by itself (the Paseo plugin) learns here that this computer keeps them.
   if (who.hooks === "metadata") headers["x-clyde-hooks"] = "metadata";
+  // The desk in Orca learns with what it asks for anyway whether chats may ask the person, so it looks for notices only then.
+  if (req.headers.get(NOTICES) && isComputer(who) && !who.denied) headers[NOTICES] = await asksOn(sql) ? "on" : "off";
   if (!replies.length) return new Response(null, { status: 202, headers });
   return Response.json(batch ? replies : replies[0], { headers });
 }

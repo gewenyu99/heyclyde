@@ -4,6 +4,7 @@
  * cleanup_page.test.ts drives it against the real routes.
  */
 import assert from 'node:assert/strict'
+import { agentNames } from '../../../memory/proxy/agent-names.js'
 import { cleanupClient } from '../../../memory/proxy/cleanup-app.js'
 import { socialClient } from '../../../memory/proxy/social.js'
 import worker from '../../../memory/proxy/worker.js'
@@ -329,4 +330,19 @@ Deno.test('one request that can’t be opened, or an archive that can’t be che
   const e = pageOver(one({}, { state: 'canceled', entries: [] }))
   await e.load()
   assert.match(textOf(e.html()), /Waiting on you Nothing\..*Earlier requests Forget 1 note: canceled/)
+})
+
+Deno.test('who asked is said in words, and long ids wait behind a press', async () => {
+  const hex = '0123456789abcdef'.repeat(2), answers: Record<string, any> = {
+    '/me/cleanup': { requests: [listed({ requested_by: `studio|paseo-${hex}` }), listed({ id: 'r-2', requested_by: 'oauth:7c1d2e3f-4a5b-4c6d-8e7f-901234567890|au' })] },
+    '/me/cleanup/r-1': shown(), '/me/cleanup/r-2': shown({ id: 'r-2' }), '/me/cleanup/archive': { failed_batches: [{ sha256: SHA, fault: 'missing' }] },
+  }
+  const c = cleanupClient({ esc, names: agentNames, time: (t: string) => esc(t), api: async (path: string) => answers[path] ?? {} })
+  await c.load()
+  const seen = textOf(c.html().replace(/(<\/summary>)[\s\S]*?<\/details>/g, '$1'))
+  assert.match(seen, /Asked for by a Paseo session on studio,/)
+  assert.match(seen, /Asked for by au in a connected app,/)
+  assert.doesNotMatch(seen, /[0-9a-f]{12}/)
+  assert.ok(textOf(c.html()).includes(SHA))
+  assert.match(c.html(), /aria-label="Confirm: Forget 1 note">Forget 1 note</, 'the button says what it does')
 })
