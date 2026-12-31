@@ -54,14 +54,14 @@ test('lost reply is idempotent even after another change, stale writers and inva
   assert.equal(rows.length, 2)
 })
 
-test('258 checks, explicit skips, unresolved findings and revisions gate review independently', () => {
-  assert.equal(ids.length, 258)
+test('266 checks, explicit skips, unresolved findings and revisions gate review independently', () => {
+  assert.equal(ids.length, 266)
   const skips = [...new Set(ids.map(k => k[0]))].filter(k => k !== 'B').map(k => k + ' skip fixture exercises only batch receipt matching')
   const firstBatch = row(1, event(0, { ...start, checks: [...skips, 'B01-B02 skip fixture returns no failed items'] }))
   const second = row(2, event(1, { checks: ['B03 contradicted mismatch on trace 6', 'B04 open need second observation'] }))
   const rows = [firstBatch, second]
   const state = checkpoint(rows)
-  assert.deepEqual(state.coverage, { total: 258, accounted: 258, open: 'B04', contradicted: 'B03', missing: '' })
+  assert.deepEqual(state.coverage, { total: 266, accounted: 266, open: 'B04', contradicted: 'B03', missing: '' })
   assert.equal(state.readyForReview, false)
   assert.throws(() => appendRecord(rows, event(2, { checks: ['B skip no longer needed'] }), 'lead'), /individually/)
   const resolved = row(3, event(2, { checks: ['B03 supported trace 8', 'B04 supported trace 9'] }))
@@ -109,16 +109,16 @@ const all = families.map((k) => k + ' skip fixture touches one text file')
 
 test('the catalogue is the one the public ADHDao checklist has, and every place that names the count agrees', () => {
   // checks.py start REV at the pinned hash prints these IDs, in families from 01 up.
-  assert.equal(catalog, 'c0d7bd5fc610')
-  assert.equal(createHash('sha256').update(ids.join('\n')).digest('hex').slice(0, 12), '581ea8802fb6')
+  assert.equal(catalog, 'ef2c848b1b7a')
+  assert.equal(createHash('sha256').update(ids.join('\n')).digest('hex').slice(0, 12), 'b2ae9de9f874')
   const has = Object.fromEntries(families.map((f) => [f, ids.filter((k) => k[0] === f).length]))
-  assert.deepEqual(has, { A: 22, B: 4, C: 40, D: 30, E: 11, G: 33, L: 11, N: 10, P: 16, R: 12, S: 31, T: 20, U: 10, X: 8 })
+  assert.deepEqual(has, { A: 22, B: 4, C: 40, D: 30, E: 18, G: 33, L: 11, N: 10, P: 16, R: 12, S: 31, T: 20, U: 10, X: 9 })
   // The checks added last are taken one by one too.
   const added = ['C40 supported trace 1', 'L10 supported trace 2', 'P16 irrelevant no pages here', 'S10-S30 skip no shards here', 'S31 supported trace 3']
   assert.equal(checkpoint([row(1, event(0, { ...start, checks: added }))]).coverage.accounted, 25)
   const root = new URL('../../../', import.meta.url)
-  for (const [file, says] of [['memory/API.md', 'all 258 IDs'], ['plugins/orca/bot/SOUL.md', 'all 258 checks'], ['plugins/orca/bot/ENGINEER-SOUL.md', 'all 258 checks'],
-    ['plugins/orca/core/prompt.ts', 'QUEST_RECORD_CHECK_COUNT = 258']]) assert.ok(readFileSync(new URL(file, root), 'utf8').includes(says), file)
+  for (const [file, says] of [['memory/API.md', 'all 266 IDs'], ['plugins/orca/bot/SOUL.md', 'all 266 checks'], ['plugins/orca/bot/ENGINEER-SOUL.md', 'all 266 checks'],
+    ['plugins/orca/core/prompt.ts', 'QUEST_RECORD_CHECK_COUNT = 266']]) assert.ok(readFileSync(new URL(file, root), 'utf8').includes(says), file)
 })
 
 test('an event the owner erased never blocks a quest, and nothing from before it counts', () => {
@@ -205,4 +205,52 @@ test("an update can't hold the mark of an erase, so nobody makes their own event
     assert.match(now.evidence!.text, /\[redacted:/)
     assert.equal(now.unreadable, undefined)
   }
+})
+
+const OLD = 'c0d7bd5fc610', NEW_IDS = ['E12', 'E13', 'E14', 'E15', 'E16', 'E17', 'E18', 'X09']
+const begunOnOld = (extra = {}) => row(1, event(0, { ...start, ...extra }).replace(catalog, OLD))
+const goOn = (rows: Progress[], extra = {}) => {
+  const body = encodeRecord({ base: rows.length, source: 'turn-' + (rows.length + 1), rev: 'r1', solo: 'one session here', ...extra }, 'retry experiment', {}, rows)
+  const { now } = appendRecord(rows, body, 'lead')
+  rows.push(row(rows.length + 1, body))
+  return now
+}
+
+test('a record begun on the 258 checks keeps its results, goes on and is ready on those 258', () => {
+  const ready = checkpoint([begunOnOld({ evidence, checks: all })])
+  assert.deepEqual([ready.catalog, ready.coverage.total, ready.coverage.accounted, ready.readyForReview], [OLD, 258, 258, true])
+  const rows = [begunOnOld({ checks: ['A skip no agents here', 'B01-B03 skip no batches', 'B04 contradicted trace 5'] })]
+  assert.deepEqual([goOn(rows, { next: 'settle the rest' }).coverage.accounted, checkpoint(rows).coverage.contradicted], [26, 'B04'])
+  assert.throws(() => goOn(rows, { checks: all }), /individually/)
+  for (const id of NEW_IDS) assert.throws(() => goOn(rows, { checks: [`${id} supported trace 6`] }), /Unknown check/)
+  const now = goOn(rows, { evidence, checks: ['B04 supported trace 7', ...all.filter((c) => !/^[AB]/.test(c))] })
+  assert.deepEqual([now.coverage, now.readyForReview, now.catalog], [{ total: 258, accounted: 258, missing: '', open: '', contradicted: '' }, true, OLD])
+  assert.ok(rows.every(({ body }) => JSON.parse(body).catalog === OLD))
+  const moved = goOn(rows, { rev: 'r2', from: 'r1' })
+  assert.deepEqual([moved.catalog, moved.coverage.total, moved.coverage.accounted], [OLD, 258, 0])
+})
+
+test('the 258 checks are the 266 without the eight added since', () => {
+  const oldIds = checkpoint([begunOnOld()]).coverage.missing.split(' ').flatMap((part) => {
+    const [first, last = first] = part.split('-')
+    return ids.slice(ids.indexOf(first), ids.indexOf(last) + 1)
+  })
+  assert.deepEqual(ids.filter((id) => !oldIds.includes(id)), NEW_IDS)
+  assert.equal(createHash('sha256').update(oldIds.join('\n')).digest('hex').slice(0, 12), '581ea8802fb6')
+})
+
+test('a new record needs all 266, and leaving the new ones out never makes it ready', () => {
+  const rows: Progress[] = [], old = ['E01-E11 skip nothing rendered', 'X01-X08 skip one viewer', ...all.filter((c) => !/^[EX]/.test(c))]
+  const now = goOn(rows, { ...start, evidence, checks: old })
+  assert.deepEqual([now.catalog, now.coverage.total, now.coverage.missing, now.readyForReview], [catalog, 266, 'E12-E18 X09', false])
+  assert.equal(goOn(rows, { checks: ['E12-E18 skip nothing rendered', 'X09 supported trace 9'] }).readyForReview, true)
+})
+
+test('a lost reply from before the checklist grew is still the same update, and an erased event keeps the older checklist', () => {
+  const first = begunOnOld({ checks: ['B01 supported trace 1'] }), again = encodeRecord({ ...start, checks: ['B01 supported trace 1'] }, 'retry experiment', {}, [first])
+  assert.equal(appendRecord([first], again, 'lead').duplicate, true)
+  const rows = [first, row(2, ERASED)]
+  assert.deepEqual([checkpoint(rows).catalog, checkpoint(rows).coverage.accounted], [OLD, 0])
+  const now = goOn(rows, { rev: 'r2', from: 'r1', activity: 'verify', evidence, checks: all })
+  assert.deepEqual([now.catalog, now.readyForReview], [OLD, true])
 })

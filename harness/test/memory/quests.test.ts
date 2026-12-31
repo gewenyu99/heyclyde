@@ -224,7 +224,7 @@ test('ADHDao records belong to the claiming chat, survive retries, and gate only
   assert.equal(record.heldHere, true)
   assert.equal(JSON.parse((await reviewer.send('list_quests', { record: id })).text).heldHere, false)
   assert.equal(record.next, change.next)
-  assert.equal(record.coverage.total, 258)
+  assert.equal(record.coverage.total, 266)
   const entry_id = await entryBy(lead)
   const complete = () => lead.send('complete_quest', { id, entry_id, evidence: 'All 22 links returned 200. Run 34.' })
   const early = await complete()
@@ -299,7 +299,7 @@ test('a quest an agent may not read is no quest, with a record or without, and o
   for (const [record, why] of [[{ base: 1, checks: ['B01 supported trace 1', 'B01 supported trace 2'] }, /Duplicate/], [{ base: 1, checks: ['B05 supported trace 1'] }, /Unknown check/],
     [{ base: 1, checks: ['S31-S01 skip backwards'] }, /Invalid range/], [{ base: 1, checks: ['S01-S32 skip past the end'] }, /Invalid range/], [{ base: 1, checks: ['S01-S31 supported all of it'] }, /Only explicit skips/],
     [{ base: 1, rev: 'r2' }, /from/], [{ base: 1, rev: 'r2', from: 'r0' }, /from/], [{ base: 1, rev: 'r1', from: 'r1' }, /from/], [{ base: 1, rev: 'two words' }, /revision/], [{ base: '1' }, /base/],
-    [{ base: 1, checks: Array(259).fill('B01 supported x') }, /check rows/], [{ base: 1, evidence: 'x'.repeat(501) }, /evidence/], [{ base: 1, extra: {} }, /Unknown record field/]] as const) {
+    [{ base: 1, checks: Array(267).fill('B01 supported x') }, /check rows/], [{ base: 1, evidence: 'x'.repeat(501) }, /evidence/], [{ base: 1, extra: {} }, /Unknown record field/]] as const) {
     const r = await write(author, record)
     assert.equal(r.error, true, JSON.stringify(record))
     assert.match(r.text, why)

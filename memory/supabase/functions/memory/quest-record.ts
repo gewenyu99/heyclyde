@@ -3,15 +3,16 @@
 import { Refused } from "./core/write-rules.ts";
 import { redactText } from "./core/redact.ts";
 
-// The first 12 characters of the hash that ADHDao's scripts/checks.py start REV
-// prints for all groups, and how many checks each family has (258 in all). Bump
-// both if the inventory or guides change. A changed catalogue invalidates
-// previous coverage.
-export const catalog = "c0d7bd5fc610";
-const families = { A: 22, B: 4, C: 40, D: 30, E: 11, G: 33, L: 11, N: 10, P: 16, R: 12, S: 31, T: 20, U: 10, X: 8 };
-export const ids = Object.entries(families).flatMap(([letter, n]) =>
+export const catalog = "ef2c848b1b7a";
+const families = { A: 22, B: 4, C: 40, D: 30, E: 18, G: 33, L: 11, N: 10, P: 16, R: 12, S: 31, T: 20, U: 10, X: 9 };
+const idsIn = (sizes: Record<string, number>) => Object.entries(sizes).flatMap(([letter, n]) =>
   Array.from({ length: n }, (_, i) => letter + String(i + 1).padStart(2, "0"))
 );
+export const ids = idsIn(families);
+const idsByCatalog = new Map([
+  [catalog, ids],
+  ["c0d7bd5fc610", idsIn({ ...families, E: 11, X: 8 })],
+]);
 /** Events one quest's record may hold, since every read and write goes through all of them. One more may follow if it leaves the record ready. */
 export const MAX_EVENTS = 500;
 const fields = ["stage", "next", "risk", "decision", "idea", "evidence", "solo", "verify"] as const;
@@ -114,15 +115,16 @@ function requirePins(entry: Event) {
   const commit = commitOf(entry.rev);
   if ((entry.paths || entry.changed) && !(commit && entry.repo)) throw new Refused("paths and changed need repo and a full commit ID as rev.");
   if (entry.paths && !entry.verify) throw new Refused("paths need verify, a short way to check the claim again.");
-  const observed = entry.evidence || [...marks(entry.checks ?? []).values()].some((result) => OBSERVED.includes(result));
+  const observed = entry.evidence || [...marks(entry).values()].some((result) => OBSERVED.includes(result));
   if (commit && observed && !entry.paths) {
     throw new Refused("Evidence and supported or contradicted checks on a commit need repo, paths (the files they rest on) and verify (a short way to check again).");
   }
 }
 
-function marks(lines: string[], prior?: Map<string, unknown>) {
-  const covered = new Map<string, string>();
-  for (const line of lines) {
+function marks({ catalog, checks = [] }: Pick<Event, "catalog" | "checks">, prior?: Map<string, unknown>) {
+  const covered = new Map<string, string>(), ids = idsByCatalog.get(catalog);
+  if (!ids) return covered;
+  for (const line of checks) {
     const m = /^([A-Z](?:\d{2}(?:[-–][A-Z]\d{2})?)?)\s+(supported|contradicted|open|irrelevant|skip)\s+(.+)$/.exec(line);
     if (!m || placeholder.test(m[3].trim())) {
       throw new Refused("Give each check an ID, result and concrete evidence or skip reason, like B01 supported run 7.");
@@ -144,7 +146,7 @@ function marks(lines: string[], prior?: Map<string, unknown>) {
 }
 
 /** Fixed key order makes retries independent of a client's JSON property order. */
-export function encodeRecord(raw: unknown, note: string, marked: Marks = {}): string {
+export function encodeRecord(raw: unknown, note: string, marked: Marks = {}, rows: Progress[] = []): string {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Refused("record must be an object, like {base, rev, source, activity}.");
   const obj = raw as Record<string, unknown>;
   const allowed = ["base", "rev", "from", "source", "checks", "activity", "handoff", "repo", "paths", "changed", ...fields];
@@ -152,7 +154,8 @@ export function encodeRecord(raw: unknown, note: string, marked: Marks = {}): st
   if (typeof obj.base !== "number" || !Number.isSafeInteger(obj.base) || obj.base < 0) {
     throw new Refused("Give the current record version as base, starting at 0.");
   }
-  const entry: Event = { catalog, base: obj.base, rev: revision(obj.rev), source: text(obj.source, "source", 120), note, ...marked };
+  const pinned = pinnedCatalog(rows.map(decode).findLast((event) => event !== null)), ids = idsByCatalog.get(pinned)!;
+  const entry: Event = { catalog: pinned, base: obj.base, rev: revision(obj.rev), source: text(obj.source, "source", 120), note, ...marked };
   if (given(obj.from)) entry.from = revision(obj.from);
   for (const key of fields) {
     if (given(obj[key])) entry[key] = text(obj[key], key, key === "stage" ? 80 : 500);
@@ -161,7 +164,7 @@ export function encodeRecord(raw: unknown, note: string, marked: Marks = {}): st
   if (given(obj.checks)) {
     if (!Array.isArray(obj.checks) || !obj.checks.length || obj.checks.length > ids.length) throw new Refused("Send a nonempty array of check rows.");
     entry.checks = obj.checks.map(row => text(row, "check", 500));
-    marks(entry.checks);
+    marks(entry);
   }
   if (chosen(obj.activity)) entry.activity = activity(obj.activity, "activity");
   if (chosen(obj.handoff)) entry.handoff = activity(obj.handoff, "handoff");
@@ -184,8 +187,7 @@ function decode(row: Progress): Event | null {
   let e: Event;
   try {
     e = JSON.parse(row.body);
-    // The rows of another catalogue name checks this one may not have. None of them count.
-    if (e?.catalog === catalog && e.checks !== undefined) marks(e.checks);
+    marks(e);
     if (typeof e?.rev === "string") e.rev = canonicalRevision(e.rev);
   } catch {
     return null;
@@ -198,6 +200,8 @@ function decode(row: Progress): Event | null {
       [e.checks, e.paths, e.changed].every(lines) && [e.activity, e.handoff].every(known) && [e.repo, e.run, e.key].every(line)
     ? e : null;
 }
+
+const pinnedCatalog = (last?: Event | null) => last && idsByCatalog.has(last.catalog) ? last.catalog : catalog;
 
 function ranges(keys: string[]) {
   const out: string[] = [];
@@ -294,12 +298,10 @@ function replay(rows: Progress[]) {
       evidencePin = pin;
       evidenceProof = proof;
     }
-    if (event.catalog === catalog) {
-      for (const [id, result] of marks(event.checks ?? [])) {
-        if (certifies || !RESOLVING.includes(result)) {
-          coverage.set(id, { result, version: row.version, proof, pin });
-          if (RESOLVING.includes(result) && !settledAt.has(id)) settledAt.set(id, row.version);
-        }
+    for (const [id, result] of marks(event)) {
+      if (certifies || !RESOLVING.includes(result)) {
+        coverage.set(id, { result, version: row.version, proof, pin });
+        if (RESOLVING.includes(result) && !settledAt.has(id)) settledAt.set(id, row.version);
       }
     }
     if (event.handoff) {
@@ -308,6 +310,7 @@ function replay(rows: Progress[]) {
       turn = { activity: event.handoff, since: row.version, recheck: isRecheck(event.handoff), handedBy: writer };
     }
   }
+  const pinned = pinnedCatalog(last), ids = idsByCatalog.get(pinned)!;
   const settled = [...coverage.values()].filter(({ result }) => RESOLVING.includes(result)).map(({ proof }) => proof);
   const proofs = facts.evidence?.counts ? [evidenceProof, ...settled] : settled;
   const independence = proofs.includes("solo") ? "unverified" : !facts.evidence?.counts ? "none yet" : proofs.includes("unknown") ? "not proven" : "separate agent";
@@ -325,7 +328,7 @@ function replay(rows: Progress[]) {
     if (!done.includes(doing) || doing === "verify" && !rechecked && (contradicted() || leftOpen)) return "";
     return `This revision had its one ${doing}${rechecked ? " and its one recheck" : ""}.`;
   };
-  return { coverage, facts, stage, next, risk, rev, unreadable, last, turn, wrote, authors, earlierDrafters, certifies, independence, evidencePin, roundSpent, ready, passClosed, settledAt };
+  return { catalog: pinned, ids, coverage, facts, stage, next, risk, rev, unreadable, last, turn, wrote, authors, earlierDrafters, certifies, independence, evidencePin, roundSpent, ready, passClosed, settledAt };
 }
 
 const MARK = /[{,]"(run|key)":"([0-9a-f]{12})"/g;
@@ -355,7 +358,7 @@ function unaffected(coverage: Map<string, Result>, event: Event) {
   ));
 }
 
-function claimsOf({ coverage, facts, evidencePin }: ReturnType<typeof replay>) {
+function claimsOf({ ids, coverage, facts, evidencePin }: ReturnType<typeof replay>) {
   const byEvent = new Map<string, { result: string; pin: Pin; ids: string[] }>();
   for (const id of ids) {
     const found = coverage.get(id);
@@ -371,7 +374,7 @@ function claimsOf({ coverage, facts, evidencePin }: ReturnType<typeof replay>) {
 
 export function checkpoint(rows: Progress[]) {
   const state = replay(rows);
-  const { coverage, facts, stage, next, risk, rev, unreadable, last, turn, authors, earlierDrafters, independence, ready } = state;
+  const { catalog, ids, coverage, facts, stage, next, risk, rev, unreadable, last, turn, authors, earlierDrafters, independence, ready } = state;
   const pending = (result?: string) => ranges(ids.filter(key => coverage.get(key)?.result === result));
   const missing = pending(), open = pending("open"), contradicted = pending("contradicted");
   const claims = claimsOf(state);
@@ -542,7 +545,7 @@ export function appendRecord(rows: Progress[], body: string, author: string, sea
   // The last event that can be read. When a later one can't, what it said is unknown, so the work goes on under a fresh revision.
   const events = rows.map(decode), last = events.findLast((e) => e !== null);
   if (!last && !(entry.stage && entry.risk && entry.next)) throw new Refused("Start with stage, risk and next.");
-  const changed = last && (last.rev !== entry.rev || last.catalog !== catalog || !events.at(-1));
+  const changed = last && (last.rev !== entry.rev || last.catalog !== entry.catalog || !events.at(-1));
   if (changed ? entry.from !== last.rev || last.rev === entry.rev : entry.from !== undefined) {
     throw new Refused("For a changed revision or checklist, or after an event that can't be read, send from equal to the current revision and a new rev. " +
       (changed ? `Here from is "${last.rev}".` : "Here rev is the current one, so leave from out."));
@@ -551,7 +554,7 @@ export function appendRecord(rows: Progress[], body: string, author: string, sea
   const before = replay(rows);
   requireAllowed(before, entry, writer);
   // A skip of a whole family or range never covers a result that is there. A new revision starts with none.
-  const results = marks(entry.checks ?? [], before.last && sameWork(before.rev, entry.rev) ? before.coverage : undefined);
+  const results = marks(entry, before.last && sameWork(before.rev, entry.rev) ? before.coverage : undefined);
   const saved = rows.length + 1;
   const after = [...rows, { version: saved, author, body, ...seat }];
   const resolves = [...results].filter(([, result]) => RESOLVING.includes(result)).map(([id]) => id);
