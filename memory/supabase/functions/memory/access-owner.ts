@@ -9,6 +9,7 @@ import { ownerColdRecords } from "./archive.ts";
 import { connectedApps } from "./connected-apps.ts";
 import { bindingCandidateAgents, uniqueStrings } from "./core/binding.ts";
 import { AUTHOR_ONLY, GROUP_RE, MAX_MEMBERS, MAX_ROLES, parseMembers, parseSelector, TAG_RE } from "./core/access.ts";
+import { endHandoffs } from "./handoff.ts";
 import { lockNotes } from "./masks.ts";
 import { forgetGraph } from "./search.ts";
 
@@ -215,6 +216,8 @@ async function apply(tx: Sql, body: Body) {
       { readers, group_id: groupId, policy_version: next }, reason);
     done.push({ quest: Number(id), policy_version: next });
   }
+  await asOwner(tx);
+  await endHandoffs(tx, OWNER.actor, [...changed.map((c) => String(c.entry)), ...done.map((d) => `quest:${d.quest}`)], reason);
   // The notes the owner named come first, then the quests, then what those took along.
   const taken = new Set(along.map((e) => e.id));
   const applied = [...changed.filter((c) => !taken.has(String(c.entry))), ...done, ...changed.filter((c) => taken.has(String(c.entry)))];

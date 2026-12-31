@@ -524,7 +524,7 @@ test('R70 quests and broadcasts respect agent realm and project permissions', { 
   // claim_quest refuses a quest whose result this agent couldn't read, before it starts, and says what to do next.
   const claimPenny = await hobbyClyde.send('claim_quest', { id: qPenny })
   assert.equal(claimPenny.error, true, claimPenny.text)
-  assert.match(claimPenny.text, /personal note for pennywhistle, which r70-q-clyde can't read, so connect as an agent that can, or leave the quest for one\.$/)
+  assert.match(claimPenny.text, /personal note for pennywhistle, which r70-q-clyde can't read, so ask r70-\S+ to hand it over with post_message \{to: "r70-q-clyde", about: "quest:\d+", body\}\.$/)
   assert.deepEqual(sql(`select state, claimed_by, lease_until from memory.quest where id = ${qPenny}`), [{ state: 'open', claimed_by: null, lease_until: null }])
   assert.equal(sql(`select count(*)::int as n from memory.quest_note where quest_id = ${qPenny} and kind <> 'post'`)[0].n, 0)
   assert.equal((await hobbyClyde.send('claim_quest', { id: qClyde })).error, false)

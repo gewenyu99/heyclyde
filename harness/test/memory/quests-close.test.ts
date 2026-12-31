@@ -91,7 +91,7 @@ test('a work agent is refused a personal quest before it starts, a personal agen
   for (const more of [{}, { for: 'home-bot' }]) {
     const id = questOf(ok(await work.send('post_quest', job({ context: 'personal', project: HOME_APP, ...more }))))
     const said = refused(await work.send('claim_quest', { id }), new RegExp(`^Quest #${id} isn't claimed`), /personal note for acme\/personal-app/, /work-bot can't read/,
-      /, so connect as an agent that can, or leave the quest for one\.$/)
+      new RegExp(`, so ask another agent to hand it over with post_message \\{to: "work-bot", about: "quest:${id}", body\\}\\.$`))
     assert.ok(!said.includes('Sort the menu'), 'the brief stays unsaid')
     untouched(id)
 
@@ -165,15 +165,14 @@ test('home and personal are one realm, an agent of both takes any quest, and a p
   untouched(id)
 })
 
-test('post_quest refuses a quest for a registered agent that could not finish it, and posts one it can', { skip: SKIP }, async () => {
+test('post_quest posts a quest for any registered agent it names, and that agent finishes it whatever its realm and projects', { skip: SKIP }, async () => {
   const w = world('for'), work = await w.agent('work-bot', 'work'), home = await w.agent('home-bot', 'personal', { projects: [HOME_APP], strict_projects: true })
-  const before = w.quests()
+  const two = await w.agent('work-two', 'work'), by: Record<string, Agent> = { 'work-bot': work, 'work-two': two, 'home-bot': home }
   // For itself, for another agent of its realm, and for a personal agent with the context left to the work poster's own.
-  await w.agent('work-two', 'work')
   for (const [name, more] of [['work-bot', { context: 'personal' }], ['work-two', { context: 'personal' }], ['home-bot', {}], ['home-bot', { context: 'personal', project: WORK_APP }]] as const) {
-    refused(await work.send('post_quest', job({ project: HOME_APP, ...more, for: name })), new RegExp(`^Not posted: ${name} couldn't finish this quest`), /in for, or change the quest's context or project\.$/)
+    const filed: { context?: string; project?: string } = { project: HOME_APP, ...more }
+    await finishes(by[name], questOf(ok(await work.send('post_quest', job({ ...filed, for: name })))), filed.context ?? 'work', filed.project)
   }
-  assert.equal(w.quests(), before, 'nothing was posted')
   await finishes(home, questOf(ok(await work.send('post_quest', job({ context: 'personal', project: HOME_APP, for: 'home-bot' })))), 'personal', HOME_APP)
   // A family, and a name nobody registered yet, are nobody it can hold to a rule.
   for (const name of ['claude', 'codex', 'someone-new']) ok(await work.send('post_quest', job({ context: 'personal', project: HOME_APP, for: name })))
@@ -207,7 +206,7 @@ test('no refusal tells of a restricted quest or of notes the caller cannot read'
   const id = questOf(ok(await home.send('post_quest', job({ context: 'personal', project: HOME_APP, readers: '@author' }))))
   assert.equal((await work.send('claim_quest', { id })).text, `No quest #${id}.`)
   // The answer is the same with no note on the project and with some, so it can't be used to look for them.
-  const ask = async () => (await work.send('post_quest', { title: 'Same', brief: 'B.', done_when: 'D.', context: 'personal', project: HOME_APP, for: 'work-bot' })).text
+  const ask = async () => (await work.send('post_quest', { title: 'Same', brief: 'B.', done_when: 'D.', context: 'personal', project: HOME_APP, for: 'work-bot' })).text.replace(/#\d+/, '#N')
   const claim = async (q: number) => (await work.send('claim_quest', { id: q })).text
   const open = questOf(ok(await home.send('post_quest', job({ context: 'personal', project: HOME_APP }))))
   const both = questOf(ok(await home.send('post_quest', job({ context: 'both', project: HOME_APP }))))
@@ -226,11 +225,15 @@ test('dispatch_quest never offers or gives a quest its agent could not finish', 
   const w = world('dispatch'), work = await w.agent('paseo-work', 'work', { projects: [WORK_APP] })
   await w.agent('home-bot', 'personal')
   // target.context sends it to a work agent, and its result is filed as personal. Such a row can only be older than the rule on posting.
-  const id = questOf(ok(await work.send('post_quest', job({ context: 'work', project: WORK_APP, target: { context: 'work' }, for: 'paseo-work' }))))
-  const offer = async () => JSON.parse(ok(await work.send('dispatch_quest', { action: 'peek', areas: [] })))
+  const id = questOf(ok(await work.send('post_quest', job({ context: 'work', project: WORK_APP, target: { context: 'work' }, tags: ['sheds'] }))))
+  const offer = async () => JSON.parse(ok(await work.send('dispatch_quest', { action: 'peek', areas: ['sheds'] })))
   assert.equal((await offer()).id, id)
   exec(`update memory.quest set context = 'personal' where id = ${id}`)
   assert.equal(await offer(), null)
-  assert.equal((await work.send('dispatch_quest', { action: 'claim', id, areas: [] })).text, 'null')
+  assert.equal((await work.send('dispatch_quest', { action: 'claim', id, areas: ['sheds'] })).text, 'null')
   untouched(id)
+  exec(`update memory.quest set assignee = 'paseo-work' where id = ${id}`)
+  assert.equal(await offer(), null, 'its name on the quest is no handoff')
+  const own = questOf(ok(await work.send('post_quest', job({ context: 'personal', for: 'paseo-work' }))))
+  assert.equal((await offer()).id, own, 'one handed to it is offered')
 })

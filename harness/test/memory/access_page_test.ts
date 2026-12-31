@@ -90,6 +90,22 @@ const box = (over: Record<string, unknown> = {}) => ({ principal: 'box', kind: '
 const ask = (over: Record<string, unknown> = {}) => ({ id: 'r-1', state: 'waiting', version: 2, agent: 'coach', principal: 'box', connected: true, reason: 'To plan.', notes: [{ title: 'Exam timetable' }], in_chat: false, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z', ...over })
 const joining = (over: Record<string, unknown> = {}) => ({ id: 'j-1', version: 1, group_id: 'g-1', group: 'evals', group_epoch: 3, agent: 'coach', principal: 'box', reason: 'To help.', created_at: '2026-12-01T00:00:00Z', members: [{ selector: 'principal:box', already_in: false, connected: true }], ...over })
 
+Deno.test('a handoff in the log names both agents and is taken back with one press, on the route of any other yes', async () => {
+  const posts: [string, Record<string, unknown>][] = []
+  const c = clientOver({
+    '/me/access/groups': { groups: [], access_requests: [], join_requests: [], access_log: [
+      ask({ id: 'h-1', state: 'yes', agent: 'new-tutor', handed_by: 'old-tutor@box', notes: [{ title: 'Lesson plan' }] }),
+      ask({ id: 'h-2', state: 'taken_back', agent: 'new-tutor', handed_by: 'old-tutor@box', notes: [{ title: 'Old plan' }] })] },
+    '/me/access/principals': { principals: [box()] },
+  }, posts)
+  await c.load()
+  const text = c.html().replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
+  assert.match(text, /Lesson plan Open to new-tutor on box\. Handed over by old-tutor on box,/i)
+  assert.match(text, /Old plan Taken back from new-tutor on box\. Handed over by old-tutor on box,/i)
+  assert.doesNotMatch(text, /tutor asked/i)
+  assert.equal((c.html().match(/Take back: /g) ?? []).length, 1)
+})
+
 Deno.test('what agents ask for waits first, with a yes, a no and whose agents it lets in, and each press goes to its own route', async () => {
   const posts: [string, Record<string, unknown>][] = []
   const c = clientOver({

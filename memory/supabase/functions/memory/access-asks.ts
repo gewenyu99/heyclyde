@@ -15,6 +15,7 @@ import { agentNames } from "./agent-names.ts";
 import { ownerColdRecords } from "./archive.ts";
 import { MAX_MEMBERS, parseMembers } from "./core/access.ts";
 import { Refused } from "./core/write-rules.ts";
+import { closeHandoff, lockQuestsOf } from "./handoff.ts";
 import { type Row, type Sql, sql } from "./db.ts";
 import { askable, asksOn, type Found } from "./locked.ts";
 import { redactText } from "./redact.ts";
@@ -223,12 +224,17 @@ async function refuse(tx: Sql, r: Row, by: By, source: string, reason: string | 
 /** Taking a yes back: the grant a yes wrote on each of its notes, this one's or another's, and no other way in. Another yes for one of them
  * keeps what else it opened, or ends with this one when that is nothing, so the log never says open of what is locked. */
 async function takeBack(tx: Sql, r: Row, by: By, reason: string | null) {
+  if (r.decision_source === "handoff") {
+    const [after] = await tx`update memory.access_request set state = 'taken_back' where owner_id = memory.owner_default() and id = ${r.id} returning *`;
+    await closeHandoff(tx, by.actor, after, reason);
+    return after;
+  }
   const principal = String(r.credential).slice("principal:".length);
   const ids = [...new Set([...(r.granted ?? []) as string[],
     ...(await tx`select entry_id from memory.entry_grant where owner_id = memory.owner_default() and access_request_id = ${r.id}::uuid`).map((g) => String(g.entry_id))])].sort();
   // Every request of this credential that is open was locked before this one was read (answerRequest).
   const others = await tx`select id, granted from memory.access_request where owner_id = memory.owner_default() and credential = ${r.credential} and state = 'yes'
-    and id <> ${r.id} and granted ?| ${ids}::text[] order by id`;
+    and decision_source <> 'handoff' and id <> ${r.id} and granted ?| ${ids}::text[] order by id`;
   await holdNotes(tx, [...new Set([...ids, ...others.flatMap((o) => o.granted as string[])])]);
   const gone = (await tx`delete from memory.entry_grant where owner_id = memory.owner_default() and source = ${r.credential} and entry_id = any(${ids}::text[])
     and access_request_id is not null returning entry_id`).map((g) => String(g.entry_id)).sort();
@@ -248,9 +254,10 @@ async function takeBack(tx: Sql, r: Row, by: By, reason: string | null) {
 /** How many of a request's notes agents on its computer or app can still read: by a grant the person gave another way, a group it is in, or because
  * the note was opened to all. */
 async function stillReads(tx: Sql, r: Row): Promise<number> {
-  const ids = (r.entry_ids as Found[]).map((e) => e.id), { granted } = await accessOf(tx, "", String(r.credential).slice("principal:".length));
+  const ids = (r.entry_ids as Found[]).map((e) => e.id), { granted } = await accessOf(tx, r.decision_source === "handoff" ? r.agent_name : "", String(r.credential).slice("principal:".length));
   const open = new Set((await tx`select entry_id from memory.entry_access_policy where owner_id = memory.owner_default() and entry_id = any(${ids}::text[]) and readers is null`)
     .map((p) => String(p.entry_id)));
+  for (const q of await tx`select id from memory.quest where owner_id = memory.owner_default() and readers is null and 'quest:' || id = any(${ids}::text[])`) open.add(`quest:${q.id}`);
   return ids.filter((id) => granted.has(id) || open.has(id)).length;
 }
 
@@ -261,9 +268,10 @@ const heldBy = (people: Credential[], selector: string) => selector.startsWith("
 /** approve, reject or revoke, signed in. A no can be changed to a yes later, from the log. */
 export async function answerRequest(tx: Sql, id: string, act: "approve" | "reject" | "revoke", body: Body, people: () => Promise<Credential[]>, by = OWNER, source: "owner_signed" | "card" = "owner_signed"): Promise<Body> {
   const expected = version(body.expected_version, "expected_version");
-  const [seen] = UUID.test(id) ? await tx`select credential from memory.access_request where owner_id = memory.owner_default() and id = ${id}::uuid` : [];
+  const [seen] = UUID.test(id) ? await tx`select credential, granted from memory.access_request where owner_id = memory.owner_default() and id = ${id}::uuid` : [];
   if (!seen) throw new Answer(404, "No such request.");
   const principal = String(seen.credential).slice("principal:".length);
+  if (act === "revoke") await lockQuestsOf(tx, seen);
   await lockPrincipal(tx, principal);
   // Taking one back can change every other yes for the same computer or app, so all of them are locked, always in this order.
   if (act === "revoke") {
@@ -401,6 +409,10 @@ export async function forOwner(db: Sql, people: Credential[]): Promise<{ access_
   const [set] = await db`select in_chat_yes_enabled as "on" from memory.account_access_setting where owner_id = memory.owner_default()`;
   const ids = [...new Set([...waiting, ...past].flatMap((r) => (r.entry_ids as Found[]).map((e) => e.id)))];
   const titles = new Map((ids.length ? await db`select e.id, e.title from memory.entry e where e.owner_id = memory.owner_default() and e.id = any(${ids}::text[])` : []).map((e) => [String(e.id), String(e.title)]));
+  const quests = ids.filter((id) => /^quest:\d+$/.test(id));
+  if (quests.length) {
+    for (const q of await db`select id, title from memory.quest where owner_id = memory.owner_default() and 'quest:' || id = any(${quests}::text[])`) titles.set(`quest:${q.id}`, `Quest #${q.id}: ${q.title}`);
+  }
   if (ids.some((id) => !titles.has(id))) for (const r of await ownerColdRecords(db)) if (ids.includes(r.id) && !titles.has(r.id)) titles.set(r.id, r.title);
   const view = (r: Row) => {
     const late = r.state === "waiting" && new Date(r.expires_at).getTime() <= Date.now();
@@ -409,7 +421,7 @@ export async function forOwner(db: Sql, people: Credential[]): Promise<{ access_
     const opened = r.state === "yes" ? r.granted as string[] : [], entries = (r.entry_ids as Found[]).filter((e) => !opened.length || opened.includes(e.id));
     return {
       id: String(r.id), state: late ? "expired" : String(r.state), version: Number(r.version), agent: String(r.agent_name), principal, connected: live(held), reason: String(r.reason),
-      notes: entries.map((e) => ({ title: titles.get(e.id) ?? null })), in_chat: r.decision_source === "in_chat_elicit", title_shown_at: r.title_shown_at ?? null,
+      notes: entries.map((e) => ({ title: titles.get(e.id) ?? null })), in_chat: r.decision_source === "in_chat_elicit", handed_by: r.handed_by ?? null, title_shown_at: r.title_shown_at ?? null,
       created_at: r.created_at, expires_at: r.expires_at, decided_at: r.decided_at ?? null, updated_at: r.updated_at,
     };
   };
