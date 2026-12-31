@@ -4,10 +4,10 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { appendRecord, catalog, checkpoint, encodeRecord, ERASED, history, ids, MAX_EVENTS, type Progress } from '../../../memory/supabase/functions/memory/quest-record.ts'
 
-const start = { base: 0, rev: 'r1', source: 'turn-1', stage: 'test', risk: 'duplicate effects', next: 'drop the reply' }
+const start = { base: 0, rev: 'r1', source: 'turn-1', activity: 'verify', solo: 'one session here', stage: 'test', risk: 'duplicate effects', next: 'drop the reply' }
 const evidence = 'Lost reply: retry produced one receipt, control produced two. Run 31, trace #8.'
 const event = (base: number, extra = {}) =>
-  encodeRecord({ base, source: 'turn-' + (base + 1), rev: 'r1', ...extra }, 'retry experiment')
+  encodeRecord({ base, source: 'turn-' + (base + 1), rev: 'r1', solo: 'one session here', ...extra }, 'retry experiment')
 const row = (version: number, body: string): Progress => ({ author: 'lead', version, body })
 const first = row(1, event(0, { ...start, decision: 'Reuse the receipt key to avoid repeats', idea: 'Consider a queue if latency grows' }))
 
@@ -129,7 +129,7 @@ test('an event the owner erased never blocks a quest, and nothing from before it
   assert.equal(now.decision?.text, 'Keep the key')
   assert.deepEqual(history([full, blank], 1, 3).events, [{ unreadable: true, version: 2, author: 'lead' }])
   // What the lost event said is unknown, so the work goes on under a new revision and is checked again.
-  const add = (extra: object, rows = [full, blank]) => appendRecord(rows, event(rows.length, extra), 'lead')
+  const add = (extra: object, rows = [full, blank]) => appendRecord(rows, event(rows.length, { activity: 'verify', ...extra }), 'lead')
   assert.throws(() => add({ evidence, checks: all }), /can't be read/)
   assert.throws(() => add({ rev: 'r1', from: 'r1' }), /can't be read/)
   assert.throws(() => add({ rev: 'r2' }), /can't be read/)
@@ -185,7 +185,7 @@ test('any event an erase touched is unreadable to every reader alike, valid JSON
     const now = checkpoint([...rows]), at = rows.length, first = at === 1
     assert.deepEqual([now.version, now.unreadable, now.readyForReview, now.coverage.accounted, now.evidence], [at, 1, false, 0, undefined], what)
     assert.deepEqual(history([...rows], at - 1, 1).events, [{ unreadable: true, version: at, author: 'lead' }], what)
-    const add = (extra: object) => appendRecord([...rows], event(at, { evidence, checks: all, ...extra }), 'lead')
+    const add = (extra: object) => appendRecord([...rows], event(at, { activity: 'verify', evidence, checks: all, ...extra }), 'lead')
     assert.throws(() => add({}), first ? /Start with stage/ : /can't be read/, what)
     assert.throws(() => add({ rev: 'r2' }), first ? /Start with stage/ : /can't be read/, what)
     const { base: _, ...again } = start

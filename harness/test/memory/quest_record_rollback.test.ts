@@ -22,7 +22,7 @@ const BEFORE = '662e579', FN = 'memory/supabase/functions/memory', MIGRATION = '
 const NO_HISTORY = spawnSync('git', ['cat-file', '-e', `${BEFORE}^{commit}`], { cwd: repoRoot() }).status !== 0 && `${BEFORE} isn't in this clone`
 const OFF = SKIP || NO_HISTORY
 const ROLLBACK = readFileSync(join(repoRoot(), 'memory/backup/rollback-quest-record.sql'), 'utf8')
-const RECORD = { base: 0, rev: 'r1', source: 'turn-1', stage: 'test', risk: 'late reply', next: 'retry it' }
+const RECORD = { base: 0, rev: 'r1', source: 'turn-1', activity: 'verify', solo: 'one session here', stage: 'test', risk: 'late reply', next: 'retry it' }
 const EVERY_CHECK = [...'ABCDEGLNPRSTUX'].map((f) => `${f} skip one text fixture and no service`)
 
 type Server = Awaited<ReturnType<typeof startSibling>>
@@ -218,7 +218,7 @@ test('one account never reads, writes, claims or finishes a record of another', 
 
 test('a record comes back from a backup, a backup from before records still loads, and an erased event leaves the quest usable', { skip: OFF }, async () => {
   const id = a.quests.claimed, w = on(newer, a), read = async (more = {}) => JSON.parse((await w('list_quests', { record: id, ...more })).text)
-  assert.ok(!(await w('update_quest', { id, note: 'Checked.', record: { base: 1, rev: 'r1', source: 'turn-2', evidence: 'Run 7: one receipt.', checks: ['B01 supported run 7'] } })).error)
+  assert.ok(!(await w('update_quest', { id, note: 'Checked.', record: { base: 1, rev: 'r1', source: 'turn-2', solo: 'one session here', evidence: 'Run 7: one receipt.', checks: ['B01 supported run 7'] } })).error)
   const checkpoint = await read(), page = await read({ after: 0, limit: 10 }), rows = () => sql(`select id, record_no, kind, body from memory.quest_note where record_no is not null order by id`), was = rows()
   assert.equal(checkpoint.version, 2)
   const own = (await at(newer).exported(a.o)).rows.quest_note
@@ -241,7 +241,7 @@ test('a record comes back from a backup, a backup from before records still load
   assert.deepEqual([torn.version, torn.unreadable, torn.coverage.accounted, torn.readyForReview], [3, 1, 0, false])
   const finish = () => w('complete_quest', { id, evidence: 'Each answered 200.', entry_id: a.notes.open })
   assert.match((await finish()).text, /checks resolved/)
-  const restart = await w('update_quest', { id, note: 'Checked again.', record: { base: 3, rev: 'r2', from: 'r1', source: 'turn-4', evidence: 'Run 8: one receipt.', checks: EVERY_CHECK } })
+  const restart = await w('update_quest', { id, note: 'Checked again.', record: { base: 3, rev: 'r2', from: 'r1', source: 'turn-4', activity: 'verify', solo: 'one session here', evidence: 'Run 8: one receipt.', checks: EVERY_CHECK } })
   assert.ok(!restart.error, restart.text)
   assert.equal(JSON.parse(restart.text).readyForReview, true)
   const done = await finish()
