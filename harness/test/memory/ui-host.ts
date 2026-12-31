@@ -103,7 +103,7 @@ export function findChrome(): string | null {
   return candidates.find((c) => existsSync(c)) ?? null
 }
 
-const FLAGS = ['--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars', '--no-first-run', '--no-default-browser-check',
+const FLAGS = ['--headless=new', '--use-mock-keychain', '--disable-gpu', '--no-sandbox', '--hide-scrollbars', '--no-first-run', '--no-default-browser-check',
   '--allow-file-access-from-files', '--virtual-time-budget=4000']
 
 /** The report a host page writes, read with --dump-dom. */

@@ -32,7 +32,7 @@ function checkout(slug: string) {
 
 /** With a `policy`, the page is held to that Content-Security-Policy. */
 export async function openWall(page = join(dirname(fileURLToPath(import.meta.url)), "../page"), policy = "") {
-  const out = build(page), proc = spawn(chrome!, ["--headless", "--remote-debugging-port=0", "--hide-scrollbars", "--allow-file-access-from-files", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  const out = build(page), proc = spawn(chrome!, ["--headless", "--use-mock-keychain", "--remote-debugging-port=0", "--hide-scrollbars", "--allow-file-access-from-files", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   writeFileSync(join(out, "wall.html"), readFileSync(join(page, "index.html"), "utf8").replace('<script type="module" src="desk.ts"></script>', `<script>${BRIDGE}</script><script src="desk.js"></script>`)
     .replace(/<head>/i, (m) => (policy ? `${m}<meta http-equiv="Content-Security-Policy" content="${policy}">` : m)));
   const url = await new Promise<string>((ok, no) => {

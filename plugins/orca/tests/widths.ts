@@ -88,7 +88,7 @@ addEventListener('message', (e) => { seen.push(e.data); [...document.querySelect
   if (seen.length === FX.length * widths.length) { const m = document.createElement('pre'); m.id = 'seen'; m.textContent = JSON.stringify(seen); document.body.append(m); } });
 for (let k = 0; k < 8; k++) next();
 </script></body>`);
-  const dom = execFileSync(chrome!, ["--headless", "--disable-gpu", "--hide-scrollbars", "--allow-file-access-from-files", "--window-size=2600,1000", "--virtual-time-budget=600000", "--dump-dom", `file://${join(out, "all.html")}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 256 << 20, timeout: 120_000 });
+  const dom = execFileSync(chrome!, ["--headless", "--use-mock-keychain", "--disable-gpu", "--hide-scrollbars", "--allow-file-access-from-files", "--window-size=2600,1000", "--virtual-time-budget=600000", "--dump-dom", `file://${join(out, "all.html")}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 256 << 20, timeout: 120_000 });
   const m = /<pre id="seen">([^<]*)/.exec(dom);
   if (!m) throw new Error("The page didn't draw at every width.");
   const seen = JSON.parse(m[1].replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")) as (Seen & { i: number })[];
