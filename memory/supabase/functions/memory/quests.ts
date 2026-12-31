@@ -101,9 +101,14 @@ const named = (who: Who, q: Row) =>
   !who.sharedUnregistered && q.state === "claimed" && q.claimed_by === who.name && q.claimed_device === who.principal;
 /** Whether this chat holds the claim. q comes from locked(), which asks memory.same_chat. */
 const holds = (who: Who, q: Row) => named(who, q) && Boolean(q.same_chat);
-const REOPENED = "If this is the chat that claimed it, reopened, call recall once and try again.";
+function wayBack(who: Who, q: Row) {
+  const call = `abandon_quest {id: ${q.id}, reason, for: "${q.claimed_by}"} moves its claim to this chat.`;
+  if (who.context !== null) return named(who, q) ? ` If that chat is over, ${call}` : "";
+  const nameable = q.state === "claimed" && q.claimed_device === who.principal && !NOBODY.includes(q.claimed_by);
+  return nameable ? ` If you are ${q.claimed_by} and that chat is over, call register_agent with that name first. Then ${call}` : "";
+}
 /** Who has a claimed quest, to a caller that doesn't hold it. */
-const claimedBy = (who: Who, q: Row) => named(who, q) ? `another ${q.claimed_by} chat until ${hhmm(q.lease_until)}. ${REOPENED}` : `${q.claimed_by} until ${hhmm(q.lease_until)}.`;
+const claimedBy = (who: Who, q: Row) => named(who, q) ? `another ${q.claimed_by} chat until ${hhmm(q.lease_until)}.${wayBack(who, q)}` : `${q.claimed_by} until ${hhmm(q.lease_until)}.${wayBack(who, q)}`;
 
 /** The quest's row, with whether this chat is the one its claim names. Locked unless told otherwise, and then to the end of the request: a
  * request is one transaction, and a begin inside it only a savepoint (db.ts). */
@@ -665,10 +670,48 @@ async function held(tx: Sql, id: number, who: Who, lock = true) {
   const q = await locked(tx, id, who, lock);
   if (!q || !reads(who, q)) throw new Refused(`No quest #${id}.`);
   if (holds(who, q)) return q;
-  if (q.state === "claimed") throw new Refused(named(who, q) ? `Quest #${id} is claimed by ${claimedBy(who, q)}` : `Quest #${id} is claimed by ${q.claimed_by}, not you.`);
+  if (q.state === "claimed") throw new Refused(named(who, q) ? `Quest #${id} is claimed by ${claimedBy(who, q)}` : `Quest #${id} is claimed by ${q.claimed_by}, not you.${wayBack(who, q)}`);
   if (q.state === "open") throw new Refused(`Quest #${id} is open, not claimed by you. If your lease ran out, claim_quest it again.`);
   throw new Refused(`Quest #${id} is ${q.state}.`);
 }
+
+type Opened = { chat: string; at: Date };
+
+async function appChatOf(session: string, db: Sql): Promise<Opened | null> {
+  const chats = await db<Opened[]>`select distinct start.session_id as chat, mine.created_at as at
+    from memory.mcp_client mine join memory.event start on start.owner_id = mine.owner_id and start.event = 'SessionStart'
+      and start.agent = memory.agent_name(mine.client) and start.payload->>'source' in ('startup', 'resume')
+      and start.payload->'connection' = jsonb_build_object('principal', mine.principal, 'slot', coalesce(mine.slot, ''))
+      and start.received_at between mine.created_at - interval '2 seconds' and mine.created_at + interval '0.5 seconds'
+    where mine.owner_id = memory.owner_default() and mine.session_id = ${session}
+      and nullif(btrim(start.session_id), '') is not null and lower(btrim(start.session_id)) <> 'default'
+      and not exists (select 1 from memory.mcp_client beside where beside.owner_id = mine.owner_id and beside.session_id <> mine.session_id
+        and beside.principal = mine.principal and coalesce(beside.slot, '') = coalesce(mine.slot, '')
+        and memory.agent_name(beside.client) = memory.agent_name(mine.client)
+        and beside.created_at between mine.created_at - interval '10 seconds' and mine.created_at + interval '10 seconds')
+      and not exists (select 1 from memory.event cleared where cleared.owner_id = mine.owner_id and cleared.event = 'SessionEnd'
+        and cleared.agent = start.agent and cleared.session_id = start.session_id and cleared.payload->>'reason' = 'clear'
+        and cleared.received_at > mine.created_at)`;
+  return chats.length === 1 ? chats[0] : null;
+}
+
+async function moveToReconnected(db: Sql, name: string, principal: string, session: string): Promise<number> {
+  const elsewhere = await db`select id, claimed_session from memory.quest where owner_id = memory.owner_default() and state = 'claimed'
+    and claimed_by = ${name} and claimed_device = ${principal} and claimed_at is not null and claimed_session <> ${session} and lease_until > now()`;
+  const here = elsewhere.length ? await appChatOf(session, db) : null;
+  if (!here) return 0;
+  let moved = 0;
+  for (const { id, claimed_session } of elsewhere) {
+    const before = await appChatOf(claimed_session, db);
+    if (before?.chat !== here.chat || before.at >= here.at) continue;
+    moved += (await db`update memory.quest set claimed_session = ${session}
+      where owner_id = memory.owner_default() and id = ${id} and state = 'claimed' and claimed_session = ${claimed_session}`).count;
+  }
+  return moved;
+}
+
+export const followReconnect = (name: string, principal: string, session: string) =>
+  attempt((db) => moveToReconnected(db, name, principal, session)).catch((e) => (console.error(e), 0));
 
 export type HeldLease = { id: number; lease_until: Date };
 
@@ -695,9 +738,13 @@ export async function renewLeases(name: string, principal: string, session: stri
       where q.owner_id = memory.owner_default() and q.id = h.id and q.xmin = h.revision
         and h.target > h.lease_until + interval '1 minute'
       returning q.id, q.lease_until)
-    select h.id, coalesce(r.lease_until, h.lease_until) as lease_until from held h left join renewed r on r.id = h.id
-    where r.id is not null or h.target <= h.lease_until + interval '1 minute'`;
-  return rows.map((r) => ({ id: Number(r.id), lease_until: new Date(r.lease_until) }));
+    select h.id, coalesce(r.lease_until, h.lease_until) as lease_until, false as elsewhere from held h left join renewed r on r.id = h.id
+    where r.id is not null or h.target <= h.lease_until + interval '1 minute'
+    union all select q.id, q.lease_until, true from memory.quest q
+      where q.owner_id = memory.owner_default() and q.state = 'claimed' and q.claimed_by = ${name} and q.claimed_device = ${principal}
+        and q.claimed_at is not null and q.lease_until > now() and not memory.same_chat(q.claimed_by, q.claimed_session, ${session})`;
+  if (session && rows.some((r) => r.elsewhere) && await followReconnect(name, principal, session)) return await renewLeases(name, principal, session, scope, db);
+  return rows.filter((r) => !r.elsewhere).map((r) => ({ id: Number(r.id), lease_until: new Date(r.lease_until) }));
 }
 
 /** R86: the holder's claims as they stand now, for the warning after a tool ran. */
@@ -793,8 +840,8 @@ export async function updateQuest(who: Who, args: Record<string, unknown>) {
     if (kind === "comment") {
       await tx`update memory.quest set updated_at = now() where id = ${id}`;
       return `Added as a comment on quest #${id}, since you don't hold its claim: it's ${q.state === "claimed"
-        ? `claimed by ${q.claimed_by} until ${hhmm(q.lease_until)}` : "open"}, and the lease, state and claimer are unchanged. ` +
-        (named(who, q) ? REOPENED : "claim_quest takes it if it's open.");
+        ? `claimed by ${q.claimed_by} until ${hhmm(q.lease_until)}` : "open"}, and the lease, state and claimer are unchanged.` +
+        (wayBack(who, q) || (named(who, q) ? "" : " claim_quest takes it if it's open."));
     }
     const [l] = await tx`update memory.quest set lease_until = now() + make_interval(mins => lease_minutes), updated_at = now()
       where id = ${id} returning lease_until`;
@@ -921,18 +968,34 @@ async function pass(tx: Sql, who: Who, q: Row, to: Recipient, reason: string) {
     `If ${name} doesn't by then, the quest goes back on the board.`;
 }
 
+async function moveClaim(tx: Sql, who: Who, q: Row, reason: string) {
+  const [moved] = await tx`update memory.quest set claimed_session = ${who.session}, claimed_at = now(), started_at = null, started_from = null,
+    dispatch_id = null, dispatch_run = null, lease_until = now() + make_interval(mins => lease_minutes), updated_at = now()
+    where id = ${q.id} returning lease_until`;
+  await tx`insert into memory.quest_note (quest_id, author, device, kind, body) values
+    (${q.id}, ${who.name}, ${who.principal}, 'release', ${`Claim moved to another ${who.name} chat: ${reason}`}), (${q.id}, ${who.name}, ${who.principal}, 'claim', '')`;
+  return `Quest #${q.id} is yours in this chat: ${q.title}. Your lease runs until ${hhmm(moved.lease_until)}. The other chat no longer holds it.`;
+}
+
 /** abandon_quest: the claimer puts it back on the board, the poster withdraws it for good. */
 export async function abandonQuest(who: Who, args: Record<string, unknown>) {
   const id = questId(args.id);
   const errs: string[] = [];
   const reason = redactText(field(errs, args.reason, "reason", 500))[0];
   if (errs.length) throw new Refused(errs.join("\n"));
-  const to = await passTo(who, args.for, id);
+  const takeOver = who.context !== null && s(args.for).trim().toLowerCase() === who.name;
+  const to = takeOver ? null : await passTo(who, args.for, id);
   await reopenExpired();
   const role = async (tx: Sql) => {
     const q = await locked(tx, id, who);
     if (!q || !reads(who, q)) throw new Refused(`No quest #${id}.`);
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${id} is already ${q.state}.`);
+    if (takeOver) {
+      if (holds(who, q)) throw new Refused(`You already hold quest #${id}. for names the agent that takes it over.`);
+      if (q.state === "open") throw new Refused(`Quest #${id} is open, so there is no claim to move. claim_quest {id: ${id}} takes it.`);
+      if (!named(who, q)) throw new Refused(`Quest #${id} is claimed by ${claimedBy(who, q)} Only its claimer can pass it on.`);
+      return { q, release: false };
+    }
     if (holds(who, q)) return { q, release: true };
     if (to && q.state === "open") {
       throw new Refused(`Quest #${id} is open, not claimed by you, so there is no claim to pass on. post_message {to: "${to.scope.name}", about: "quest:${id}", body} hands it over.`);
@@ -946,6 +1009,7 @@ export async function abandonQuest(who: Who, args: Record<string, unknown>) {
   await judged(reason, "abandoned");
   return await sql.begin(async (tx) => {
     const { q, release } = await role(tx);
+    if (takeOver) return await moveClaim(tx, who, q, reason);
     if (to) return await pass(tx, who, q, to, reason);
     if (release) {
       await tx`update memory.quest set state = 'open', claimed_by = null, claimed_device = null, claimed_session = null, claimed_at = null,

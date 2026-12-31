@@ -294,7 +294,7 @@ test('a reopened chat keeps its quest once its hook has tied both connections to
   const made = await again.send('remember', note(`reopened work ${nonce()}`))
   const early = await again.send('complete_quest', { id, evidence: 'All links answer 200.', entry_id: idOf(made.text) })
   assert.equal(early.error, true)
-  assert.match(early.text, /recall/, 'the refusal says how to get the quest back')
+  assert.match(early.text, /abandon_quest \{id: \d+, reason, for: "pile-reopen"\}/, 'the refusal says how to get the quest back')
   await again.send('recall', { query: 'oolong temperature' })
   assert.equal(tie(again).length, 1)
   assert.equal((await again.send('update_quest', { id, note: 'Back after a restart.' })).error, false)
