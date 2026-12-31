@@ -776,6 +776,8 @@ export async function hook(event: string, payload: Row, agent: string | null = n
   }
   payload = redact(noNul(payload));
   const sessionId = typeof payload.session_id === "string" ? payload.session_id : null;
+  const from = parseSlot(slot);
+  if (event === "SessionStart") payload = { ...payload, connection: from.invalid ? null : { principal, slot: from.slot } };
   await sql`insert into memory.event (session_id, event, payload, agent) values (${sessionId}, ${event}, ${sql.json(payload)}, ${agent})`;
   const cwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd.trim() : null;
   const gitRemote = typeof payload.git_remote === "string" && payload.git_remote.trim() ? payload.git_remote.trim() : null;

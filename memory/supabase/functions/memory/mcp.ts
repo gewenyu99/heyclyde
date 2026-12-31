@@ -1594,6 +1594,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         // A renewal locks the quest until the request ends, so a record write, which waits for the judge, renews once it's through.
         const renewsLater = name === "update_quest" && given(args.record);
         if (!renewsLater) await renew();
+        else if (!sharedUnregistered) await quests.followReconnect(leaseHolder, principal, sid);
         // A record is machine-readable. Keep any lease warning in a separate
         // content item and don't interpret references in evidence as card IDs.
         const recordCall = (name === "list_quests" || name === "update_quest") && given(args.record);
