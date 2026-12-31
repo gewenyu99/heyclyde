@@ -33,7 +33,7 @@ import { fromPile } from "./pile.ts";
 import { onlyYou, startable } from "./pile-rules.ts";
 import { parseQuestTarget, type QuestAgent, questMatches } from "./quest.ts";
 import { canClose, canTakeOn, filing, type Giver, handOver, isHanded, recipient, type Recipient } from "./handoff.ts";
-import { appendRecord, checkpoint, encodeRecord, given, history as recordHistory, type Progress } from "./quest-record.ts";
+import { appendRecord, checkpoint, chosen, encodeRecord, given, history as recordHistory, type Marks, marksOf, nextStep, type Progress, requireAssignable, type Writer } from "./quest-record.ts";
 
 /** The agent calling: the name it writes under, its client family (claude, codex or its own client name), its credential, its
  * MCP session, and its registered context and permission scope, if it has one. */
@@ -443,8 +443,37 @@ export async function openDeviceBoard(args: Record<string, unknown>, principal: 
 // Access always goes through the parent quest. A free-text note, even from
 // the holder, never becomes a record event by looking like one.
 async function progress(tx: Sql, id: number): Promise<Progress[]> {
-  return await tx<Progress[]>`select record_no as version, author, body from memory.quest_note
-    where owner_id = memory.owner_default() and quest_id = ${id} and record_no is not null order by record_no`;
+  const rows = await tx<Progress[]>`select n.record_no as version, n.author, n.body, ${claimsBefore(tx, id, tx`and freed.id < n.id`)} as claim from memory.quest_note n
+    where n.owner_id = memory.owner_default() and n.quest_id = ${id} and n.record_no is not null order by n.record_no`;
+  const runs = new Map(rows.map((row) => [row.version, marksOf(row).run]));
+  const chats = await appChats(tx, id, [...new Set(runs.values())].filter((run) => run !== undefined));
+  return rows.map((row) => ({ ...row, chat: chats.get(runs.get(row.version) ?? "") }));
+}
+
+const passedTo = (name: string) => `Passed to ${name}: `;
+
+function claimsBefore(tx: Sql, id: number, until = tx``) {
+  return tx`(select count(*)::int from memory.quest_note freed where freed.owner_id = memory.owner_default() and freed.quest_id = ${id}
+    and freed.kind in ('release', 'reopen') ${until})`;
+}
+
+async function appChats(tx: Sql, id: number, runs: string[]) {
+  if (!runs.length) return new Map<string, string>();
+  const tied = await tx<{ run: string; chat: string }[]>`select run, chat from (
+      select left(encode(sha256(convert_to(${String(id)} || ' ' || s.id, 'UTF8')), 'hex'), 12) as run, s.claude_session_id as chat
+      from memory.mcp_session s where s.owner_id = memory.owner_default()
+        and nullif(btrim(s.claude_session_id), '') is not null and lower(btrim(s.claude_session_id)) <> 'default') known
+    where run = any(${runs})`;
+  return new Map(tied.map(({ run, chat }) => [run, chat]));
+}
+
+async function writerOf(tx: Sql, who: Who, id: number): Promise<Writer> {
+  const marks = await marksFor(who, id);
+  const [{ claim, passed }] = await tx<{ claim: number; passed: boolean }[]>`select ${claimsBefore(tx, id)} as claim, exists (
+    select 1 from memory.quest_note given where given.owner_id = memory.owner_default() and given.quest_id = ${id} and given.kind = 'release'
+      and starts_with(given.body, ${passedTo(who.name)}) and given.id > coalesce((select max(n.id) from memory.quest_note n
+        where n.owner_id = given.owner_id and n.quest_id = given.quest_id and n.record_no is not null), 0)) as passed`;
+  return { name: who.name, ...marks, claim, passed, chat: marks.run && (await appChats(tx, id, [marks.run])).get(marks.run) };
 }
 
 async function readRecord(who: Who, args: Record<string, unknown>) {
@@ -522,6 +551,17 @@ export async function listQuests(who: Who, args: Record<string, unknown>) {
   return [head + next, ...rows.map(({ row, match }) => questLine(row, match))].join("\n");
 }
 
+const SOLO = "Solo work, not independently verified.", UNPROVEN = "Independence was not proven.";
+const caveat = (independence: string) => independence === "unverified" ? SOLO : independence === "not proven" ? UNPROVEN : "";
+
+function assignmentLine({ assignment, authors, earlierDrafters = [], independence }: ReturnType<typeof checkpoint>) {
+  const barred = authors?.filter((name) => !earlierDrafters.includes(name)) ?? [];
+  const said = caveat(independence), note = said && ` ${said}`;
+  if (!assignment) return note;
+  const where = assignment.state === "waiting" ? "waiting for an agent" : `begun by ${assignment.by}`;
+  return ` Activity: ${assignment.activity}, ${where}.${barred.length ? ` Can't verify this revision, having written it: ${barred.join(", ")}.` : ""}${note}`;
+}
+
 /** A claimed quest in full: what to do, how to tell it's done, its artifacts and its last notes. */
 async function briefing(db: Sql, q: Row) {
   const held = await db`select x.name, x.sha256, x.role, b.size from memory.quest_blob x
@@ -536,11 +576,11 @@ async function briefing(db: Sql, q: Row) {
     return !masked.has(f.sha256) ? [{ ...f, name }] : masked.get(f.sha256) ? [{ ...f, ...masked.get(f.sha256)!, name }] : [];
   });
   const notes = await db`select author, kind, body, created_at from memory.quest_note where quest_id = ${q.id} and record_no is null order by id desc limit 5`;
-  const [latest] = await db`select record_no from memory.quest_note where quest_id = ${q.id} and record_no is not null order by record_no desc limit 1`;
+  const record = checkpoint(await progress(db, q.id));
   return [
     `Brief: ${q.brief}`,
     `Done when: ${q.done_when}`,
-    ...(latest ? [`Clyde record v${latest.record_no}. Resume with list_quests {record: ${q.id}}.`] : []),
+    ...(record.version ? [`Clyde record v${record.version}. Resume with list_quests {record: ${q.id}}.${assignmentLine(record)}`] : []),
     ...(files.length ? ["Artifacts (open with get_blob):", ...files.map((f) => `- ${f.name}: ${f.sha256} (${f.size} bytes)`)] : []),
     ...(notes.length ? ["Latest notes:", ...notes.reverse().map((n) => `- ${hhmm(n.created_at)} ${n.author} ${n.kind}${n.body ? `: ${clip(oneLine(n.body), 300)}` : ""}`)] : []),
   ].join("\n");
@@ -586,6 +626,7 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
       throw new Refused(`Quest #${id} isn't claimed: its result is filed as a ${resultNote(q)}, which ${who.name} can't read, ` +
         `so ask ${q.posted_by === who.name ? "another agent" : q.posted_by} to hand it over with post_message {to: "${who.name}", about: "quest:${id}", body}.`);
     }
+    if (chosen(args.activity)) requireAssignable(await progress(tx, id), await writerOf(tx, who, id), args.activity);
     const match = questMatches(whoToQuestAgent(who), q, { checkAssignee: true });
     // Keep started_at/started_from for a fresh start (stopped_at is null) or when the same chat reclaims its own stopped quest
     // (memory.same_chat on concrete non-anonymous sessions of the prior claimer). Any other chat, device, agent, sessionless/anon
@@ -697,14 +738,23 @@ async function heldRecord(tx: Sql, id: number, who: Who, lock: boolean) {
     throw new Refused(`Quest #${id}'s record is kept with its result, a ${resultNote(q)}, which ${who.name} can't read. Register with register_agent as an agent that can.`);
   }
   const [lease] = await tx`select lease_until > clock_timestamp() as active from memory.quest where id = ${id}`;
-  if (!lease?.active) throw new Refused("The quest lease expired. Reclaim before updating the record.");
+  if (!lease?.active) throw new Refused("The quest lease expired. Reclaim the quest with claim_quest {id} before updating the record.");
+}
+
+async function marksFor(who: Who, id: number): Promise<Marks> {
+  const mark = async (text: string) => (await sha256(text)).slice(0, 12);
+  return {
+    ...(who.session && !who.session.startsWith("anon-") ? { run: await mark(`${id} ${who.session}`) } : {}),
+    ...(who.principal ? { key: await mark(`${id} credential ${who.principal}`) } : {}),
+  };
 }
 
 async function recordProgress(who: Who, id: number, note: string, raw: unknown) {
-  const body = encodeRecord(raw, note);
+  const body = encodeRecord(raw, note, await marksFor(who, id));
   const change = async (tx: Sql, lock: boolean) => {
     await heldRecord(tx, id, who, lock);
-    return appendRecord(await progress(tx, id), body, who.name);
+    const { chat, claim, passed } = await writerOf(tx, who, id);
+    return appendRecord(await progress(tx, id), body, who.name, { chat, claim, passed });
   };
   // Once without a lock: a retry is answered and a stale or wrong update refused before anything is screened, and nobody waits for the quest
   // while the judge reads. Then again under the lock, since another update may have won meanwhile.
@@ -720,8 +770,8 @@ async function recordProgress(who: Who, id: number, note: string, raw: unknown) 
       return now;
     });
   }
-  const { duplicate, now: { version, rev, coverage, readyForReview } } = saved;
-  return JSON.stringify({ quest: id, saved: saved.saved, duplicate, version, rev, coverage, readyForReview });
+  const { duplicate, now: { version, rev, assignment, needs, coverage, independence, readyForReview } } = saved;
+  return JSON.stringify({ quest: id, saved: saved.saved, duplicate, version, rev, assignment, needs, coverage, independence, readyForReview });
 }
 
 /** update_quest: from the claimer, a progress note, which renews the lease. From any other agent, a comment that leaves the
@@ -753,11 +803,12 @@ export async function updateQuest(who: Who, args: Record<string, unknown>) {
 
 async function readyToClose(tx: Sql, id: number, who: Who) {
   const q = await held(tx, id, who);
-  const rows = await progress(tx, id);
-  if (rows.length && !checkpoint(rows).readyForReview) {
-    throw new Refused(`Record needs current evidence and all checks resolved. Read list_quests {record: ${id}}.`);
+  const rows = await progress(tx, id), record = checkpoint(rows);
+  if (record.version && !record.readyForReview) {
+    throw new Refused(`Record needs current evidence and all checks resolved, by an agent that didn't write the revision. Read list_quests {record: ${id}}. ` +
+      nextStep(rows, await writerOf(tx, who, id)));
   }
-  return q;
+  return { q, said: record.version ? caveat(record.independence) : "" };
 }
 
 /** complete_quest: evidence, the entry the work produced, and a history note memory writes, linked to that entry. */
@@ -789,7 +840,7 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
   }
   if (errs.length) throw new Refused(errs.join("\n"));
   await reopenExpired();
-  const q = await sql.begin(async (tx) => await readyToClose(tx, id, who));
+  const { q, said } = await sql.begin(async (tx) => await readyToClose(tx, id, who));
   if (ownLocked) {
     const self = await recipient(sql, who.name);
     if (self) await handOver(sql, giverOf(who), self, ownLocked, "complete_quest");
@@ -798,7 +849,7 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
   // The history note goes through remember, so it's judged, redacted, embedded and carries this agent's provenance.
   let history: string;
   try {
-    const body = clip(oneLine(`${q.brief} Done when: ${q.done_when} ${who.name} did it: ${evidence}`), 500);
+    const body = clip(oneLine(`${said && `${said} `}${q.brief} Done when: ${q.done_when} ${who.name} did it: ${evidence}`), 500);
     const { project_slug, ...filed } = filing(q);
     const wrote = await remember({
       pattern: "observations", title: `Quest #${id} done: ${q.title}`, body, evidence, kind: "observation", evidence_kind: "summary",
@@ -827,7 +878,7 @@ export async function completeQuest(who: Who, args: Record<string, unknown>) {
         on conflict (quest_id, name) do nothing`;
     }
     return `Completed quest #${id}: ${q.title}. memory keeps it as history note ${history}, linked to ${entry}, and list_quests ` +
-      `{show: "done"} shows it to every agent.`;
+      `{show: "done"} shows it to every agent.${said && ` ${said}`}`;
   });
 }
 
@@ -859,7 +910,7 @@ async function pass(tx: Sql, who: Who, q: Row, to: Recipient, reason: string) {
   const [held] = await tx`update memory.quest set claimed_by = ${name}, claimed_device = ${principal ?? null}, claimed_session = null, claimed_at = null,
     dispatch_id = null, dispatch_run = null, lease_minutes = ${LEASE_MINUTES}, lease_until = now() + make_interval(mins => ${LEASE_MINUTES}::int), updated_at = now()
     where id = ${id} returning lease_until`;
-  await tx`insert into memory.quest_note (quest_id, author, device, kind, body) values (${id}, ${who.name}, ${who.principal}, 'release', ${clip(`Passed to ${name}: ${reason}`, 2000)})`;
+  await tx`insert into memory.quest_note (quest_id, author, device, kind, body) values (${id}, ${who.name}, ${who.principal}, 'release', ${clip(passedTo(name) + reason, 2000)})`;
   const until = hhmm(held.lease_until);
   await tx`with m as (insert into memory.message (sender, recipient, body, about, readers, readers_group)
       values (${who.name}, ${name}, ${`Quest #${id} is yours: ${oneLine(q.title)}. ${reason} claim_quest {id: ${id}} takes it up. It's held for you until ${until}.`},

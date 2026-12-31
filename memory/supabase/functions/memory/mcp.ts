@@ -8,7 +8,7 @@ import * as limits from "./billing/limits.ts";
 import { config } from "./config.ts";
 import { asTenant, sql } from "./db.ts";
 import * as pile from "./pile.ts";
-import { given } from "./quest-record.ts";
+import { ACTIVITIES, given } from "./quest-record.ts";
 import * as quests from "./quests.ts";
 import { blameEntry } from "./archive.ts";
 import * as cleanup from "./cleanup.ts";
@@ -454,7 +454,10 @@ export const TOOLS = [
       "or abandon_quest, or a post_message to it about quest:<n>).",
     inputSchema: {
       type: "object", required: ["id"],
-      properties: { id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 240") },
+      properties: {
+        id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 240"),
+        activity: { ...str("For a quest with an ADHDao record: the one activity you'll do. Refused when the record waits for another, or when you wrote the revision to verify."), enum: [...ACTIVITIES] },
+      },
     },
   },
   {
@@ -469,9 +472,15 @@ export const TOOLS = [
         id: int("The quest's id"), note: str("Progress, or a comment, up to 2000 characters"),
         record: {
           type: "object", required: ["base", "rev", "source"], additionalProperties: false,
-          description: "ADHDao agent mode only. Claim holder sends changes with progress (2000 chars combined). Start with stage, risk, next. Completion needs current evidence and all checks resolved. Resume via list_quests with record.",
+          description: "ADHDao agent mode only. Claim holder sends changes with progress (2000 chars combined). Start with activity, stage, risk, next. One agent does one activity, then sends handoff and gives the quest back with abandon_quest. One revision gets one verify and one review, and a failure one recheck of what is open. Completion needs current evidence and all checks resolved by verify or review from an agent that did not write the revision. Resume via list_quests with record.",
           properties: {
-            base: int("Current record version, initially 0"), rev: str("Work revision"), from: str("Previous revision only when changing rev. Resets checks and evidence."),
+            base: int("Current record version, initially 0"), rev: str("Work revision. For code, the full commit ID."), from: str("Previous revision only when changing rev. Resets evidence, and checks except those changed leaves alone."),
+            activity: { ...str("The one activity this agent does. Needed on its first write."), enum: [...ACTIVITIES] },
+            handoff: { ...str("This activity is finished, and the next one another agent takes"), enum: [...ACTIVITIES] },
+            solo: str("Only when no other session can verify: why. The record then says independence is unverified."),
+            repo: str("Repository of the commit, like owner/name"), verify: str("Short way to check the claim again, like a test command"),
+            paths: { type: "array", items: str("File the evidence and checks in this update rest on. Needed for results on a commit, with repo and verify.") },
+            changed: { type: "array", items: str("With a new commit: every file that differs from the last one, old and new names. Left out, every check is reopened.") },
             source: str("Source turn or event reference"), stage: str("Current stage"), risk: str("Remaining risk"), next: str("Next check"),
             idea: str("Proposal, status and revisit reason"), decision: str("Choice, why, dependencies or correction"),
             evidence: str("Claim, scope, test, result, control and artifact reference"),

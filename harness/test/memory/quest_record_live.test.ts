@@ -19,7 +19,7 @@ after(async () => {
   await memory?.close()
 })
 
-const FIRST = { base: 0, rev: 'r1', source: 'turn-1', stage: 'test', risk: 'late reply', next: 'retry it' }
+const FIRST = { base: 0, rev: 'r1', source: 'turn-1', activity: 'verify', stage: 'test', risk: 'late reply', next: 'retry it' }
 const EVERY_CHECK = [...'ABCDEGLNPRSTUX'].map((f) => `${f} skip one text fixture only`)
 const QUOTE = 'The harbour office opens at seven on weekdays for the crew'
 
@@ -37,7 +37,7 @@ async function holder(tag: string, quest: Record<string, unknown> = {}) {
   const id = await post(quest)
   await ok('claim_quest', { id })
   const read = async (more = {}) => JSON.parse(await ok('list_quests', { record: id, ...more }))
-  const write = (record: object, note = 'step') => s.send('update_quest', { id, note, record: record as Record<string, unknown> })
+  const write = (record: object, note = 'step') => s.send('update_quest', { id, note, record: { solo: 'one session here', ...record } })
   const finish = () => s.send('complete_quest', { id, evidence: 'Each answered 200.', entry_id: result })
   return { o, s, id, quoted, post, read, write, finish }
 }
@@ -62,7 +62,7 @@ test('an erase that cuts from one check into the next never closes a quest with 
   assert.deepEqual((await w.read({ after: 1 })).events, [{ unreadable: true, version: 2, author: 'cut-lead' }])
   assert.match((await w.finish()).text, /checks resolved/)
   assert.match((await w.write({ base: 2, rev: 'r1', source: 'turn-3', evidence: 'Run 8.', checks: EVERY_CHECK })).text, /can't be read/)
-  assert.ok(!(await w.write({ base: 2, rev: 'r2', from: 'r1', source: 'turn-3', evidence: 'Run 8: one receipt.', checks: EVERY_CHECK })).error)
+  assert.ok(!(await w.write({ base: 2, rev: 'r2', from: 'r1', source: 'turn-3', activity: 'verify', evidence: 'Run 8: one receipt.', checks: EVERY_CHECK })).error)
   assert.ok(!(await w.finish()).error)
 })
 

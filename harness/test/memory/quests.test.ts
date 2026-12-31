@@ -196,7 +196,7 @@ test('ADHDao records belong to the claiming chat, survive retries, and gate only
   const lead = await agent('r47-record')
   const reviewer = await agent('r47-audit')
   const id = await post(lead)
-  const change = { base: 0, rev: 'r1', source: 'turn-1', risk: 'outdated links', stage: 'reproduce', next: 'test the new link' }
+  const change = { base: 0, rev: 'r1', source: 'turn-1', activity: 'verify', solo: 'one session here', risk: 'outdated links', stage: 'reproduce', next: 'test the new link' }
   const args = { id, note: 'Found one outdated link.', record: change }
   const read = async (extra = {}) => {
     const reply = await lead.send('list_quests', { record: id, ...extra })
@@ -233,7 +233,7 @@ test('ADHDao records belong to the claiming chat, survive retries, and gate only
   assert.equal(quest(id).state, 'claimed')
   const checks = [...'ABCDEGLNPRSTUX'].map(f => f + ' skip isolated text fixture, no runtime or service change')
   const result = await lead.send('update_quest', { id, note: 'Validated links.', record: {
-    base: 1, rev: 'r1', source: 'turn-3', evidence: '22 responses from fixture 34. Old link returned 404.', checks,
+    base: 1, rev: 'r1', source: 'turn-3', solo: 'one session here', evidence: '22 responses from fixture 34. Old link returned 404.', checks,
   } })
   assert.equal(result.error, false, result.text)
   assert.equal((await read()).readyForReview, true)
@@ -250,7 +250,7 @@ test('ADHDao record survives a handoff without giving the old holder write acces
   const replacement = await agent('r47-replacement')
   const id = await post(original)
   assert.equal((await original.send('claim_quest', { id })).error, false)
-  const record = { base: 0, rev: 'r1', source: 'turn-1', stage: 'design', risk: 'lost reply', next: 'retry' }
+  const record = { base: 0, rev: 'r1', source: 'turn-1', activity: 'design', stage: 'design', risk: 'lost reply', next: 'retry' }
   const args = { id, note: 'try twice', record }
   assert.equal((await original.send('update_quest', args)).error, false)
   sql(`update memory.quest set lease_until = now() - interval '1 minute' where id = ${id}`)
@@ -260,7 +260,7 @@ test('ADHDao record survives a handoff without giving the old holder write acces
   const claim = await replacement.send('claim_quest', { id })
   assert.equal(claim.error, false, claim.text)
   assert.match(claim.text, /Clyde record v1/)
-  const update = { id, note: 'ran retry', record: { base: 1, rev: 'r1', source: 'run-2', evidence: 'one receipt in run 2' } }
+  const update = { id, note: 'ran retry', record: { base: 1, rev: 'r1', source: 'run-2', activity: 'design', evidence: 'one receipt in run 2' } }
   assert.equal((await original.send('update_quest', update)).error, true)
   assert.equal((await replacement.send('update_quest', update)).error, false)
   assert.equal(notes(id, 'progress'), 2)
@@ -268,7 +268,7 @@ test('ADHDao record survives a handoff without giving the old holder write acces
 
 test('a quest an agent may not read is no quest, with a record or without, and one chat of the holder writes at a time', { skip: SKIP }, async () => {
   const author = await agent('r47-record-own'), elsewhere = await agent('r47-record-other', 'work', newDevice(`r47-box-${nonce()}`))
-  const first = { base: 0, rev: 'r1', source: 'turn-1', stage: 'design', risk: 'late reply', next: 'retry' }
+  const first = { base: 0, rev: 'r1', source: 'turn-1', activity: 'verify', solo: 'one session here', stage: 'design', risk: 'late reply', next: 'retry' }
   const [recorded, plain] = [await post(author, { readers: '@author' }), await post(author, { readers: '@author' })]
   for (const id of [recorded, plain]) assert.equal((await author.send('claim_quest', { id })).error, false)
   assert.equal((await author.send('update_quest', { id: recorded, note: 'started', record: first })).error, false)

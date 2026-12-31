@@ -37,10 +37,18 @@ test("questPrompt wires agent-only Clyde quest-record guidance while preserving 
   assert.match(prompt, /update_quest\(\{id: 143/);
   assert.match(prompt, /\bbase\b.*version/i);
   assert.match(prompt, /\brev\b.*\bsource\b.*\bnote\b/i);
-  assert.match(prompt, /first write requires stage, next, and risk/i);
+  assert.match(prompt, /first write requires activity, stage, next, and risk/i);
   assert.match(prompt, /only changed fields/i);
   assert.match(prompt, /owner and goal come from your claim and quest/i);
-  assert.match(prompt, /from: '<oldRev>'.*clears checks and evidence/i);
+  assert.match(prompt, /from: '<old rev>', repo and changed.*clears evidence and the checks those files touch/i);
+  assert.match(prompt, /claim_quest\(\{id: 143, activity: 'implement'\}\)/);
+  assert.match(prompt, /send handoff with the next activity and give the quest back with abandon_quest/);
+  assert.match(prompt, /implement needs the full commit ID as rev/);
+  assert.match(prompt, /need repo, paths .*and verify/);
+  assert.match(prompt, /Whoever wrote the revision never verifies it/);
+  assert.match(prompt, /activity: 'verify' with solo and the reason/);
+  assert.match(prompt, /One revision gets one verify and one review.*targeted recheck.*stop and complete the quest/);
+  assert.doesNotMatch(prompt, /rev: 'r1'/);
   assert.match(prompt, /Never invent check results or skips/i);
   assert.match(prompt, /all 258 checks resolved/);
 
@@ -79,8 +87,12 @@ test("bot templates wire strictly agent-only Clyde quest-record guidance and kee
     assert.match(text, /heldHere/, `${label} must reference heldHere cold-resume check`);
     assert.match(text, /after: 0/, `${label} must specify after: 0 history read`);
     assert.match(text, /update_quest\(\{id, note, record:/, `${label} must specify update_quest record write`);
-    assert.match(text, /stage.*next.*risk/i, `${label} must specify first-write stage/next/risk`);
-    assert.match(text, /from: '<oldRev>'.*clears `checks` and `evidence`/i, `${label} must specify rev reset`);
+    assert.match(text, /`activity`, `stage`, `next`,(?: and)? `risk`/, `${label} must specify first-write activity/stage/next/risk`);
+    assert.match(text, /from: '<oldRev>'` and `changed`, which clears `evidence` and the `checks` those files touch/, `${label} must specify rev reset`);
+    assert.match(text, /sends `handoff` with the next, and gives the quest back/, `${label} must specify handoff`);
+    assert.match(text, /`implement` needs the full commit ID.*need `repo`, `paths` and `verify`/, `${label} must specify commit pins`);
+    assert.match(text, /never verifies it.*`solo` with the reason marks it as not independently verified/, `${label} must specify independence`);
+    assert.match(text, /one `verify` and one `review`.*targeted recheck of what is open, then stop/, `${label} must specify the end of review`);
     assert.match(text, /all 258 checks resolved/, `${label} must specify 258-check completion rule`);
     assert.match(text, /NOW\.md.*IDEAS\.md.*DECISIONS\.md.*EVIDENCE\.md.*coverage/i, `${label} must ban local ledger rewrites`);
     assert.match(text, /observer/i, `${label} must preserve observer`);
