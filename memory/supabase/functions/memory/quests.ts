@@ -750,22 +750,23 @@ async function marksFor(who: Who, id: number): Promise<Marks> {
 }
 
 async function recordProgress(who: Who, id: number, note: string, raw: unknown) {
-  const body = encodeRecord(raw, note, await marksFor(who, id));
+  const marks = await marksFor(who, id);
   const change = async (tx: Sql, lock: boolean) => {
     await heldRecord(tx, id, who, lock);
     const { chat, claim, passed } = await writerOf(tx, who, id);
-    return appendRecord(await progress(tx, id), body, who.name, { chat, claim, passed });
+    const rows = await progress(tx, id), body = encodeRecord(raw, note, marks, rows);
+    return { ...appendRecord(rows, body, who.name, { chat, claim, passed }), body };
   };
   // Once without a lock: a retry is answered and a stale or wrong update refused before anything is screened, and nobody waits for the quest
   // while the judge reads. Then again under the lock, since another update may have won meanwhile.
   let saved = await change(sql, false);
   if (!saved.duplicate) {
-    await judged(body, "added");
+    await judged(saved.body, "added");
     saved = await sql.begin(async (tx) => {
       const now = await change(tx, true);
       if (now.duplicate) return now;
       await tx`insert into memory.quest_note (quest_id, author, device, kind, body, record_no)
-        values (${id}, ${who.name}, ${who.principal}, 'progress', ${body}, ${now.saved})`;
+        values (${id}, ${who.name}, ${who.principal}, 'progress', ${now.body}, ${now.saved})`;
       await tx`update memory.quest set lease_until = now() + make_interval(mins => lease_minutes), updated_at = now() where id = ${id}`;
       return now;
     });
