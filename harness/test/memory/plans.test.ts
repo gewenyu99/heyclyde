@@ -22,6 +22,8 @@ const HARDEN = '20261229000000_harden_access_groups_slice1.sql'
 const PILE = '20261223000000_quest_pile.sql'
 const CLEANUP = '20261229120000_amnestics_forget_redact_v4.sql'
 const SHARED_BINDINGS = '20261228000000_shared_connection_bindings.sql'
+const REQUESTS = '20261230010000_access_requests_and_joins.sql'
+const HANDOFFS = '20261230140000_handoffs.sql'
 const TTL = 1500
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -261,6 +263,8 @@ test('R50: allowlisted addresses become comp', { skip: SKIP }, async () => {
   apply(SHARED_BINDINGS)
   apply(HARDEN)
   apply(CLEANUP)
+  apply(REQUESTS)
+  apply(HANDOFFS)
   for (const o of [a, b]) {
     const s = await bed.mcp(o.token)
     const r = await s.tool('recall', { query: 'anything' })

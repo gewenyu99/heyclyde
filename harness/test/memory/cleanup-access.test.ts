@@ -138,6 +138,9 @@ for (const cold of [false, true]) {
     // The owner restricts it, and says why in its own words.
     await w.owns('/access/apply', { readers: 'evals', entries: [{ id, expected_policy_version: 1 }], reason: `The key is ${word} until the spring.` })
     await w.member.ok('post_message', { to: 'outsider', about: id, body: 'Please look at the lamp note.' })
+    const [handoff] = (await w.owns('/access/groups')).access_log
+    assert.match(handoff.handed_by, /^member@/)
+    await w.owns(`/access/requests/${handoff.id}/revoke`, { expected_version: handoff.version })
     if (cold) await w.archive(id)
     await w.shut(id, [word, 'lamp note'], 'before')
     const audit = () => sql(`select id, target_type, target_id, action, new_state, reason, created_at::text from memory.grant_audit where owner_id = '${w.o.id}' order by created_at`)
@@ -158,7 +161,7 @@ for (const cold of [false, true]) {
     const now = audit()
     assert.deepEqual(now.map((a) => [a.id, a.created_at, a.action]), was.map((a) => [a.id, a.created_at, a.action]))
     was.forEach((a, i) => a.target_id === id
-      ? assert.deepEqual([now[i].target_id, now[i].reason.includes(word), now[i].new_state.readers], ['[redacted]', false, 'evals'])
+      ? assert.deepEqual([now[i].target_id, String(now[i].reason).includes(word), now[i].new_state?.readers], ['[redacted]', false, a.action === 'apply' ? 'evals' : undefined])
       : assert.deepEqual(now[i], a))
     assert.throws(() => exec(`update memory.grant_audit set reason = 'x' where owner_id = '${w.o.id}'`), /never change/)
     assert.deepEqual([bed.hits(w.o.id, word), bed.hits(w.o.id, id)], [[], []])

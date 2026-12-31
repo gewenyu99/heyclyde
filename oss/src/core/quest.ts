@@ -38,6 +38,7 @@ export type QuestAgent = {
   allowedRealmsOverride?: Set<string> | null;
   blockComputer?: boolean;
   blockSessionRepo?: boolean;
+  handed?: Set<string>;
 } | null;
 
 export function parseQuestTarget(raw: unknown): { target: QuestTarget; errs: string[] } {
@@ -124,8 +125,13 @@ export function scopeToQuestAgent(scope: AgentScope): QuestAgent {
     allowedRealmsOverride: scope.allowedRealmsOverride,
     blockComputer: scope.blockComputer,
     blockSessionRepo: scope.blockSessionRepo,
+    handed: scope.handed,
   };
 }
+
+const FAMILIES = ["claude", "codex"];
+export const namedFor = (agent: { name?: string | null; context?: string | null } | null, quest: Record<string, unknown>) =>
+  Boolean(agent?.name && agent.context) && !FAMILIES.includes(agent!.name!) && String(quest.assignee ?? "").toLowerCase() === agent!.name!.toLowerCase();
 
 /** Decides whether `agent` may see and claim `quest`. */
 export function questMatches(
@@ -149,7 +155,10 @@ export function questMatches(
     }
   }
 
-  const qc = (target.context ?? (quest.context ? String(quest.context) : "both")).trim().toLowerCase();
+  if (agent?.handed?.has(`quest:${quest.id}`)) return { ok: true };
+  const named = namedFor(agent, quest);
+
+  const qc = ((named ? null : target.context) ?? (quest.context ? String(quest.context) : "both")).trim().toLowerCase();
   if (qc !== "both" && agent && (agent.context || agent.allowedRealmsOverride !== undefined)) {
     const realms = effectiveAllowedRealms(agent);
     if (realms !== null && !realms.has(qc)) {
@@ -162,14 +171,14 @@ export function questMatches(
     : quest.agent_type
     ? [String(quest.agent_type).trim().toLowerCase()]
     : [];
-  if (types.length) {
+  if (types.length && !named) {
     const myType = (agent?.type ?? agent?.agentType ?? "other").trim().toLowerCase();
     if (!types.includes(myType)) {
       return { ok: false, reason: `quest requires agent type ${types.join(" or ")}, not ${myType}` };
     }
   }
 
-  if (target.harness) {
+  if (target.harness && !named) {
     const wantHarness = target.harness.trim().toLowerCase();
     const myHarness = (agent?.harness ?? "").trim().toLowerCase();
     if (!myHarness || myHarness !== wantHarness) {
@@ -177,14 +186,14 @@ export function questMatches(
     }
   }
 
-  if (target.device_id !== undefined && target.device_id !== null) {
+  if (target.device_id !== undefined && target.device_id !== null && !named) {
     if (agent?.deviceId === undefined || agent?.deviceId === null || Number(agent.deviceId) !== Number(target.device_id)) {
       return { ok: false, reason: `quest requires device #${target.device_id}` };
     }
   }
 
   const targetDevice = target.device ?? quest.computer ?? null;
-  if (targetDevice) {
+  if (targetDevice && !named) {
     if (agent?.blockComputer) {
       return { ok: false, reason: `quest requires device ${String(targetDevice)}` };
     }
@@ -195,7 +204,7 @@ export function questMatches(
     }
   }
 
-  if (effectiveRepo) {
+  if (effectiveRepo && !(named && !agent?.strictProjects)) {
     const combinedProjects = [
       ...(agent?.repos ?? []),
       ...(agent?.projects ?? []),

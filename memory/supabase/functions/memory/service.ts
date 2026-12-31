@@ -4,6 +4,7 @@ import { tallied } from "./budget.ts";
 import { meterSignedEgress } from "./billing/limits.ts";
 import { bindingCandidateAgents, parseSlot, resolveSlotBinding, uniqueStrings } from "./core/binding.ts";
 import { attempt, later, type Row, type Sql, sql } from "./db.ts";
+import { canTakeOn, type Giver, type HandedItem, handOver, recipient as recipientOf, type Recipient } from "./handoff.ts";
 import { sha256 } from "./embed.ts";
 import { type Clocked, clocked, features, finalScore, relevanceOf } from "./features.ts";
 import { runShadows } from "./shadow.ts";
@@ -426,7 +427,7 @@ async function reach(blob: Row, clean: string, agentScope: AgentScope, masked = 
     where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}
       and (not ${masked}::boolean or exists (select 1 from memory.entry_agent_blob v
         where v.owner_id = x.owner_id and v.entry_id = x.entry_id and v.name = x.name and v.masked_sha256 = ${blob.sha256}))`;
-  const onQuests = await sql`select q.readers, q.readers_group, q.posted_by, q.posted_device from memory.quest_blob x
+  const onQuests = await sql`select q.id, q.readers, q.readers_group, q.posted_by, q.posted_device from memory.quest_blob x
     join memory.quest q on q.owner_id = x.owner_id and q.id = x.quest_id
     where x.owner_id = ${blob.owner_id} and x.sha256 = ${clean}`;
   // Access groups: a blob reaches this agent only through the notes and quests it can read. One that hangs only on others'
@@ -434,6 +435,7 @@ async function reach(blob: Row, clean: string, agentScope: AgentScope, masked = 
   const entries = attached.filter((e) => entryReadable(agentScope, e));
   const quests = onQuests.filter((q) => questReadable(agentScope, q));
   if ((attached.length || onQuests.length) && !entries.length && !quests.length) return null;
+  if (await onHandedQuest(attached, quests, agentScope)) return { ...blob, public: true, permitted: true, deniedReason: null };
   const nonPrivate = entries.filter((e) => e.sensitivity !== "private");
   // Only private notes hold it, and this agent may open none of them: not even that much is said.
   if (entries.length && !nonPrivate.length && !quests.length && !entries.some((e) => canReadEntry(agentScope, e))) return null;
@@ -449,8 +451,19 @@ async function reach(blob: Row, clean: string, agentScope: AgentScope, masked = 
     ...blob,
     public: isPublic,
     permitted,
-    deniedReason: isPublic && !permitted ? accessDeniedReason(agentScope, nonPrivate[0]) : null,
+    deniedReason: isPublic && !permitted ? accessDeniedReason(agentScope, { ...nonPrivate[0], id: null }) : null,
   };
+}
+
+async function onHandedQuest(notes: readonly Row[], quests: readonly Row[], scope: AgentScope): Promise<boolean> {
+  for (const q of quests.filter((q) => scope?.handed?.has(`quest:${q.id}`))) {
+    const poster = await recipientOf(sql, String(q.posted_by));
+    if (poster?.scope.principal !== q.posted_device) continue;
+    const lockedSince = new Set((await sql`select ap.entry_id from memory.entry_access_policy ap join memory.quest q on q.owner_id = ap.owner_id and q.id = ${q.id}
+      where ap.owner_id = memory.owner_default() and ap.readers is not null and ap.updated_at > q.created_at`).map((p) => String(p.entry_id)));
+    if (notes.some((e) => e.sensitivity !== "private" && !lockedSince.has(String(e.id)) && canReadEntry(poster!.scope, e))) return true;
+  }
+  return false;
 }
 
 /** upload_blob: a URL to PUT a big file to. Records what the device declared, so remember can refuse a file that isn't it.
@@ -872,7 +885,8 @@ async function readersOf(db: Sql, about: string | null): Promise<[string | null,
 /** What a message replies to and is about, each checked, and who they name when the sender names no one: the other side
  * of the message it replies to, else the entry's writer, or the quest's poster and claimer. mine is every name the sender
  * sends and reads as, so "sent or received" covers its family mailbox too. */
-async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw: unknown, scope: AgentScope) {
+async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw: unknown, scope: AgentScope, to: Recipient | null) {
+  let handing: HandedItem | null = null, thread = false;
   let replyTo: number | null = null, about: string | null = null, named: string[] = [];
   let readers: string | null = null, group: string | null = null;
   // A message has one set of readers, so one that answers a thread and names an item, each restricted, needs them to be the same.
@@ -895,6 +909,7 @@ async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw
     replyTo = id;
     // It's about what the message it answers is about, so whoever may read that, now and later, is who reads the reply.
     about = m.about ?? null;
+    thread = m.readers === "@author";
     [readers, group] = m.readers ? [m.readers, m.readers_group ?? null] : await readersOf(db, about);
     // A reply to my own message follows it up with its recipients. A recipient list is stored as "a, b".
     named = mine.includes(m.sender) ? String(m.recipient).split(", ") : [m.sender];
@@ -904,28 +919,33 @@ async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw
     const quest = /^quest:#?(\d{1,15})$/i.exec(a);
     let found: string[] = [];
     if (quest) {
-      const [q] = await db`select id, posted_by, posted_device, claimed_by, state, readers, readers_group from memory.quest where id = ${Number(quest[1])}`;
+      const [q] = await db`select id, posted_by, posted_device, claimed_by, state, context, project, policy_version, readers, readers_group from memory.quest where id = ${Number(quest[1])}`;
       if (!q || !questReadable(scope, q)) throw new Refused(`No quest #${quest[1]}.`);
       about = `quest:${q.id}`;
+      if (to && !canTakeOn(to.scope, q)) handing = { id: about, version: Number(q.policy_version) };
       narrow(q.readers, q.readers_group);
       found = [q.posted_by, ...(q.state === "claimed" && q.claimed_by ? [q.claimed_by] : [])];
     } else {
       const [e] = !a ? [] : await db`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability,
-          e.project_slug, e.access_project, e.computer, e.pattern, e.scope, p.agent, ap.group_id
+          e.project_slug, e.access_project, e.computer, e.pattern, e.scope, e.policy_version, p.agent, ap.group_id
         from memory.entry_agent_live e left join memory.entry_provenance p on p.owner_id = e.owner_id and p.entry_id = e.id
         left join memory.entry_access_policy ap on ap.owner_id = e.owner_id and ap.entry_id = e.id
         where e.owner_id = memory.owner_default() and e.id = ${a}`;
       if (!e || !canReadEntry(scope, e)) throw new Refused(`about takes an entry id you can read or quest:<n>, and ${a || "it"} is neither.`);
       about = a;
+      if (to && !canReadEntry(to.scope, e)) handing = { id: a, version: Number(e.policy_version) };
       narrow(e.readers, e.group_id);
       found = e.agent ? [e.agent] : [];
     }
     if (replyTo === null) named = found;
   }
-  if (scope && readers === "@author") throw new Refused(`Only you can read ${about ?? `#${replyTo}`}, so no other agent would see a message about it.`);
+  if (scope && readers === "@author" && !thread && !(to && given(aboutRaw))) {
+    throw new Refused(`Only you can read ${about ?? `#${replyTo}`}, so no other agent would see a message about it. ` +
+      `To hand it to one registered agent, post_message {to: "<its name>", about: "${about}", body}.`);
+  }
   // memory, wen and all are nobody to answer, and the sender doesn't message itself.
   named = [...new Set(named)].filter((n) => AGENT.test(n) && !["all", "memory", "wen"].includes(n) && !mine.includes(n));
-  return { replyTo, about, named, readers, group };
+  return { replyTo, about, named, readers, group, handing };
 }
 
 /** post_message. Without to, reply_to or about picks the recipients. The message is queued: each recipient reads it at its
@@ -935,7 +955,7 @@ export async function postMessage(
   sender: string,
   to: string,
   body: string,
-  opts?: { context?: unknown; project?: unknown; reply_to?: unknown; about?: unknown; mailboxes?: string[]; scope?: AgentScope },
+  opts?: { context?: unknown; project?: unknown; reply_to?: unknown; about?: unknown; mailboxes?: string[]; scope?: AgentScope; giver?: Giver },
 ) {
   to = to.trim().toLowerCase();
   body = body.trim();
@@ -954,9 +974,10 @@ export async function postMessage(
     targetProject = p;
   }
   const mine = [...new Set([sender, ...(opts?.mailboxes ?? [])])];
+  const taker = given(opts?.about) && opts?.giver && to !== sender && AGENT.test(to) && !AGENTS.includes(to) ? await recipientOf(db, to) : null;
   const link = given(opts?.reply_to) || given(opts?.about)
-    ? await messageLinks(db, mine, opts?.reply_to, opts?.about, opts?.scope ?? null)
-    : { replyTo: null, about: null, named: [] as string[], readers: null, group: null };
+    ? await messageLinks(db, mine, opts?.reply_to, opts?.about, opts?.scope ?? null, taker)
+    : { replyTo: null, about: null, named: [] as string[], readers: null, group: null, handing: null };
   if (!to && (link.replyTo !== null || link.about !== null)) {
     // Names from the message or the record it points at are agents memory knows, so they skip the seen-lately check.
     if (!link.named.length) throw new Refused(`Nobody else to tell about ${link.replyTo !== null ? `#${link.replyTo}` : link.about}: pass to.`);
@@ -982,6 +1003,7 @@ export async function postMessage(
     }
     if (why) return `Not posted: ${why}`;
   }
+  if (taker && link.handing) await handOver(db, opts!.giver!, taker, link.handing, "post_message");
   const scopedAll = to === "all" && ((targetContext && targetContext !== "both") || targetProject !== null);
   let row: Row | undefined;
   if (scopedAll) {
@@ -1012,6 +1034,9 @@ export async function postMessage(
   }
   if (!row) return "No other agent has been seen in the last 30 days, so nobody got it.";
   return `Posted message ${row.id} to ${recipient}.` +
+    (taker && link.handing ? ` Handed ${link.about} to ${to}: it can read ${link.about!.startsWith("quest:") ? "and finish that quest" : "that note"} now, and only that.` : "") +
+    (link.readers && to && !taker && !AGENTS.includes(to) && given(opts?.about)
+      ? ` ${to} isn't registered, so ${link.about} wasn't handed over: once it has called register_agent, send this again.` : "") +
     (link.readers ? ` Only agents that can read ${link.about ?? `#${link.replyTo}`} see it.` : "");
 }
 

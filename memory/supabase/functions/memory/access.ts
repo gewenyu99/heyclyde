@@ -13,7 +13,7 @@ import { Refused } from "./core/write-rules.ts";
 
 export { AUTHOR_ONLY };
 /** What the owner's answers open to one credential: the groups it is in, and the restricted entries granted to it. */
-export type Access = { groupIds: string[]; granted: Set<string>; quarantined: boolean; anonymous: boolean };
+export type Access = { groupIds: string[]; granted: Set<string>; ownGrants: Set<string>; handed: Set<string>; quarantined: boolean; anonymous: boolean };
 
 /** Where the person answers. */
 const ACCESS_PAGE = "https://heyclyde.me/access";
@@ -50,6 +50,10 @@ export async function accessOf(db: Sql, name: string, principal: string, registe
     said as (select not ${registered}::boolean and (${name}::text = any(${NAMELESS}::text[]) or exists (select 1 from memory.agent a
       where a.owner_id = memory.owner_default() and a.name = ${name} and (a.registered_by = ${principal}
         or exists (select 1 from memory.agent_binding b where b.owner_id = a.owner_id and b.principal = ${principal} and (b.agent = a.name or a.name = any(b.agents)))))) as anonymous),
+    handed as (
+      select jsonb_array_elements_text(h.granted) as entry_id from memory.access_request h cross join me where h.owner_id = memory.owner_default()
+        and h.decision_source = 'handoff' and h.state = 'yes' and h.credential = ${"principal:" + principal} and h.agent_name = ${name}
+        and ${registered}::boolean and not me.quarantined),
     open as (
       select g.entry_id from memory.entry_grant g, me where g.owner_id = memory.owner_default() and not me.quarantined
         and (g.source = ${"principal:" + principal} or g.source in (select 'group:' || id from mine))
@@ -58,8 +62,9 @@ export async function accessOf(db: Sql, name: string, principal: string, registe
         join memory.entry_provenance p on p.owner_id = g.owner_id and p.entry_id = g.entry_id and p.agent = ${name} and p.device = ${principal}
         where g.owner_id = memory.owner_default() and g.source = '@author' and not me.quarantined and not said.anonymous)
     select me.quarantined, said.anonymous, (select coalesce(array_agg(id::text), '{}') from mine) as groups,
-      (select coalesce(array_agg(entry_id), '{}') from open) as granted from me, said`;
-  return { groupIds: r.groups, granted: new Set(r.granted as string[]), quarantined: r.quarantined, anonymous: r.anonymous };
+      (select coalesce(array_agg(entry_id), '{}') from open) as granted,
+      (select coalesce(array_agg(entry_id), '{}') from handed) as handed from me, said`;
+  return { groupIds: r.groups, granted: new Set([...r.granted, ...r.handed] as string[]), ownGrants: new Set(r.granted as string[]), handed: new Set(r.handed as string[]), quarantined: r.quarantined, anonymous: r.anonymous };
 }
 
 /** The scope of a caller that never registered. It said nothing of its realm, so it reads what is general, the project of the

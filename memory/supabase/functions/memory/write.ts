@@ -13,6 +13,7 @@ import {
   canReadEntry,
   CATEGORY_RE,
   entryReadable,
+  withoutHandoffs,
   ENTRY_CONTEXTS,
   normalizeComputer,
   normalizeProjectSlug,
@@ -393,8 +394,9 @@ async function check(db: Sql, e: Row, agentScope: AgentScope = null) {
       errs.push(`Can't supersede ${old}: it doesn't exist.`);
       continue;
     }
-    if (!canReadEntry(agentScope, o)) {
-      errs.push(`Can't supersede ${old}: it is outside your permissions.`);
+    if (!canReadEntry(withoutHandoffs(agentScope), o)) {
+      errs.push(canReadEntry(agentScope, o) ? `Can't supersede ${old}: it was handed to you to read. Write a new note and link it: links: [{type: "relates", to: "${old}"}].`
+        : `Can't supersede ${old}: it is outside your permissions.`);
       continue;
     }
     if (RANK[o.authority] > RANK[e.authority]) {

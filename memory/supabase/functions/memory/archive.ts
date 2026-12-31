@@ -819,8 +819,9 @@ export async function unreadable(db: Sql, records: ColdRecord[], ids: string[], 
   const forgotten = (await db`select entry_id from memory.forgotten_entry
     where owner_id = memory.owner_default() and restored_at is null and entry_id = any(${ids}::text[])`).map((r) => String(r.entry_id));
   if (!agentScope) return new Set(forgotten);
-  const live = await db`select e.id, e.readers from memory.entry_agent_live e where e.id = any(${ids}::text[])`;
-  const hidden = [...live, ...records.filter((r) => ids.includes(r.id))].filter((r) => !entryReadable(agentScope, r as unknown as Row));
+  const live = await db`select e.id, e.readers, e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern
+    from memory.entry_agent_live e where e.id = any(${ids}::text[])`;
+  const hidden = [...live, ...records.filter((r) => ids.includes(r.id))].filter((r) => !canReadEntry(agentScope, r as unknown as Row));
   return new Set([...forgotten, ...hidden.map((r) => String(r.id))]);
 }
 
@@ -849,6 +850,7 @@ export async function getColdEntry(
   }
   const hidden = await unreadable(db, records, (found.links ?? []).map((l) => l.other).concat(found.superseded_by ?? [], found.project ?? []), agentScope);
   if (found.project && hidden.has(found.project)) asRow.project = null;
+  if (found.superseded_by && hidden.has(found.superseded_by)) asRow.superseded_by = null;
   const links = (found.links ?? []).filter((l) => !hidden.has(l.other)).map((l) => ({
     dir: l.dir,
     type: l.type,

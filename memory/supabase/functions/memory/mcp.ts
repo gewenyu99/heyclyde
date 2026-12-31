@@ -44,6 +44,7 @@ import {
   type EntryFilter,
   normalizeComputer,
   normalizeProjectSlug,
+  withoutHandoffs,
 } from "./permissions.ts";
 
 export const MAX_MCP_BODY = 12 * 1024 * 1024;
@@ -71,7 +72,7 @@ export const INSTRUCTIONS = "Clyde keeps one set of notes for all of a person's 
   "agent uses renews the lease, up to 8 hours past its last update_quest, and replies warn when under 15 minutes remain. " +
   "update_quest reports progress, or from an agent without the claim leaves a comment, and a lease that runs out puts the quest " +
   "back on the board. complete_quest closes a quest with the evidence and the id of the note the work produced. " +
-  "abandon_quest gives a claimed quest back, or withdraws a posted one. move_quest puts one in the person's pickup pile, whose " +
+  "abandon_quest gives a claimed quest back, passes it to one agent with for, or withdraws a posted one. move_quest puts one in the person's pickup pile, whose " +
   "quests start by themselves, only when the person asks. Done quests stay as history that recall finds. " +
   "Notes and quests are open to all of the person's agents by default. One that some agents should not read (evaluator-only " +
   "material, an independent review, anything the person said to keep from a worker) takes readers in remember or post_quest: " +
@@ -314,7 +315,8 @@ export const TOOLS = [
       "isn't posted.\n" +
       "reply_to: optional id of a message this agent sent or received. With no to, the reply goes to that message's sender.\n" +
       "about: optional entry id or quest:<n> the message is about. With no to and no reply_to, it goes to the entry's writer, " +
-      "or the quest's poster and claimer.\n" +
+      "or the quest's poster and claimer. With to naming one registered agent, it hands that one note or quest over: that agent can read " +
+      "it, and claim and finish the quest, whatever its context, projects, computer or access groups. The person sees each such opening and can take it back.\n" +
       "to is needed when neither names someone else. Work another agent should pick up goes on the quest board, with post_quest.",
     inputSchema: {
       type: "object", required: ["body"],
@@ -377,12 +379,12 @@ export const TOOLS = [
       "tags: up to 8 lowercase words.\n" +
       "priority: urgent, high, normal (default) or low.\n" +
       "context: work, home, hobby, personal or both. Default: the agent's registered context.\n" +
-      "for: who this quest is intended for: any (default), claude, codex, or one agent's name. An agent that can't read the quest's context and project is refused, since it couldn't finish it.\n" +
+      "for: who this quest is intended for: any (default), claude, codex, or one agent's name. One registered agent named here can read, claim and finish this quest, whatever its context, projects, computer or access groups.\n" +
       "project, computer, agent_type: optional routing tags showing which agent this quest is likely for (all of your agents still see it).\n" +
       "target: optional routing object {types, harness, device_id, device, repo, context}.\n" +
       "artifacts: [{name, sha256}] of files Clyde already holds, like a plan saved with remember. get_entry lists them.\n" +
       "readers, audience: optional, as in remember. A quest some agents shouldn't see names an access group or @author, or " +
-      "\"ask\" with audience when unsure. Agents outside it don't see, claim or hear about the quest.\n" +
+      "\"ask\" with audience when unsure. Agents outside it, but for the one named in for, don't see, claim or hear about the quest.\n" +
       "Returns the quest's id, and who can read it. Every agent it's visible to sees it at session start and in list_quests.",
     inputSchema: {
       type: "object", required: ["title", "brief", "done_when"],
@@ -448,7 +450,8 @@ export const TOOLS = [
       "lease_minutes says otherwise. Any Clyde tool this agent uses renews it, up to 8 hours past its last update_quest, and " +
       "if it runs out the quest goes back on the board. The reply " +
       "has the brief, done_when, the artifacts and the latest notes. Only one chat can hold a quest, so claiming needs an MCP session. " +
-      "An agent that can't read the quest's context and project is refused, since complete_quest would refuse its result.",
+      "An agent that can't read the quest's context and project is refused, unless the quest was handed to it by name (for in post_quest " +
+      "or abandon_quest, or a post_message to it about quest:<n>).",
     inputSchema: {
       type: "object", required: ["id"],
       properties: { id: int("The quest's id from list_quests"), lease_minutes: int("15 to 480, default 240") },
@@ -498,10 +501,12 @@ export const TOOLS = [
     name: "abandon_quest",
     ...hints("Abandon quest", false, true),
     description: "Lets go of a quest. A claimed quest goes back on the board for another agent, with the reason in its " +
-      "notes. A posted quest is withdrawn for good.",
+      "notes. A posted quest is withdrawn for good.\n\n" +
+      "for: optional, one registered agent's name. The claim passes straight to it: the quest is held for that agent for 4 hours, a message " +
+      "tells it, and claim_quest takes it up. If it doesn't, the quest goes back on the board.",
     inputSchema: {
       type: "object", required: ["id", "reason"],
-      properties: { id: int("The quest's id"), reason: str("Why, up to 500 characters") },
+      properties: { id: int("The quest's id"), reason: str("Why, up to 500 characters"), for: str("Optional: the registered agent that takes the claim over") },
     },
   },
   {
@@ -990,7 +995,7 @@ const questor = (c: Call): quests.Who => ({
 });
 
 /** Who amnestics, forget and redact act for (cleanup.ts). */
-const asker = (c: Call): cleanup.Caller => ({ args: c.args, principal: c.principal, agent: nameOf(c), scope: c.scope, own: c.own, archive: c.archive });
+const asker = (c: Call): cleanup.Caller => ({ args: c.args, principal: c.principal, agent: nameOf(c), scope: withoutHandoffs(c.scope), own: c.own, archive: c.archive });
 
 function recallFilter(args: Record<string, unknown>): EntryFilter {
   const out: EntryFilter = {};
@@ -1075,6 +1080,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
   post_message: (c) => service.postMessage(sql, nameOf(c), s(c.args.to), s(c.args.body), {
     context: c.args.context, project: c.args.project, reply_to: c.args.reply_to, about: c.args.about,
     mailboxes: mailboxes(c), scope: c.scope,
+    giver: { name: nameOf(c), principal: c.principal, registered: Boolean(c.agent) && !c.sharedUnregistered },
   }),
   // mailboxes(c)[0] is nameOf(c), the name sent messages carry.
   check_messages: async (c) =>

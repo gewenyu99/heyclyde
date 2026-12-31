@@ -26,6 +26,7 @@ import {
   questReadable,
   accessDeniedReason,
   TRANSFERABILITIES,
+  withoutHandoffs,
 } from "./core/permissions.ts";
 import { questPermitted } from "./core/quest.ts";
 
@@ -49,6 +50,7 @@ export {
   questPermitted,
   questReadable,
   TRANSFERABILITIES,
+  withoutHandoffs,
 };
 export type { AgentScope, EntryFilter, EntryMeta, QuestMeta };
 
@@ -92,8 +94,12 @@ export function questReadersSql(db: Sql, alias: string, agent: AgentScope) {
   const col = (name: string) => db.unsafe(alias ? `${alias}.${name}` : name);
   if (agent.quarantined) return db`${col("readers")} is null`;
   return db`(${col("readers")} is null or ${col("readers_group")} = any(${agent.groupIds ?? []}::uuid[])
-    or (${!agent.anonymous}::boolean and ${col("readers")} = '@author' and ${col("posted_by")} = ${agent.name}::text and ${col("posted_device")} = ${agent.principal ?? null}::text))`;
+    or (${!agent.anonymous}::boolean and ${col("readers")} = '@author' and ${col("posted_by")} = ${agent.name}::text and ${col("posted_device")} = ${agent.principal ?? null}::text)
+    or ${col("id")} = any(${handedQuests(agent)}::bigint[]))`;
 }
+
+const handedQuests = (agent: NonNullable<AgentScope>) =>
+  [...(agent.handed ?? [])].filter((id) => /^quest:\d{1,15}$/.test(id)).map((id) => Number(id.slice("quest:".length)));
 
 /** `and <quest readers rule>`, or nothing for the owner. */
 export function andQuestReadersSql(db: Sql, alias: string, agent: AgentScope) {
@@ -106,7 +112,9 @@ export function andQuestReadersSql(db: Sql, alias: string, agent: AgentScope) {
 export function andMessageReadersSql(db: Sql, agent: AgentScope) {
   if (!agent) return db``;
   const granted = agent.quarantined ? [] : [...(agent.granted ?? [])], groups = agent.quarantined ? [] : agent.groupIds ?? [];
-  return db`and (m.readers is null or m.readers_group = any(${groups}::uuid[]) or m.about = any(${granted}::text[]))
+  return db`and (m.readers is null or m.readers_group = any(${groups}::uuid[]) or m.about = any(${granted}::text[])
+      or (m.readers = '@author' and exists (select 1 from memory.quest rq where rq.owner_id = m.owner_id
+        and rq.id = case when m.about ~ '^quest:[0-9]{1,15}$' then substr(m.about, 7)::bigint end and ${questReadersSql(db, "rq", agent)})))
     and not exists (select 1 from memory.entry_access_policy ap where ap.owner_id = m.owner_id and ap.entry_id = m.about
       and ap.readers is not null and not (ap.entry_id = any(${granted}::text[])))
     and not exists (select 1 from memory.quest aq where aq.owner_id = m.owner_id
@@ -150,29 +158,34 @@ export function entryWhereClauses(db: Sql, alias: string, agent: AgentScope, fil
   const readers = readersSql(db, alias, agent);
   if (readers) clauses.push(readers);
   if (agent) {
+    const labels: any[] = [];
     const realms = effectiveAllowedRealms(agent);
     if (realms !== null) {
-      clauses.push(db`(${col("transferability")} = 'general' or ${col("context")} = 'general' or ${col("context")} = any(${[...realms]}::text[]))`);
+      labels.push(db`(${col("transferability")} = 'general' or ${col("context")} = 'general' or ${col("context")} = any(${[...realms]}::text[]))`);
     }
 
     if (agent.strictProjects) {
       const mine = agentProjectsOf(agent);
       if (mine.length === 0) {
-        clauses.push(db`${col("transferability")} <> 'project'`);
+        labels.push(db`${col("transferability")} <> 'project'`);
       } else {
         const projOr = orAll(db, mine.map((ap) => sqlProjectMatch(db, col(project), ap)));
-        clauses.push(db`(${col("transferability")} <> 'project' or (${col(project)} is not null and (${projOr})))`);
+        labels.push(db`(${col("transferability")} <> 'project' or (${col(project)} is not null and (${projOr})))`);
       }
     } else {
-      clauses.push(db`(${col("transferability")} <> 'project' or ${col(project)} is not null)`);
+      labels.push(db`(${col("transferability")} <> 'project' or ${col(project)} is not null)`);
     }
 
     const myComp = agent.blockComputer ? null : (agent.computer ?? agent.principal)?.trim().toLowerCase() ?? null;
     if (myComp) {
-      clauses.push(db`(${col("transferability")} <> 'computer' or (${col("computer")} is not null and lower(${col("computer")}) = ${myComp}))`);
+      labels.push(db`(${col("transferability")} <> 'computer' or (${col("computer")} is not null and lower(${col("computer")}) = ${myComp}))`);
     } else {
-      clauses.push(db`${col("transferability")} <> 'computer'`);
+      labels.push(db`${col("transferability")} <> 'computer'`);
     }
+
+    const handed = [...(agent.handed ?? [])];
+    if (handed.length) clauses.push(db`((${labels.slice(1).reduce((acc, c) => db`${acc} and ${c}`, labels[0])}) or ${col("id")} = any(${handed}::text[]))`);
+    else clauses.push(...labels);
   }
 
   return clauses;

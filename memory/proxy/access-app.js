@@ -224,11 +224,18 @@ export function accessClient(ui) {
   /** One answer in the log, what is open now with one press to close it. */
   function logged(r) {
     var place = placeOf(r.principal), title = titlesOf(r).join(", "), at = { id: r.id, version: r.version };
+    if (r.handed_by) return handed(r, title, place, at);
     var asked = r.state === "waiting" || r.state === "expired";
     var said = r.state === "yes" ? "Open to agents on " + place : r.state === "no" ? "You said no to " + place : r.state === "taken_back" ? "Taken back from " + place
       : "Title shown in chat · " + (r.state === "waiting" ? "Waiting" : "Never answered") + ". The note stayed locked to " + place;
     return '<li class="ac-row" id="log-' + esc(r.id) + '"><span><strong>' + esc(title) + '</strong> <small class="cl-hint">' + esc(said + ". " + cap(agentName(r.agent)) + " asked" + (r.in_chat ? ", answered in a chat" : r.title_shown_at && !asked ? ", title shown in chat" : "")) + ", " + time(r.updated_at) + ".</small></span>" +
       (r.state === "yes" ? button("Take back", "ask-back", at, "", "Take back: " + title) : r.state === "no" && r.connected ? button("Open it after all", "ask-yes", at, "", "Open after all: " + title) : "") + "</li>";
+  }
+  function handed(r, title, place, at) {
+    var open = r.state === "yes", who = agentName(r.agent), split = r.handed_by.lastIndexOf("@");
+    return '<li class="ac-row" id="log-' + esc(r.id) + '"><span><strong>' + esc(title) + '</strong> <small class="cl-hint">' + esc((open ? "Open to " + who + " on " : "Taken back from " + who + " on ") + place +
+      ". Handed over by " + agentName(r.handed_by.slice(0, split)) + " on " + placeOf(r.handed_by.slice(split + 1))) + ", " + time(r.created_at) + ".</small></span>" +
+      (open ? button("Take back", "ask-back", at, "", "Take back: " + title) : "") + "</li>";
   }
   function chatSwitch() {
     return '<div class="ac-head"><h3 class="cl-title-3">Yes in the chat</h3><span class="ac-pill' + (chat ? "" : " ac-pill--off") + '">' + (chat ? "On" : "Off") + "</span></div>" +

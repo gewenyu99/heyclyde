@@ -23,6 +23,8 @@ export type AgentScope = {
    * a scope reads restricted items only through these. The owner's console has no scope and reads everything. */
   groupIds?: string[];
   granted?: Set<string>;
+  handed?: Set<string>;
+  ownGrants?: Set<string>;
   /** The owner shut this credential out of everything restricted, its own items included. */
   quarantined?: boolean;
   /** Its name is one another chat on this credential could go by just as well: it gave none, or it gave a registered agent's
@@ -64,6 +66,7 @@ export type EntryFilter = {
 };
 
 export type QuestMeta = {
+  id?: unknown;
   readers?: string | null;
   readers_group?: string | null;
   posted_by?: string | null;
@@ -133,6 +136,9 @@ export function agentProjectsOf(agent: AgentScope): string[] {
   return [...new Set(repos.filter(Boolean))];
 }
 
+export const withoutHandoffs = (agent: AgentScope): AgentScope =>
+  agent && { ...agent, granted: agent.ownGrants ?? agent.granted, handed: undefined };
+
 const inItsGroup = (agent: { groupIds?: string[] }, item: { readers_group?: string | null }) =>
   Boolean(item.readers_group) && Boolean(agent.groupIds?.includes(String(item.readers_group)));
 
@@ -152,11 +158,12 @@ export function entryReadable(agent: AgentScope, entry: EntryMeta): boolean {
 /** The access-group rule for a quest: open, or the caller is in the group it names, or posted it when it's @author. Every query
  * whose rows reach this must select readers, readers_group, posted_by and posted_device. */
 export function questReadable(
-  agent: { name: string; principal?: string | null; groupIds?: string[]; quarantined?: boolean; anonymous?: boolean; noAuthorMatch?: boolean } | null,
+  agent: { name: string; principal?: string | null; groupIds?: string[]; handed?: Set<string>; quarantined?: boolean; anonymous?: boolean; noAuthorMatch?: boolean } | null,
   quest: QuestMeta,
 ): boolean {
   if (!agent || quest.readers === null || quest.readers === undefined) return true;
   if (agent.quarantined) return false;
+  if (agent.handed?.has(`quest:${quest.id}`)) return true;
   if (quest.readers !== "@author") return inItsGroup(agent, quest);
   return !agent.anonymous && !agent.noAuthorMatch && quest.posted_by === agent.name && Boolean(quest.posted_device) && quest.posted_device === agent.principal;
 }
@@ -187,6 +194,8 @@ export function canReadEntry(agent: AgentScope, entry: EntryMeta, explicitFilter
       if ((entry.transferability ?? "general").trim().toLowerCase() !== ftr) return false;
     }
   }
+
+  if (entry.id && agent?.handed?.has(String(entry.id))) return true;
 
   const t = (entry.transferability ?? "general").trim().toLowerCase();
   const ec = (entry.context ?? "general").trim().toLowerCase();
@@ -220,13 +229,15 @@ export function accessDeniedReason(agent: AgentScope, entry: EntryMeta): string 
   const ec = entry.context ?? "general";
   const t = entry.transferability ?? "general";
   const who = agent?.name ?? "this agent";
+  const fix = agent && entry.id && !agent.anonymous && !agent.sharedUnregistered
+    ? ` An agent that reads it can hand it over: post_message {to: "${who}", about: "${entry.id}", body}.` : "";
   if (t === "project" && entry.project_slug) {
-    return `Access denied: entry belongs to project ${entry.project_slug} (${ec}) and is outside ${who}'s permissions.`;
+    return `Access denied: entry belongs to project ${entry.project_slug} (${ec}) and is outside ${who}'s permissions.${fix}`;
   }
   if (t === "computer" && entry.computer) {
-    return `Access denied: entry belongs to computer ${entry.computer} (${ec}) and is outside ${who}'s permissions.`;
+    return `Access denied: entry belongs to computer ${entry.computer} (${ec}) and is outside ${who}'s permissions.${fix}`;
   }
-  return `Access denied: entry belongs to ${ec} (${t}) and is outside ${who}'s permissions.`;
+  return `Access denied: entry belongs to ${ec} (${t}) and is outside ${who}'s permissions.${fix}`;
 }
 
 /** Whether a registered agent matches a scoped broadcast to 'all'. */

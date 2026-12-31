@@ -178,7 +178,7 @@ export async function searchArchive(
   const zhTitleSql = terms.length ? db`or (e.sensitivity = 'private' and e.title like any(${terms}::text[]))` : db``;
 
   const rows = await db`select e.id, e.title, e.body, e.kind, e.pattern, e.scope, e.confidence, e.sensitivity,
-      e.created_at, sup.src as superseded_by, x.entry_id is not null as has_embedding,
+      e.created_at, case when sup.named then sup.src end as superseded_by, sup.src is not null as replaced, x.entry_id is not null as has_embedding,
       coalesce(ts_rank_cd(case when e.sensitivity = 'private' then to_tsvector('english'::regconfig, coalesce(e.title, '')) else e.tsv_en end, t.q), 0)
         + case when e.id ilike ${likePattern} then 2.0 else 0 end
         + case when e.title ilike ${likePattern} then 1.0 else 0 end as rank_score
@@ -186,7 +186,7 @@ export async function searchArchive(
     cross join (select nullif(replace(plainto_tsquery('english', ${query})::text, ' & ', ' | '), '')::tsquery as q) t
     left join memory.entry_embedding x on x.owner_id = e.owner_id and x.entry_id = e.id
     left join lateral (
-      select l.src from memory.link l
+      select l.src, (true ${entryWhereSql(db, "se", agentScope)}) as named from memory.link l
       join memory.entry_agent_live se on se.owner_id = l.owner_id and se.id = l.src
       where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes' ${andReadersSql(db, "se", agentScope)}
       order by se.created_at desc, l.src desc limit 1
@@ -233,6 +233,7 @@ export async function searchArchive(
         sensitivity: c.sensitivity,
         created_at: c.created_at,
         superseded_by: c.superseded_by && !hiddenBy.has(c.superseded_by) ? c.superseded_by : null,
+        replaced: c.reason === "superseded",
         has_embedding: false,
         in_cold_storage: true,
         archive_reason: c.reason,
@@ -260,6 +261,8 @@ export async function searchArchive(
     const where = r.in_cold_storage ? " · cold storage" : "";
     const tier = r.superseded_by
       ? `superseded by ${r.superseded_by}${where}`
+      : r.replaced
+      ? `superseded${where}`
       : conf < 0.15
       ? `dormant${where}`
       : r.has_embedding

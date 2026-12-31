@@ -174,7 +174,9 @@ test('the older function runs on the new schema, and quests without a record go 
   newer = await startSibling(memory, {})
   const now = await lifetime(newer, a)
   assert.equal(then.length, 10)
-  assert.deepEqual(now, then)
+  const advice = ' To take it over, ask qa-writer to pass it on with abandon_quest {#N, reason, for: "qa-reader"}.'
+  assert.equal(now.filter((line) => line.includes(advice)).length, 1, 'the one line that changed since')
+  assert.deepEqual(now.map((line) => line.replace(advice, '')), then)
   // Quests from before the migration.
   const w = on(newer, a), read = await w('list_quests', { record: a.quests.claimed })
   assert.deepEqual((({ version, coverage, state, heldHere }) => [version, coverage.accounted, state, heldHere])(JSON.parse(read.text)), [0, 0, 'claimed', true])
