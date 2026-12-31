@@ -53,7 +53,7 @@ addEventListener('load', () => setTimeout(() => {
 </script>`;
   const file = join(out, `sheet-${nth++}.html`);
   writeFileSync(file, readFileSync(join(page, "index.html"), "utf8").replace('<script type="module" src="desk.ts"></script>', `${stub}<script src="desk.js"></script>`));
-  const dom = execFileSync(chrome!, ["--headless", "--disable-gpu", "--hide-scrollbars", `--window-size=${width},${height}`, "--virtual-time-budget=3000", "--dump-dom", `file://${file}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 << 20 });
+  const dom = execFileSync(chrome!, ["--headless", "--use-mock-keychain", "--disable-gpu", "--hide-scrollbars", `--window-size=${width},${height}`, "--virtual-time-budget=3000", "--dump-dom", `file://${file}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 << 20 });
   const m = /<pre id="drawn">([^<]*)/.exec(dom);
   if (!m) throw new Error("The page didn't draw.");
   return JSON.parse(m[1].replaceAll("&quot;", '"').replaceAll("&amp;", "&"));

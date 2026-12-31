@@ -62,8 +62,8 @@ PY
 chrome="$(ls -d "$HOME"/Library/Caches/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell | tail -1)"
 for theme in light dark; do for w in 2200 1512 1440 1220 600 520; do
   url="file://$out/$name.html?theme=$theme${EXTRA:-}"
-  h=$("$chrome" --headless --disable-gpu --hide-scrollbars --window-size=$w,400 --virtual-time-budget=4000 --dump-dom "$url" 2>/dev/null | grep -o '<pre id="metrics">[^<]*' | sed 's/<pre id="metrics">//; s/&quot;/"/g')
+  h=$("$chrome" --headless --use-mock-keychain --disable-gpu --hide-scrollbars --window-size=$w,400 --virtual-time-budget=4000 --dump-dom "$url" 2>/dev/null | grep -o '<pre id="metrics">[^<]*' | sed 's/<pre id="metrics">//; s/&quot;/"/g')
   height=$(echo "$h" | python3 -c 'import sys,json; print(max(760, json.load(sys.stdin)["height"]))')
-  "$chrome" --headless --disable-gpu --hide-scrollbars --window-size=$w,$height --virtual-time-budget=4000 --screenshot="$out/$name-$theme-$w${TAG:-}.png" "$url" >/dev/null 2>&1
+  "$chrome" --headless --use-mock-keychain --disable-gpu --hide-scrollbars --window-size=$w,$height --virtual-time-budget=4000 --screenshot="$out/$name-$theme-$w${TAG:-}.png" "$url" >/dev/null 2>&1
   echo "$name $theme $w $h"
 done; done

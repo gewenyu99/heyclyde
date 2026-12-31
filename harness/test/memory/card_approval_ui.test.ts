@@ -137,7 +137,7 @@ test('both cards fit a phone and a wide chat, light and dark, with a clean conso
       assert.equal(r.frames[f.id].theme, f.theme)
       assert.equal(r.frames[f.id].ready, f.card)
     }
-    const log = spawnSync(CHROME!, ['--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--enable-logging=stderr', '--virtual-time-budget=4000', `--user-data-dir=${join(dir, `console-${nth}`)}`, '--dump-dom', `file://${file}`], { encoding: 'utf8', timeout: 60_000 })
+    const log = spawnSync(CHROME!, ['--headless=new', '--use-mock-keychain', '--disable-gpu', '--no-sandbox', '--no-first-run', '--enable-logging=stderr', '--virtual-time-budget=4000', `--user-data-dir=${join(dir, `console-${nth}`)}`, '--dump-dom', `file://${file}`], { encoding: 'utf8', timeout: 60_000 })
     assert.deepEqual((log.stderr.match(/.*CONSOLE.*/g) ?? []), [])
   }
 })
