@@ -359,7 +359,7 @@ export function buildResumeBrief(input: ResumeBriefInput): ResumeBrief {
 
 const HIGH_RISK_PATH_PATTERNS = [
   /(^|\/)migrations\//i,
-  /(^|\/)(auth|permissions|access|oauth|billing|seats|client|hooks)\b/i,
+  /(^|\/)(auth|permissions|access|oauth|payments|client|hooks)\b/i,
   /(^|\/)deploy\.sh$/i,
   /signing/i,
 ];
