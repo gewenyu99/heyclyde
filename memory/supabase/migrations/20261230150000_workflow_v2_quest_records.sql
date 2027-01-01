@@ -11,7 +11,12 @@ alter table memory.quest add column if not exists risk_tier text not null defaul
   check (risk_tier in ('low', 'medium', 'high'));
 
 create unique index if not exists quest_active_dedup
-  on memory.quest (owner_id, coalesce(lower(project), ''), dedup_key)
+  on memory.quest (
+    owner_id,
+    coalesce(case when lower(context) = 'home' then 'personal' else lower(context) end, 'personal'),
+    coalesce(lower(project), ''),
+    dedup_key
+  )
   where dedup_key is not null and state not in ('done', 'abandoned');
 
 create table if not exists memory.quest_transcript_turn (
@@ -29,8 +34,9 @@ create table if not exists memory.quest_transcript_turn (
   redacted_at timestamptz,
   created_at timestamptz not null default now(),
   primary key (owner_id, turn_id),
+  unique (owner_id, quest_id, turn_id),
   foreign key (owner_id, quest_id) references memory.quest (owner_id, id) on delete cascade,
-  foreign key (owner_id, parent_turn_id) references memory.quest_transcript_turn (owner_id, turn_id) on delete set null (parent_turn_id)
+  foreign key (owner_id, quest_id, parent_turn_id) references memory.quest_transcript_turn (owner_id, quest_id, turn_id) on delete set null (parent_turn_id)
 );
 create index if not exists quest_transcript_turn_quest
   on memory.quest_transcript_turn (owner_id, quest_id, created_at, turn_id);
@@ -42,6 +48,13 @@ declare
     or coalesce(current_setting('memory.redact_scrub', true), '') = 'on'
     or coalesce(current_setting('memory.decided_by', true), '') = 'owner';
 begin
+  if old.parent_turn_id is not null
+    and new.parent_turn_id is null
+    and (new.owner_id, new.turn_id, new.quest_id, new.actor, new.realm, new.readers, new.readers_group, new.sensitivity, new.content, new.content_sha256, new.redacted_at, new.created_at)
+      is not distinct from (old.owner_id, old.turn_id, old.quest_id, old.actor, old.realm, old.readers, old.readers_group, old.sensitivity, old.content, old.content_sha256, old.redacted_at, old.created_at)
+  then
+    return new;
+  end if;
   if v_allowed
     and new.redacted_at is not null
     and new.content = '[redacted]'
@@ -72,10 +85,11 @@ create table if not exists memory.quest_directive (
   readers_group uuid,
   created_at timestamptz not null default now(),
   primary key (owner_id, directive_id),
+  unique (owner_id, quest_id, directive_id),
   unique (owner_id, quest_id, seq),
   foreign key (owner_id, quest_id) references memory.quest (owner_id, id) on delete cascade,
-  foreign key (owner_id, supersedes_directive_id) references memory.quest_directive (owner_id, directive_id) on delete set null (supersedes_directive_id),
-  foreign key (owner_id, source_turn_id) references memory.quest_transcript_turn (owner_id, turn_id)
+  foreign key (owner_id, quest_id, supersedes_directive_id) references memory.quest_directive (owner_id, quest_id, directive_id) on delete set null (supersedes_directive_id),
+  foreign key (owner_id, quest_id, source_turn_id) references memory.quest_transcript_turn (owner_id, quest_id, turn_id)
 );
 create unique index if not exists quest_directive_one_active
   on memory.quest_directive (owner_id, quest_id)
@@ -146,9 +160,10 @@ create table if not exists memory.observer_cursor (
   owner_id uuid not null default memory.owner_default(),
   observer_id text not null check (char_length(observer_id) between 1 and 120),
   realm text not null check (realm in ('work', 'home', 'hobby', 'personal', 'both')),
+  acl_scope text not null default 'open' check (char_length(acl_scope) between 1 and 80),
   last_seq bigint not null default 0 check (last_seq >= 0),
   updated_at timestamptz not null default now(),
-  primary key (owner_id, observer_id, realm)
+  primary key (owner_id, observer_id, realm, acl_scope)
 );
 
 create table if not exists memory.observer_alert (
@@ -157,6 +172,7 @@ create table if not exists memory.observer_alert (
   observer_id text not null check (char_length(observer_id) between 1 and 120),
   quest_id bigint not null,
   realm text not null check (realm in ('work', 'home', 'hobby', 'personal', 'both')),
+  acl_scope text not null default 'open' check (char_length(acl_scope) between 1 and 80),
   readers text check (readers is null or readers = '@author' or readers ~ '^[a-z0-9][a-z0-9-]{0,39}$'),
   readers_group uuid,
   event_seq bigint not null check (event_seq >= 1),
@@ -165,7 +181,8 @@ create table if not exists memory.observer_alert (
   detail text not null check (char_length(detail) between 1 and 1000),
   created_at timestamptz not null default now(),
   primary key (owner_id, alert_id),
-  foreign key (owner_id, observer_id, realm) references memory.observer_cursor (owner_id, observer_id, realm) on delete cascade,
+  unique (owner_id, observer_id, event_seq, code),
+  foreign key (owner_id, observer_id, realm, acl_scope) references memory.observer_cursor (owner_id, observer_id, realm, acl_scope) on delete cascade,
   foreign key (owner_id, quest_id) references memory.quest (owner_id, id) on delete cascade
 );
 create index if not exists observer_alert_recent
@@ -197,10 +214,12 @@ create or replace function memory.quest_emit_event(
   p_payload jsonb default '{}'::jsonb
 ) returns bigint language plpgsql as $$
 declare
+  v_owner uuid := memory.owner_default();
   v_seq bigint;
 begin
+  perform pg_advisory_xact_lock(hashtextextended('memory.quest_event:' || v_owner::text, 0));
   insert into memory.quest_event (owner_id, quest_id, realm, readers, readers_group, kind, actor, payload_json)
-  values (memory.owner_default(), p_quest_id, p_realm, p_readers, p_readers_group, p_kind, p_actor, coalesce(p_payload, '{}'::jsonb))
+  values (v_owner, p_quest_id, p_realm, p_readers, p_readers_group, p_kind, p_actor, coalesce(p_payload, '{}'::jsonb))
   returning seq into v_seq;
   return v_seq;
 end $$;
@@ -775,6 +794,29 @@ begin
     raise exception 'No side effect % for quest %', p_effect_key, p_quest_id using errcode = 'P0404';
   end if;
 
+  if v_existing.status <> 'in_flight' then
+    return jsonb_build_object(
+      'outcome', 'already_settled',
+      'status', v_existing.status,
+      'receipt_id', v_existing.receipt_id,
+      'payload_sha256', v_existing.payload_sha256,
+      'epoch', v_existing.epoch,
+      'attempt_id', v_existing.attempt_id,
+      'operation_id', v_existing.operation_id
+    );
+  end if;
+
+  if v_existing.attempt_id <> p_attempt_id or v_existing.epoch <> p_epoch then
+    return jsonb_build_object(
+      'outcome', 'ownership_mismatch',
+      'status', v_existing.status,
+      'receipt_id', v_existing.receipt_id,
+      'epoch', v_existing.epoch,
+      'attempt_id', v_existing.attempt_id,
+      'operation_id', v_existing.operation_id
+    );
+  end if;
+
   if v_quest.epoch <> p_epoch or v_quest.state in ('done', 'abandoned') then
     update memory.quest_side_effect
     set
@@ -918,13 +960,52 @@ begin
     raise exception 'No side effect % for quest %', p_effect_key, p_quest_id using errcode = 'P0404';
   end if;
 
+  if v_existing.status <> 'in_flight' then
+    return jsonb_build_object(
+      'outcome', 'already_settled',
+      'status', v_existing.status,
+      'receipt_id', v_existing.receipt_id,
+      'payload_sha256', v_existing.payload_sha256,
+      'epoch', v_existing.epoch,
+      'attempt_id', v_existing.attempt_id,
+      'operation_id', v_existing.operation_id
+    );
+  end if;
+
+  if v_existing.reconcilable = false then
+    update memory.quest_side_effect
+    set status = 'ambiguous_pending_verification', updated_at = now()
+    where owner_id = v_owner and quest_id = p_quest_id and effect_key = p_effect_key;
+
+    v_ev_seq := memory.quest_emit_event(
+      p_quest_id,
+      v_quest.context,
+      v_quest.readers,
+      v_quest.readers_group,
+      'side_effect_ambiguous_pending',
+      p_actor,
+      jsonb_build_object(
+        'attempt_id', p_attempt_id,
+        'epoch', p_epoch,
+        'effect_key', p_effect_key,
+        'operation_id', v_existing.operation_id
+      )
+    );
+    return jsonb_build_object(
+      'outcome', 'ambiguous_hold',
+      'code', 'SIDE_EFFECT_AMBIGUOUS_PENDING',
+      'operation_id', v_existing.operation_id,
+      'event_seq', v_ev_seq
+    );
+  end if;
+
   if v_quest.epoch <> p_epoch
     or (p_expected_directive_seq is not null and v_quest.current_directive_seq <> p_expected_directive_seq)
     or v_quest.state in ('done', 'abandoned')
   then
-    if v_existing.status = 'in_flight' and v_existing.attempt_id = p_attempt_id and v_existing.epoch = p_epoch then
+    if v_existing.attempt_id = p_attempt_id and v_existing.epoch = p_epoch then
       delete from memory.quest_side_effect
-      where owner_id = v_owner and quest_id = p_quest_id and effect_key = p_effect_key and status = 'in_flight';
+      where owner_id = v_owner and quest_id = p_quest_id and effect_key = p_effect_key and status = 'in_flight' and reconcilable = true;
     end if;
     v_ev_seq := memory.quest_emit_event(
       p_quest_id,
@@ -950,25 +1031,7 @@ begin
     );
   end if;
 
-  if v_existing.reconcilable = false then
-    return jsonb_build_object(
-      'outcome', 'ambiguous_hold',
-      'code', 'SIDE_EFFECT_AMBIGUOUS_PENDING',
-      'operation_id', v_existing.operation_id
-    );
-  end if;
-
-  if v_existing.status <> 'in_flight' then
-    return jsonb_build_object(
-      'outcome', 'already_settled',
-      'status', v_existing.status,
-      'receipt_id', v_existing.receipt_id,
-      'operation_id', v_existing.operation_id
-    );
-  end if;
-
-  if v_existing.epoch < p_epoch
-    and not p_force_pre_expiry
+  if not p_force_pre_expiry
     and v_existing.in_flight_expires_at is not null
     and v_existing.in_flight_expires_at > now()
   then
@@ -1007,7 +1070,7 @@ begin
   );
 
   return jsonb_build_object(
-    'outcome', 'proceed',
+    'outcome', 'reclaimed',
     'reclaimed', true,
     'operation_id', p_operation_id,
     'in_flight_expires_at', v_expires,
@@ -1157,9 +1220,12 @@ create or replace function memory.observer_poll(
 ) returns jsonb language plpgsql as $$
 declare
   v_owner uuid := memory.owner_default();
+  v_sorted_groups uuid[];
+  v_handed bigint[] := coalesce(p_handed_quest_ids, '{}'::bigint[]);
+  v_acl_scope text;
   v_from_seq bigint;
   v_to_seq bigint;
-  v_xmin xid8 := pg_snapshot_xmin(pg_current_snapshot());
+  v_open_last_seq bigint := 0;
   v_cap integer := least(greatest(coalesce(p_limit, 50), 1), 200);
   v_row record;
   v_events jsonb := '[]'::jsonb;
@@ -1169,24 +1235,49 @@ declare
   v_code text;
   v_detail text;
   v_alert_id uuid;
+  v_eff_readers text;
+  v_eff_group uuid;
 begin
-  insert into memory.observer_cursor (owner_id, observer_id, realm, last_seq)
-  values (v_owner, p_observer_id, p_realm, 0)
-  on conflict (owner_id, observer_id, realm) do nothing;
+  select coalesce(array_agg(distinct g order by g), '{}'::uuid[])
+  into v_sorted_groups
+  from unnest(coalesce(p_group_ids, '{}'::uuid[])) as g
+  where g is not null;
+
+  if coalesce(p_owner_all, false) then
+    v_acl_scope := 'owner';
+  elsif coalesce(p_quarantined, false) or cardinality(v_sorted_groups) = 0 then
+    v_acl_scope := 'open';
+  else
+    v_acl_scope := 'groups:' || md5(array_to_string(v_sorted_groups, ','));
+  end if;
+
+  insert into memory.observer_cursor (owner_id, observer_id, realm, acl_scope, last_seq)
+  values (v_owner, p_observer_id, p_realm, v_acl_scope, 0)
+  on conflict (owner_id, observer_id, realm, acl_scope) do nothing;
 
   select last_seq into v_from_seq
   from memory.observer_cursor
-  where owner_id = v_owner and observer_id = p_observer_id and realm = p_realm
+  where owner_id = v_owner and observer_id = p_observer_id and realm = p_realm and acl_scope = v_acl_scope
   for update;
+
+  if v_acl_scope <> 'open' then
+    select coalesce(last_seq, 0) into v_open_last_seq
+    from memory.observer_cursor
+    where owner_id = v_owner and observer_id = p_observer_id and realm = p_realm and acl_scope = 'open';
+    v_open_last_seq := coalesce(v_open_last_seq, 0);
+  end if;
 
   v_to_seq := v_from_seq;
 
   for v_row in
-    select e.*
+    select
+      e.*,
+      q.readers as q_readers,
+      q.readers_group as q_readers_group
     from memory.quest_event e
+    join memory.quest q on q.owner_id = e.owner_id and q.id = e.quest_id
     where e.owner_id = v_owner
       and e.seq > v_from_seq
-      and e.commit_xid < v_xmin
       and (
         (p_realm in ('personal', 'home') and e.realm in ('personal', 'home'))
         or (p_realm not in ('personal', 'home') and e.realm = p_realm)
@@ -1197,19 +1288,41 @@ begin
         or (
           not coalesce(p_quarantined, false)
           and (
-            (e.readers_group is not null and e.readers_group = any(coalesce(p_group_ids, '{}'::uuid[])))
+            (e.readers_group is not null and e.readers_group = any(v_sorted_groups))
             or (
               not coalesce(p_anonymous, true)
               and e.readers = '@author'
-              and exists (
-                select 1 from memory.quest q
-                where q.owner_id = e.owner_id and q.id = e.quest_id
-                  and q.posted_by = p_agent and q.posted_device = p_principal
-              )
+              and q.posted_by = p_agent
+              and q.posted_device = p_principal
             )
-            or e.quest_id = any(coalesce(p_handed_quest_ids, '{}'::bigint[]))
+            or e.quest_id = any(v_handed)
           )
         )
+      )
+      and (
+        coalesce(p_owner_all, false)
+        or (q.readers is null and q.readers_group is null)
+        or (
+          not coalesce(p_quarantined, false)
+          and (
+            (q.readers_group is not null and q.readers_group = any(v_sorted_groups))
+            or (
+              not coalesce(p_anonymous, true)
+              and q.readers = '@author'
+              and q.posted_by = p_agent
+              and q.posted_device = p_principal
+            )
+            or e.quest_id = any(v_handed)
+          )
+        )
+      )
+      and not (
+        v_acl_scope <> 'open'
+        and e.seq <= v_open_last_seq
+        and q.readers is null
+        and q.readers_group is null
+        and e.readers is null
+        and e.readers_group is null
       )
     order by e.seq asc
     limit v_cap
@@ -1219,12 +1332,15 @@ begin
       v_to_seq := v_row.seq;
     end if;
 
+    v_eff_readers := case when v_row.q_readers is not null or v_row.q_readers_group is not null then v_row.q_readers else v_row.readers end;
+    v_eff_group := case when v_row.q_readers is not null or v_row.q_readers_group is not null then v_row.q_readers_group else v_row.readers_group end;
+
     v_events := v_events || jsonb_build_array(jsonb_build_object(
       'seq', v_row.seq,
       'quest_id', v_row.quest_id,
       'realm', v_row.realm,
-      'readers', v_row.readers,
-      'readers_group', v_row.readers_group,
+      'readers', v_eff_readers,
+      'readers_group', v_eff_group,
       'kind', v_row.kind,
       'actor', v_row.actor,
       'payload', v_row.payload_json,
@@ -1270,35 +1386,41 @@ begin
     end if;
 
     if v_code is not null then
+      v_alert_id := null;
       insert into memory.observer_alert (
-        owner_id, observer_id, quest_id, realm, readers, readers_group, event_seq, severity, code, detail
+        owner_id, observer_id, quest_id, realm, acl_scope, readers, readers_group, event_seq, severity, code, detail
       ) values (
-        v_owner, p_observer_id, v_row.quest_id, p_realm, v_row.readers, v_row.readers_group, v_row.seq, v_sev, v_code, left(v_detail, 1000)
-      ) returning alert_id into v_alert_id;
+        v_owner, p_observer_id, v_row.quest_id, p_realm, v_acl_scope, v_eff_readers, v_eff_group, v_row.seq, v_sev, v_code, left(v_detail, 1000)
+      )
+      on conflict (owner_id, observer_id, event_seq, code) do nothing
+      returning alert_id into v_alert_id;
 
-      v_alerts := v_alerts || jsonb_build_array(jsonb_build_object(
-        'alert_id', v_alert_id,
-        'quest_id', v_row.quest_id,
-        'realm', p_realm,
-        'readers', v_row.readers,
-        'readers_group', v_row.readers_group,
-        'event_seq', v_row.seq,
-        'severity', v_sev,
-        'code', v_code,
-        'detail', left(v_detail, 1000)
-      ));
+      if v_alert_id is not null then
+        v_alerts := v_alerts || jsonb_build_array(jsonb_build_object(
+          'alert_id', v_alert_id,
+          'quest_id', v_row.quest_id,
+          'realm', p_realm,
+          'readers', v_eff_readers,
+          'readers_group', v_eff_group,
+          'event_seq', v_row.seq,
+          'severity', v_sev,
+          'code', v_code,
+          'detail', left(v_detail, 1000)
+        ));
+      end if;
     end if;
   end loop;
 
   if v_to_seq > v_from_seq then
     update memory.observer_cursor
     set last_seq = v_to_seq, updated_at = now()
-    where owner_id = v_owner and observer_id = p_observer_id and realm = p_realm;
+    where owner_id = v_owner and observer_id = p_observer_id and realm = p_realm and acl_scope = v_acl_scope;
   end if;
 
   return jsonb_build_object(
     'observer_id', p_observer_id,
     'realm', p_realm,
+    'acl_scope', v_acl_scope,
     'from_seq', v_from_seq,
     'to_seq', v_to_seq,
     'delta_count', v_count,

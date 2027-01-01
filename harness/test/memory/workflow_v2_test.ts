@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { TOOLS } from "../../../memory/supabase/functions/memory/mcp.ts";
+import { LOG_TABLES, rulesOf, scrubRow } from "../../../memory/supabase/functions/memory/redact-sweep.ts";
 import {
   buildResumeBrief,
   canReadWorkflowRow,
@@ -11,6 +12,7 @@ import {
   observerRealmPermitted,
   operationIdFor,
   payloadSha256,
+  realmMatchesScope,
   RESUME_BRIEF_MAX_BYTES,
 } from "../../../memory/supabase/functions/memory/core/workflow.ts";
 import type { AgentScope } from "../../../memory/supabase/functions/memory/core/permissions.ts";
@@ -230,6 +232,76 @@ Deno.test("workflow v2: realm and readers_group isolation blocks cross-realm, un
   assert.equal(observerRealmPermitted(workMember, "personal"), false);
   assert.equal(observerRealmPermitted(workMember, "both"), false);
   assert.equal(observerRealmPermitted(null, "work"), true);
+
+  const disjointEmpty = makeScope({ context: "both", allowedRealmsOverride: new Set() });
+  assert.equal(realmMatchesScope(disjointEmpty, "both"), false);
+  assert.equal(realmMatchesScope(disjointEmpty, "personal"), false);
+});
+
+Deno.test("workflow v2: buildResumeBrief strictly enforces maxBytes even with many side effects and prioritizes non-committed entries", () => {
+  const manyEffects = [
+    ...Array.from({ length: 30 }, (_, i) => ({
+      effect_key: `committed_effect_${String(i).padStart(2, "0")}`,
+      operation_id: `op_${String(i).padStart(24, "0")}`,
+      attempt_id: `att_${i}`,
+      epoch: 1,
+      payload_sha256: "b".repeat(64),
+      reconcilable: true,
+      status: "committed" as const,
+      receipt_id: `rcpt_${i}`,
+      in_flight_expires_at: null,
+      updated_at: "2027-01-01T00:00:00Z",
+    })),
+    {
+      effect_key: "critical_ambiguous_effect",
+      operation_id: "op_ffffffffffffffffffffffff",
+      attempt_id: "att_99",
+      epoch: 2,
+      payload_sha256: "c".repeat(64),
+      reconcilable: false,
+      status: "ambiguous_pending_verification" as const,
+      receipt_id: null,
+      in_flight_expires_at: null,
+      updated_at: "2027-01-01T00:01:00Z",
+    },
+  ];
+
+  const bounded = buildResumeBrief({
+    quest: {
+      id: 244,
+      title: "Large side effect ledger",
+      done_when: "Strictly within byte cap.",
+      state: "open",
+      context: "personal",
+      project: "gewenyu99/heyclyde",
+      dedup_key: "quest:244",
+      epoch: 2,
+      current_directive_seq: 1,
+      risk_tier: "high",
+    },
+    activeDirective: {
+      directive_id: "dir_244",
+      seq: 1,
+      status: "active",
+      supersedes_directive_id: null,
+      source_turn_id: "turn_244",
+      summary: "Keep brief bounded",
+      spec_json: { channel: "stable" },
+      created_at: "2027-01-01T00:00:00Z",
+    },
+    supersededDirectives: [],
+    sideEffects: manyEffects,
+    recordCheckpoint: null,
+  });
+
+  const encodedBytes = new TextEncoder().encode(JSON.stringify(bounded)).byteLength;
+  assert.ok(encodedBytes <= RESUME_BRIEF_MAX_BYTES, `expected <= ${RESUME_BRIEF_MAX_BYTES}, got ${encodedBytes}`);
+  assert.equal(bounded.truncated, true);
+  assert.ok((bounded.side_effects_omitted ?? 0) > 0);
+  assert.equal(bounded.side_effects[0].effect_key, "critical_ambiguous_effect");
+  assert.equal(bounded.side_effects[0].status, "ambiguous_pending_verification");
+  assert.equal(bounded.quest_id, 244);
+  assert.equal(bounded.active_directive?.directive_id, "dir_244");
 });
 
 Deno.test("workflow v2: MCP TOOLS preserves 26-tool contract and optional post_quest fields", () => {
@@ -238,4 +310,46 @@ Deno.test("workflow v2: MCP TOOLS preserves 26-tool contract and optional post_q
   assert.deepEqual(postQuestTool.inputSchema.required, ["title", "brief", "done_when"]);
   assert.ok("dedup_key" in postQuestTool.inputSchema.properties);
   assert.ok("risk_tier" in postQuestTool.inputSchema.properties);
+});
+
+Deno.test("workflow v2: redact-sweep preserves legacy LOG_TABLES cursor indices and scrubs quest dedup_key and JSON keys", () => {
+  assert.deepEqual(LOG_TABLES.slice(0, 14), [
+    "admin_audit",
+    "retrieval",
+    "shadow_retrieval",
+    "event",
+    "message",
+    "quest",
+    "quest_note",
+    "feedback",
+    "confidence_log",
+    "grant_audit",
+    "access_group",
+    "principal_policy",
+    "access_request",
+    "access_group_join_request",
+  ]);
+  assert.deepEqual(LOG_TABLES.slice(14), [
+    "quest_transcript_turn",
+    "quest_directive",
+    "quest_event",
+    "observer_alert",
+  ]);
+
+  const rules = rulesOf({ mode: "spans", target_ids_temp: ["ent-1"], spans_temp: { spans: ["SecretPhrase77"] } });
+  const questPatch = scrubRow("quest", { title: "ok", brief: "ok", done_when: "ok", dedup_key: "key:SecretPhrase77" }, rules);
+  assert.equal(questPatch?.dedup_key, null);
+
+  const dirPatch = scrubRow("quest_directive", {
+    summary: "keep",
+    spec_json: { SecretPhrase77: "v1", nested: { SecretPhrase77: "v2" } },
+  }, rules);
+  assert.equal(JSON.stringify(dirPatch?.spec_json).includes("SecretPhrase77"), false);
+  assert.equal(typeof dirPatch?.spec_json, "object");
+
+  const evPatch = scrubRow("quest_event", {
+    payload_json: { SecretPhrase77: "ev-val" },
+  }, rules);
+  assert.equal(JSON.stringify(evPatch?.payload_json).includes("SecretPhrase77"), false);
+  assert.equal(typeof evPatch?.payload_json, "object");
 });

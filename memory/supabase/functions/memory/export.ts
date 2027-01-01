@@ -81,7 +81,7 @@ export const TABLES: Record<string, [Scope, ...string[]]> = {
   quest_directive: ["own", "owner_id", "quest_id", "seq"],
   quest_side_effect: ["own", "owner_id", "quest_id", "effect_key"],
   quest_event: ["own", "seq"],
-  observer_cursor: ["own", "owner_id", "observer_id", "realm"],
+  observer_cursor: ["own", "owner_id", "observer_id", "realm", "acl_scope"],
   observer_alert: ["own", "owner_id", "created_at", "alert_id"],
   board_seen: ["own", "owner_id", "principal", "agent"],
   upload: ["own", "owner_id", "principal", "sha256"],

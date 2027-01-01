@@ -137,7 +137,7 @@ test('a full export restores into an empty database with every table\'s rows the
 
     const after = contents()
     // Left out: a sign-in in progress, and when each database's own migration wrote its parameter sets.
-    const live = { param_set: ['created_at'], oauth_consent: ['code_verifier', 'pending_jwt', 'decision_token'], install_claim: ['auth_code'] } as Record<string, string[]>
+    const live = { param_set: ['created_at'], oauth_consent: ['code_verifier', 'pending_jwt', 'decision_token'], install_claim: ['auth_code'], quest_event: ['commit_xid'] } as Record<string, string[]>
     for (const table of EVERY) {
       if (table === 'setting') continue
       const strip = (rows: string[]) => rows.map((x) => ({ ...JSON.parse(x), ...Object.fromEntries((live[table] ?? []).map((c) => [c, null])) })).sort((a, b) => JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)

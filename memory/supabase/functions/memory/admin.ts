@@ -1148,8 +1148,11 @@ async function placeImportedBlob(tx: Sql, r: Row) {
 async function importInto(tx: Sql, table: string, rows: Row[], replace: boolean) {
   const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))], key = SEEDED[table];
   const list = cols.map((c) => tx`${tx(c)}`).reduce((a, b) => tx`${a}, ${b}`);
-  const values = cols.map((c) => table === "blob" && c === "content" ? tx`decode(j->'content'->>'base64', 'base64')` : tx`r.${tx(c)}`)
-    .reduce((a, b) => tx`${a}, ${b}`);
+  const values = cols.map((c) =>
+    table === "blob" && c === "content" ? tx`decode(j->'content'->>'base64', 'base64')`
+    : table === "quest_event" && c === "commit_xid" ? tx`pg_current_xact_id()`
+    : tx`r.${tx(c)}`
+  ).reduce((a, b) => tx`${a}, ${b}`);
   const others = cols.filter((c) => c !== key);
   const taken = replace && key && others.length
     ? tx`on conflict (${tx(key)}) do update set ${others.map((c) => tx`${tx(c)} = excluded.${tx(c)}`).reduce((a, b) => tx`${a}, ${b}`)}
@@ -1158,7 +1161,7 @@ async function importInto(tx: Sql, table: string, rows: Row[], replace: boolean)
   // A blob's bytes go in as base64, which isn't how Postgres reads them, so they are left out of the record and decoded beside it.
   if (table === "blob") rows = rows.map((r) => r.content instanceof Uint8Array ? { ...r, content: { base64: encodeBase64(r.content) } } : r);
   return (await tx`insert into ${tx("memory." + table)} (${list}) select ${values}
-    from jsonb_array_elements(${tx.json(rows)}) j, jsonb_populate_record(null::${tx("memory." + table)}, ${table === "blob" ? tx`j - 'content'` : tx`j`}) r
+    from jsonb_array_elements(${tx.json(rows)}) j, jsonb_populate_record(null::${tx("memory." + table)}, ${table === "blob" ? tx`j - 'content'` : table === "quest_event" ? tx`j - 'commit_xid'` : tx`j`}) r
     ${taken} returning 1`).length;
 }
 

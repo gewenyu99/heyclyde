@@ -94,14 +94,22 @@ async function loadReadableQuest(db: Sql, who: Who, questId: number): Promise<Ro
   return q;
 }
 
+function normalizeRealmKey(context: string | null | undefined): string {
+  const c = (context ?? "personal").trim().toLowerCase();
+  return c === "home" ? "personal" : c || "personal";
+}
+
 export async function findActiveDedupQuest(
   db: Sql,
   project: string | null,
   dedupKey: string,
+  realm = "personal",
 ): Promise<Row | null> {
   const normalizedProject = (project ?? "").trim().toLowerCase();
+  const normalizedRealm = normalizeRealmKey(realm);
   const [row] = await db`select * from memory.quest
     where owner_id = memory.owner_default()
+      and coalesce(case when lower(context) = 'home' then 'personal' else lower(context) end, 'personal') = ${normalizedRealm}
       and coalesce(lower(project), '') = ${normalizedProject}
       and dedup_key = ${dedupKey}
       and state not in ('done', 'abandoned')
@@ -307,6 +315,37 @@ export type ExecuteSideEffectResult = {
   event_seq: number;
 };
 
+function handleSettledOutcome(
+  rec: Record<string, any>,
+  effectKey: string,
+  operationId: string,
+  payloadHash: string,
+): ExecuteSideEffectResult {
+  const status = String(rec.status ?? "");
+  if (status === "committed") {
+    if (rec.payload_sha256 === payloadHash) {
+      return {
+        executed: false,
+        deduplicated: true,
+        reconciled: false,
+        effect_key: effectKey,
+        operation_id: operationId,
+        receipt_id: String(rec.receipt_id),
+        status: "committed",
+        event_seq: Number(rec.event_seq ?? 0),
+      };
+    }
+    throw new WorkflowConflictError("SIDE_EFFECT_PAYLOAD_CONFLICT", `Settled payload mismatch for '${effectKey}'`, 409, rec);
+  }
+  if (status === "ambiguous_pending_verification") {
+    throw new WorkflowConflictError("SIDE_EFFECT_AMBIGUOUS_PENDING", `Side effect '${effectKey}' is held pending verification`, 409, rec);
+  }
+  if (status === "committed_under_superseded_epoch") {
+    throw new WorkflowConflictError("POST_CORRECTION_IN_FLIGHT_EFFECT", `Side effect '${effectKey}' was already committed under a superseded epoch`, 409, rec);
+  }
+  throw new WorkflowConflictError("SIDE_EFFECT_PAYLOAD_CONFLICT", `Side effect '${effectKey}' already settled with status '${status}'`, 409, rec);
+}
+
 export async function executeSideEffect(
   owner: string,
   who: Who,
@@ -385,11 +424,20 @@ export async function executeSideEffect(
         ) as result`;
         return recRow.result as Record<string, any>;
       });
+      if (rec.outcome === "already_settled") {
+        return handleSettledOutcome(rec, effectKey, operationId, payloadHash);
+      }
+      if (rec.outcome === "ownership_mismatch") {
+        throw new WorkflowConflictError("STALE_FENCING_TOKEN", `Side effect '${effectKey}' ownership changed during reconciliation`, 409, rec);
+      }
       if (rec.outcome === "committed_under_superseded_epoch") {
         throw new WorkflowConflictError("POST_CORRECTION_IN_FLIGHT_EFFECT", `External effect '${effectKey}' committed under superseded epoch`, 409, rec);
       }
       if (rec.outcome === "payload_conflict") {
         throw new WorkflowConflictError("SIDE_EFFECT_PAYLOAD_CONFLICT", `Reconciled sink payload mismatch for '${effectKey}'`, 409, rec);
+      }
+      if (rec.outcome !== "reconciled" && rec.outcome !== "committed") {
+        throw new WorkflowConflictError("SIDE_EFFECT_AMBIGUOUS_PENDING", `Unexpected reconcile outcome '${String(rec.outcome)}' for '${effectKey}'`, 409, rec);
       }
       return {
         executed: false,
@@ -425,7 +473,13 @@ export async function executeSideEffect(
       throw new WorkflowConflictError("SIDE_EFFECT_AMBIGUOUS_PENDING", `Non-reconcilable side effect '${effectKey}' cannot be reclaimed`, 409, rec);
     }
     if (rec.outcome === "wait_in_flight_ttl") {
-      throw new WorkflowConflictError("SIDE_EFFECT_IN_FLIGHT_WAIT_TTL", `Prior epoch in_flight window for '${effectKey}' has not expired`, 409, rec);
+      throw new WorkflowConflictError("SIDE_EFFECT_IN_FLIGHT_WAIT_TTL", `Prior in_flight window for '${effectKey}' has not expired`, 409, rec);
+    }
+    if (rec.outcome === "already_settled") {
+      return handleSettledOutcome(rec, effectKey, operationId, payloadHash);
+    }
+    if (rec.outcome !== "reclaimed") {
+      throw new WorkflowConflictError("SIDE_EFFECT_AMBIGUOUS_PENDING", `Unexpected reclaim outcome '${String(rec.outcome)}' for '${effectKey}'`, 409, rec);
     }
     reclaimed = true;
   }
@@ -480,8 +534,17 @@ export async function executeSideEffect(
     ) as result`;
     return commitRow.result as Record<string, any>;
   });
+  if (committed.outcome === "already_settled") {
+    return handleSettledOutcome(committed, effectKey, operationId, payloadHash);
+  }
+  if (committed.outcome === "ownership_mismatch") {
+    throw new WorkflowConflictError("STALE_FENCING_TOKEN", `Side effect '${effectKey}' ownership changed before commit`, 409, committed);
+  }
   if (committed.outcome === "committed_under_superseded_epoch") {
     throw new WorkflowConflictError("POST_CORRECTION_IN_FLIGHT_EFFECT", `Effect '${effectKey}' committed externally under superseded epoch`, 409, committed);
+  }
+  if (committed.outcome !== "committed" && committed.outcome !== "reconciled") {
+    throw new WorkflowConflictError("SIDE_EFFECT_AMBIGUOUS_PENDING", `Unexpected commit outcome '${String(committed.outcome)}' for '${effectKey}'`, 409, committed);
   }
 
   return {
@@ -598,9 +661,54 @@ export type ObserverPollInput = {
   limit?: number;
 };
 
+export async function readObserverAlerts(
+  scope: AgentScope,
+  input: { observerId?: string; realm: string; limit?: number },
+  db: Sql = sql,
+) {
+  const realm = input.realm.trim().toLowerCase();
+  if (!["work", "home", "hobby", "personal", "both"].includes(realm)) {
+    throw new Refused("realm must be work, home, hobby, personal or both.");
+  }
+  if (!observerRealmPermitted(scope, realm)) {
+    throw new WorkflowAccessError("REALM_ISOLATION_DENIED", `Observer caller realm '${scope?.context ?? "unknown"}' cannot read '${realm}' alerts.`);
+  }
+  const limit = Math.min(Math.max(Number(input.limit ?? 50), 1), 200);
+  const rows = await db`select a.*, q.readers as q_readers, q.readers_group as q_readers_group, q.posted_by, q.posted_device
+    from memory.observer_alert a
+    join memory.quest q on q.owner_id = a.owner_id and q.id = a.quest_id
+    where a.owner_id = memory.owner_default()
+      and (${input.observerId ?? null}::text is null or a.observer_id = ${input.observerId ?? null}::text)
+      and (
+        (${realm} in ('personal', 'home') and a.realm in ('personal', 'home'))
+        or (${realm} not in ('personal', 'home') and a.realm = ${realm})
+      )
+      ${andQuestReadersSql(db, "q", scope)}
+    order by a.event_seq desc, a.created_at desc
+    limit ${limit}`;
+  return rows.filter((r) =>
+    canReadWorkflowRow(scope, {
+      quest_id: r.quest_id,
+      realm: r.realm,
+      readers: r.readers,
+      readers_group: r.readers_group,
+      posted_by: r.posted_by,
+      posted_device: r.posted_device,
+    }) && canReadWorkflowRow(scope, {
+      quest_id: r.quest_id,
+      realm: r.realm,
+      readers: r.q_readers,
+      readers_group: r.q_readers_group,
+      posted_by: r.posted_by,
+      posted_device: r.posted_device,
+    })
+  );
+}
+
 export type ObserverPollResult = {
   observer_id: string;
   realm: string;
+  acl_scope?: string;
   from_seq: number;
   to_seq: number;
   delta_count: number;

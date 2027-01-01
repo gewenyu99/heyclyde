@@ -34,7 +34,7 @@ import { onlyYou, startable } from "./pile-rules.ts";
 import { parseQuestTarget, type QuestAgent, questMatches } from "./quest.ts";
 import { canClose, canTakeOn, filing, type Giver, handOver, isHanded, recipient, type Recipient } from "./handoff.ts";
 import { appendRecord, checkpoint, chosen, encodeRecord, given, history as recordHistory, type Marks, marksOf, nextStep, type Progress, requireAssignable, type Writer } from "./quest-record.ts";
-import { normalizeDedupKey, normalizeRiskTier, realmMatchesScope } from "./core/workflow.ts";
+import { classifyRiskTierFloor, normalizeDedupKey, normalizeRiskTier, realmMatchesScope } from "./core/workflow.ts";
 
 /** The agent calling: the name it writes under, its client family (claude, codex or its own client name), its credential, its
  * MCP session, and its registered context and permission scope, if it has one. */
@@ -315,8 +315,10 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   const parsedDedup = normalizeDedupKey(args.dedup_key);
   if (parsedDedup === null) errs.push("dedup_key must be 1 to 200 characters.");
   const dedupKey = parsedDedup ? redactText(parsedDedup)[0] : null;
-  const riskTier = normalizeRiskTier(args.risk_tier);
-  if (!riskTier) errs.push("risk_tier must be low, medium or high.");
+  if (dedupKey && dedupKey.length > 200) errs.push("dedup_key must be 1 to 200 characters.");
+  const parsedRisk = normalizeRiskTier(args.risk_tier);
+  if (!parsedRisk) errs.push("risk_tier must be low, medium or high.");
+  const riskTier = parsedRisk ? classifyRiskTierFloor({ realm: context, requested: parsedRisk }) : "low";
   if (errs.length) throw new Refused(errs.join("\n"));
   const asked = await resolveReaders(sql, args.readers, args.audience);
   const readers = asked.readers ?? null;
@@ -354,26 +356,37 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   const postedResult = await sql.begin(async (tx) => {
     let q: Row | undefined;
     try {
-      const useWorkflowCols = dedupKey !== null || riskTier !== "low";
-      [q] = await tx.savepoint((sp) => useWorkflowCols
-        ? sp`insert into memory.quest (title, brief, done_when, tags, priority, context, assignee, project, computer, agent_type,
+      const explicitWorkflowCols = dedupKey !== null || (args.risk_tier !== undefined && args.risk_tier !== null && args.risk_tier !== "");
+      const useWorkflowCols = explicitWorkflowCols || riskTier !== "low";
+      const insertLegacy = (sp: Sql) => sp`insert into memory.quest (title, brief, done_when, tags, priority, context, assignee, project, computer, agent_type,
+            target, posted_by, posted_device, posted_session, readers, readers_group, pile_rank)
+          values (${t}, ${b}, ${d}, ${tags}::text[], ${priority}, ${context}, ${assignee}, ${project}, ${computer}, ${agentType},
+            ${sp.json(target)}, ${who.name}, ${who.principal}, ${who.session}, ${readers}, ${group},
+            case when ${pile} then (select coalesce(min(pile_rank), 1) - 1 from memory.quest where state = 'open') end)
+          returning id, policy_version`;
+      const insertWorkflow = (sp: Sql) => sp`insert into memory.quest (title, brief, done_when, tags, priority, context, assignee, project, computer, agent_type,
             target, posted_by, posted_device, posted_session, readers, readers_group, pile_rank, dedup_key, risk_tier)
           values (${t}, ${b}, ${d}, ${tags}::text[], ${priority}, ${context}, ${assignee}, ${project}, ${computer}, ${agentType},
             ${sp.json(target)}, ${who.name}, ${who.principal}, ${who.session}, ${readers}, ${group},
             case when ${pile} then (select coalesce(min(pile_rank), 1) - 1 from memory.quest where state = 'open') end,
             ${dedupKey}, ${riskTier})
-          returning id, policy_version`
-        : sp`insert into memory.quest (title, brief, done_when, tags, priority, context, assignee, project, computer, agent_type,
-            target, posted_by, posted_device, posted_session, readers, readers_group, pile_rank)
-          values (${t}, ${b}, ${d}, ${tags}::text[], ${priority}, ${context}, ${assignee}, ${project}, ${computer}, ${agentType},
-            ${sp.json(target)}, ${who.name}, ${who.principal}, ${who.session}, ${readers}, ${group},
-            case when ${pile} then (select coalesce(min(pile_rank), 1) - 1 from memory.quest where state = 'open') end)
-          returning id, policy_version`);
+          returning id, policy_version`;
+      try {
+        [q] = await tx.savepoint((sp) => useWorkflowCols ? insertWorkflow(sp) : insertLegacy(sp));
+      } catch (colErr) {
+        if (useWorkflowCols && !explicitWorkflowCols && (colErr as { code?: string }).code === "42703") {
+          [q] = await tx.savepoint((sp) => insertLegacy(sp));
+        } else {
+          throw colErr;
+        }
+      }
     } catch (err) {
       const pgErr = err as { code?: string; constraint_name?: string };
       if (dedupKey && pgErr.code === "23505" && pgErr.constraint_name === "quest_active_dedup") {
+        const normalizedRealm = context === "home" ? "personal" : context;
         const [existing] = await tx`select * from memory.quest
           where owner_id = memory.owner_default()
+            and coalesce(case when lower(context) = 'home' then 'personal' else lower(context) end, 'personal') = ${normalizedRealm}
             and coalesce(lower(project), '') = ${project ? project.toLowerCase() : ""}
             and dedup_key = ${dedupKey}
             and state not in ('done', 'abandoned')

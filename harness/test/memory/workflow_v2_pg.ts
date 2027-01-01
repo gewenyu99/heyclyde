@@ -8,6 +8,7 @@ import {
   findActiveDedupQuest,
   getResumeBrief,
   observerPoll,
+  readObserverAlerts,
   readTranscriptTurns,
   recordCorrection,
   recordInitialDirective,
@@ -104,10 +105,32 @@ async function testInvariant1DedupAndConstraints() {
       && (err as { constraint_name?: string }).constraint_name === "quest_active_dedup",
   );
 
-  const foundActive = await asTenant(owner, () => findActiveDedupQuest(sql, "gewenyu99/heyclyde", "inv1:rel-1"));
+  const foundActive = await asTenant(owner, () => findActiveDedupQuest(sql, "gewenyu99/heyclyde", "inv1:rel-1", "personal"));
   assert.ok(foundActive);
   assert.equal(Number(foundActive.id), q1);
   assert.equal(foundActive.risk_tier, "medium");
+
+  const qWorkSameDedup = await seedQuest(owner, {
+    title: "Work realm same dedup key",
+    context: "work",
+    project: "gewenyu99/heyclyde",
+    dedupKey: "inv1:rel-1",
+    riskTier: "high",
+  });
+  assert.notEqual(qWorkSameDedup, q1);
+  const foundWork = await asTenant(owner, () => findActiveDedupQuest(sql, "gewenyu99/heyclyde", "inv1:rel-1", "work"));
+  assert.equal(Number(foundWork?.id), qWorkSameDedup);
+
+  await assert.rejects(
+    () => seedQuest(owner, {
+      title: "Home realm collides with personal",
+      context: "home",
+      project: "gewenyu99/heyclyde",
+      dedupKey: "inv1:rel-1",
+    }),
+    (err: unknown) => (err as { code?: string; constraint_name?: string }).code === "23505"
+      && (err as { constraint_name?: string }).constraint_name === "quest_active_dedup",
+  );
 
   await asTenant(owner, async () => {
     await sql`update memory.quest set state = 'done', evidence = 'Verified', closed_at = now() where id = ${q1}`;
@@ -377,6 +400,32 @@ async function testInvariant3SideEffectCrashWindowAndOrdering() {
     /killed before external write/,
   );
 
+  await assert.rejects(
+    () => executeSideEffect(owner, who, {
+      questId: qPhantom,
+      effectKey: "publish_pkg",
+      attemptId: "att_1",
+      epoch: 1,
+      directiveSeq: 1,
+      payload: { channel: "beta" },
+      reconcilable: true,
+    }, phantomSink),
+    (err: unknown) => err instanceof WorkflowConflictError && err.code === "SIDE_EFFECT_IN_FLIGHT_WAIT_TTL",
+  );
+  await assert.rejects(
+    () => executeSideEffect(owner, who, {
+      questId: qPhantom,
+      effectKey: "publish_pkg",
+      attemptId: "att_same_epoch_peer",
+      epoch: 1,
+      directiveSeq: 1,
+      payload: { channel: "beta" },
+      reconcilable: true,
+    }, phantomSink),
+    (err: unknown) => err instanceof WorkflowConflictError && err.code === "SIDE_EFFECT_IN_FLIGHT_WAIT_TTL",
+  );
+  assert.equal(phantomDispatches, 0);
+
   await asTenant(owner, () => recordCorrection(who, {
     questId: qPhantom,
     content: "Switch publish target to stable",
@@ -417,6 +466,145 @@ async function testInvariant3SideEffectCrashWindowAndOrdering() {
   assert.equal(reclaimed.receipt_id, "rcpt_phantom_1");
   assert.equal(phantomDispatches, 1);
 
+  const qAlreadySettled = await seedQuest(owner, { title: "Reclaim already_settled guard", dedupKey: "inv3:settled" });
+  let settledDispatches = 0;
+  await assert.rejects(
+    () => executeSideEffect(owner, who, {
+      questId: qAlreadySettled,
+      effectKey: "emit_release",
+      attemptId: "att_s1",
+      epoch: 1,
+      directiveSeq: 1,
+      payload: { release: "v1" },
+      reconcilable: true,
+    }, {
+      dispatch: async () => {
+        throw new Error("initial crash leaving in_flight");
+      },
+    }),
+    /initial crash/,
+  );
+  const settledRes = await executeSideEffect(owner, who, {
+    questId: qAlreadySettled,
+    effectKey: "emit_release",
+    attemptId: "att_s2",
+    epoch: 1,
+    directiveSeq: 1,
+    payload: { release: "v1" },
+    reconcilable: true,
+  }, {
+    reconcile: async (opId) => {
+      await asTenant(owner, async () => {
+        await sql`update memory.quest_side_effect set status = 'committed', receipt_id = 'rcpt_raced_winner', in_flight_expires_at = null
+          where quest_id = ${qAlreadySettled} and effect_key = 'emit_release' and operation_id = ${opId}`;
+      });
+      return null;
+    },
+    dispatch: async (req) => {
+      settledDispatches++;
+      return { receipt_id: "rcpt_duplicate_bug", payload_sha256: req.payloadSha256 };
+    },
+  });
+  assert.equal(settledRes.executed, false);
+  assert.equal(settledRes.deduplicated, true);
+  assert.equal(settledRes.receipt_id, "rcpt_raced_winner");
+  assert.equal(settledDispatches, 0);
+
+  const [staleCommitOverCommitted] = await asTenant(owner, async () => {
+    const [{ op }] = await sql`select operation_id as op from memory.quest_side_effect where quest_id = ${qAlreadySettled} and effect_key = 'emit_release'`;
+    return await sql`select memory.quest_side_effect_commit(
+      ${qAlreadySettled}::bigint,
+      'emit_release',
+      ${op},
+      'att_s1',
+      1::bigint,
+      'rcpt_stale_overwrite',
+      ${await payloadSha256({ release: "v1" })},
+      false,
+      'worker',
+      null
+    ) as res`;
+  });
+  assert.equal(staleCommitOverCommitted.res.outcome, "already_settled");
+  assert.equal(staleCommitOverCommitted.res.receipt_id, "rcpt_raced_winner");
+
+  const qNonRecStale = await seedQuest(owner, { title: "Non-reconcilable stale reclaim guard", dedupKey: "inv3:nonrec-stale" });
+  await assert.rejects(
+    () => executeSideEffect(owner, who, {
+      questId: qNonRecStale,
+      effectKey: "send_webhook",
+      attemptId: "att_nr1",
+      epoch: 1,
+      directiveSeq: 1,
+      payload: { url: "https://example.invalid" },
+      reconcilable: false,
+    }, {
+      dispatch: async () => {
+        throw new Error("crash after non-reconcilable send");
+      },
+    }),
+    /crash after non-reconcilable send/,
+  );
+  await asTenant(owner, () => recordCorrection(who, {
+    questId: qNonRecStale,
+    content: "Correction after non-reconcilable in_flight",
+    summary: "v2",
+    spec: { mode: "v2" },
+  }));
+  const [nonRecStaleRes] = await asTenant(owner, async () => {
+    const [{ op, psha }] = await sql`select operation_id as op, payload_sha256 as psha from memory.quest_side_effect where quest_id = ${qNonRecStale} and effect_key = 'send_webhook'`;
+    return await sql`select memory.quest_side_effect_reclaim_phantom(
+      ${qNonRecStale}::bigint,
+      'send_webhook',
+      ${op},
+      'att_nr1',
+      1::bigint,
+      1::integer,
+      ${psha},
+      'worker',
+      300,
+      true
+    ) as res`;
+  });
+  assert.equal(nonRecStaleRes.res.outcome, "ambiguous_hold");
+  const [nonRecRowAfter] = await asTenant(owner, () => sql`select status, reconcilable from memory.quest_side_effect where quest_id = ${qNonRecStale} and effect_key = 'send_webhook'`);
+  assert.equal(nonRecRowAfter.status, "ambiguous_pending_verification");
+  assert.equal(nonRecRowAfter.reconcilable, false);
+
+  const qOwnership = await seedQuest(owner, { title: "Commit ownership mismatch guard", dedupKey: "inv3:ownership" });
+  await assert.rejects(
+    () => executeSideEffect(owner, who, {
+      questId: qOwnership,
+      effectKey: "push_tag",
+      attemptId: "att_owner_a",
+      epoch: 1,
+      directiveSeq: 1,
+      payload: { tag: "v1" },
+      reconcilable: true,
+    }, {
+      dispatch: async () => {
+        throw new Error("crash before commit");
+      },
+    }),
+    /crash before commit/,
+  );
+  const [ownMismatch] = await asTenant(owner, async () => {
+    const [{ op, psha }] = await sql`select operation_id as op, payload_sha256 as psha from memory.quest_side_effect where quest_id = ${qOwnership} and effect_key = 'push_tag'`;
+    return await sql`select memory.quest_side_effect_commit(
+      ${qOwnership}::bigint,
+      'push_tag',
+      ${op},
+      'att_hijacker',
+      1::bigint,
+      'rcpt_hijack',
+      ${psha},
+      false,
+      'worker',
+      null
+    ) as res`;
+  });
+  assert.equal(ownMismatch.res.outcome, "ownership_mismatch");
+
   const qPreDispatch = await seedQuest(owner, { title: "Pre-dispatch stale abort", dedupKey: "inv3:predispatch" });
   let preDispatchCalls = 0;
   const preDispatchSink: SideEffectSink = {
@@ -450,6 +638,10 @@ async function testInvariant3SideEffectCrashWindowAndOrdering() {
     }),
     /initial pre-dispatch failure/,
   );
+  await asTenant(owner, async () => {
+    await sql`update memory.quest_side_effect set in_flight_expires_at = now() - interval '5 seconds'
+      where quest_id = ${qPreDispatch} and effect_key = 'deploy_step'`;
+  });
   await assert.rejects(
     () => executeSideEffect(owner, who, {
       questId: qPreDispatch,
@@ -511,6 +703,24 @@ async function testInvariant3SideEffectCrashWindowAndOrdering() {
   const [compRow] = await asTenant(owner, () => sql`select status from memory.quest_side_effect
     where quest_id = ${qWire} and effect_key = 'tag_release'`);
   assert.equal(compRow.status, "compensated");
+
+  const [resurrectComp] = await asTenant(owner, async () => {
+    const [{ op, psha }] = await sql`select operation_id as op, payload_sha256 as psha from memory.quest_side_effect where quest_id = ${qWire} and effect_key = 'tag_release'`;
+    return await sql`select memory.quest_side_effect_commit(
+      ${qWire}::bigint,
+      'tag_release',
+      ${op},
+      'att_1',
+      1::bigint,
+      'rcpt_resurrect',
+      ${psha},
+      false,
+      'worker',
+      null
+    ) as res`;
+  });
+  assert.equal(resurrectComp.res.outcome, "already_settled");
+  assert.equal(resurrectComp.res.status, "compensated");
 }
 
 async function testInvariant4TranscriptIsolationImmutabilityAndRedaction() {
@@ -581,6 +791,34 @@ async function testInvariant4TranscriptIsolationImmutabilityAndRedaction() {
 
   const [dirStillValid] = await asTenant(owner, () => sql`select directive_id, source_turn_id from memory.quest_directive where directive_id = 'dir_inv4_1'`);
   assert.equal(dirStillValid.source_turn_id, "turn_inv4_secret");
+
+  const qOtherTurn = await seedQuest(owner, { title: "Cross-quest turn FK isolation", context: "personal", dedupKey: "inv4:other" });
+  await assert.rejects(
+    () => asTenant(owner, async () => {
+      await sql`insert into memory.quest_transcript_turn (turn_id, parent_turn_id, quest_id, actor, realm, content, content_sha256)
+        values ('turn_inv4_cross_parent', 'turn_inv4_secret', ${qOtherTurn}, 'worker-p', 'personal', 'cross link', ${await payloadSha256({ x: 1 })})`;
+    }),
+    (err: unknown) => (err as { code?: string }).code === "23503",
+  );
+  await assert.rejects(
+    () => asTenant(owner, async () => {
+      await sql`insert into memory.quest_directive (directive_id, quest_id, seq, status, source_turn_id, summary, spec_json, realm)
+        values ('dir_inv4_cross_turn', ${qOtherTurn}, 1, 'active', 'turn_inv4_secret', 'cross dir', '{}'::jsonb, 'personal')`;
+    }),
+    (err: unknown) => (err as { code?: string }).code === "23503",
+  );
+
+  await asTenant(owner, async () => {
+    const h = await payloadSha256({ t: "parent" });
+    await sql`insert into memory.quest_transcript_turn (turn_id, parent_turn_id, quest_id, actor, realm, content, content_sha256)
+      values ('turn_inv4_del_parent', null, ${qOtherTurn}, 'worker-p', 'personal', 'parent', ${h})`;
+    await sql`insert into memory.quest_transcript_turn (turn_id, parent_turn_id, quest_id, actor, realm, content, content_sha256)
+      values ('turn_inv4_del_child', 'turn_inv4_del_parent', ${qOtherTurn}, 'worker-p', 'personal', 'child', ${h})`;
+    await sql`delete from memory.quest_transcript_turn where turn_id = 'turn_inv4_del_parent'`;
+    const [child] = await sql`select parent_turn_id, content from memory.quest_transcript_turn where turn_id = 'turn_inv4_del_child'`;
+    assert.equal(child.parent_turn_id, null);
+    assert.equal(child.content, "child");
+  });
 }
 
 async function testInvariant5ObserverPollMvccAndAclNoLeak() {
@@ -683,52 +921,98 @@ async function testInvariant5ObserverPollMvccAndAclNoLeak() {
   assert.equal(pollSqlBeforeLimit.alerts_created[0].code, "STALE_RESULT_CAUGHT");
   assert.equal(pollSqlBeforeLimit.alerts_created[0].readers_group, null);
 
+  const pollLaterGrantedSameObserver = await asTenant(owner, () => observerPoll(personalGrantedScope, { observerId: "obs_limit1", realm: "personal" }));
+  assert.ok(pollLaterGrantedSameObserver.events.some((e) => e.quest_id === qPriv && e.kind === "result_rejected_stale"));
+  assert.equal(pollLaterGrantedSameObserver.events.some((e) => e.quest_id === qOpen && e.seq === pollSqlBeforeLimit.events[0].seq), false);
+
+  const qRetro = await seedQuest(owner, {
+    title: "Retroactively restricted quest",
+    context: "personal",
+    dedupKey: "inv5:retro",
+  });
+  await asTenant(owner, async () => {
+    await sql`select memory.quest_emit_event(${qRetro}::bigint, 'personal', null, null, 'result_rejected_stale', 'w-retro', '{"attempt_id":"att_retro"}'::jsonb)`;
+  });
+  const preRetroPoll = await asTenant(owner, () => observerPoll(personalOpenScope, { observerId: "obs_retro_pre", realm: "personal" }));
+  assert.ok(preRetroPoll.alerts_created.some((a) => a.quest_id === qRetro));
+
+  await root`update memory.quest set readers = 'wf-obs-restricted', readers_group = ${grpId}::uuid where owner_id = ${owner}::uuid and id = ${qRetro}`;
+
+  const postRetroOpenPoll = await asTenant(owner, () => observerPoll(personalOpenScope, { observerId: "obs_retro_post", realm: "personal" }));
+  assert.equal(postRetroOpenPoll.events.some((e) => e.quest_id === qRetro), false);
+  assert.equal(postRetroOpenPoll.alerts_created.some((a) => a.quest_id === qRetro), false);
+
+  const postRetroOpenAlerts = await asTenant(owner, () => readObserverAlerts(personalOpenScope, { observerId: "obs_retro_pre", realm: "personal" }));
+  assert.equal(postRetroOpenAlerts.some((a) => Number(a.quest_id) === qRetro), false);
+
+  const postRetroMemberPoll = await asTenant(owner, () => observerPoll(personalGrantedScope, { observerId: "obs_retro_post", realm: "personal" }));
+  const retroAlert = postRetroMemberPoll.alerts_created.find((a) => a.quest_id === qRetro);
+  assert.ok(retroAlert);
+  assert.equal(retroAlert.readers, "wf-obs-restricted");
+  assert.equal(retroAlert.readers_group, grpId);
+
   const pollWorkAfter = await asTenant(owner, () => observerPoll(workScope, { observerId: "obs_work", realm: "work" }));
   assert.equal(pollWorkAfter.delta_count, 1);
   assert.equal(pollWorkAfter.events[0].quest_id, qWork);
   assert.equal(pollWorkAfter.alerts_created[0].code, "STALE_RESULT_CAUGHT");
 
   const dbUrl = Deno.env.get("SUPABASE_DB_URL")!;
-  const conn1 = postgres(dbUrl, { max: 1, prepare: false, connection: { search_path: "memory,extensions,public" } });
-  const conn2 = postgres(dbUrl, { max: 1, prepare: false, connection: { search_path: "memory,extensions,public" } });
+  const connA = postgres(dbUrl, { max: 1, prepare: false, connection: { search_path: "memory,extensions,public" } });
+  const connZ = postgres(dbUrl, { max: 1, prepare: false, connection: { search_path: "memory,extensions,public" } });
+  const connB = postgres(dbUrl, { max: 1, prepare: false, connection: { search_path: "memory,extensions,public" } });
   try {
-    let releaseTx1!: () => void;
-    const tx1Inserted = new Promise<number>((resolveInserted) => {
-      const tx1Promise = conn1.begin(async (tx) => {
-        await tx.unsafe("set local role memory_tenant");
-        await tx`select set_config('memory.owner', ${owner}, true)`;
-        const [r1] = await tx`select memory.quest_emit_event(${qOpen}::bigint, 'personal', null, null, 'mvcc_tx1_older', 'tx1', '{"order":1}'::jsonb) as seq`;
-        resolveInserted(Number(r1.seq));
-        await new Promise<void>((res) => {
-          releaseTx1 = res;
-        });
-      });
-      void tx1Promise;
-    });
+    const baseline = await asTenant(owner, () => observerPoll(personalOpenScope, { observerId: "obs_mvcc_3tx", realm: "personal" }));
 
-    const seq1 = await tx1Inserted;
-    const seq2 = await conn2.begin(async (tx) => {
+    let releaseA!: () => void;
+    let releaseZ!: () => void;
+    let aHasXid!: () => void;
+    let zHasXid!: () => void;
+    const waitAXid = new Promise<void>((r) => { aHasXid = r; });
+    const waitZXid = new Promise<void>((r) => { zHasXid = r; });
+
+    const txADone = connA.begin(async (tx) => {
       await tx.unsafe("set local role memory_tenant");
       await tx`select set_config('memory.owner', ${owner}, true)`;
-      const [r2] = await tx`select memory.quest_emit_event(${qOpen}::bigint, 'personal', null, null, 'mvcc_tx2_newer', 'tx2', '{"order":2}'::jsonb) as seq`;
-      return Number(r2.seq);
+      await tx`insert into memory.quest_note (quest_id, author, kind, body) values (${qOpen}, 'txA', 'comment', 'grab xid A')`;
+      aHasXid();
+      await new Promise<void>((r) => { releaseA = r; });
+      const [rA] = await tx`select memory.quest_emit_event(${qOpen}::bigint, 'personal', null, null, 'mvcc_3tx_txA_second', 'txA', '{"order":2}'::jsonb) as seq`;
+      return Number(rA.seq);
     });
-    assert.ok(seq2 > seq1);
+    await waitAXid;
 
-    const beforeCommitPoll = await asTenant(owner, () => observerPoll(personalOpenScope, { observerId: "obs_limit1", realm: "personal" }));
-    assert.equal(beforeCommitPoll.delta_count, 0);
-    assert.equal(beforeCommitPoll.to_seq, pollSqlBeforeLimit.to_seq);
+    const txZDone = connZ.begin(async (tx) => {
+      await tx.unsafe("set local role memory_tenant");
+      await tx`select set_config('memory.owner', ${owner}, true)`;
+      await tx`insert into memory.quest_note (quest_id, author, kind, body) values (${qOpen}, 'txZ', 'comment', 'hold open xid Z')`;
+      zHasXid();
+      await new Promise<void>((r) => { releaseZ = r; });
+    });
+    await waitZXid;
 
-    releaseTx1();
-    await new Promise((r) => setTimeout(r, 100));
+    const seqB = await connB.begin(async (tx) => {
+      await tx.unsafe("set local role memory_tenant");
+      await tx`select set_config('memory.owner', ${owner}, true)`;
+      const [rB] = await tx`select memory.quest_emit_event(${qOpen}::bigint, 'personal', null, null, 'mvcc_3tx_txB_first', 'txB', '{"order":1}'::jsonb) as seq`;
+      return Number(rB.seq);
+    });
 
-    const afterCommitPoll = await asTenant(owner, () => observerPoll(personalOpenScope, { observerId: "obs_limit1", realm: "personal" }));
-    assert.equal(afterCommitPoll.delta_count, 2);
-    assert.deepEqual(afterCommitPoll.events.map((e) => e.seq), [seq1, seq2]);
-    assert.deepEqual(afterCommitPoll.events.map((e) => e.kind), ["mvcc_tx1_older", "mvcc_tx2_newer"]);
+    releaseA();
+    const seqA = await txADone;
+    assert.ok(seqA > seqB);
+
+    const pollWhileZOpen = await asTenant(owner, () => observerPoll(personalOpenScope, { observerId: "obs_mvcc_3tx", realm: "personal" }));
+    assert.equal(pollWhileZOpen.from_seq, baseline.to_seq);
+    assert.equal(pollWhileZOpen.delta_count, 2);
+    assert.deepEqual(pollWhileZOpen.events.map((e) => e.seq), [seqB, seqA]);
+    assert.deepEqual(pollWhileZOpen.events.map((e) => e.kind), ["mvcc_3tx_txB_first", "mvcc_3tx_txA_second"]);
+
+    releaseZ();
+    await txZDone;
   } finally {
-    await conn1.end();
-    await conn2.end();
+    await connA.end();
+    await connZ.end();
+    await connB.end();
   }
 }
 

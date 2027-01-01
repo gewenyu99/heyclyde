@@ -617,12 +617,8 @@ const LOGS: Record<string, LogTable> = {
   shadow_retrieval: { json: ["ranking", "delivered"], whole: true },
   event: { json: ["payload"], whole: true },
   message: { text: { body: 0 } },
-  quest: { text: { title: 120, brief: 500, done_when: 300, evidence: 2000, project: 0 } },
+  quest: { text: { title: 120, brief: 500, done_when: 300, evidence: 2000, project: 0, dedup_key: 200 } },
   quest_note: { text: { body: 2000 } },
-  quest_transcript_turn: { text: { content: 0 }, whole: true },
-  quest_directive: { text: { summary: 500 }, json: ["spec_json"] },
-  quest_event: { json: ["payload_json"], whole: true },
-  observer_alert: { text: { detail: 1000 }, whole: true },
   feedback: { text: { note: 0 } },
   confidence_log: { text: { reason: 0 } },
   grant_audit: { text: { reason: 500 }, json: ["old_state", "new_state"], whole: true },
@@ -631,7 +627,12 @@ const LOGS: Record<string, LogTable> = {
   principal_policy: { text: { reason: 500 }, whole: true },
   access_request: { text: { reason: 500 }, json: ["entry_ids", "granted"], whole: true },
   access_group_join_request: { text: { reason: 500 }, whole: true },
+  quest_transcript_turn: { text: { content: 0 }, whole: true },
+  quest_directive: { text: { summary: 500 }, json: ["spec_json"] },
+  quest_event: { json: ["payload_json"], whole: true },
+  observer_alert: { text: { detail: 1000 }, whole: true },
 };
+export const LOG_TABLES = Object.keys(LOGS);
 /** What a table's rows are gone through by. */
 const REDACTED_CONTENT_SHA256 = "017ad73325fcf108a972edac618f9edfc957c5b1de10f8b371b0a8bfa4f59e2d";
 const keyOf = (table: string) =>
@@ -681,6 +682,35 @@ function scrubJson(v: unknown, r: JobRules, key = "", foreign = false): unknown 
   }
   return v;
 }
+function scrubKeyedJson(v: unknown, r: JobRules): unknown {
+  if (typeof v === "string") {
+    if (r.mode === "entry") return holds(r, v) ? REPLACEMENT : v;
+    if (r.ids.has(v)) return v;
+    return put(v, maskHits(v, r.words));
+  }
+  if (Array.isArray(v)) {
+    const erased = (x: unknown) => typeof x === "string" ? r.ids.has(x)
+      : Boolean(x) && typeof x === "object" && Object.values(x as Row).some((y) => typeof y === "string" && r.ids.has(y));
+    return (r.mode === "entry" ? v.filter((x) => !erased(x)) : v).map((x) => scrubKeyedJson(x, r));
+  }
+  if (v && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [rawKey, val] of Object.entries(v)) {
+      let nextKey = r.mode === "entry"
+        ? (holds(r, rawKey) || r.ids.has(rawKey) ? REPLACEMENT : rawKey)
+        : put(rawKey, maskHits(rawKey, r.words));
+      if (nextKey in out) {
+        let idx = 2;
+        while (`${nextKey}#${idx}` in out) idx++;
+        nextKey = `${nextKey}#${idx}`;
+      }
+      out[nextKey] = scrubKeyedJson(val, r);
+    }
+    return out;
+  }
+  return v;
+}
+
 /** The payload of a hook: its own properties are the hook's, and what is in them the agent's. */
 const scrubPayload = (v: Row, r: JobRules) =>
   v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubJson(x, r, k, true)])) : scrubJson(v, r, "", true);
@@ -715,6 +745,9 @@ export function scrubRow(table: string, row: Row, r: JobRules): Row | null {
     if (max) now = [...now].slice(0, max).join("");
     if (now !== was) patch[col] = now;
   }
+  if (table === "quest" && patch.dedup_key !== undefined) {
+    patch.dedup_key = null;
+  }
   if (table === "quest_transcript_turn" && patch.content !== undefined) {
     patch.content = REPLACEMENT;
     patch.content_sha256 = REDACTED_CONTENT_SHA256;
@@ -722,7 +755,11 @@ export function scrubRow(table: string, row: Row, r: JobRules): Row | null {
   }
   for (const col of t.json ?? []) {
     if (row[col] === null || row[col] === undefined) continue;
-    let now = (table === "event" ? scrubPayload(row[col], r) : scrubJson(row[col], r)) as Row;
+    let now = (table === "event"
+      ? scrubPayload(row[col], r)
+      : (table === "quest_directive" || table === "quest_event")
+      ? scrubKeyedJson(row[col], r)
+      : scrubJson(row[col], r)) as Row;
     if (JSON.stringify(now) === JSON.stringify(row[col])) continue;
     // A tool call that wrote or read an erased note holds more of it than its first words.
     if (table === "event" && r.mode === "entry") {
@@ -770,19 +807,23 @@ export type Affected = { messages: Row[]; quests: Row[]; all: boolean };
 /** The messages and quests a redact would change, for the owner to see before the yes. `all` is false when there was too much to go through. */
 export async function affected(db: Sql, owner: string, r: JobRules): Promise<Affected> {
   const find = findIn(r), out: Affected = { messages: [], quests: [], all: true }, quests = new Set<string>();
+  const present = new Set((await db`select tablename from pg_tables where schemaname = 'memory'`).map((x) => String(x.tablename)));
   let left = MAX_SCAN;
-  for (const name of ["message", "quest", "quest_note"] as const) {
+  for (const name of ["message", "quest", "quest_note", "quest_transcript_turn", "quest_directive", "quest_event", "observer_alert"] as const) {
+    if (!present.has(name)) continue;
+    const key = keyOf(name);
     for (let id: string | number | null = null; out.all;) {
       const { rows, last }: { rows: Row[]; last: boolean } = await logPage(db, name, owner, find, id);
       for (const row of rows) {
-        left -= Object.keys(LOGS[name].text!).reduce((n, col) => n + String(row[col] ?? "").length, 0);
+        left -= Object.keys(LOGS[name].text ?? {}).reduce((n, col) => n + String(row[col] ?? "").length, 0);
+        left -= (LOGS[name].json ?? []).reduce((n, col) => n + JSON.stringify(row[col] ?? "").length, 0);
         if (!Object.keys(scrubRow(name, row, r) ?? { gone: 1 }).length) continue;
         if (name === "message") out.messages.push({ id: String(row.id), from: row.sender, to: row.recipient, created_at: row.created_at, body: [...String(row.body)].slice(0, 160).join("") });
         else quests.add(String(name === "quest" ? row.id : row.quest_id));
       }
       if (last) break;
       if (left < 0) out.all = false;
-      id = rows[rows.length - 1].id;
+      id = rows[rows.length - 1][key];
     }
   }
   if (quests.size) out.quests = [...await db`select id::text as id, title from memory.quest where owner_id = ${owner}::uuid and id = any(${[...quests]}::bigint[]) order by quest.id`];
@@ -802,9 +843,11 @@ const rewriteAudit = (tx: Sql, owner: string, id: string, p: Row) => {
 async function scrubLogs(job: Row, until: number): Promise<boolean> {
   const r = rulesOf(job), owner: string = job.owner_id, tables = Object.keys(LOGS), find = findIn(r);
   if (find && !find.length) return true;
+  const present = new Set((await root`select tablename from pg_tables where schemaname = 'memory'`).map((x) => String(x.tablename)));
   let { table = 0, id = null } = (job.batch_cursor?.logs ?? {}) as { table?: number; id?: string | number | null };
   for (; table < tables.length; table++, id = null) {
     const name = tables[table], key = keyOf(name);
+    if (!present.has(name)) continue;
     for (;;) {
       if (Date.now() > until) return false;
       const { rows, last } = await logPage(root, name, owner, find, id);
@@ -1335,7 +1378,7 @@ export class RestoreGuard {
     if (table === "quest") {
       const out = { ...r };
       for (const col of ["result_entry", "history_entry"]) if (out[col] && !await there(out[col])) out[col] = null;
-      return old(r.created_at) ? { ...out, ...blank(r, ["title", "brief", "done_when", "evidence"]) } : out;
+      return old(r.created_at) ? { ...out, ...blank(r, ["title", "brief", "done_when", "evidence"]), ...("dedup_key" in r ? { dedup_key: null } : {}) } : out;
     }
     // What was written before the last redact may quote what it took out, and no hash can find that inside a text. Its text stays out.
     if (table === "message") return { ...r, ...(erased(r.about) ? { about: null } : {}), ...(old(r.created_at) ? blank(r, ["body"]) : {}) };

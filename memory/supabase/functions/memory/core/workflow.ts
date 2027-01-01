@@ -88,6 +88,7 @@ export function realmMatchesScope(scope: AgentScope, resourceRealm: string | nul
   if (!scope) return true;
   const allowed = effectiveAllowedRealms(scope);
   if (allowed === null) return true;
+  if (allowed.size === 0) return false;
   const target = (resourceRealm ?? "both").trim().toLowerCase();
   if (target === "both") return true;
   return allowed.has(target) || allowed.has(canonicalRealm(target));
@@ -199,6 +200,7 @@ export type ResumeBrief = {
     summary: string;
   }[];
   superseded_omitted?: number;
+  side_effects_omitted?: number;
   side_effects: {
     effect_key: string;
     operation_id: string;
@@ -314,6 +316,40 @@ export function buildResumeBrief(input: ResumeBriefInput): ResumeBrief {
         ...(brief.record_checkpoint.ready_for_review !== undefined ? { ready_for_review: brief.record_checkpoint.ready_for_review } : {}),
       };
     }
+    truncated = true;
+  }
+
+  let sideEffectsOmitted = 0;
+  if (byteLength(brief) > maxBytes && brief.side_effects.length > 0) {
+    const priority = brief.side_effects.filter((se) => se.status !== "committed");
+    const committed = brief.side_effects.filter((se) => se.status === "committed");
+    brief.side_effects = [...priority, ...committed];
+    while (byteLength(brief) > maxBytes && committed.length > 0) {
+      committed.shift();
+      sideEffectsOmitted++;
+      brief.side_effects = [...priority, ...committed];
+      brief.side_effects_omitted = sideEffectsOmitted;
+      truncated = true;
+    }
+    while (byteLength(brief) > maxBytes && priority.length > 0) {
+      priority.shift();
+      sideEffectsOmitted++;
+      brief.side_effects = [...priority];
+      brief.side_effects_omitted = sideEffectsOmitted;
+      truncated = true;
+    }
+  }
+
+  if (byteLength(brief) > maxBytes && brief.active_directive) {
+    brief.active_directive.summary = clipText(brief.active_directive.summary, 40);
+    brief.active_directive.spec = { _truncated: true };
+    truncated = true;
+  }
+
+  if (byteLength(brief) > maxBytes) {
+    brief.record_checkpoint = null;
+    brief.done_when = clipText(brief.done_when, 32);
+    brief.title = clipText(brief.title, 32);
     truncated = true;
   }
 

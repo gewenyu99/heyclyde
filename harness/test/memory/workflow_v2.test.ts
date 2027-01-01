@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { idOf } from "./bed.ts";
+import { bearer, idOf } from "./bed.ts";
+import { request } from "../../src/request.ts";
 import { bedOf, newOwner } from "./cleanup-bed.ts";
-import { denoScript, exec, SKIP, sql, startStorageBed, type RealMemory } from "./server.ts";
+import { apply, asTenant, denoScript, exec, SKIP, sql, startStorageBed, type RealMemory } from "./server.ts";
 
 let memory: RealMemory;
 let bed: ReturnType<typeof bedOf>;
@@ -97,6 +98,31 @@ test("workflow v2: MCP post_quest supports optional dedup_key and risk_tier with
   assert.equal(restrictedDup.error, true);
   assert.match(restrictedDup.text, /An active quest with that dedup_key already exists/);
   assert.equal(restrictedDup.text.includes("SecretRestrictedTitleXYZ"), false);
+
+  const workSession = await bed.open(owner, { name: "wf-work", context: "work", client: "work-app" });
+  const workSameDedup = await workSession.send("post_quest", {
+    title: "Work realm same dedup key",
+    brief: "Cross-realm dedup keys must not collide.",
+    done_when: "Created independently with high risk floor.",
+    context: "work",
+    project: "gewenyu99/heyclyde",
+    dedup_key: "github:gewenyu99/heyclyde#145",
+  });
+  assert.ok(!workSameDedup.error, workSameDedup.text);
+  const workId = Number(/#(\d+)/.exec(workSameDedup.text)![1]);
+  assert.notEqual(workId, secondId);
+  const [workRow] = sql(`select risk_tier from memory.quest where id = ${workId}`);
+  assert.equal(workRow.risk_tier, "high");
+
+  const expandedDedup = await session.send("post_quest", {
+    title: "Post-redaction dedup overflow",
+    brief: "Redaction expands SSN token past 200 chars.",
+    done_when: "Refused cleanly.",
+    context: "personal",
+    dedup_key: `${"a".repeat(187)} 123-45-6789`,
+  });
+  assert.equal(expandedDedup.error, true);
+  assert.match(expandedDedup.text, /dedup_key must be 1 to 200 characters/);
 });
 
 test("workflow v2: owner redact sweep tombstones quest_transcript_turn while preserving directive FK", { skip: SKIP }, async () => {
@@ -118,9 +144,19 @@ test("workflow v2: owner redact sweep tombstones quest_transcript_turn while pre
     brief: "Verify redacted_at tombstone on transcript turn.",
     done_when: "Tombstone keeps directive FK intact.",
     context: "personal",
+    dedup_key: `key:${secretPhrase}`,
   });
   assert.ok(!posted.error, posted.text);
   const qid = Number(/#(\d+)/.exec(posted.text)![1]);
+
+  const postedChildOnly = await session.send("post_quest", {
+    title: "Child table redaction preview test",
+    brief: "Parent quest row itself has no secret text.",
+    done_when: "Preview finds secret inside quest_event only.",
+    context: "personal",
+  });
+  assert.ok(!postedChildOnly.error, postedChildOnly.text);
+  const qChildId = Number(/#(\d+)/.exec(postedChildOnly.text)![1]);
 
   exec(`begin;
     select set_config('memory.owner', '${owner.id}', true);
@@ -130,20 +166,51 @@ test("workflow v2: owner redact sweep tombstones quest_transcript_turn while pre
       'turn_redact_1',
       'Directive quoting ${secretPhrase} verbatim',
       'Summary mentioning ${secretPhrase}',
-      '{"note":"${secretPhrase}"}'::jsonb,
+      '{"note":"${secretPhrase}","${secretPhrase}":"secret-key-val"}'::jsonb,
       'dir_redact_1',
       'normal'
     );
+    select memory.quest_emit_event(
+      ${qid}::bigint,
+      'personal',
+      null,
+      null,
+      'custom_secret_key_event',
+      'owner',
+      '{"${secretPhrase}":"payload-val","nested":{"${secretPhrase}":"inner"}}'::jsonb
+    );
+    select memory.quest_emit_event(
+      ${qChildId}::bigint,
+      'personal',
+      null,
+      null,
+      'child_only_secret_event',
+      'owner',
+      '{"${secretPhrase}":"only-in-child-event"}'::jsonb
+    );
   commit;`);
+
+  const preRedactQuestBackup = (await bed.backup(memory.adminToken, ["quest"]))
+    .filter((line) => {
+      const parsed = JSON.parse(line);
+      return parsed.row.owner_id === owner.id && Number(parsed.row.id) === qid;
+    });
+  assert.equal(preRedactQuestBackup.length, 1);
 
   const preview = await bed.me(owner, "POST", "/me/cleanup", { kind: "redact", mode: "spans", ids: [entryId], spans: [secretPhrase] });
   assert.equal(preview.status, 200, preview.text);
   const details = await bed.me(owner, "GET", `/me/cleanup/${preview.data.id}`);
   assert.equal(details.status, 200, details.text);
+  const previewQuestIds = (details.data.also_changes?.quests ?? []).map((q: { id: string }) => Number(q.id));
+  assert.ok(previewQuestIds.includes(qid), JSON.stringify(details.data.also_changes));
+  assert.ok(previewQuestIds.includes(qChildId), JSON.stringify(details.data.also_changes));
   const confirmed = await bed.me(owner, "POST", `/me/cleanup/${preview.data.id}/confirm`, { expected_chain_hash: details.data.chain_hash });
   assert.equal(confirmed.status, 200, confirmed.text);
   const status = await bed.sweepUntil(owner, preview.data.id, ["completed", "needs_attention"]);
   assert.equal(status, "completed");
+
+  const [questAfter] = sql(`select dedup_key from memory.quest where owner_id = '${owner.id}' and id = ${qid}`);
+  assert.equal(questAfter.dedup_key, null);
 
   const [turn] = sql(`select turn_id, content, redacted_at from memory.quest_transcript_turn where owner_id = '${owner.id}' and turn_id = 'turn_redact_1'`);
   assert.equal(turn.turn_id, "turn_redact_1");
@@ -154,10 +221,94 @@ test("workflow v2: owner redact sweep tombstones quest_transcript_turn while pre
   assert.equal(directive.source_turn_id, "turn_redact_1");
   assert.equal(directive.summary.includes(secretPhrase), false);
   assert.equal(JSON.stringify(directive.spec_json).includes(secretPhrase), false);
+  assert.equal(typeof directive.spec_json, "object");
+
+  const [evAfter] = sql(`select payload_json from memory.quest_event where owner_id = '${owner.id}' and kind = 'custom_secret_key_event'`);
+  assert.equal(JSON.stringify(evAfter.payload_json).includes(secretPhrase), false);
+  assert.equal(typeof evAfter.payload_json, "object");
+
+  const reimportLine = JSON.parse(preRedactQuestBackup[0]);
+  reimportLine.row.id = 88881;
+  const restoredOldQuest = await request("POST", `${memory.url}/api/v1/import`, {
+    headers: { ...bearer(memory.adminToken), "content-type": "application/x-ndjson" },
+    body: JSON.stringify(reimportLine) + "\n",
+    timeoutMs: 30_000,
+  });
+  assert.equal(restoredOldQuest.status, 200, restoredOldQuest.text);
+  const [restoredQuestRow] = sql(`select dedup_key, title from memory.quest where owner_id = '${owner.id}' and id = 88881`);
+  assert.equal(restoredQuestRow.dedup_key, null);
+});
+
+test("workflow v2: imported quest_event overrides source-cluster commit_xid and is immediately visible to observer_poll", { skip: SKIP }, async () => {
+  const owner = newOwner("wfimport");
+  const session = await bed.open(owner, { name: "wf-importer", context: "personal" });
+  const posted = await session.send("post_quest", {
+    title: "Import visibility quest",
+    brief: "Imported events must be visible to observer_poll.",
+    done_when: "Observer polls imported event cleanly.",
+    context: "personal",
+  });
+  assert.ok(!posted.error, posted.text);
+  const qid = Number(/#(\d+)/.exec(posted.text)![1]);
+
+  const imported = await request("POST", `${memory.url}/api/v1/import`, {
+    headers: bearer(memory.adminToken),
+    body: JSON.stringify({
+      table: "quest_event",
+      row: {
+        seq: 99991,
+        commit_xid: "500000000",
+        owner_id: owner.id,
+        quest_id: qid,
+        realm: "personal",
+        readers: null,
+        readers_group: null,
+        kind: "imported_event_visible",
+        actor: "backup",
+        payload_json: { restored: true },
+        created_at: new Date().toISOString(),
+      },
+    }) + "\n",
+    timeoutMs: 30_000,
+  });
+  assert.equal(imported.status, 200, imported.text);
+
+  const polledRows = asTenant(owner.id, "select memory.observer_poll('obs_import_check', 'personal') as res");
+  assert.ok(Array.isArray(polledRows), JSON.stringify(polledRows));
+  const res = polledRows[0].res;
+  assert.ok(res.events.some((e: { kind: string; seq: number }) => e.kind === "imported_event_visible" && e.seq === 99991));
 });
 
 test("workflow v2: all five Postgres invariants hold under memory_tenant RLS and concurrent MVCC", { skip: SKIP }, () => {
   const out = denoScript("workflow_v2_pg.ts");
   const parsed = JSON.parse(out.trim().split("\n").at(-1)!);
   assert.deepEqual(parsed, { ok: true, invariants: 5 });
+});
+
+test("workflow v2: redact sweep skips absent workflow v2 tables cleanly on pre-migration schema", { skip: SKIP }, async () => {
+  const owner = newOwner("wfpremig");
+  const session = await bed.open(owner, { name: "wf-premig", context: "personal" });
+  const secretPhrase = "PreMigAbsentTableToken8821";
+  const remembered = await session.send("remember", {
+    pattern: "observations",
+    title: "Pre-migration scrub note",
+    body: `Contains ${secretPhrase} for absent-table test.`,
+    evidence: "Tier 3 workflow v2 test.",
+  });
+  assert.ok(!remembered.error, remembered.text);
+  const entryId = idOf(remembered.text);
+
+  exec(`drop table if exists memory.observer_alert, memory.observer_cursor, memory.quest_event, memory.quest_directive, memory.quest_transcript_turn cascade;`);
+  try {
+    const preview = await bed.me(owner, "POST", "/me/cleanup", { kind: "redact", mode: "spans", ids: [entryId], spans: [secretPhrase] });
+    assert.equal(preview.status, 200, preview.text);
+    const details = await bed.me(owner, "GET", `/me/cleanup/${preview.data.id}`);
+    assert.equal(details.status, 200, details.text);
+    const confirmed = await bed.me(owner, "POST", `/me/cleanup/${preview.data.id}/confirm`, { expected_chain_hash: details.data.chain_hash });
+    assert.equal(confirmed.status, 200, confirmed.text);
+    const status = await bed.sweepUntil(owner, preview.data.id, ["completed", "needs_attention"]);
+    assert.equal(status, "completed");
+  } finally {
+    apply("20261230150000_workflow_v2_quest_records.sql");
+  }
 });
