@@ -38,6 +38,12 @@ export const OWNED_DELETE_ORDER = [
   "entry_blob",
   "entry_embedding",
   "entry_provenance",
+  "observer_alert",
+  "observer_cursor",
+  "quest_event",
+  "quest_side_effect",
+  "quest_directive",
+  "quest_transcript_turn",
   "quest_note",
   "quest_blob",
   "quest",
@@ -108,7 +114,9 @@ export async function cancelWanted(only: string | null = null): Promise<void> {
 /** Deletes an owner's rows from every owned table, and its billing events and invite redemptions. wantCancel reads the events,
  * so it goes first. */
 async function clearOwned(tx: Sql, owner: string) {
+  const present = new Set((await tx`select tablename from pg_tables where schemaname = 'memory'`).map((r) => String(r.tablename)));
   for (const table of OWNED_DELETE_ORDER) {
+    if (!present.has(table)) continue;
     await tx`delete from ${tx("memory." + table)} where owner_id = ${owner}::uuid`;
   }
   await tx`delete from memory.billing_event where owner_id = ${owner}::uuid`;

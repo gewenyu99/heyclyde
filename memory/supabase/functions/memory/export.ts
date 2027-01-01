@@ -77,6 +77,12 @@ export const TABLES: Record<string, [Scope, ...string[]]> = {
   quest: ["own", "id"],
   quest_note: ["own", "id"],
   quest_blob: ["own", "quest_id", "name"],
+  quest_transcript_turn: ["own", "owner_id", "created_at", "turn_id"],
+  quest_directive: ["own", "owner_id", "quest_id", "seq"],
+  quest_side_effect: ["own", "owner_id", "quest_id", "effect_key"],
+  quest_event: ["own", "seq"],
+  observer_cursor: ["own", "owner_id", "observer_id", "realm"],
+  observer_alert: ["own", "owner_id", "created_at", "alert_id"],
   board_seen: ["own", "owner_id", "principal", "agent"],
   upload: ["own", "owner_id", "principal", "sha256"],
   admin_audit: ["own", "id"],
@@ -266,7 +272,8 @@ export async function exportPage(url: URL, role: string): Promise<Response> {
     on conflict (name) do update set value = excluded.value`.catch(() => {});
   const who = await owners();
   if (!all && !who.length) return json({ error: "Clyde has no owner set (setting owner_id), so it can't tell whose data to export." }, 503);
-  const names = Object.keys(TABLES).filter((t) => all || TABLES[t][0] !== "none");
+  const present = new Set((await root`select tablename from pg_tables where schemaname = 'memory'`).map((r) => String(r.tablename)));
+  const names = Object.keys(TABLES).filter((t) => present.has(t) && (all || TABLES[t][0] !== "none"));
   const table = url.searchParams.get("table");
   if (!table) {
     const rows = await sql.unsafe(names.map((t) => `select '${t}' as "table", ${PAGE_ROWS} as page, count(*) as rows from memory.${quote(t)} where ${mine(t, all)}`)

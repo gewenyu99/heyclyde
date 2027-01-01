@@ -1024,6 +1024,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       "blob", "entry", "entry_blob", "entry_provenance", "entry_embedding", "link", "co_use",
       "confidence_log", "mcp_session", "mcp_client", "retrieval", "shadow_retrieval", "feedback",
       "message", "message_delivery", "board_seen", "quest", "quest_note", "quest_blob",
+      "quest_transcript_turn", "quest_directive", "quest_side_effect", "quest_event", "observer_cursor", "observer_alert",
       "judge_cache", "upload", "event", "burst", "usage", "admin_audit", "access_group",
       "entry_access_policy", "principal_policy", "access_request", "entry_grant", "access_denial", "grant_audit",
     ] as const;
@@ -1036,10 +1037,12 @@ export async function handle(req: Request, path: string, owner: string): Promise
       async start(controller) {
         try {
           await asTenant(owner, async () => {
+            const present = new Set((await sql`select tablename from pg_tables where schemaname = 'memory'`).map((r) => String(r.tablename)));
             let storedBytes = 0;
             // Masks are for agents, so they change nothing here. What was scrubbed or erased is gone from here too.
             let before = await exportRules(sql, owner);
             for (const table of tables) {
+              if (!present.has(table)) continue;
               if (cancelled) return;
               const batchSize = table === "blob" ? 16 : 250;
               for (let offset = 0; !cancelled; offset += batchSize) {

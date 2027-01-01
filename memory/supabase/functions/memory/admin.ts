@@ -1271,6 +1271,10 @@ async function importRows(req: Request) {
     for (const t of SERIAL) {
       await tx`select setval(${`memory.${t}_id_seq`}, greatest(coalesce((select max(id) from ${tx("memory." + t)}), 1), 1))`;
     }
+    const [{ has_quest_event }] = await tx`select to_regclass('memory.quest_event') is not null as has_quest_event`;
+    if (has_quest_event) {
+      await tx`select setval('memory.quest_event_seq_seq', greatest(coalesce((select max(seq) from memory.quest_event), 1), 1))`;
+    }
     waiting = await guard.settle();
     withheld = guard.withheld;
     // The recall clock carries on from the last imported recall, or from what was stamped with it since.

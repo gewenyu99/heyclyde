@@ -411,6 +411,8 @@ export const TOOLS = [
         artifacts: { type: "array", items: { type: "object" }, description: HELD },
         readers: str("Optional: an access group's name, @author, ask (with audience) or open. Default open to all your agents"),
         audience: str("With readers ask: a short lowercase topic tag, like evals"),
+        dedup_key: str("Optional active-quest deduplication key (1 to 200 characters)"),
+        risk_tier: { type: "string", enum: ["low", "medium", "high"], description: "Optional risk tier: low (default), medium or high" },
       },
     },
   },

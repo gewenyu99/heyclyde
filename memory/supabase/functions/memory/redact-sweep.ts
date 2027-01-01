@@ -619,6 +619,10 @@ const LOGS: Record<string, LogTable> = {
   message: { text: { body: 0 } },
   quest: { text: { title: 120, brief: 500, done_when: 300, evidence: 2000, project: 0 } },
   quest_note: { text: { body: 2000 } },
+  quest_transcript_turn: { text: { content: 0 }, whole: true },
+  quest_directive: { text: { summary: 500 }, json: ["spec_json"] },
+  quest_event: { json: ["payload_json"], whole: true },
+  observer_alert: { text: { detail: 1000 }, whole: true },
   feedback: { text: { note: 0 } },
   confidence_log: { text: { reason: 0 } },
   grant_audit: { text: { reason: 500 }, json: ["old_state", "new_state"], whole: true },
@@ -629,7 +633,14 @@ const LOGS: Record<string, LogTable> = {
   access_group_join_request: { text: { reason: 500 }, whole: true },
 };
 /** What a table's rows are gone through by. */
-const keyOf = (table: string) => table === "principal_policy" ? "principal" : "id";
+const REDACTED_CONTENT_SHA256 = "017ad73325fcf108a972edac618f9edfc957c5b1de10f8b371b0a8bfa4f59e2d";
+const keyOf = (table: string) =>
+  table === "principal_policy" ? "principal"
+  : table === "quest_transcript_turn" ? "turn_id"
+  : table === "quest_directive" ? "directive_id"
+  : table === "quest_event" ? "seq"
+  : table === "observer_alert" ? "alert_id"
+  : "id";
 /** The tables whose rows the owner still changes while a sweep is at them. */
 const REASONS = new Set(["access_group", "principal_policy", "access_request", "access_group_join_request"]);
 
@@ -704,6 +715,11 @@ export function scrubRow(table: string, row: Row, r: JobRules): Row | null {
     if (max) now = [...now].slice(0, max).join("");
     if (now !== was) patch[col] = now;
   }
+  if (table === "quest_transcript_turn" && patch.content !== undefined) {
+    patch.content = REPLACEMENT;
+    patch.content_sha256 = REDACTED_CONTENT_SHA256;
+    patch.redacted_at = row.redacted_at ?? new Date().toISOString();
+  }
   for (const col of t.json ?? []) {
     if (row[col] === null || row[col] === undefined) continue;
     let now = (table === "event" ? scrubPayload(row[col], r) : scrubJson(row[col], r)) as Row;
@@ -736,7 +752,11 @@ export const findIn = (r: JobRules): string[] | null =>
   ])];
 async function logPage(db: Sql, name: string, owner: string, find: string[] | null, after: string | number | null): Promise<{ rows: Row[]; last: boolean }> {
   const limit = find ? LOG_PAGE : LOG_PAGE / 5, key = keyOf(name);
-  const past = key === "principal" ? db`and t.principal > ${after}` : ["retrieval", "grant_audit", "access_group", "access_request", "access_group_join_request"].includes(name) ? db`and t.id > ${after}::uuid` : db`and t.id > ${after}::bigint`;
+  const past = ["principal", "turn_id", "directive_id"].includes(key)
+    ? db`and ${db("t." + key)} > ${after}`
+    : ["retrieval", "grant_audit", "access_group", "access_request", "access_group_join_request", "observer_alert"].includes(name)
+    ? db`and ${db("t." + key)} > ${after}::uuid`
+    : db`and ${db("t." + key)} > ${after}::bigint`;
   const rows = await db`select t.* from ${db("memory." + name)} t where t.owner_id = ${owner}::uuid
       ${after === null ? db`` : past}
       ${find ? db`and exists (select 1 from unnest(${find}::text[]) n where strpos(to_jsonb(t)::text, n) > 0)` : db``}
@@ -791,7 +811,7 @@ async function scrubLogs(job: Row, until: number): Promise<boolean> {
       if (rows.length) id = rows[rows.length - 1][key];
       await root.begin(async (tx) => {
         // access_group_guard lets this transaction change a reason and nothing else, on a deleted group too.
-        if (name === "access_group" && rows.length) await tx`select set_config('memory.redact_scrub', 'on', true)`;
+        if ((name === "access_group" || name === "quest_transcript_turn") && rows.length) await tx`select set_config('memory.redact_scrub', 'on', true)`;
         for (const read of rows) {
           // The owner may have given another reason since the page was read.
           const [row] = REASONS.has(name) ? await tx`select * from ${tx("memory." + name)} where owner_id = ${owner}::uuid and ${tx(key)} = ${read[key]} for update` : [read];
@@ -1151,7 +1171,7 @@ export async function exportRules(db: Sql, owner: string): Promise<ExportRules |
 }
 
 /** The tables whose rows may quote a note, which a restore blanks unless the export was made after the last redact. */
-export const MAY_QUOTE = new Set(["message", "quest", "quest_note", "feedback", "retrieval", "shadow_retrieval", "event", "admin_audit", "confidence_log", "grant_audit",
+export const MAY_QUOTE = new Set(["message", "quest", "quest_note", "quest_transcript_turn", "quest_directive", "quest_event", "observer_alert", "feedback", "retrieval", "shadow_retrieval", "event", "admin_audit", "confidence_log", "grant_audit",
   "access_group", "principal_policy", "access_request"]);
 /** One line of an export. The mark goes on each line that needs it, since a restore may load a backup in pieces and in several calls. */
 export const exportLine = (table: string, row: Row, rules: ExportRules | null) =>
@@ -1320,6 +1340,12 @@ export class RestoreGuard {
     // What was written before the last redact may quote what it took out, and no hash can find that inside a text. Its text stays out.
     if (table === "message") return { ...r, ...(erased(r.about) ? { about: null } : {}), ...(old(r.created_at) ? blank(r, ["body"]) : {}) };
     if (table === "quest_note" && old(r.created_at)) return { ...r, ...blank(r, ["body"]) };
+    if (table === "quest_transcript_turn" && old(r.created_at)) {
+      return { ...r, content: REPLACEMENT, content_sha256: REDACTED_CONTENT_SHA256, redacted_at: r.redacted_at ?? new Date().toISOString() };
+    }
+    if (table === "quest_directive" && old(r.created_at)) return { ...r, ...blank(r, ["summary"]), spec_json: {} };
+    if (table === "quest_event" && old(r.created_at)) return { ...r, payload_json: {} };
+    if (table === "observer_alert" && old(r.created_at)) return { ...r, ...blank(r, ["detail"]) };
     if (table === "feedback" && old(r.created_at)) return { ...r, ...blank(r, ["note"]) };
     if (table === "retrieval" && old(r.created_at)) {
       const ids = (v: unknown) => Array.isArray(v) ? v.filter((x) => typeof x === "string" && !erased(x)) : [];

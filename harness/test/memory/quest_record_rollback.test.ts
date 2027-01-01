@@ -70,11 +70,11 @@ const tokensOf = new Map<Person, { writer: string; reader: string }>()
 /** One hash and count for each owned table of a person, over the columns that were there before the migration. */
 const COLUMNS: Record<string, string> = {}
 function world(p: Person, skip: string[] = []): Record<string, string> {
-  const tables = OWNED_TABLES.filter((t) => !skip.includes(t))
   if (!Object.keys(COLUMNS).length) {
     for (const r of sql(`select table_name as t, string_agg(quote_ident(column_name), ', ' order by ordinal_position) as c from information_schema.columns
       where table_schema = 'memory' group by 1`)) COLUMNS[r.t] = r.c
   }
+  const tables = OWNED_TABLES.filter((t) => !skip.includes(t) && Boolean(COLUMNS[t]))
   return Object.fromEntries(sql(tables.map((t) => `select '${t}' as t, count(*)::int as n, md5(coalesce(string_agg(to_jsonb(x)::text, '|' order by to_jsonb(x)::text), '')) as h
     from (select ${COLUMNS[t]} from memory.${t} where owner_id = '${p.o.id}') x`).join(' union all ')).map((r) => [r.t, `${r.n} ${r.h}`]))
 }
