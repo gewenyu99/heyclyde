@@ -303,7 +303,7 @@ test('verify and review on one revision end after one round each, at the claim t
   refused(await two.write(B, { activity: 'review', ...PROOF, handoff: 'verify' }), /had its one verify/)
   ok(await two.write(B, { activity: 'review', ...PROOF, checks: [...SKIPS, 'B01-B02 skip no partial results', 'B04 supported run 8'] }))
   ok(await two.write(`${B}/run2`, { from: B }))
-  assert.equal((await two.read()).coverage.accounted, 266)
+  assert.equal((await two.read()).coverage.accounted, 276)
   ok(await two.finish())
 })
 

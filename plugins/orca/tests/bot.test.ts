@@ -1,12 +1,13 @@
 // Clyde's bot: what it offers, what it says in a brief, and the folder setup makes for it.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { brief, BRIEF, check, doctor, offers, setup, URGENT } from "../core/bot.ts";
-import { installScripts } from "../core/home.ts";
+import { installScripts, openHome } from "../core/home.ts";
 import type { Quest } from "../core/wall.ts";
 import { botFolder, fakeClyde, fakeOrca, quest, REPOS, tempDir, tempHome } from "./fakes.ts";
 
@@ -104,6 +105,37 @@ test("doctor names what's still missing, and passes once setup and the picture a
   plugins.pop();
   assert.match((await left())[0], /isn't installed/);
   assert.match((await doctor({ ...d, clyde: async () => { throw new Error("Sign in first."); } }, "9.9.9")).text, /todo {2}Clyde's board can't be read\. Sign in first\./);
+});
+
+test("the desk script runs doctor from the installed copy, with the installed plugin's version", async () => {
+  const root = tempDir(), plugin = join(dirname(fileURLToPath(import.meta.url)), ".."), { orca } = fakeOrca(), { clyde } = fakeClyde([quest(1)]);
+  const { version } = JSON.parse(readFileSync(join(plugin, "orca-plugin.json"), "utf8"));
+  const home = openHome(join(root, "clyde-home/orca")), folder = botFolder(join(root, "bots"), "upload:1"), config = join(root, "config"), command = join(root, "orca");
+  installScripts(plugin, home.app);
+  await setup({ orca, home }, "Clyde", join(root, "bots"), process.execPath);
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    const { method, params } = JSON.parse(body);
+    const text = method === "tools/call" ? JSON.stringify(await clyde(params.name, params.arguments)) : "";
+    res.setHeader("mcp-session-id", "s1").end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }] } }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  mkdirSync(config);
+  writeFileSync(join(config, "url"), `http://127.0.0.1:${(server.address() as { port: number }).port}`);
+  writeFileSync(join(config, "token"), "test");
+  const answer = { ok: true, result: { repos: [], automations: [{ name: URGENT }, { name: BRIEF }], plugins: [{ pluginKey: "someone.clyde", version, status: "running" }] } };
+  writeFileSync(command, `#!/bin/sh\necho '${JSON.stringify(answer)}'\n`, { mode: 0o755 });
+  const env = { PATH: process.env.PATH, HOME: root, SHELL: "/usr/bin/false", CODEX_HOME: join(root, "codex"), CLYDE_HOME: join(root, "clyde-home"), CLYDE_CONFIG_DIR: config, CLYDE_ORCA_CLI: command };
+  try {
+    const ran = await new Promise<{ code: unknown; stdout: string; stderr: string }>((resolve) =>
+      execFile("./desk", ["doctor"], { cwd: folder, env }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })));
+    assert.deepEqual([ran.code, ran.stderr], [0, ""], ran.stdout);
+    assert.ok(ran.stdout.includes(`ok    The plugin is on, version ${version}.`), ran.stdout);
+    assert.match(ran.stdout, /ok {4}Clyde's board answers\./);
+  } finally {
+    server.close();
+  }
 });
 
 test("a rejected Opus selection stays retryable without changing the bot or scheduling work", async () => {

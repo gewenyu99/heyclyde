@@ -3,15 +3,17 @@
 import { Refused } from "./core/write-rules.ts";
 import { redactText } from "./core/redact.ts";
 
-export const catalog = "ef2c848b1b7a";
-const families = { A: 22, B: 4, C: 40, D: 30, E: 18, G: 33, L: 11, N: 10, P: 16, R: 12, S: 31, T: 20, U: 10, X: 9 };
+export const catalog = "2cb3854a1c0e";
+const families = { A: 22, B: 4, C: 40, D: 30, E: 18, G: 34, L: 16, N: 14, P: 16, R: 12, S: 31, T: 20, U: 10, X: 9 };
 const idsIn = (sizes: Record<string, number>) => Object.entries(sizes).flatMap(([letter, n]) =>
   Array.from({ length: n }, (_, i) => letter + String(i + 1).padStart(2, "0"))
 );
 export const ids = idsIn(families);
+const familiesOf266 = { ...families, G: 33, L: 11, N: 10 };
 const idsByCatalog = new Map([
   [catalog, ids],
-  ["c0d7bd5fc610", idsIn({ ...families, E: 11, X: 8 })],
+  ["ef2c848b1b7a", idsIn(familiesOf266)],
+  ["c0d7bd5fc610", idsIn({ ...familiesOf266, E: 11, X: 8 })],
 ]);
 /** Events one quest's record may hold, since every read and write goes through all of them. One more may follow if it leaves the record ready. */
 export const MAX_EVENTS = 500;

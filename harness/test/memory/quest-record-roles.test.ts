@@ -297,7 +297,7 @@ test('the same commit under a run name keeps its results and its rounds', () => 
   const q = coded()
   q.add('one', B, { activity: 'verify', ...PROOF, checks: [...SKIPS, 'B skip one text fixture only'] })
   const again = q.add('one', `${B}/run2`, { from: B })
-  assert.deepEqual([again.coverage.accounted, again.readyForReview, again.evidence?.counts], [266, true, true])
+  assert.deepEqual([again.coverage.accounted, again.readyForReview, again.evidence?.counts], [276, true, true])
   assert.throws(() => q.add('one', `${B}/run2`, { handoff: 'verify' }), /Complete the quest/)
   q.add('one', `${B}/run2`, { checks: ['B01 open look again'] })
   assert.throws(() => q.add('one', `${B}/run3`, { from: `${B}/run2`, handoff: 'verify' }), /had its one verify/)

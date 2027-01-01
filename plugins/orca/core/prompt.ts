@@ -4,7 +4,7 @@ import { ORCA } from "./cli.ts";
 import { bare, type Launch } from "./wall.ts";
 
 export const sheetPath = (quest: number) => `.clyde/quest-${quest}.clyde`;
-export const QUEST_RECORD_CHECK_COUNT = 266;
+export const QUEST_RECORD_CHECK_COUNT = 276;
 
 /** Agent-only Clyde quest-record bookkeeping rules for ADHDao quest runs. */
 export function questRecordGuidance(quest: number): string {

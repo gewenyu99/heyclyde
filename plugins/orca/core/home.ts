@@ -137,7 +137,7 @@ export function openHome(dir = homeDir()) {
 
 /** Copies the scripts to a path that stays the same when Orca updates or moves the plugin. Workspaces and the automation name
  * that path. A guard that starts between the two renames finds nothing, fails, and so refuses that one call. */
-export function installScripts(plugin: string, app: string, parts = ["bot", "core", "guard", "SHEET.md", "package.json"]) {
+export function installScripts(plugin: string, app: string, parts = ["bot", "core", "guard", "SHEET.md", "orca-plugin.json", "package.json"]) {
   if (plugin === app) return;
   const fresh = `${app}.${process.pid}`;
   rmSync(fresh, { recursive: true, force: true });

@@ -22,7 +22,7 @@ test("questPrompt wires agent-only Clyde quest-record guidance while preserving 
   const app = `${desk}/app`;
   const prompt = questPrompt({ id: "launch-143", quest: 143, title: "ADHDao agent-mode adoption" }, app);
 
-  assert.equal(QUEST_RECORD_CHECK_COUNT, 266);
+  assert.equal(QUEST_RECORD_CHECK_COUNT, 276);
   assert.doesNotMatch(prompt, FORBIDDEN_MODE_RE);
   assert.doesNotMatch(questRecordGuidance(143), FORBIDDEN_MODE_RE);
 
@@ -50,7 +50,7 @@ test("questPrompt wires agent-only Clyde quest-record guidance while preserving 
   assert.match(prompt, /One revision gets one verify and one review.*targeted recheck.*stop and complete the quest/);
   assert.doesNotMatch(prompt, /rev: 'r1'/);
   assert.match(prompt, /Never invent check results or skips/i);
-  assert.match(prompt, /all 266 checks resolved/);
+  assert.match(prompt, /all 276 checks resolved/);
 
   // No duplicate local ledgers; governance preserved.
   assert.match(prompt, /Never create or rewrite local NOW\.md, IDEAS\.md, DECISIONS\.md, EVIDENCE\.md, or coverage files/i);
@@ -93,7 +93,7 @@ test("bot templates wire strictly agent-only Clyde quest-record guidance and kee
     assert.match(text, /`implement` needs the full commit ID.*need `repo`, `paths` and `verify`/, `${label} must specify commit pins`);
     assert.match(text, /never verifies it.*`solo` with the reason marks it as not independently verified/, `${label} must specify independence`);
     assert.match(text, /one `verify` and one `review`.*targeted recheck of what is open, then stop/, `${label} must specify the end of review`);
-    assert.match(text, /all 266 checks resolved/, `${label} must specify 266-check completion rule`);
+    assert.match(text, /all 276 checks resolved/, `${label} must specify 276-check completion rule`);
     assert.match(text, /NOW\.md.*IDEAS\.md.*DECISIONS\.md.*EVIDENCE\.md.*coverage/i, `${label} must ban local ledger rewrites`);
     assert.match(text, /observer/i, `${label} must preserve observer`);
     assert.match(text, /fresh prover and breaker/i, `${label} must preserve independent reviews`);
