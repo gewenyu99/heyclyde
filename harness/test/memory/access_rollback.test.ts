@@ -103,7 +103,7 @@ test('the way back closes every note a yes opened, copies of it included, keeps 
     assert.deepEqual(sql(`select state from memory.access_request where owner_id = '${o.id}' order by created_at`).map((x) => x.state), ['taken_back', 'taken_back', 'taken_back', 'expired'])
     assert.deepEqual(sql('select 1 from memory.account_access_setting where in_chat_yes_enabled'), [])
     const audit = () => sql(`select action, target_id from memory.grant_audit where owner_id = '${o.id}' and actor = 'migration' order by action, target_id`)
-    assert.deepEqual(audit().map((a) => a.action), ['access_back', 'access_back', 'access_back', 'chat_off', ...Array(4).fill('ungrant')])
+    assert.deepEqual(audit().map((a) => a.action), ['access_back', 'access_back', 'chat_off', ...Array(4).fill('ungrant')])
     assert.deepEqual(audit().filter((a) => a.action === 'ungrant').map((a) => a.target_id), [opened, copy, was, wasCopy].sort())
     const once = audit()
     exec(script('rollback-access-requests.sql'))

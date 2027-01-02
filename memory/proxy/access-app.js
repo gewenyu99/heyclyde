@@ -20,7 +20,7 @@ export function accessClient(ui) {
   var ROLE = /^[a-z0-9][a-z0-9-]{0,39}$/;
   var groups = [], people = [], messages = [], changes = [];
   /** What agents ask to read or to join, what the owner answered, and whether chats may ask them. A server from before that says nothing of it. */
-  var asks = [], joins = [], answered = [], chat = null;
+  var asks = [], joins = [], noted = [], moreNoted = 0, answered = [], chat = null;
   /** The group being edited: { id, version, members, start, dropped, moved }. The one thing waiting for a second press. And the
    * computers and apps whose settings are open, by principal. */
   var edit = null, sure = "", opened = {};
@@ -30,6 +30,8 @@ export function accessClient(ui) {
     groups = got[0].groups || [];
     asks = got[0].access_requests || [];
     joins = got[0].join_requests || [];
+    noted = got[0].note_asks || [];
+    moreNoted = got[0].more_note_asks || 0;
     answered = got[0].access_log || [];
     chat = typeof got[0].in_chat_yes === "boolean" ? got[0].in_chat_yes : null;
     people = got[1].principals || [];
@@ -177,7 +179,9 @@ export function accessClient(ui) {
         (edit.members.length ? "" : " disabled") + ">" + (proposed ? "Approve group" : "Save members") + "</button>" + button("Cancel", "close", { id: g.id }) + "</div></div>";
   }
 
+  var notesFor = function (g) { return noted.filter(function (r) { return r.group_id === g.id && !r.group_confirmed; }); };
   function group(g) {
+    var opens = notesFor(g);
     var old = g.members.filter(isOld), proposed = g.decided_by !== "human", editing = edit && edit.id === g.id;
     var acts = editing ? "" : '<div class="app-actions">' +
       (proposed && !old.length ? button("Approve group", "accept", { id: g.id, version: g.revocation_epoch }, "primary", "Approve group " + g.name) : "") +
@@ -188,6 +192,7 @@ export function accessClient(ui) {
       '<div class="ac-head"><h3 class="cl-title-3">' + esc(g.name) + "</h3></div>" +
       (proposed ? '<p class="app-banner app-banner--warn"><strong>Paused until you approve.</strong> Its agents can\'t read these notes yet.</p>' : "") +
       '<div class="ac-facts">' + fact("Notes", "<span>" + esc(g.topic_tags.length ? "About " + and(g.topic_tags) : "Anything your agents save to this group") + "</span>") +
+      (opens.length ? fact("Opens now", '<ul class="ac-rows">' + opens.map(function (r) { return '<li class="ac-row"><strong>' + esc(r.title || "A note that is gone") + "</strong></li>"; }).join("") + "</ul>") : "") +
       (editing ? "" : fact("Members", membersOf(g, proposed ? 12 : 6))) +
       (g.reason ? fact("Why", '<p class="ac-why">' + esc(g.reason) + "</p>") : "") +
       fact("Asked by", '<span class="cl-hint">' + esc(agentName(g.created_by || "someone")) + (g.created_principal ? " on " + esc(placeOf(g.created_principal)) : "") + ", " + time(g.created_at) + "</span>") + "</div>" +
@@ -208,6 +213,17 @@ export function accessClient(ui) {
       '<p class="app-banner">Lets agents on ' + esc(place) + " read this. " + esc(who) + " asked.</p>" +
       (can ? "" : '<p class="app-banner app-banner--bad">' + (n ? esc(place) + " isn't connected, or you blocked it, so there's nobody to open this to." : "What it asked for is gone.") + "</p>") +
       '<div class="app-actions">' + (can ? button("Yes", "ask-yes", at, "primary", "Yes: " + who) : "") + button("No", "ask-no", at, "", "No: " + who) + "</div></article>";
+  }
+  function noteAsk(r) {
+    var at = { id: r.id, version: r.version }, title = r.title || "A note that is gone", field = "who-" + r.id;
+    var agreed = groups.filter(function (g) { return !g.deleted_at && g.decided_by === "human"; });
+    return '<article class="cl-card app-grid ac-group ac-group--ask" id="note-ask-' + esc(r.id) + '"><div class="ac-head"><h3 class="cl-title-3">Who should read this ' + (r.kind === "quest" ? "quest" : "note") + "?</h3></div>" +
+      '<ul class="ac-rows"><li class="ac-row"><strong>' + esc(title) + "</strong></li></ul>" +
+      '<div class="ac-facts">' + fact("Topic", "<span>" + esc(r.audience) + "</span>") + askedLine(r) + "</div>" +
+      '<p class="app-banner">Only the agent that wrote it reads it now. Pick a group, and later ' + esc(r.audience) + " notes go to that group too.</p>" +
+      (agreed.length ? '<div class="ac-pick"><div class="cl-field"><label for="' + esc(field) + '">Access group</label><select id="' + esc(field) + '" class="cl-select" data-pick="group"><option value="">Choose…</option>' +
+        agreed.map(function (g) { return '<option value="' + esc(g.name) + '">' + esc(g.name) + "</option>"; }).join("") + "</select></div>" + button("Let the group read it", "note-yes", at, "primary", "Let the group read: " + title) + "</div>" : '<p class="cl-hint">There is no active group yet. The agent can propose one.</p>') +
+      '<div class="app-actions">' + button("Open to all agents", "note-open", at, "", "Open to all agents: " + title) + button("Keep it locked", "note-no", at, "", "Keep locked: " + title) + "</div></article>";
   }
   /** Computers or apps an agent asks to add to a group. */
   function join(r) {
@@ -314,6 +330,10 @@ export function accessClient(ui) {
       "principal title_shown": "was sent the title of a locked note, to ask you",
       "principal chat_on": "turned on yes in the chat",
       "principal chat_off": "turned off yes in the chat",
+      "entry readers_ask": "asked who should read note " + c.target_id,
+      "quest readers_ask": "asked who should read quest #" + c.target_id,
+      "entry readers_kept": "kept note " + c.target_id + " locked",
+      "quest readers_kept": "kept quest #" + c.target_id + " locked",
       "entry grant": "opened a locked note to agents on " + placeOf(next.principal || "a computer"),
       "entry ungrant": "locked a note again for agents on " + placeOf(before.principal || "a computer"),
       "group propose": "asked for the group " + name,
@@ -338,9 +358,10 @@ export function accessClient(ui) {
       else bySender.push(Object.assign({ recipients: [m.recipient] }, m));
     });
     var here = people.filter(function (p) { return !p.revoked || p.policy_version > 0; });
-    var wait = asks.length + joins.length + asked.length;
+    var loose = noted.filter(function (r) { return !r.group_id || r.group_confirmed; });
+    var wait = asks.length + joins.length + asked.length + loose.length + moreNoted;
     return section("ac-wait", "Waiting for your OK", wait, wait ? "Your agents asked for these. Nothing opens until you say yes." : "",
-        asks.map(ask).join("") + joins.map(join).join("") + asked.map(group).join("") || '<p class="cl-hint">Nothing to approve right now.</p>') +
+        asks.map(ask).join("") + joins.map(join).join("") + asked.map(group).join("") + loose.map(noteAsk).join("") + (moreNoted ? '<p class="cl-hint">' + moreNoted + " more wait. They show up as you answer these.</p>" : "") || '<p class="cl-hint">Nothing to approve right now.</p>') +
       (bySender.length ? section("ac-messages", "Messages for you", bySender.length, "Only you can answer these. Reply to the agent in its own chat, then mark the message as done.", bySender.map(message).join("")) : "") +
       (answered.length || chat !== null ? section("ac-opened", "Opened access", answered.filter(function (r) { return r.state === "yes"; }).length, "Locked notes you opened to an agent that asked. Take one back and it is locked again on the next read.",
         (answered.length ? '<ul class="ac-rows">' + answered.map(logged).join("") + "</ul>" : '<p class="cl-hint">None yet.</p>') + (chat === null ? "" : chatSwitch())) : "") +
@@ -421,6 +442,10 @@ export function accessClient(ui) {
         });
     } else if (name === "join-yes") return send("/me/access/join-requests/" + encodeURIComponent(d.id) + "/approve", { expected_version: Number(d.version), expected_epoch: Number(d.epoch) }, "Added.");
     else if (name === "join-no") return send("/me/access/join-requests/" + encodeURIComponent(d.id) + "/reject", { expected_version: Number(d.version) }, "Said no. The group stays as it is.");
+    else if (name === "note-yes" && !text) return not("Choose a group first.");
+    else if (name === "note-yes") return send("/me/access/note-asks/" + encodeURIComponent(d.id) + "/approve", { expected_version: Number(d.version), group: text }, "Opened to " + text + ". Later notes on this topic go there too.");
+    else if (name === "note-open") return send("/me/access/note-asks/" + encodeURIComponent(d.id) + "/approve", { expected_version: Number(d.version), readers: "open" }, "Opened to all your agents.");
+    else if (name === "note-no") return send("/me/access/note-asks/" + encodeURIComponent(d.id) + "/reject", { expected_version: Number(d.version) }, "Kept locked. Only the agent that wrote it reads it.");
     else if (name === "chat-on" || name === "chat-off") return send("/me/access/in-chat-yes", { enabled: name === "chat-on" }, name === "chat-on" ? "Chats can ask you now." : "Turned off. Agents hear nothing about locked notes, and only a signed-in yes counts.");
     else if (name === "role" && p) {
       text = text.toLowerCase();

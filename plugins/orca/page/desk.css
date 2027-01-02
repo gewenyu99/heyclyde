@@ -161,6 +161,7 @@ aside { position: sticky; top: 16px; display: flex; flex-direction: column; gap:
 
 /* What the person writes. Violet is their pen. */
 .field { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-family: var(--sans) } .field input[type=text] { flex: 1 1 12em; min-width: 0; box-sizing: border-box; font: inherit; color: var(--ink); background: var(--p1); border: 0; border-bottom: 1.5px solid var(--vio); padding: 4px 7px; border-radius: 0 } .field input::placeholder { color: var(--ink3); opacity: 1 }
+.yes-card .field select { font: inherit; color: var(--ink); background: var(--p1); border: 1px solid var(--rule); padding: 4px 7px; max-width: 100%; min-width: 0 }
 .field .when { display: flex; gap: 12px } .when label { display: flex; gap: 5px; align-items: center } .when input { accent-color: var(--vio); margin: 0 }
 .said { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; font: 1em/1.3 var(--sans) } .said p { color: var(--vio) !important; font-weight: 600; overflow-wrap: anywhere } .said.held { background: var(--sty); border: 1px dashed var(--vio); padding: 4px 8px }
 .talk { flex: none; line-height: 0; color: var(--ink3); padding: 2px } .talk:hover { color: var(--vio) } .bubble { width: 17px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round }

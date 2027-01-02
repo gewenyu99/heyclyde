@@ -134,7 +134,7 @@ async function overview() {
       (select count(*) from memory.mcp_session) as mcp_sessions,
       (select count(*) from memory.retrieval where parent_id is null) as recalls,
       (select count(*) from memory.feedback) as feedback, (select count(*) from memory.message) as messages,
-      (select count(*) from memory.device where revoked_at is null) as devices,
+      (select count(*) from memory.device where revoked_at is null and bound_agent_name is null) as devices,
       (select max(received_at) from memory.event) as last_event,
       (select max(received_at) from memory.event where event <> 'get_entry') as last_hook,
       (select max(created_at) from memory.retrieval) as last_recall,
@@ -878,7 +878,7 @@ export async function runEmbeddingSync(trigger: string): Promise<Row | null> {
 
 const devices = () =>
   sql`select name, hooks, client_version, created_at, last_seen, revoked_at,
-      coalesce(last_seen, created_at) + interval '90 days' as lapses_at from memory.device order by revoked_at nulls first, name`;
+      coalesce(last_seen, created_at) + interval '90 days' as lapses_at from memory.device where bound_agent_name is null order by revoked_at nulls first, name`;
 
 /** Switch a computer between full and metadata-only hook payloads. */
 async function setDeviceHooks(name: string, data: Row) {
@@ -942,7 +942,7 @@ export async function claimDevice(data: Row, owner: string | null, slot: (name: 
     // One claim at a time per owner, so neither the name nor the plan's limit is decided on what another claim is changing.
     const [{ id }] = await tx`select coalesce(${owner}::uuid, memory.owner_default()) as id`;
     await tx`select pg_advisory_xact_lock(hashtextextended(${`memory.device:${id}`}, 0))`;
-    const all = await tx`select name, computer, token_sha256, hooks, revoked_at from memory.device where owner_id = ${id}`;
+    const all = await tx`select name, computer, token_sha256, hooks, revoked_at from memory.device where owner_id = ${id} and bound_agent_name is null`;
     const same = (computer && all.find((d) => d.computer === computer)) ||
       (previous && all.find((d) => !d.computer && d.token_sha256 === previous)) ||
       (!computer && all.find((d) => !d.computer && d.name === asked)) || null;
@@ -1184,6 +1184,16 @@ async function stillGranted(tx: Sql, rows: Row[]): Promise<Row[]> {
   return rows.filter((r) => !r.access_request_id || yes.get(`${r.owner_id ?? main}:${r.access_request_id}`)?.has(String(r.entry_id)));
 }
 
+async function withoutLostWakes(tx: Sql, rows: Row[]): Promise<Row[]> {
+  const main = await wen(), out: Row[] = [];
+  for (const r of rows) {
+    const [{ ok }] = r.auto_wake || r.can_send_wake
+      ? await tx`select memory.has_bot_token(${r.owner_id ?? main}::uuid, ${r.name}, ${r.registered_by ?? null}) as ok` : [{ ok: true }];
+    out.push(ok ? r : { ...r, auto_wake: false, can_send_wake: false });
+  }
+  return out;
+}
+
 /** Load rows in /export's NDJSON shape, {table, row} per line, in one transaction. A row whose key is taken is skipped,
  * so a chunk sent twice lands once. bytea comes as {base64}. Restores a backup without database credentials.
  * The export walks a live database table by table, so a row can name one written after its table went out. Such a row can't
@@ -1239,6 +1249,7 @@ async function importRows(req: Request) {
       }
       if (table === "blob") for (const r of rows.sort((a, b) => String(a.sha256) < String(b.sha256) ? -1 : 1)) await placeImportedBlob(tx, r);
       if (table === "entry_blob") await fillKinds(tx, rows);
+      if (table === "agent") rows = await withoutLostWakes(tx, rows);
       if (table === "entry_grant") {
         const kept = await stillGranted(tx, rows);
         if (kept.length < rows.length) skipped[table] = (skipped[table] ?? 0) + rows.length - kept.length;

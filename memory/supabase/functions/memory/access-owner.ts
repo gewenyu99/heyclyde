@@ -3,13 +3,14 @@
 // moved since is a 409 that changes nothing. Every change leaves a grant_audit row.
 import { type Row, type Sql, sql } from "./db.ts";
 import { audit, tags } from "./access.ts";
-import { Answer, asOwner, type Body, type By, conflict, type Credential, lockPrincipal, OWNER, reasonOf, stale, UUID, version, why } from "./access-answer.ts";
+import { Answer, asOwner, type Body, type By, conflict, type Credential, lockPrincipal, OWNER, stale, UUID, version, why } from "./access-answer.ts";
 import * as asks from "./access-asks.ts";
 import { ownerColdRecords } from "./archive.ts";
 import { connectedApps } from "./connected-apps.ts";
 import { bindingCandidateAgents, uniqueStrings } from "./core/binding.ts";
 import { AUTHOR_ONLY, GROUP_RE, MAX_MEMBERS, MAX_ROLES, parseMembers, parseSelector, TAG_RE } from "./core/access.ts";
 import { endHandoffs } from "./handoff.ts";
+import * as noteAsks from "./note-asks.ts";
 import { lockNotes } from "./masks.ts";
 import { forgetGraph } from "./search.ts";
 
@@ -57,7 +58,8 @@ async function accept(tx: Sql, id: string, body: Body, by = OWNER) {
   const [after] = await tx`update memory.access_group set decided_by = 'human', members = ${tx.json(members)}, topic_tags = ${topics}::text[], updated_at = now()
     where id = ${g.id} returning *`;
   await audit(tx, by.actor, "group", String(g.id), "accept", state(g), state(after), why(body, by));
-  return { group: view(after) };
+  const opened = await noteAsks.openLinked(tx, after, apply, by, body.reason);
+  return { group: view(after), ...(opened ? { opened } : {}) };
 }
 
 /** members: who is in a confirmed group from now on. An agent left out loses what the group reads at its next request. */
@@ -77,6 +79,8 @@ async function remove(tx: Sql, id: string, body: Body, by = OWNER) {
   await asOwner(tx);
   const [after] = await tx`update memory.access_group set deleted_at = now(), updated_at = now() where id = ${g.id} returning *`;
   await asks.cancelJoins(tx, String(g.id));
+  await noteAsks.unlinkGroup(tx, String(g.id));
+  await noteAsks.forgetGroupAudiences(tx, String(g.id));
   await audit(tx, by.actor, "group", String(g.id), "delete", state(g), state(after), why(body, by));
   return { group: view(after) };
 }
@@ -137,7 +141,7 @@ async function openCopies(tx: Sql, ids: string[]): Promise<{ id: string; policy_
  * the history note of its completion along, which repeats its text, while that note is open. One the owner restricted already
  * stays as it is and is named in already_restricted. What else repeats one of them and is still open (another version of a note, a
  * quest's result) is named in also_open, for the owner to decide. */
-async function apply(tx: Sql, body: Body) {
+async function apply(tx: Sql, body: Body, by: By = OWNER): Promise<Body> {
   const raw = s(body.readers).trim().toLowerCase();
   if (raw !== "open" && raw !== AUTHOR_ONLY && !GROUP_RE.test(raw)) throw new Answer(400, "readers must be open, @author or an access group's name.");
   const readers = raw === "open" ? null : raw;
@@ -151,7 +155,7 @@ async function apply(tx: Sql, body: Body) {
     return parsed.selector;
   }))];
   if (direct.length && (readers === null || quests.length)) throw new Answer(400, "principals go with restricted entries only.");
-  const reason = reasonOf(body);
+  const reason = why(body, by);
 
   let groupId: string | null = null;
   if (readers && readers !== AUTHOR_ONLY) {
@@ -173,6 +177,7 @@ async function apply(tx: Sql, body: Body) {
   const named = [...entries, ...along].sort((a, b) => a.id < b.id ? -1 : 1), ids = named.map((e) => e.id);
   // All the rows, then all the notes' own locks, as a mask, a forget and a redact take them (lockNotes). An archived note has no row, so
   // going note by note would hold its lock while waiting for the next one's row. A note erased while this waited has no policy to write.
+  await asks.lockYesesOn(tx, ids);
   await tx`select 1 from memory.entry where id = any(${ids}::text[]) order by id for update`;
   await lockNotes(tx, ids);
   for (const { id, expected } of named) {
@@ -199,7 +204,7 @@ async function apply(tx: Sql, body: Body) {
         policy_version = excluded.policy_version, updated_at = now()`;
     await tx`delete from memory.entry_grant where entry_id = ${id}`;
     for (const source of sources) await tx`insert into memory.entry_grant (entry_id, source) values (${id}, ${source})`;
-    await audit(tx, OWNER.actor, "entry", id, "apply", { ...now.state, policy_version: now.version }, { readers, grants: sources, policy_version: next }, reason);
+    await audit(tx, by.actor, "entry", id, "apply", { ...now.state, policy_version: now.version }, { readers, grants: sources, policy_version: next }, reason);
     changed.push({ entry: id, policy_version: next });
   }
   for (const { id, expected } of [...quests].sort((a, b) => Number(a.id) - Number(b.id))) {
@@ -212,12 +217,14 @@ async function apply(tx: Sql, body: Body) {
     // A restricted quest leaves the pickup pile, which starts agents without asking who may read it.
     await tx`update memory.quest set readers = ${readers}, readers_group = ${groupId}, policy_version = ${next}, updated_at = now(),
       pile_rank = case when ${readers}::text is null then pile_rank end where id = ${id}`;
-    await audit(tx, OWNER.actor, "quest", id, "apply", { readers: q.readers, group_id: q.readers_group, policy_version: expected },
+    await audit(tx, by.actor, "quest", id, "apply", { readers: q.readers, group_id: q.readers_group, policy_version: expected },
       { readers, group_id: groupId, policy_version: next }, reason);
     done.push({ quest: Number(id), policy_version: next });
   }
   await asOwner(tx);
-  await endHandoffs(tx, OWNER.actor, [...changed.map((c) => String(c.entry)), ...done.map((d) => `quest:${d.quest}`)], reason);
+  await asks.closeYesesOn(tx, by, changed.map((c) => String(c.entry)), reason);
+  await noteAsks.settleApplied(tx, changed.map((c) => String(c.entry)), done.map((d) => Number(d.quest)), readers, groupId);
+  await endHandoffs(tx, by.actor, [...changed.map((c) => String(c.entry)), ...done.map((d) => `quest:${d.quest}`)], reason);
   // The notes the owner named come first, then the quests, then what those took along.
   const taken = new Set(along.map((e) => e.id));
   const applied = [...changed.filter((c) => !taken.has(String(c.entry))), ...done, ...changed.filter((c) => taken.has(String(c.entry)))];
@@ -231,7 +238,7 @@ async function setPrincipal(tx: Sql, body: Body, by = OWNER) {
   const parsed = parseSelector(`principal:${s(body.principal)}`);
   if ("error" in parsed) throw new Answer(400, "principal must be a computer's name or oauth:<client id>.");
   const principal = parsed.selector.slice("principal:".length);
-  if (!principal.startsWith("oauth:") && !(await tx`select 1 from memory.device where name = ${principal}`).length) {
+  if (!principal.startsWith("oauth:") && !(await tx`select 1 from memory.device where name = ${principal} and bound_agent_name is null`).length) {
     throw new Answer(404, `No computer ${principal}.`);
   }
   const roles = body.role_tags;
@@ -271,7 +278,7 @@ export async function principals(owner: string) {
     const names = [...agents.get(String(b.principal)) ?? [], ...bindingCandidateAgents(b).filter((n) => live.has(n))];
     agents.set(String(b.principal), uniqueStrings(names).sort());
   }
-  const devices = await sql`select id, name, last_seen, revoked_at from memory.device order by revoked_at nulls first, name`;
+  const devices = await sql`select id, name, last_seen, revoked_at from memory.device where bound_agent_name is null order by revoked_at nulls first, name`;
   const apps = await connectedApps(owner);
   const known = new Map<string, Row>();
   for (const d of devices) {
@@ -325,8 +332,9 @@ export async function handle(req: Request, path: string, owner: string, read: ()
     return null;
   }
   const on = /^groups\/([^/]+)\/(accept|members|delete)$/.exec(route);
+  const noteAsk = /^note-asks\/([^/]+)\/(approve|reject)$/.exec(route);
   const asked = /^requests\/([^/]+)\/(approve|reject|revoke)$/.exec(route), join = /^join-requests\/([^/]+)\/(approve|reject)$/.exec(route);
-  if (req.method !== "POST" || !(on || asked || join || ["apply", "principals", "in-chat-yes"].includes(route))) return null;
+  if (req.method !== "POST" || !(on || asked || join || noteAsk || ["apply", "principals", "in-chat-yes"].includes(route))) return null;
   const body = await read();
   if (!body) return Response.json({ error: "Body must be a JSON object." }, { status: 400 });
   try {
@@ -334,6 +342,7 @@ export async function handle(req: Request, path: string, owner: string, read: ()
     const out = await sql.begin(async (tx): Promise<Body> =>
       asked ? await asks.answerRequest(tx, asked[1], asked[2] as "approve" | "reject" | "revoke", body, people)
         : join ? await asks.answerJoin(tx, join[1], join[2] as "approve" | "reject", body, people)
+        : noteAsk ? await noteAsks.answerNoteAsk(tx, noteAsk[1], noteAsk[2] as "approve" | "reject", body, OWNER, apply, accept)
         : route === "in-chat-yes" ? await asks.setChat(tx, body)
         : on ? await { accept, members, delete: remove }[on[2] as "accept" | "members" | "delete"](tx, on[1], body)
         : route === "apply" ? await apply(tx, body) : await setPrincipal(tx, body)

@@ -1264,7 +1264,7 @@ test('a group confirmed before the migration waits for the owner once, and a rer
 test('what an agent is told to put to the person says where they answer', { skip: SKIP }, async () => {
   const w = world('where'), a = await w.agent('au')
   const asked = ok(await a.send('remember', note(`Ask ${nonce()}`, { readers: 'ask', audience: 'evals' })))
-  assert.match(asked, /Only they can confirm it and open entry \S+ to it, signed in to their own Clyde account at https:\/\/heyclyde\.me\/access\n/)
+  assert.match(asked, /Entry \S+ waits for their answer in Orca, on the Approvals tab of Clyde's wall, and signed in at https:\/\/heyclyde\.me\/access\. [\s\S]*Only they can confirm it, and that opens entry \S+ to the group/)
   const proposed = ok(await a.send('access_group', { action: 'propose', name: 'evals', members: [`principal:${a.device}`], reason: 'Why.' }))
   assert.match(proposed, /signed in to their own Clyde account at https:\/\/heyclyde\.me\/access$/)
 })

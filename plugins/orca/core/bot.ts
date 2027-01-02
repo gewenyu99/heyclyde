@@ -562,6 +562,7 @@ async function runCli(): Promise<void> {
       } else if (parsed.action === "setup") {
         const res = await setupEngineerBot(deps, parsed.bot, parsed.opts);
         console.log(parsed.json ? JSON.stringify(res, null, 2) : res.text);
+        if (res.registerError) process.exitCode = 1;
       } else if (parsed.action === "hand") {
         const res = await handQuestToBot(deps, parsed.quest, parsed.bot, parsed.opts);
         console.log(parsed.json ? JSON.stringify(res, null, 2) : res.reason);

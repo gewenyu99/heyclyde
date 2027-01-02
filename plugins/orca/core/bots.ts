@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { type Orca, type Reply, RUNTIME } from "./cli.ts";
 import type { Clyde } from "./clyde.ts";
 import { type HandoverRecord, type Home, type ManagedBot, writeWhole } from "./home.ts";
-import { connectBotClyde, hasLocalClydeConfig } from "./mcp-bridge.ts";
+import { ANSWER_FLAGS, ensureOwnToken, OPTIONAL_ANSWER_FLAGS, parseAnswers, questionsFor, registerOwn, type SetupAnswers } from "./bot-token.ts";
+import { clydeConfigDir, connectBotClyde, detectBotSlot, hasLocalClydeConfig, readClydeConfig } from "./mcp-bridge.ts";
 import { readBoard, readChats } from "./start.ts";
 import { launchOf, type Quest, repoIn, stampOf } from "./wall.ts";
 
@@ -67,6 +68,7 @@ export type BotsData = {
   bots: BotSummary[];
   boardError?: string;
   agentsWarning?: string;
+  setupDue?: string[];
 };
 
 type RawBot = { id: string; name: string; agent: string; paused?: boolean; model?: string; effort?: string };
@@ -495,7 +497,9 @@ export async function readBots(deps: { clyde: Clyde; orca: Orca; home: Home; now
     };
   }));
 
+  const setupDue = rawBots.filter((b) => state.setupDue?.includes(b.id)).map((b) => b.name);
   return {
+    ...(setupDue.length ? { setupDue } : {}),
     readAt: now.toISOString(),
     rule: { ...OVERLOAD_RULE },
     bots,
@@ -570,6 +574,7 @@ export function formatBotsText(data: BotsData): string {
   if (data.boardError) lines.push(`Board warning: ${data.boardError}`);
   if (data.agentsWarning) lines.push(`Agent warning: ${data.agentsWarning}`);
   lines.push(`Overload rule: ${data.rule.notStartedCount}+ items not started, or oldest not started >= ${data.rule.notStartedMinutes}m (suggests only).`);
+  if (data.setupDue?.length) lines.push(`Setup questions not answered yet: ${data.setupDue.join(", ")}. Run ./desk bots setup '<bot>' --repo <owner/repo> to see them.`);
   if (!data.bots.length) {
     lines.push("No bots found.");
     return lines.join("\n");
@@ -611,7 +616,7 @@ export function formatBotsText(data: BotsData): string {
 
 const TEMPLATE_PATH = join(dirname(fileURLToPath(import.meta.url)), "../bot/ENGINEER-SOUL.md");
 
-export type SetupOptions = { repo: string; role?: string; agent?: string; model?: string; effort?: string; limits?: string; ask?: string };
+export type SetupOptions = { repo: string; role?: string; agent?: string; model?: string; effort?: string; limits?: string; ask?: string; answers?: SetupAnswers };
 
 /** True only when SOUL.md is empty or matches Orca's untouched default card starter. */
 export function isOrcaStarterSoul(text: string): boolean {
@@ -679,7 +684,7 @@ function coordinatorIdentity(home: Home, bots: RawBot[]): { id?: string; name: s
 
 /** Configures an existing engineer bot created by the owner: sets optional model, writes generic SOUL.md safely with backup, and checks Clyde MCP. */
 export async function setupEngineerBot(
-  deps: { orca: Orca; home: Home; now?: () => Date },
+  deps: { orca: Orca; home: Home; now?: () => Date; web?: typeof fetch },
   name: string,
   opts: SetupOptions,
   root = join(homedir(), ".orca/bots"),
@@ -693,6 +698,8 @@ export async function setupEngineerBot(
   connectError?: string;
   clydeTool?: string;
   clydeSlot?: string;
+  clydeName?: string;
+  registerError?: string;
   text: string;
 }> {
   const repo = repoIn(opts.repo);
@@ -813,6 +820,23 @@ export async function setupEngineerBot(
     clydeLine = `Clyde connection: NOT READY. ${clydeAccess.detail}`;
   }
 
+  let clydeName: string | undefined, registerError: string | undefined, answersLine = questionsFor(bot.name, repo);
+  if (opts.answers) {
+    const answers = opts.answers, configDir = clydeConfigDir();
+    try {
+      const { url, token } = readClydeConfig(configDir), server = { mcp: url, computerToken: token };
+      const own = await ensureOwnToken(server, configDir, detectBotSlot(folder, root), bot.name, answers.name, deps.web);
+      const description = (opts.role || `Engineer for ${repo}`).trim();
+      const said = await registerOwn(server, own, { description, repo }, answers, deps.web);
+      clydeName = own.name;
+      answersLine = `Clyde setup: ${own.name} has ${own.made ? "a new" : "its own"} token, kept in this computer's Clyde settings.\n${said}`;
+      deps.home.change((s) => void (s.setupDue = (s.setupDue ?? []).filter((id) => id !== bot.id)));
+    } catch (e) {
+      registerError = e instanceof Error ? e.message : String(e);
+      answersLine = `Clyde setup: NOT SAVED (${registerError}). Run the same command again once that is fixed.`;
+    }
+  }
+
   let avatarUploaded = false;
   try {
     avatarUploaded = /^upload:/.test(JSON.parse(readFileSync(join(folder, "bot.json"), "utf8")).avatar ?? "");
@@ -822,7 +846,7 @@ export async function setupEngineerBot(
     ? ""
     : `Picture: open ${bot.name} → Bot settings, click its picture, press Upload, and pick an icon from ${iconsDir} (${ENGINEER_ICONS.join(", ")}).`;
 
-  const text = [`${bot.name} set up for ${repo}. ${soulNote}`, clydeLine, avatarLine].filter(Boolean).join("\n");
+  const text = [`${bot.name} set up for ${repo}. ${soulNote}`, clydeLine, answersLine, avatarLine].filter(Boolean).join("\n");
   return {
     ok: true,
     bot: bot.name,
@@ -833,6 +857,8 @@ export async function setupEngineerBot(
     ...(connectError ? { connectError } : {}),
     ...(ownTool ? { clydeTool: ownTool } : {}),
     ...(ownTool && wiredSlot ? { clydeSlot: wiredSlot } : {}),
+    ...(clydeName ? { clydeName } : {}),
+    ...(registerError ? { registerError } : {}),
     text,
   };
 }
@@ -1298,8 +1324,9 @@ export function parseBotsCli(args: string[]): BotsCliParsed {
   };
 
   if (sub === "setup") {
-    const { flags, pos } = takeFlags(rest.slice(1), new Set(["--repo", "--role", "--agent", "--model", "--effort", "--limits", "--ask"]), new Set());
-    if (pos.length !== 1) throw new Error("Use: desk bots setup <bot> --repo <owner/repo> [--role ...] [--agent ...] [--model ...] [--effort ...] [--limits ...] [--ask ...]");
+    const { flags, pos } = takeFlags(rest.slice(1), new Set(["--repo", "--role", "--agent", "--model", "--effort", "--limits", "--ask", ...ANSWER_FLAGS, ...OPTIONAL_ANSWER_FLAGS]), new Set());
+    if (pos.length !== 1) throw new Error("Use: desk bots setup <bot> --repo <owner/repo> [--role ...] [--agent ...] [--model ...] [--effort ...] [--limits ...] [--ask ...] [--context ... --auto-wake yes|no --groups <names|none> --authority ...] [--wake-on ...] [--strict-projects yes|no] [--clyde-name ...]");
+    const answers = parseAnswers(flags);
     if (typeof flags["--repo"] !== "string") throw new Error("Pass --repo <owner/repo>.");
     return {
       action: "setup",
@@ -1313,6 +1340,7 @@ export function parseBotsCli(args: string[]): BotsCliParsed {
         ...(typeof flags["--effort"] === "string" ? { effort: flags["--effort"] } : {}),
         ...(typeof flags["--limits"] === "string" ? { limits: flags["--limits"] } : {}),
         ...(typeof flags["--ask"] === "string" ? { ask: flags["--ask"] } : {}),
+        ...(answers ? { answers } : {}),
       },
     };
   }

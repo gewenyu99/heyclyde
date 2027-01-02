@@ -8,7 +8,7 @@
 // An answer has to name something the page was shown, in the version it was shown, and the server compares that version again before it
 // changes anything. What can't be undone also needs the second press.
 import { agentNames } from "./names.ts";
-import type { AccessAnswer, ApprovalsData, PendingAsk, PendingGroup, PendingJoin, PendingRequest } from "./views.ts";
+import type { AccessAnswer, ApprovalsData, PendingAsk, PendingGroup, PendingJoin, PendingNote, PendingRequest } from "./views.ts";
 
 /** Fixed, and never read from a setting. */
 const SITE = "https://heyclyde.me";
@@ -24,7 +24,8 @@ const WORDS = 500;
 
 type Row = Record<string, any>;
 type Session = { access: string; refresh: string; until: number; email: string };
-export type OwnerAnswer = { id: string; version: string; yes: boolean; /** The second press, for what can't be undone. */ sure?: boolean };
+export type OwnerAnswer = { id: string; version: string; yes: boolean; /** The second press, for what can't be undone. */ sure?: boolean; group?: string };
+export const EVERYONE = "*";
 export type Owner = {
   send: (email: unknown) => Promise<void>; enter: (words: unknown) => Promise<void>; out: () => Promise<void>;
   read: () => Promise<ApprovalsData>; answer: (a: OwnerAnswer) => Promise<{ ok: boolean; said: string }>;
@@ -46,9 +47,9 @@ class Lost extends Error {}
 const SIGN_IN = "Your sign-in ended. Sign in again.";
 /** The switch for answering in the chat, as one more thing the page was shown. */
 export const CHAT = "in-chat-yes";
-const NOTHING: Omit<ApprovalsData, "email" | "sent"> = { groups: [], requests: [], more: 0, asks: [], joins: [], log: [], chat: null };
-type Kind = "group" | "join" | "ask" | "log" | "chat" | "forget" | "redact";
-type Shown = Map<string, { version: string; kind: Kind; name: string; can: boolean; /** Whose agents a yes let in. */ place?: string; /** The group as it was shown, for one to join. */ epoch?: number; /** A yes that is open, in the log. */ open?: boolean }>;
+const NOTHING: Omit<ApprovalsData, "email" | "sent"> = { groups: [], requests: [], more: 0, asks: [], joins: [], notes: [], log: [], chat: null };
+type Kind = "note" | "group" | "join" | "ask" | "log" | "chat" | "forget" | "redact";
+type Shown = Map<string, { version: string; kind: Kind; name: string; can: boolean; /** Whose agents a yes let in. */ place?: string; /** The group as it was shown, for one to join. */ epoch?: number; /** A yes that is open, in the log. */ open?: boolean; groups?: string[] }>;
 
 /** The one-time words in a sign-in link, or null when it's none of Clyde's. */
 export function linkOf(words: string): { type: string; token_hash: string } | null {
@@ -130,7 +131,7 @@ export function connectOwner(web: typeof fetch = fetch): Owner {
     const who = session;
     const [access, { principals = [] }, { requests = [] }] = await Promise.all([mine("/me/access/groups"), mine("/me/access/principals"), mine("/me/cleanup")]) as [Row, { principals?: Row[] }, { requests?: Row[] }];
     // A server from before agents could ask leaves the last four out.
-    const groups = (access.groups ?? []) as Row[], asked_ = (access.access_requests ?? []) as Row[], joined = (access.join_requests ?? []) as Row[], answered = (access.access_log ?? []) as Row[];
+    const groups = (access.groups ?? []) as Row[], asked_ = (access.access_requests ?? []) as Row[], joined = (access.join_requests ?? []) as Row[], noted = (access.note_asks ?? []) as Row[], answered = (access.access_log ?? []) as Row[];
     const now: Shown = new Map();
     const place = (principal: string) => {
       const p = principals.find((x) => x.principal === principal);
@@ -156,6 +157,7 @@ export function connectOwner(web: typeof fetch = fetch): Owner {
       return s === "owner" ? "you" : agentNames([s.slice(i + 1)]).text() + (i > 0 ? ` on ${place(s.slice(0, i))}` : "");
     };
 
+    const agentOf = (r: Row) => text(agentNames([r.agent || "someone"]).text()).replace(/^./, (c) => c.toUpperCase());
     const asked = groups.filter((g) => g.decided_by !== "human" && !g.deleted_at), waitingGroups: PendingGroup[] = asked.slice(0, LISTED).map((g) => {
       const members = (g.members ?? []) as string[], works = (m: string) => /^(principal|device|role):/.test(m), old = members.filter((m) => !works(m));
       const version = `epoch:${Number(g.revocation_epoch)}`, all = members.filter(works), hidden = Math.max(0, all.length - MEMBERS), can = all.length > 0 && !old.length && !hidden;
@@ -165,10 +167,17 @@ export function connectOwner(web: typeof fetch = fetch): Owner {
         by: text(agentNames([g.created_by || "someone"]).text() + (g.created_principal ? ` on ${place(String(g.created_principal))}` : "")),
         members: all.slice(0, MEMBERS).map((m) => { const d = member(m); return { text: text(d.text), note: text(d.note) }; }),
         dropped: text(agentNames(old.map((m) => m.replace(/^agent:/, ""))).text(8)), hidden, canApprove: can,
+        opens: noted.filter((n) => n.group_id === g.id && !n.group_confirmed).map((n) => text(n.title || "A note that is gone", 200)),
       };
     });
+    const confirmed = groups.filter((g) => g.decided_by === "human" && !g.deleted_at).map((g) => text(g.name)), loose = noted.filter((n) => !n.group_id || n.group_confirmed);
+    const notes: PendingNote[] = loose.slice(0, LISTED).map((n) => {
+      const version = `version:${Number(n.version)}`, title = text(n.title || "A note that is gone", 200);
+      now.set(String(n.id), { version, kind: "note", name: title, can: true, groups: confirmed });
+      return { id: String(n.id), version, quest: n.kind === "quest", title, about: text(n.audience, 80), agent: agentOf(n), place: text(place(String(n.principal))), at: text(n.created_at, 40), groups: confirmed };
+    });
 
-    const agentOf = (r: Row) => text(agentNames([r.agent || "someone"]).text()).replace(/^./, (c) => c.toUpperCase()), titles = (r: Row) => ((r.notes ?? []) as Row[]).map((n) => text(n.title || "A note that is gone", 200));
+    const titles = (r: Row) => ((r.notes ?? []) as Row[]).map((n) => text(n.title || "A note that is gone", 200));
     const asks: PendingAsk[] = asked_.slice(0, LISTED).map((r) => {
       const version = `version:${Number(r.version)}`, agent = agentOf(r), can = r.connected === true && titles(r).length > 0;
       now.set(String(r.id), { version, kind: "ask", name: agent, can });
@@ -231,7 +240,7 @@ export function connectOwner(web: typeof fetch = fetch): Owner {
     // Read as someone who signed out meanwhile.
     if (!session || session.email !== who.email) return { email: null, sent: sentTo, ...NOTHING };
     shown = now;
-    return { email: session.email, sent: "", groups: waitingGroups, requests: waitingRequests, more: asked.length + open.length + asked_.length + joined.length - waitingGroups.length - listed.length - asks.length - joins.length, asks, joins, log, chat };
+    return { email: session.email, sent: "", groups: waitingGroups, requests: waitingRequests, more: asked.length + open.length + asked_.length + joined.length + loose.length + Number(access.more_note_asks ?? 0) - notes.length - waitingGroups.length - listed.length - asks.length - joins.length, asks, joins, notes, log, chat };
   }
 
   return {
@@ -258,18 +267,22 @@ export function connectOwner(web: typeof fetch = fetch): Owner {
       end(), sentTo = "";
       if (was) await call("/auth/v1/logout?scope=local", { method: "POST", as: was.access }).catch(() => {});
     },
-    async answer({ id, version, yes, sure }) {
+    async answer({ id, version, yes, sure, group }) {
       const it = shown.get(String(id));
       if (!session) throw new Error(SIGN_IN);
       if (!it || it.version !== version) return { ok: false, said: "This changed since it was drawn. Check it again, then decide." };
       if (it.kind === "log" && yes === it.open) throw new Error(it.open ? "This is open already." : "This isn't open.");
       if (yes && !it.can) throw new Error("This can't be approved as it is.");
+      const named = group !== undefined && Boolean(it.groups?.includes(group));
+      if (it.kind === "note" && yes && group !== EVERYONE && !named) throw new Error("Choose who may read this first.");
       // Rejecting a group and erasing notes can't be taken back.
       if ((it.kind === "redact" ? yes : it.kind === "group" && !yes) && sure !== true) throw new Error("This can't be undone, so it takes a second press.");
       const at = encodeURIComponent(String(id));
       const reason = "Answered in Orca", expected_version = Number(/^version:(\d+)/.exec(version)?.[1]);
       const [path, body, done] = it.kind === "ask" ? [`/me/access/requests/${at}/${yes ? "approve" : "reject"}`, { expected_version, reason }, yes ? `Opened. ${it.name} can go on, and you can take it back below.` : `Said no to ${it.name}. It won't be asked again for these notes.`]
         : it.kind === "log" ? [`/me/access/requests/${at}/${yes ? "approve" : "revoke"}`, { expected_version, reason }, yes ? "Opened." : "Taken back. The notes are locked again."]
+        : it.kind === "note" ? [`/me/access/note-asks/${at}/${yes ? "approve" : "reject"}`, { expected_version, ...(!yes ? {} : group === EVERYONE ? { readers: "open" } : { group }), reason },
+          !yes ? "Kept locked. Only the agent that wrote it reads it." : group === EVERYONE ? "Opened to all your agents." : `Opened to ${group}. Later notes on this topic go there too.`]
         // Its own no: the group itself stays as it is.
         : it.kind === "join" ? [`/me/access/join-requests/${at}/${yes ? "approve" : "reject"}`, { expected_version, ...(yes ? { expected_epoch: it.epoch } : {}), reason }, yes ? `Added to ${it.name}.` : `Said no. ${it.name} stays as it is.`]
         : it.kind === "chat" ? ["/me/access/in-chat-yes", { enabled: yes }, yes ? "Chats can ask you now. Every question and every yes there shows up below." : "Turned off. Agents hear nothing about locked notes, and only a signed-in yes counts."]

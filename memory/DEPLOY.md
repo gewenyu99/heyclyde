@@ -355,6 +355,30 @@ With the admin token, `/export` carries every row of every table, for a restore 
 
 Each step of an export is at most 2,000 rows and about 2 MiB of JSON, or 4 MiB of files (one bigger file goes alone). On a local 1 GB database the slowest took 0.2 seconds.
 
+### Go back to the release before bot tokens
+
+The older function doesn't know that a bot token belongs to one agent. It would take one for a whole computer. So the tokens end first, and nothing may make a new one in between:
+
+1. Run [rollback-bot-tokens.sql](backup/rollback-bot-tokens.sql) as postgres, in the SQL editor of Supabase's dashboard. It ends every bot token, turns `auto_wake` and `can_send_wake` off, and puts a fence on `memory.device` that refuses new bot tokens. `POST /bots/token` answers 503 from then on. Computers' own tokens keep working.
+2. Deploy the older function. Keep `20270101010000_access_ask_and_onboarding.sql` in the tree, and the newer version's line in `SERVER_SURFACE_HASHES`, or the deploy stops.
+3. Run `rollback-bot-tokens.sql` again, then check that this is 0:
+
+```sql
+select count(*) from memory.device where bound_agent_name is not null and revoked_at is null;
+```
+
+To go forward again, deploy the newer function first, then lift the fence by hand. `supabase db push` has the migration down as applied, so it doesn't run it again:
+
+```sql
+begin;
+set local lock_timeout = '5s';
+drop trigger if exists bot_tokens_rollback_fence on memory.device;
+drop function if exists memory.block_bot_tokens_rollback();
+commit;
+```
+
+The ended tokens stay ended. Each bot gets a new one from `./desk bots setup`, or `POST /bots/token`. An owner's no to `can_send_wake` is kept all along.
+
 ## Pro plan
 
 Wen keeps the org on Pro ($25 a month, decided 2026-11-02).

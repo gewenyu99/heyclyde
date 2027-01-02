@@ -56,14 +56,18 @@ export async function handOver(db: Sql, giver: Giver, to: Recipient, item: Hande
   }
   await holdVersion(db, item);
   await lockPrincipal(db, String(principal));
-  const [had] = await db`select bool_or(state = 'yes') as open, bool_or(state = 'taken_back') as closed from memory.access_request
-    where owner_id = memory.owner_default() and decision_source = 'handoff' and credential = ${credential} and agent_name = ${name}
-      and entry_ids @> ${target}::text::jsonb`;
+  const [had] = await db`with past as (select state, agent_name, decision_source, decided_at, closed_at, updated_at, state = 'yes' and closed_at is null and granted ? ${item.id} as opens
+      from memory.access_request where owner_id = memory.owner_default() and credential = ${credential} and entry_ids @> ${target}::text::jsonb and state in ('yes', 'taken_back')),
+    ended as (select max(coalesce(closed_at, updated_at)) as at from past where not opens)
+    select coalesce(bool_or(opens and decision_source = 'handoff' and agent_name = ${name}), false) as open,
+      ended.at is not null and not coalesce(bool_or(opens and decision_source <> 'handoff' and decided_at > ended.at), false)
+        and not exists (select 1 from memory.entry_grant g where g.owner_id = memory.owner_default() and g.source = ${credential} and g.entry_id = ${item.id}) as closed
+    from ended left join past on true group by ended.at`;
   if (had?.open) return;
   const [denied] = await db`select 1 from memory.access_denial where owner_id = memory.owner_default() and credential = ${credential} and entry_id = ${item.id}`;
   if (denied || had?.closed) {
-    throw new Refused(`Nothing was handed over: the person said no to ${name} reading ${item.id}, or took it back. ` + (QUEST_ITEM.test(item.id)
-      ? "Name another registered agent instead." : `Only they can open it again: ask them, signed in at https://heyclyde.me/access, or have ${name} call access_group {action: "request_access", ref, reason} with the ref its own search gives.`));
+    throw new Refused(`Nothing was handed over: the person said no to ${item.id} on ${principal}, where ${name} runs, or took it back. ` + (QUEST_ITEM.test(item.id)
+      ? "Name another registered agent on another computer or app instead." : `Only they can open it again: ask them, signed in at https://heyclyde.me/access, or have ${name} call access_group {action: "request_access", ref, reason} with the ref its own search gives.`));
   }
   await db`select set_config('memory.decided_by', 'handoff', true)`;
   const [made] = await db`insert into memory.access_request (credential, agent_name, entry_ids, reason, state, granted, decided_at, decision_source, handed_by)

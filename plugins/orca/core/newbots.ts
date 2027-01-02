@@ -38,6 +38,7 @@ function botsIn(root: string): Found[] | null {
 export function newBots({ orca, home, root = join(homedir(), ".orca/bots"), runtime = RUNTIME, now = Date.now, log = console.error }:
   { orca: Orca; home: Home; root?: string; runtime?: string; now?: () => number; log?: (...words: unknown[]) => void }): () => Promise<void> {
   const failed = new Map<string, { times: number; next: number }>();
+  const setupDue = (id: string) => home.change((s) => void (s.setupDue = [...new Set([...(s.setupDue ?? []), id])]));
   const note = (ids: string[]) => home.change((s) => void (s.clydeSeen = [...new Set([...(s.clydeSeen ?? []), ...ids])]));
   let looking = false;
 
@@ -57,6 +58,7 @@ export function newBots({ orca, home, root = join(homedir(), ".orca/bots"), runt
         if (bots.some((b) => b.id !== bot.id && b.name.toLowerCase() === bot.name.toLowerCase())) throw new Error("another bot has the same name");
         await connectBotClyde(orca, home, bot.name, runtime, root);
         note([bot.id]);
+        setupDue(bot.id);
         failed.delete(bot.id);
       } catch (e) {
         const times = (before?.times ?? 0) + 1;

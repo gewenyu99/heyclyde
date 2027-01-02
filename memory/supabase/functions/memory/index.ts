@@ -6,6 +6,7 @@ import { ArchiveUnreadable, sweepAllColdArchives, warmArchive } from "./archive.
 import * as cleanup from "./cleanup.ts";
 import { servingArms } from "./allocation.ts";
 import { allowed, authenticate, baseOf, type Principal, SITE, viaProxy } from "./auth.ts";
+import * as bots from "./bots.ts";
 import * as billing from "./billing/index.ts";
 import * as limits from "./billing/limits.ts";
 import { seatState } from "./billing/seats.ts";
@@ -64,33 +65,38 @@ async function jsonObject(req: Request, cap: number) {
 // What a "metadata" computer's hook payloads keep: enough to tie events to sessions and folders, never prompts or output.
 const HOOK_METADATA = ["session_id", "cwd", "hook_event_name", "tool_name", "matcher", "source", "reason"];
 
+const otherAgent = (bound: string) => json({ error: `This token is ${bound}'s own. It can't act as another agent.`, code: "bound_to_agent" }, 403);
+
 async function hooks(req: Request, event: string, url: URL, who: Principal) {
+  const named = url.searchParams.get("agent");
+  if (who.boundAgent && bots.namesAnother(who.boundAgent, named)) return otherAgent(who.boundAgent);
   let payload;
   try {
     payload = await admin.readJson(req, MAX_HOOK_BODY);
   } catch (e) {
     return json({ error: (e as admin.ApiError).error }, (e as admin.ApiError).status ?? 400);
   }
-  const agent = (url.searchParams.get("agent") ?? "").toLowerCase();
+  if (who.boundAgent && ["agent", "agent_name"].some((k) => bots.namesAnother(who.boundAgent!, payload?.[k]))) return otherAgent(who.boundAgent);
+  const agent = (named || who.boundAgent || "").trim().toLowerCase();
   const rawSlot = url.searchParams.get("slot");
   let body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : { body: payload };
   if (who.hooks === "metadata") body = Object.fromEntries(HOOK_METADATA.filter((k) => k in body).map((k) => [k, body[k]]));
   // Past the plan's monthly hook bytes the event is dropped and the hook still answers, so a full log never breaks an agent (R90).
   if (await limits.takeHookBytes(who.entitlement, body)) {
-    await service.hook(event, body, AGENT.test(agent) ? agent : null, who.device ?? who.role, rawSlot);
+    await service.hook(event, body, AGENT.test(agent) ? agent : null, who.device ?? who.role, rawSlot, who.boundAgent);
   }
   // memory-hook prints whatever comes back into the agent's context, so an answer is a decision to make. SessionStart's is the
   // board (R47): unread messages and open quests, in at most 5 lines. A board that fails costs the session nothing.
   if (event === "SessionStart" && AGENT.test(agent)) {
     // Whether this token's app/slot has registered an unambiguous agent (R78 / #129), so clyde-hook.sh gates per bot.
-    const status = await quests.registrationStatus(who.device ?? who.role, agent, rawSlot).catch(() => null);
+    const status = await quests.registrationStatus(who.device ?? who.role, agent, rawSlot, who.boundAgent).catch(() => null);
     const headers: Record<string, string> = { "content-type": "text/plain; charset=utf-8" };
     if (status !== null) {
       headers["x-clyde-registered"] = status.registered ? "1" : "0";
       headers["x-clyde-registered-scope"] = status.scope;
     }
     try {
-      return new Response(await quests.board(who.device ?? who.role, agent, "start", rawSlot), { headers });
+      return new Response(await quests.board(who.device ?? who.role, agent, "start", rawSlot, who.boundAgent), { headers });
     } catch (e) {
       console.error(e);
       return new Response("", { headers });
@@ -109,7 +115,7 @@ async function hooks(req: Request, event: string, url: URL, who: Principal) {
 
 /** What an HTTP caller may read, whatever route it takes: it is no registered agent, so it goes by its credential, under the name
  * its writes carry. The runtime token is the owner's own service and serves every realm. */
-const httpScope = (who: Principal) => unregisteredScope(sql, "http", who.device ?? who.role, null, who.role === "runtime");
+const httpScope = (who: Principal) => who.boundAgent ? bots.botScope(who.device!, who.boundAgent) : unregisteredScope(sql, "http", who.device ?? who.role, null, who.role === "runtime");
 
 /** clyde-flow's write, with the runtime token, up to approved. A device token writes as remember does. */
 async function httpRemember(req: Request, who: Principal) {
@@ -130,8 +136,8 @@ async function httpRemember(req: Request, who: Principal) {
     const write = staged(async (times, running) => {
       where = () => `waiting on ${JSON.stringify(running())}, so far ${JSON.stringify(times())}`;
       const agentScope = await stage("write_scope", () => httpScope(who));
-      return await remember(payload, who.role === "runtime" ? "runtime" : "agent", "agent", who.device ?? who.role,
-        { agent: "http", context: null, session: null, agentScope, full: (tx) => limits.entriesFull(who.entitlement, payload, tx) });
+      return await remember(payload, who.role === "runtime" ? "runtime" : "agent", who.boundAgent ?? "agent", who.device ?? who.role,
+        { agent: who.boundAgent ?? "http", context: null, session: null, agentScope, full: (tx) => limits.entriesFull(who.entitlement, payload, tx) });
     });
     const result = await Promise.race([write, deadline]);
     // The write goes on, and commits with this request's transaction, so a retry of the same entry finds it (R49).
@@ -171,7 +177,7 @@ async function httpRecall(req: Request, who: Principal) {
   await limits.charge(who.entitlement, "recalls_month");
   try {
     // Each scope is its own session, so a run draws one arm and keeps it.
-    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, "http", "packet",
+    return text(await service.recall(`http-${scope || "global"}`, query, task, "http", scope || null, who.device ?? who.role, who.boundAgent ?? "http", "packet",
       await httpScope(who), filter));
   } catch (e) {
     if (e instanceof Refused) return json({ error: e.message }, 400);
@@ -331,8 +337,9 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
   if (m === "POST" && (match = /^\/hooks\/([^/]+)$/.exec(path))) return hooks(req, decodeURIComponent(match[1]), url, who);
   if (m === "GET" && (match = /^\/messages\/([^/]+)$/.exec(path))) {
     // The inbox and the quests posted since this computer's agent last saw the board, in at most 5 lines (R47).
-    const rawSlot = url.searchParams.get("slot");
-    const messages = await quests.board(who.device ?? who.role, decodeURIComponent(match[1]).toLowerCase(), "prompt", rawSlot);
+    const rawSlot = url.searchParams.get("slot"), named = decodeURIComponent(match[1]).toLowerCase();
+    if (who.boundAgent && bots.namesAnother(who.boundAgent, named)) return otherAgent(who.boundAgent);
+    const messages = await quests.board(who.device ?? who.role, named, "prompt", rawSlot, who.boundAgent);
     // A hook that sends no version predates self-update and can't fix itself or print its own line, so it hears it here.
     // One that does send a version prints its own, when its update has failed.
     // clyde-hook.sh copied from the docs before 20261117.1 sends no version and has nothing to update, so it hears nothing.
@@ -342,6 +349,7 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
       : "";
     return text(note ? `${messages}${note}\n` : messages);
   }
+  if (path === "/bots/token" || path === "/bots/tokens") return await bots.handle(req, path, who);
   if (m === "POST" && path === "/entries") return httpRemember(req, who);
   if (m === "GET" && (match = /^\/entries\/([^/]+)$/.exec(path))) {
     const entry = await service.getEntry("http", decodeURIComponent(match[1]), null, await httpScope(who));

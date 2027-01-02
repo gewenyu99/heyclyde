@@ -24,7 +24,8 @@ export type ManagedBot = { id: string; name: string; folder: string; repo?: stri
 export type HandoverRecord = { op: "hand" | "move"; quest: number; target: string; targetId?: string; source?: string; sourceId?: string; itemNumber?: number; itemUid?: string; expectedVersion?: number; at: string; error?: string };
 export type State = { pickup: Pickup; launches: Record<string, Launch>; bot?: Bot; repos?: Picked; bots?: Record<string, ManagedBot>; handovers?: Record<string, HandoverRecord>;
   /** Bots that were here before the desk looked for new ones, or that it gave their own Clyde connection. By id. */
-  clydeSeen?: string[] };
+  clydeSeen?: string[];
+  setupDue?: string[] };
 
 export type Home = ReturnType<typeof openHome>;
 export const homeDir = () => join(process.env.CLYDE_HOME || join(homedir(), ".clyde"), "orca");

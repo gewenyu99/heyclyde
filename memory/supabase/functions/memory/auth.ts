@@ -4,7 +4,7 @@
 // stored, so a database read never yields a token.
 import { blockedOrigin, entitled, forget, geoOf, refusal, refusal451, type Verdict } from "./billing/entitlement.ts";
 import { isWebhook } from "./billing/index.ts";
-import { root, root as sql, secret, setting, wen } from "./db.ts";
+import { root, root as sql, type Row, secret, setting, wen } from "./db.ts";
 import { sha256 } from "./embed.ts";
 import { resourceMetadataUrl } from "./oauth.ts";
 import { reportable } from "./version.ts";
@@ -13,6 +13,7 @@ export type Kind = "open" | "agent" | "admin" | "backup" | "cron" | "owner" | "w
 export type Principal = {
   role: "anyone" | "device" | "runtime" | "admin" | "research" | "backup" | "cron" | "owner";
   device?: string;
+  boundAgent?: string;
   /** For a device: "full" keeps hook payloads, "metadata" keeps only the event, session, folder and tool name. */
   hooks?: string;
   /** For a device: the memory-hook version it last reported (R31), or null for a hook that predates versions. */
@@ -38,7 +39,7 @@ export type Principal = {
 
 /** Which credential a path takes. /healthz and the console's files take none. Any path not named takes none of them
  * and gets 401. */
-export function credentialFor(path: string): Kind | null {
+export function credentialFor(path: string, token = ""): Kind | null {
   if (path === "/billing/usage/report" || path === "/billing/guard" || path === "/billing/lapse") return "cron";
   if (isWebhook(path)) return "webhook";
   if (path === "/billing/checkout" || path === "/billing/thanks" || path === "/seats") return "open";
@@ -50,6 +51,7 @@ export function credentialFor(path: string): Kind | null {
   if (path === "/" || path === "/api/v1" || path.startsWith("/api/v1/")) return "admin";
   if (["/mcp", "/mcp/", "/entries", "/recall"].includes(path)) return "agent";
   if (path === "/blobs/sweep" || path === "/redact/sweep") return "cron";
+  if (path === "/bots/token" || path === "/bots/tokens") return isJwt(token) && !claimsOf(token).client_id ? "owner" : "agent";
   if (["/hooks/", "/messages/", "/entries/", "/blobs/"].some((p) => path.startsWith(p))) return "agent";
   if (path === "/export") return "backup";
   if (path === "/embeddings/sync" || path === "/learn") return "cron";
@@ -144,15 +146,21 @@ async function touchDevice(hash: string, seen: Seen) {
         client_update_failed = case when ${seen.version}::text is null then client_update_failed else ${seen.failed} end,
         hook_seen = hook_seen or ${seen.hook}
       where token_sha256 = ${hash} and revoked_at is null and coalesce(last_seen, created_at) > now() - interval '90 days'
-      returning name, hooks, client_version, client_update_failed, hook_seen, owner_id`;
+      returning name, hooks, client_version, client_update_failed, hook_seen, owner_id, to_jsonb(device) ->> 'bound_agent_name' as bound, computer`;
     return d;
   } catch (e) {
     if ((e as { code?: string }).code !== "42703") throw e;
     const [d] = await sql`update memory.device set last_seen = now()
       where token_sha256 = ${hash} and revoked_at is null and coalesce(last_seen, created_at) > now() - interval '90 days'
-      returning name, hooks`;
+      returning name, hooks, owner_id, to_jsonb(device) ->> 'bound_agent_name' as bound, to_jsonb(device) ->> 'computer' as computer`;
     return d;
   }
+}
+
+async function computerOf(d: Row): Promise<Row | null> {
+  const [home] = await sql`select name, hooks from memory.device where owner_id is not distinct from ${d.owner_id ?? null}::uuid and name = ${d.computer}
+    and bound_agent_name is null and revoked_at is null`;
+  return home ?? null;
 }
 
 async function resolve(kind: Kind, token: string, seen: Seen, req?: Request): Promise<Principal | null> {
@@ -182,6 +190,11 @@ async function resolve(kind: Kind, token: string, seen: Seen, req?: Request): Pr
     // A computer's token lapses after 90 days unused. Rerunning the installer signs it in again.
     // What a hook reports rides on the same write, so every computer's version is on its row.
     const d = await touchDevice(hash, seen);
+    if (d?.bound) {
+      const home = await computerOf(d);
+      return home ? { role: "device", device: home.name, boundAgent: d.bound, hooks: home.hooks, clientVersion: d.client_version, updateFailed: d.client_update_failed,
+        hookSeen: d.hook_seen, ...(d.owner_id ? { owner: d.owner_id } : {}) } : null;
+    }
     return d
       ? { role: "device", device: d.name, hooks: d.hooks, clientVersion: d.client_version, updateFailed: d.client_update_failed, hookSeen: d.hook_seen,
         ...(d.owner_id ? { owner: d.owner_id } : {}) }
@@ -378,7 +391,9 @@ const json = (body: unknown, status: number, headers: Record<string, string> = {
 /** The principal, or the response that refuses it: 401 for a wrong or missing token, 429 while the address is locked
  * out, 503 while the console has no admin token or owner_only keeps this person out. */
 export async function authenticate(req: Request, path: string): Promise<Principal | Response> {
-  const kind = credentialFor(path);
+  const header = req.headers.get("authorization") ?? "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  const kind = credentialFor(path, token);
   // A webhook proves itself with its provider's signature, which billing/webhooks.ts checks.
   if (kind === "open" || kind === "webhook") return { role: "anyone" };
   if (kind === null) return json({ error: "unauthorized" }, 401);
@@ -387,8 +402,6 @@ export async function authenticate(req: Request, path: string): Promise<Principa
   }
   const client = await clientKey(req);
   const wait = await lockedFor(kind, client);
-  const header = req.headers.get("authorization") ?? "";
-  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
   const locked = () =>
     json({ error: `Too many wrong tokens from your address. Try again in ${wait} second${wait === 1 ? "" : "s"}.` },
       429, { "retry-after": String(wait) });

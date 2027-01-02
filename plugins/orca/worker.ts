@@ -397,9 +397,9 @@ export function desk(orca: Pick<OrcaWorkerApi, "storage" | "panels" | "host">, {
       await owner.out();
       return {};
     },
-    async "approvals.answer"({ id, version, yes, sure }: OwnerAnswer) {
+    async "approvals.answer"({ id, version, yes, sure, group }: OwnerAnswer) {
       await installed();
-      const got = await owner.answer({ id, version, yes: yes === true, sure: sure === true });
+      const got = await owner.answer({ id, version, yes: yes === true, sure: sure === true, ...(typeof group === "string" ? { group } : {}) });
       if (got.ok && id === CHAT) chats?.(yes === true);
       return got;
     },

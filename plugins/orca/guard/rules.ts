@@ -75,7 +75,7 @@ const PUSH_ALIAS = /^(gp|gpf!?|gpsup|gpsupf|gpd|gpoat|gpod|gpu|gpv|ggp|ggpush|gg
 const ORCA_READS = /^(status|search|agent-context|file open|agent (list|show|read|wait|installed|models)|worktree (list|show|current|ps)|repo list|skills (list|get|installed)|automations (list|show|runs))\b/;
 
 const BOT_NOTES = /^bot (list|chats|asks|item|work|look-around|new-chat|connectors)\b/;
-const BOT_SETUP_FLAGS = words("--repo --role --agent --model --effort --limits --ask");
+const BOT_SETUP_FLAGS = words("--repo --role --agent --model --effort --limits --ask --context --auto-wake --wake-on --groups --authority --strict-projects --clyde-name");
 const BOT_HAND_FLAGS = words("--note --done-means");
 const BOT_MOVE_FLAGS = words("--note");
 const EVIDENCE_ID_RE = /^[a-z0-9][a-z0-9_-]{3,63}$/i;

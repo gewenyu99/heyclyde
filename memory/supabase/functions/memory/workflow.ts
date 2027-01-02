@@ -1,5 +1,5 @@
 import { asTenant, type Row, type Sql, sql } from "./db.ts";
-import { type AgentScope, andQuestReadersSql } from "./permissions.ts";
+import { agentProjectsOf, type AgentScope, andQuestReadersSql, projectMatches } from "./permissions.ts";
 import { checkpoint, type Progress } from "./quest-record.ts";
 import { reads, type Who } from "./quests.ts";
 import { redactText } from "./redact.ts";
@@ -674,7 +674,7 @@ export async function readObserverAlerts(
     throw new WorkflowAccessError("REALM_ISOLATION_DENIED", `Observer caller realm '${scope?.context ?? "unknown"}' cannot read '${realm}' alerts.`);
   }
   const limit = Math.min(Math.max(Number(input.limit ?? 50), 1), 200);
-  const rows = await db`select a.*, q.readers as q_readers, q.readers_group as q_readers_group, q.posted_by, q.posted_device
+  const rows = await db`select a.*, q.readers as q_readers, q.readers_group as q_readers_group, q.posted_by, q.posted_device, q.project as q_project
     from memory.observer_alert a
     join memory.quest q on q.owner_id = a.owner_id and q.id = a.quest_id
     where a.owner_id = memory.owner_default()
@@ -683,11 +683,14 @@ export async function readObserverAlerts(
         (${realm} in ('personal', 'home') and a.realm in ('personal', 'home'))
         or (${realm} not in ('personal', 'home') and a.realm = ${realm})
       )
+      and (${scope === null}::boolean or a.agent_name = ${scope?.name ?? ""})
       ${andQuestReadersSql(db, "q", scope)}
     order by a.event_seq desc, a.created_at desc
     limit ${limit}`;
+  const mine = agentProjectsOf(scope);
+  const inProject = (r: Row) => !scope?.strictProjects || r.q_project === null || Boolean(scope.handed?.has(`quest:${r.quest_id}`)) || mine.some((p) => projectMatches(p, r.q_project));
   return rows.filter((r) =>
-    canReadWorkflowRow(scope, {
+    inProject(r) && canReadWorkflowRow(scope, {
       quest_id: r.quest_id,
       realm: r.realm,
       readers: r.readers,
@@ -756,6 +759,7 @@ export async function observerPoll(
   const principal = scope?.principal ?? null;
   const anonymous = scope ? Boolean(scope.anonymous || scope.noAuthorMatch || scope.sharedUnregistered) : false;
   const quarantined = scope ? Boolean(scope.quarantined) : false;
+  const strict = Boolean(scope?.strictProjects);
   const limit = Math.min(Math.max(Number(input.limit ?? 50), 1), 200);
 
   const [row] = await db`select memory.observer_poll(
@@ -768,7 +772,9 @@ export async function observerPoll(
     ${anonymous}::boolean,
     ${quarantined}::boolean,
     ${handed}::bigint[],
-    ${scope === null}::boolean
+    ${scope === null}::boolean,
+    ${strict}::boolean,
+    ${agentProjectsOf(scope)}::text[]
   ) as result`;
   return row.result as ObserverPollResult;
 }

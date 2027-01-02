@@ -17,6 +17,7 @@ import { MAX_MEMBERS, parseMembers } from "./core/access.ts";
 import { Refused } from "./core/write-rules.ts";
 import { closeHandoff, lockQuestsOf } from "./handoff.ts";
 import { type Row, type Sql, sql } from "./db.ts";
+import { waitingAsks } from "./note-asks.ts";
 import { askable, asksOn, type Found } from "./locked.ts";
 import { redactText } from "./redact.ts";
 
@@ -136,14 +137,15 @@ const holdNotes = (db: Sql, ids: string[]) => db`select 1 from memory.entry wher
 /** The person's answer to that question, as the app they were asked in passes it on. It comes in on the computer's own connection, so it
  * counts for less than an answer given signed in: only while the person has this turned on, only for the connection that asked, only for one
  * open note, and each yes is written down as given in the chat, shown to the person and can be taken back. */
-export async function answerInChat(who: { principal: string; computer: boolean }, args: Row, people: () => Promise<Credential[]>): Promise<{ yes: boolean; entry: string; title: string; agent: string }> {
+export async function answerInChat(who: { principal: string; computer: boolean; boundAgent?: string }, args: Row, people: () => Promise<Credential[]>): Promise<{ yes: boolean; entry: string; title: string; agent: string }> {
   const no = () => new Answer(403, NOT_HERE, { code: "in_chat_off" });
   const id = s(args.id), decision = s(args.decision);
   if (!who.computer || !await chatIsOn(sql)) throw no();
   if (!UUID.test(id) || (decision !== "yes" && decision !== "no")) throw new Answer(400, "An answer needs id, expected_version and decision, yes or no.");
   const expected = version(args.expected_version, "expected_version");
   await lockPrincipal(sql, who.principal);
-  const [r] = await sql`select * from memory.access_request where owner_id = memory.owner_default() and id = ${id}::uuid and credential = ${selectorOf(who.principal)} for update`;
+  const [r] = await sql`select * from memory.access_request where owner_id = memory.owner_default() and id = ${id}::uuid and credential = ${selectorOf(who.principal)}
+    and (${who.boundAgent ?? null}::text is null or agent_name = ${who.boundAgent ?? null}) for update`;
   if (!r) throw new Answer(404, "No such request.");
   await openRequest(sql, r, expected);
   // Blocking one takes the same lock as this, so what is read here stands until the answer is written.
@@ -249,6 +251,25 @@ async function takeBack(tx: Sql, r: Row, by: By, reason: string | null) {
   for (const id of gone) await audit(tx, by.actor, "entry", id, "ungrant", { request: String(r.id), principal }, null, reason);
   await audit(tx, by.actor, "principal", principal, "access_back", { state: r.state }, { request: String(r.id), notes: gone.length }, reason);
   return after;
+}
+
+const yesesOn = (tx: Sql, ids: string[]) => tx`select id, credential, granted from memory.access_request where owner_id = memory.owner_default() and state = 'yes'
+  and decision_source <> 'handoff' and granted ?| ${ids}::text[] order by id for update`;
+
+export async function lockYesesOn(tx: Sql, ids: string[]): Promise<void> {
+  const held = await tx`select distinct credential from memory.access_request where owner_id = memory.owner_default() and state = 'yes' and granted ?| ${ids}::text[] order by credential`;
+  for (const r of held) await lockPrincipal(tx, String(r.credential).slice("principal:".length));
+  if (held.length) await yesesOn(tx, ids);
+}
+
+export async function closeYesesOn(tx: Sql, by: By, ids: string[], reason: string | null): Promise<void> {
+  for (const r of await yesesOn(tx, ids)) {
+    const left = (r.granted as string[]).filter((id) => !ids.includes(id));
+    if (left.length) await tx`update memory.access_request set granted = ${tx.json(left)} where owner_id = memory.owner_default() and id = ${r.id}`;
+    else await tx`update memory.access_request set state = 'taken_back' where owner_id = memory.owner_default() and id = ${r.id}`;
+    const principal = String(r.credential).slice("principal:".length);
+    await audit(tx, by.actor, "principal", principal, left.length ? "access_less" : "access_back", { state: "yes" }, { request: String(r.id), notes: left.length }, reason);
+  }
 }
 
 /** How many of a request's notes agents on its computer or app can still read: by a grant the person gave another way, a group it is in, or because
@@ -392,7 +413,7 @@ export const cancelJoins = (tx: Sql, group: string) => tx`update memory.access_g
 
 // ---------------------------------------------------------------- what the person sees
 /** Everything asked for, as the person sees it: what waits, the log of what they answered, and whether chats may ask them. */
-export async function forOwner(db: Sql, people: Credential[]): Promise<{ access_requests: Row[]; join_requests: Row[]; access_log: Row[]; in_chat_yes: boolean }> {
+export async function forOwner(db: Sql, people: Credential[]): Promise<{ access_requests: Row[]; join_requests: Row[]; access_log: Row[]; note_asks: Row[]; more_note_asks: number; in_chat_yes: boolean }> {
   const waiting = await db`select * from memory.access_request where owner_id = memory.owner_default() and state = 'waiting' and expires_at > now() order by created_at`;
   // Everything that is open now, however much, since its line is where it is taken back. Then the latest titles that went out to a chat and got
   // no answer, and the latest of what isn't open.
@@ -422,10 +443,12 @@ export async function forOwner(db: Sql, people: Credential[]): Promise<{ access_
     return {
       id: String(r.id), state: late ? "expired" : String(r.state), version: Number(r.version), agent: String(r.agent_name), principal, connected: live(held), reason: String(r.reason),
       notes: entries.map((e) => ({ title: titles.get(e.id) ?? null })), in_chat: r.decision_source === "in_chat_elicit", handed_by: r.handed_by ?? null, title_shown_at: r.title_shown_at ?? null,
-      created_at: r.created_at, expires_at: r.expires_at, decided_at: r.decided_at ?? null, updated_at: r.updated_at,
+      created_at: r.created_at, expires_at: r.expires_at, decided_at: r.decided_at ?? null, closed_at: r.closed_at ?? null, updated_at: r.updated_at,
     };
   };
+  const noted = await waitingAsks(db);
   return {
+    note_asks: noted.asks.map((a) => ({ ...a, connected: live(heldBy(people, selectorOf(a.principal))) })), more_note_asks: noted.more,
     access_requests: waiting.map(view), access_log: past.map(view), in_chat_yes: set?.on === true,
     join_requests: joins.map((r) => ({
       id: String(r.id), version: Number(r.version), group_id: String(r.group_id), group: String(r.name), group_epoch: Number(r.revocation_epoch), agent: String(r.created_by),

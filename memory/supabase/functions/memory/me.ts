@@ -3,6 +3,8 @@
 // spend_limit_cents through rootSql scoped to owner_id (memory_tenant has SELECT-only on entitlement).
 import { encodeBase64 } from "jsr:@std/encoding@1/base64";
 import * as access from "./access-owner.ts";
+import { keepOwnerOff, mintHelp } from "./bots.ts";
+import { parseSetup, WAKE_SENDER } from "./core/onboarding.ts";
 import { entitlementOf, forgetOwners } from "./auth.ts";
 import { OverBudget } from "./budget.ts";
 import { chargeFor, includedCostMicroUsd, METERED_KINDS, PLANNED, SUPABASE_PRO } from "./billing/cost.ts";
@@ -177,7 +179,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
   if (path === "/me/onboarding" && req.method === "GET") {
     const [counts] = await sql`select
       (select count(*)::int from memory.agent) as agents,
-      (select count(*)::int from memory.device where revoked_at is null) as devices,
+      (select count(*)::int from memory.device where revoked_at is null and bound_agent_name is null) as devices,
       (select count(*)::int from memory.entry) as entries,
       (select count(*)::int from memory.retrieval where parent_id is null) as recalls`;
     const [latestAgent] = await sql`select name, surface, harness, created_at
@@ -703,6 +705,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
   if (path === "/me/agents" && req.method === "GET") {
     const rows = await sql`select a.name, a.nickname, a.type, a.harness, a.device_id, d.name as device,
         a.repos, a.projects, a.context, a.surface, a.description, a.computer, a.strict_projects,
+        a.auto_wake, a.can_send_wake, a.wake_sender_owner_off, a.wake_triggers, a.requested_groups, a.authority_mode, a.setup_confirmed_at,
         a.last_seen, a.created_at
       from memory.agent a
       left join memory.device d on d.owner_id = a.owner_id and d.id = a.device_id
@@ -716,7 +719,18 @@ export async function handle(req: Request, path: string, owner: string): Promise
     const body = await readJsonObject(req);
     if (!body) return json({ error: "Body must be a JSON object." }, 400);
 
-    const [existing] = await sql`select * from memory.agent where name = ${key} or lower(nickname) = ${key} limit 1`;
+    const onlyByName = key === WAKE_SENDER || "can_send_wake" in body;
+    const [existing] = await sql`select * from memory.agent where name = ${key} or (not ${onlyByName}::boolean and lower(nickname) = ${key})
+      order by (name = ${key}) desc, name limit 1`;
+    if (!existing && key === WAKE_SENDER && body.can_send_wake === false && Object.keys(body).length === 1) {
+      const [kept] = await sql.begin(async (tx) => {
+        await tx`select set_config('memory.decided_by', 'owner', true)`;
+        const rows = await keepOwnerOff(tx, key);
+        await tx`insert into memory.admin_audit (action, target, before, after) values ('agent.update', ${"agent:" + key}, null, ${tx.json(rows[0])})`;
+        return rows;
+      });
+      return json({ agent: kept });
+    }
     if (!existing) return json({ error: `No agent ${key}.` }, 404);
 
     let nickname: string | null = existing.nickname;
@@ -810,9 +824,22 @@ export async function handle(req: Request, path: string, owner: string): Promise
       description = d;
     }
 
+    if ("can_send_wake" in body && typeof body.can_send_wake !== "boolean") return json({ error: "can_send_wake must be true or false." }, 400);
+    const canSendWake = "can_send_wake" in body ? Boolean(body.can_send_wake) : null;
+    const { answers, errs } = parseSetup(body);
+    if (errs.length) return json({ error: errs.join(" ") }, 400);
+    const needsToken = (answers.autoWake === true && !existing.auto_wake) || (canSendWake === true && !existing.can_send_wake);
+
     try {
       const [updated] = await sql.begin(async (tx) => {
+        if (needsToken && !(await tx`select memory.has_bot_token(memory.owner_default(), ${existing.name}, ${existing.registered_by}) as ok`)[0].ok) return [null];
+        await tx`select set_config('memory.decided_by', 'owner', true)`;
         const rows = await tx`update memory.agent set
+            auto_wake = coalesce(${answers.autoWake ?? null}::boolean, auto_wake),
+            can_send_wake = coalesce(${canSendWake}::boolean, can_send_wake),
+            wake_sender_owner_off = coalesce(not ${canSendWake}::boolean, wake_sender_owner_off),
+            wake_triggers = coalesce(${answers.wakeTriggers ?? null}::text[], wake_triggers),
+            authority_mode = coalesce(${answers.authorityMode ?? null}::text, authority_mode),
             nickname = ${nickname},
             type = ${type},
             agent_type = ${type},
@@ -825,7 +852,8 @@ export async function handle(req: Request, path: string, owner: string): Promise
             surface = ${surface},
             description = ${description}
           where name = ${existing.name}
-          returning name, nickname, type, harness, device_id, repos, projects, context, surface, description, computer, strict_projects, last_seen, created_at`;
+          returning name, nickname, type, harness, device_id, repos, projects, context, surface, description, computer, strict_projects, last_seen, created_at,
+            auto_wake, can_send_wake, wake_sender_owner_off, wake_triggers, requested_groups, authority_mode, setup_confirmed_at`;
         await tx`update memory.mcp_client set
             session_context = ${context},
             session_projects = ${repos}::text[],
@@ -836,6 +864,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
           values ('agent.update', ${"agent:" + existing.name}, ${tx.json(existing)}, ${tx.json(rows[0])})`;
         return rows;
       });
+      if (!updated) return json({ error: mintHelp(String(existing.name)), code: "needs_bot_token" }, 409);
       return json({ agent: updated });
     } catch (e) {
       if ((e as { code?: string }).code === "23505") {
@@ -847,7 +876,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
 
   if (path === "/me/devices" && req.method === "GET") {
     const rows = await sql`select id, name, hooks, client_version, created_at, last_seen, revoked_at
-      from memory.device order by revoked_at nulls first, name`;
+      from memory.device where bound_agent_name is null order by revoked_at nulls first, name`;
     return json({ devices: rows });
   }
 
@@ -1027,6 +1056,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       "quest_transcript_turn", "quest_directive", "quest_side_effect", "quest_event", "observer_cursor", "observer_alert",
       "judge_cache", "upload", "event", "burst", "usage", "admin_audit", "access_group",
       "entry_access_policy", "principal_policy", "access_request", "entry_grant", "access_denial", "grant_audit",
+      "access_note_ask", "access_audience",
     ] as const;
     const enc = new TextEncoder();
     let cancelled = false;

@@ -1,6 +1,6 @@
 // The Approvals view beside the wall: notes agents ask to read, access groups, and what agents asked to forget or erase, answered right here. The worker
 // holds the person's sign-in (core/owner.ts). This page never sees it.
-import type { AccessAnswer, ApprovalsData, PendingAsk, PendingGroup, PendingJoin, PendingRequest } from "../core/views.ts";
+import type { AccessAnswer, ApprovalsData, PendingAsk, PendingGroup, PendingJoin, PendingNote, PendingRequest } from "../core/views.ts";
 import { visible } from "../core/sheet.ts";
 import { ask, clock, day, h } from "./dom.ts";
 
@@ -9,13 +9,14 @@ const READ_MS = 90_000, SEND_MS = 60_000;
 type News = { lead: string; rest: string; at: number; error: string; waiting: number };
 
 const when = (at: string) => (at ? `${day(at)}, ${clock(at)}` : "");
-const count = (d: ApprovalsData | null) => (d ? d.asks.length + d.joins.length + d.groups.length + d.requests.length + d.more : 0);
+const count = (d: ApprovalsData | null) => (d ? d.asks.length + d.joins.length + d.notes.length + d.groups.length + d.requests.length + d.more : 0);
 /** Letters that don't show could make a name or a word look like another. */
 const said = (s: string) => visible(s);
 
 export function approvalsView(root: HTMLElement, active: () => boolean, news: (n: News) => void, tell: (text?: string) => void) {
   let data: ApprovalsData | null = null, at = 0, error = "", reads = 0, busy = "", sure = "", other = false, note = "";
   let email = "", words = "";
+  const chosen = new Map<string, string>();
 
   async function refresh() {
     // An answer on its way ends with a read of its own.
@@ -46,7 +47,7 @@ export function approvalsView(root: HTMLElement, active: () => boolean, news: (n
     draw();
     await refresh();
   }
-  const answer = (id: string, version: string, yes: boolean, twice = false) => act(id, "approvals.answer", { id, version, yes, sure: twice }, ({ ok, said }: { ok: boolean; said: string }) => {
+  const answer = (id: string, version: string, yes: boolean, twice = false, group?: string) => act(id, "approvals.answer", { id, version, yes, sure: twice, ...(group ? { group } : {}) }, ({ ok, said }: { ok: boolean; said: string }) => {
     sure = "";
     if (ok) note = said;
     else tell(said);
@@ -111,6 +112,21 @@ export function approvalsView(root: HTMLElement, active: () => boolean, news: (n
         j.canApprove ? press("Approve", `Approve: add to ${group}`, () => void answer(j.id, j.version, true), "yes-go") : null, press("Reject", `Reject: add to ${group}`, () => void answer(j.id, j.version, false)), h("span", { class: "yes-hint" }, `Asked ${when(j.at)}`)));
   }
 
+  function noteEl(n: PendingNote) {
+    const title = said(n.title), id = `yes-who-${n.id}`, pick = h("select", { id, disabled: Boolean(busy), onchange: () => chosen.set(n.id, pick.value) },
+      h("option", { value: "" }, "Choose a group"), ...n.groups.map((g) => h("option", { value: g }, said(g)))) as HTMLSelectElement;
+    pick.value = n.groups.includes(chosen.get(n.id) ?? "") ? chosen.get(n.id)! : "";
+    return h("article", { class: "yes-card", "data-note": n.id },
+      top(`Who should read this ${n.quest ? "quest" : "note"}?`, "WAITS FOR YOU", ""),
+      notesEl([n.title]), fact("Topic", said(n.about)),
+      h("p", { class: "yes-scope" }, `Only the agent that wrote it reads it now. Pick a group, and later ${said(n.about)} notes go there too.`),
+      n.groups.length ? h("div", { class: "field" }, h("label", { for: id }, "Access group"), pick) : h("p", { class: "yes-hint" }, "There is no approved group yet. The agent can ask for one."),
+      busy === n.id ? h("p", { class: "yes-hint" }, "Sending your answer.") : h("div", { class: "yes-do" },
+        n.groups.length ? press("Let the group read it", `Let the group read: ${title}`, () => pick.value ? void answer(n.id, n.version, true, false, pick.value) : pick.focus(), "yes-go") : null,
+        press("Open to all agents", `Open to all agents: ${title}`, () => void answer(n.id, n.version, true, false, "*")), press("Keep it locked", `Keep locked: ${title}`, () => void answer(n.id, n.version, false)),
+        h("span", { class: "yes-hint" }, `${said(n.agent)} on ${said(n.place)} asked, ${when(n.at)}`)));
+  }
+
   /** Everything the person answered about locked notes. What is open now comes first, each with one press to close it. */
   function logEl(l: AccessAnswer) {
     const name = said(l.agent), what = l.state === "yes" ? `Open to agents on ${said(l.place)}` : l.state === "no" ? `You said no to ${said(l.place)}` : l.state === "taken_back" ? `Taken back from ${said(l.place)}`
@@ -141,6 +157,7 @@ export function approvalsView(root: HTMLElement, active: () => boolean, news: (n
       g.members.length || !g.dropped ? fact("Members", ...(g.members.length ? g.members.map((m) => pill(m.text, m.note)) : ["No one yet"])) : null,
       g.hidden ? h("p", { class: "yes-warn is-bad" }, h("strong", null, `${g.hidden} more ${g.hidden === 1 ? "member isn't" : "members aren't"} shown.`), " You can't approve a group here without seeing everyone in it.") : null,
       g.dropped ? h("p", { class: "yes-hint" }, `These no longer work: ${said(g.dropped)}. Have your agent ask for the group again with computers or apps as its members.`) : null,
+      g.opens.length ? fact("Opens now", notesEl(g.opens)) : null,
       g.why ? fact("Why", said(g.why)) : null,
       fact("Asked by", `${said(g.by)}, ${when(g.at)}`),
       going ? h("p", { class: "yes-hint" }, "Sending your answer.") : h("div", { class: "yes-do" },
@@ -186,7 +203,7 @@ export function approvalsView(root: HTMLElement, active: () => boolean, news: (n
     if (!d.email) root.replaceChildren(signIn(d));
     else root.replaceChildren(
       h("div", { class: "yes-status", role: "status" }, note ? h("p", { class: "yes-done" }, note) : ""),
-      count(d) ? h("div", { class: "yes-grid" }, ...d.asks.map(askEl), ...d.joins.map(joinEl), ...d.groups.map(groupEl), ...d.requests.map(requestEl)) : h("p", { class: "bot-empty" }, "When an agent asks to read a locked note, or to forget or erase notes, you decide it here."),
+      count(d) ? h("div", { class: "yes-grid" }, ...d.asks.map(askEl), ...d.joins.map(joinEl), ...d.groups.map(groupEl), ...d.notes.map(noteEl), ...d.requests.map(requestEl)) : h("p", { class: "bot-empty" }, "When an agent asks to read a locked note, or to forget or erase notes, you decide it here."),
       d.more ? h("p", { class: "yes-hint" }, `${d.more} more wait. They show up as you answer these.`) : "",
       d.log.length ? h("section", { class: "yes-log", "aria-label": "Opened access" }, h("h2", null, "Opened access"), h("ul", null, ...d.log.map(logEl))) : "",
       d.chat === null ? "" : chatEl(d.chat),

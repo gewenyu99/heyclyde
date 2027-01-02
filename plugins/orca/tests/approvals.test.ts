@@ -28,7 +28,7 @@ const yes = (it: { id: string; version: string }, more: object = {}) => ({ id: i
 
 test("nothing is read or answered until the person signs in, and this computer's token is never tried", async () => {
   const d = mount();
-  assert.deepEqual(onlyJson(await d["approvals.read"]()), { email: null, sent: "", groups: [], requests: [], more: 0, asks: [], joins: [], log: [], chat: null });
+  assert.deepEqual(onlyJson(await d["approvals.read"]()), { email: null, sent: "", groups: [], requests: [], more: 0, asks: [], joins: [], notes: [], log: [], chat: null });
   await assert.rejects(d["approvals.answer"](yes({ id: "g1", version: "epoch:1" })), /Sign in again/);
   assert.deepEqual(d.site.calls, [], "signed out, heyclyde.me is asked nothing");
   assert.deepEqual(d.clyde.calls, [], "and Clyde's own tools aren't used instead");
@@ -406,4 +406,23 @@ test("another plugin with Clyde's id in a development folder leaves an installed
   const d = mount({ folder });
   d.orca.plugins.length = 0;
   await assert.rejects(d["approvals.read"](), /development folder/);
+});
+
+const noteAsk = (id: string, more: object = {}) => ({ id, state: "waiting", version: 1, kind: "note", title: "Ferry times", audience: "ferries", group_id: null, group: null, group_epoch: null, group_confirmed: false, agent: "coach", principal: "study-mac", connected: true, created_at: "2026-12-21T14:00:00.000Z", ...more });
+
+test("who should read a saved note: a group, everyone or nobody, and a group that waits says what it opens", async () => {
+  const d = mount();
+  d.site.noteAsks = [noteAsk("n1"), noteAsk("n2", { title: "Ferry prices" }), noteAsk("n3", { kind: "quest", title: "Quest #4: Paint the pier" }), noteAsk("n4", { title: "Answer key", group_id: "g1", group: "study-coach", group_epoch: 1 })];
+  await d.signIn();
+  const got = onlyJson(await d["approvals.read"]()), [one, two, three] = got.notes;
+  assert.deepEqual(got.notes.map((n) => [n.title, n.about, n.agent, n.place, n.quest, n.groups]), [["Ferry times", "ferries", "Coach", "study-mac", false, ["approved"]], ["Ferry prices", "ferries", "Coach", "study-mac", false, ["approved"]], ["Quest #4: Paint the pier", "ferries", "Coach", "study-mac", true, ["approved"]]]);
+  assert.deepEqual(got.groups.map((g) => g.opens), [["Answer key"], []]);
+  assert.equal(got.more, 0);
+  await assert.rejects(d["approvals.answer"](yes(one)), /Choose who may read this first/);
+  await assert.rejects(d["approvals.answer"](yes(one, { group: "study-coach" })), /Choose who may read this first/, "only a group the person approved");
+  assert.equal((await d["approvals.answer"](yes(one, { group: "approved" }))).said, "Opened to approved. Later notes on this topic go there too.");
+  assert.equal((await d["approvals.answer"](yes(two, { group: "*" }))).said, "Opened to all your agents.");
+  assert.match((await d["approvals.answer"]({ id: three.id, version: three.version, yes: false })).said, /^Kept locked/);
+  assert.deepEqual(d.site.calls.filter((c) => c.path.includes("note-asks")).map((c) => [c.path.split("/").slice(-2).join("/"), c.body]), [
+    ["n1/approve", { expected_version: 1, group: "approved", reason: "Answered in Orca" }], ["n2/approve", { expected_version: 1, readers: "open", reason: "Answered in Orca" }], ["n3/reject", { expected_version: 1, reason: "Answered in Orca" }]]);
 });

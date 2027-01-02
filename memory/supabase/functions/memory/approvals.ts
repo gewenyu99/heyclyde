@@ -190,7 +190,7 @@ async function accessCard(v: Viewer & { app: string }, focus: string | null): Pr
   const s = { owner: v.owner, app: v.app };
   return await asTenant(v.owner, async () => {
     const people = await owner.principals(v.owner) as Person[], all = await owner.groups();
-    const { access_requests, join_requests } = await asks.forOwner(sql, people as unknown as Credential[]);
+    const { access_requests, join_requests, note_asks, more_note_asks } = await asks.forOwner(sql, people as unknown as Credential[]);
     const by = (agent: unknown, principal: unknown) => agentNames([agent || "someone"]).text() + (principal ? ` on ${placeOf(people, String(principal))}` : "");
     const requests = [], joins = [], groups = [];
     // How many notes, and not which: the titles are the person's, and this passes through the chat app.
@@ -211,11 +211,12 @@ async function accessCard(v: Viewer & { app: string }, focus: string | null): Pr
     const waiting = all.filter((g) => g.decided_by !== "human").sort((a, b) => Number(b.name === focus) - Number(a.name === focus));
     for (const g of waiting.slice(0, MAX_ROWS)) {
       groups.push({
-        id: g.id, name: g.name, about: g.topic_tags, why: g.reason, created_at: iso(g.created_at), by: by(g.created_by, g.created_principal),
+        id: g.id, name: g.name, about: g.topic_tags, why: g.reason, created_at: iso(g.created_at), by: by(g.created_by, g.created_principal), opens: note_asks.filter((a) => a.group_id === g.id).length,
         members: (g.members as string[]).map((m) => describe(people, m)), reject: await button(s, "access_group_reject", g.id, epoch(g.revocation_epoch)),
       });
     }
-    return { requests, joins, groups, active: all.length - waiting.length, more: access_requests.length + join_requests.length + waiting.length - requests.length - joins.length - groups.length };
+    const loose = note_asks.filter((a) => a.group_id === null || a.group_confirmed).length + more_note_asks;
+    return { requests, joins, groups, unsorted: loose, active: all.length - waiting.length, more: access_requests.length + join_requests.length + waiting.length - requests.length - joins.length - groups.length };
   });
 }
 

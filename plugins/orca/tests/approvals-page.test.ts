@@ -191,3 +191,18 @@ test("nothing above left an error in the browser, under a policy that lets the p
   for (let i = 0; i < 100 && !wall.errors.length; i++) await new Promise((r) => setTimeout(r, 10));
   assert.match(wall.errors.join(), /Content Security Policy/);
 });
+
+test("choosing who reads a saved note, on a wide and a narrow page", { skip }, async () => {
+  const site = fakeSite();
+  site.noteAsks = ["n1", "n2"].map((id, i) => ({ id, state: "waiting", version: 1, kind: "note", title: i ? "Ferry prices" : "Ferry times", audience: "ferries", group_id: null, group: null, group_epoch: null, group_confirmed: false, agent: "coach", principal: "study-mac", connected: true, created_at: "2026-12-21T14:00:00.000Z" }));
+  await open(site), await signIn();
+  assert.match(await words(), /Who should read this note\?[\s\S]*Ferry times[\s\S]*Only the agent that wrote it reads it now/);
+  assert.equal(await wide(), false);
+  await press("Let the group read: Ferry times");
+  assert.equal(site.noteAsks[0].state, "waiting", "nothing is sent until a group is chosen");
+  await wall.js(`(() => { const s = document.getElementById('yes-who-n1'); s.value = 'approved'; s.dispatchEvent(new Event('change')); })()`);
+  await press("Let the group read: Ferry times");
+  assert.deepEqual(site.sent("/me/access/note-asks/n1/approve").map((c) => c.body.group), ["approved"]);
+  await press("Keep locked: Ferry prices");
+  assert.equal(site.noteAsks[1].state, "kept");
+});

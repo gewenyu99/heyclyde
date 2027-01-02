@@ -25,6 +25,7 @@ export function fakeSite() {
     ] as any[],
     joins: [{ id: "j1", state: "pending", version: 1, group_id: "g3", group: "approved", group_epoch: 1, agent: "coach", principal: "study-mac", reason: "To help with the exam.", created_at: "2026-12-21T13:00:00.000Z",
       members: [{ selector: "principal:study-mac", already_in: true, connected: true }, { selector: "principal:oauth:abcdef1234", already_in: false, connected: true }] }] as any[],
+    noteAsks: [] as any[],
     inChat: false,
     /** As a server from before agents could ask. */
     old: false,
@@ -47,7 +48,7 @@ export function fakeSite() {
     if (path === "/auth/v1/token") return site.refresh.delete(body.refresh_token) ? [200, tokens()] : [400, { msg: "Invalid Refresh Token" }];
     if (path === "/auth/v1/logout") return [200, {}];
     if (!site.access.has(auth.replace("Bearer ", ""))) return [401, { error: "Unauthorized" }];
-    if (path === "/me/access/groups") return [200, { groups: site.groups.filter((g) => !g.deleted_at), ...(site.old ? {} : { access_requests: site.asks.filter((a) => a.state === "waiting"), access_log: [...site.asks.filter((a) => a.state !== "waiting"), ...site.asks.filter((a) => a.state === "waiting" && a.title_shown_at)], join_requests: site.joins.filter((j) => j.state === "pending"), in_chat_yes: site.inChat }) }];
+    if (path === "/me/access/groups") return [200, { groups: site.groups.filter((g) => !g.deleted_at), ...(site.old ? {} : { access_requests: site.asks.filter((a) => a.state === "waiting"), access_log: [...site.asks.filter((a) => a.state !== "waiting"), ...site.asks.filter((a) => a.state === "waiting" && a.title_shown_at)], join_requests: site.joins.filter((j) => j.state === "pending"), in_chat_yes: site.inChat, note_asks: site.noteAsks.filter((n) => n.state === "waiting") }) }];
     if (path === "/me/access/principals") return [200, { principals: site.principals }];
     if (path === "/me/cleanup") return [200, { requests: site.requests.map(({ entries: _, files: __, spans: ___, ...r }) => r) }];
     if (path === "/me/access/in-chat-yes") return [200, { in_chat_yes: (site.inChat = body.enabled) }];
@@ -58,6 +59,14 @@ export function fakeSite() {
       const from = a[1] === "requests" ? { approve: ["waiting", "no"], reject: ["waiting"], revoke: ["yes"] }[a[3] as "approve"] : ["pending"];
       if (it.version !== body.expected_version || !from.includes(it.state) || (a[1] !== "requests" && a[3] === "approve" && body.expected_epoch !== it.group_epoch)) return [409, { error: "This request changed since you looked at it.", code: "policy_conflict" }];
       it.version++, it.state = a[1] === "requests" ? { approve: "yes", reject: "no", revoke: "taken_back" }[a[3] as "approve"] : `${a[3]}ed`.replace("approveed", "approved");
+      return [200, { request: { id: it.id, state: it.state, version: it.version } }];
+    }
+    const n = /^\/me\/access\/note-asks\/([^/]+)\/(approve|reject)$/.exec(path);
+    if (n) {
+      const it = site.noteAsks.find((x) => x.id === n[1]);
+      if (!it) return [404, { error: "No such request." }];
+      if (it.version !== body.expected_version) return [409, { error: "This request changed since you looked at it.", code: "policy_conflict" }];
+      it.version++, it.state = n[2] === "approve" ? "opened" : "kept";
       return [200, { request: { id: it.id, state: it.state, version: it.version } }];
     }
     const g = /^\/me\/access\/groups\/([^/]+)\/(accept|delete)$/.exec(path), r = /^\/me\/cleanup\/([^/]+)(?:\/(confirm|cancel))?$/.exec(path);

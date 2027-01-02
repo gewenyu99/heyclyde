@@ -825,9 +825,12 @@ function accessCard(d) {
   (d.groups || []).forEach(function (g) {
     dk.appendChild(askItem(d, { id: g.id, title: "New group: " + g.name, text: "Paused until you approve. Its agents can't read these notes yet.",
       facts: [fact("Notes", h("span", { text: g.about && g.about.length ? "About " + g.about.join(", ") : "Anything your agents save to this group" })),
+        g.opens ? fact("Opens now", h("span", { text: many(g.opens, "locked note or quest", "locked notes and quests") })) : null,
         fact("Members", g.members.length ? g.members.map(function (m) { return pill(m.text, m.note, m.off); }) : h("span", { text: "No one yet" })), g.why ? fact("Why", h("span", { text: g.why })) : null, askedBy(g)],
       reject: g.reject ? twice("Reject", "Reject " + g.name + "? Notes saved to it stay locked.", "Reject it", function () { press("access", g.reject, { permanent: true }); }, "Reject group " + g.name) : null }));
   });
+  if (d.unsorted) dk.appendChild(h("article", { class: "c-ask is-waiting", "data-unsorted": "" }, h("div", { class: "c-ask__top" }, h("h3", { class: "cl-memory__title", text: many(d.unsorted, "locked item") + (d.unsorted === 1 ? " needs" : " need") + " readers" })),
+    h("p", { class: "c-text", text: "Agents asked who should read what they saved. Choose in Orca's Approvals tab or on heyclyde.me/access." })));
   if (!dk.childNodes.length) dk.appendChild(h("div", { class: "cl-empty" }, h("p", { class: "cl-empty__title", text: "Nothing waits for you." }), h("p", { class: "cl-empty__text", text: "When an agent asks to read locked notes, you hear about it here." })));
   s.appendChild(dk);
   if (d.active) s.appendChild(h("p", { class: "c-say is-muted", text: many(d.active, "active group") + ". See and change " + (d.active === 1 ? "it" : "them") + " on heyclyde.me." }));

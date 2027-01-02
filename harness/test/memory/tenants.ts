@@ -30,7 +30,7 @@ export const OWNED_TABLES = [
   'card_approval_use',
   // Asking for access (20261230010000).
   'access_denial', 'access_group_join_request', 'access_hint', 'access_hint_probe', 'access_request', 'account_access_setting',
-  'quest_transcript_turn', 'quest_directive', 'quest_side_effect', 'quest_event', 'observer_cursor', 'observer_alert',
+  'quest_transcript_turn', 'quest_directive', 'quest_side_effect', 'quest_event', 'observer_cursor', 'observer_alert', 'access_note_ask', 'access_audience',
 ]
 
 /** Owned tables no export carries: what the server works out again from the others, and requests that are still open. */
@@ -121,6 +121,10 @@ begin
     perform set_config('memory.decided_by', 'owner', true);
     insert into memory.access_denial (credential, entry_id) values ('principal:seed-device', 'seed-a');
     insert into memory.account_access_setting (in_chat_yes_enabled) values (false);
+    if to_regclass('memory.access_note_ask') is not null then
+      insert into memory.access_audience (audience, group_id) select 'seed-topic', id from memory.access_group where owner_id = me limit 1;
+      insert into memory.access_note_ask (quest_id, audience, agent_name, principal) values (qid, 'seed-topic', 'seed-agent', 'seed-device');
+    end if;
     perform set_config('memory.decided_by', '', true);
   end if;
   if to_regclass('memory.quest_transcript_turn') is not null then
@@ -143,7 +147,7 @@ end $seed$;`
 /** Owned tables made after the tenancy migration, which R48's backfill never saw. */
 export const AFTER_TENANCY = ['access_group', 'entry_access_policy', 'entry_grant', 'principal_policy', 'grant_audit', 'amnestic_mask', 'cleanup_request',
   'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'forgotten_entry', 'owner_cache_epoch', 'pending_storage_delete', 'redact_job', 'redact_tombstone', 'card_approval_use', 'access_denial', 'access_group_join_request', 'access_hint', 'access_hint_probe', 'access_request', 'account_access_setting',
-  'quest_transcript_turn', 'quest_directive', 'quest_side_effect', 'quest_event', 'observer_cursor', 'observer_alert']
+  'quest_transcript_turn', 'quest_directive', 'quest_side_effect', 'quest_event', 'observer_cursor', 'observer_alert', 'access_note_ask', 'access_audience']
 
 /** A statement that counts each owned table's rows: total, null owners, and the rows of owner a and of owner b. */
 export function countsBy(a = '', b = '', withOwner = true, tables = OWNED_TABLES): string {

@@ -16,6 +16,9 @@ import * as access from "./access.ts";
 import { Answer, type Credential } from "./access-answer.ts";
 import * as asks from "./access-asks.ts";
 import { principals } from "./access-owner.ts";
+import { AGENT_NAME, boundAgent, heldByAnotherBotToken, lockAgentName, mintHelp, newBotScope, RESERVED_AGENT_NAMES } from "./bots.ts";
+import { AUTHORITY_MODES, parseSetup, setupComplete, setupQuestionsText, setupReminder, WAKE_SENDER, WAKE_TRIGGERS } from "./core/onboarding.ts";
+import { carryAsks } from "./note-asks.ts";
 
 import * as approvals from "./approvals.ts";
 import * as deep from "./deep.ts";
@@ -109,7 +112,12 @@ export const TOOLS = [
       "projects: optional list of project slugs or owner/repo names the agent works on.\n" +
       "computer: optional machine name the agent runs on.\n" +
       "type: optional role (coding, exploration, research, review, ops, assistant or other).\n" +
-      "strict_projects: optional boolean. True locks project-scoped reads to the declared projects.",
+      "strict_projects: optional boolean. True locks project-scoped reads to the declared projects.\n\n" +
+      "Setup asks four questions. Ask the person the ones you can't answer, and send the answers here: " + setupQuestionsText() + "\n" +
+      "auto_wake: optional boolean. True lets urgent work start this agent by itself. It needs a bot token of this agent's own, and the reply says how to get one.\n" +
+      `wake_triggers: optional list of what may wake it: ${WAKE_TRIGGERS.join(", ")}.\n` +
+      "requested_groups: optional list of access groups it wants to read. Each waits for the person's approval. An empty list asks for none.\n" +
+      `authority_mode: optional, how much the person lets it do on its own: ${AUTHORITY_MODES.join(", ")}. Clyde records it for the agents and the person to go by, and enforces nothing with it.`,
     inputSchema: {
       type: "object", required: ["name", "context", "surface", "description"],
       properties: {
@@ -122,6 +130,10 @@ export const TOOLS = [
         computer: str("Computer or machine name (1-64 characters)"),
         type: { type: "string", enum: [...AGENT_TYPES], description: "Agent type: coding, exploration, research, review, ops, assistant or other" },
         strict_projects: { type: "boolean", description: "True to strictly limit project-scoped reads to declared projects" },
+        auto_wake: { type: "boolean", description: "Whether urgent work may start this agent by itself. Needs its own bot token" },
+        wake_triggers: { type: "array", items: { type: "string", enum: [...WAKE_TRIGGERS] }, description: "What may wake it" },
+        requested_groups: { type: "array", items: { type: "string" }, description: "Access groups it asks the person to let it read" },
+        authority_mode: { type: "string", enum: [...AUTHORITY_MODES], description: "How much it may do on its own" },
       },
     },
   },
@@ -662,6 +674,7 @@ type Profile = {
   strict_projects: boolean;
 };
 type Call = {
+  bound?: string;
   session: string;
   /** The session id the call named, or null. Without one, no later call can be told to come from the same chat. */
   rawSession: string | null; client: string | null; slot: string; slotInvalid: boolean; agent: Profile | null; sessionRepo: string | null;
@@ -694,8 +707,10 @@ async function callerScope(c: {
   client: string | null;
   sharedUnregistered?: boolean;
   sharedProfiles?: Profile[];
+  bound?: string;
 }): Promise<AgentScope> {
   if (!c.agent) {
+    if (c.bound && !c.sharedUnregistered) return await newBotScope(c.principal, c.bound, c.sessionRepo);
     if (c.sharedUnregistered) return await access.sharedScope(sql, c.principal, c.sharedProfiles ?? []);
     return await access.unregisteredScope(sql, service.agentName(c.client), c.principal, c.sessionRepo);
   }
@@ -715,12 +730,11 @@ async function callerScope(c: {
 /** The one line every reply of an unregistered session ends with, as a content block of its own so the tool's text is never
  * changed. Registration is gentle: nothing is refused for lack of it. */
 export const NUDGE = "memory: you haven't registered yet. Call register_agent {name, context, surface, description} once: " +
-  "context is work, home, hobby, personal or both (plus optional projects, computer, type, strict_projects). memory remembers it for this token and app, and your notes and messages then carry your name.";
+  "context is work, home, hobby, personal or both (plus optional projects, computer, type, strict_projects). memory remembers it for this token and app, and your notes and messages then carry your name. Ask the person what you can't answer: " + setupQuestionsText();
 
-const AGENT_NAME = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const NICKNAME_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const CONTEXTS: string[] = [...AGENT_CONTEXTS];
-const RESERVED = ["claude", "codex", "all", "wen", "memory"];
+const RESERVED = RESERVED_AGENT_NAMES;
 // Control characters, NUL included, would reach a note's source line, and Postgres refuses NUL.
 // deno-lint-ignore no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]+/g;
@@ -728,7 +742,7 @@ const plain = (v: unknown, max: number) => s(v).replace(CONTROL, " ").trim().sli
 
 /** Make or update the agent's profile, and bind this session, and this credential's app (and slot when present), to it.
  * A name belongs to the credential that registered it first: another credential's attempt is refused and changes nothing. */
-async function register({ rawSession, client, slot, slotInvalid, principal, args, onRegistered }: Call) {
+async function register({ rawSession, client, slot, slotInvalid, principal, args, onRegistered, bound, scope }: Call) {
   if (slotInvalid) throw new Refused("Invalid X-Clyde-Slot header.");
   const name = s(args.name).trim().toLowerCase(), context = s(args.context).trim().toLowerCase();
   const surface = plain(args.surface, 40), description = plain(args.description, 500);
@@ -739,6 +753,13 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
     description ? "" : "description is required: what you do for the owner.",
     RESERVED.includes(name) ? `${name} is reserved. Pick a name of your own.` : "",
   ].filter(Boolean);
+
+  if (bound && name && name !== bound) {
+    throw new Refused(`This token is ${bound}'s own, so it can't register or act as ${name}. Register as ${bound}, or connect ${name} with its own bot token.`);
+  }
+  if (args.can_send_wake !== undefined) throw new Refused("Only the person decides who may send wakes, signed in to their own account. Leave can_send_wake out.");
+  const { answers, errs: setupErrs } = parseSetup(args);
+  errs.push(...setupErrs);
 
   const nicknameProvided = args.nickname !== undefined;
   let nickname: string | null = null;
@@ -817,10 +838,17 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
   }
 
   if (errs.length) throw new Refused(errs.join("\n"));
+  if (answers.autoWake && !bound) {
+    throw new Refused(`Nothing was saved: auto_wake needs a bot token, and this is the computer's shared connection. ${mintHelp(name)} To register now, leave auto_wake out or send false.`);
+  }
+  const confirmed = setupComplete(answers), sendsWakes = bound === WAKE_SENDER;
 
   const targetSlot = normalizeSlot(slot);
 
   const { row: agent, persistedForNextSession } = await sql.begin(async (tx) => {
+    await lockAgentName(tx, name);
+    if (await heldByAnotherBotToken(tx, name, principal)) throw new Refused(`${name} has a bot token on another computer. Pick a name of your own.`);
+    if (sendsWakes) await tx`select set_config('memory.decided_by', 'bot_token', true)`;
     if (nickname !== null) {
       const [taken] = await tx`select name, registered_by from memory.agent
         where owner_id = memory.owner_default() and lower(nickname) = ${nickname}`;
@@ -839,8 +867,10 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
     // One statement, so two credentials racing for a new name leave one owner. The where keeps a name with the credential that took it.
     let row;
     try {
-      [row] = await tx`insert into memory.agent (name, nickname, context, surface, description, registered_by, computer, projects, repos, type, agent_type, harness, device_id, strict_projects)
-        values (${name}, ${nickname}, ${context}, ${surface}, ${description}, ${principal}, ${computer}, ${projects}::text[], ${projects}::text[], ${agentType}, ${agentType}, ${harness}, ${deviceId}, ${strictProjects})
+      [row] = await tx`insert into memory.agent (name, nickname, context, surface, description, registered_by, computer, projects, repos, type, agent_type, harness, device_id, strict_projects,
+          auto_wake, wake_triggers, requested_groups, authority_mode, can_send_wake, setup_confirmed_at)
+        values (${name}, ${nickname}, ${context}, ${surface}, ${description}, ${principal}, ${computer}, ${projects}::text[], ${projects}::text[], ${agentType}, ${agentType}, ${harness}, ${deviceId}, ${strictProjects},
+          ${answers.autoWake ?? false}, ${answers.wakeTriggers ?? []}::text[], ${answers.requestedGroups ?? []}::text[], ${answers.authorityMode ?? "standard"}, ${sendsWakes}, ${confirmed ? new Date() : null})
         on conflict (owner_id, name) do update set
           nickname = case when ${nicknameProvided}::boolean then excluded.nickname else memory.agent.nickname end,
           context = excluded.context,
@@ -854,15 +884,24 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
           harness = case when ${harnessProvided}::boolean then excluded.harness else coalesce(excluded.harness, memory.agent.harness) end,
           device_id = coalesce(excluded.device_id, memory.agent.device_id),
           strict_projects = case when ${strictProvided}::boolean then excluded.strict_projects else memory.agent.strict_projects end,
+          auto_wake = case when ${answers.autoWake !== undefined}::boolean then excluded.auto_wake else memory.agent.auto_wake end,
+          wake_triggers = case when ${answers.wakeTriggers !== undefined}::boolean then excluded.wake_triggers else memory.agent.wake_triggers end,
+          requested_groups = case when ${answers.requestedGroups !== undefined}::boolean then excluded.requested_groups else memory.agent.requested_groups end,
+          authority_mode = case when ${answers.authorityMode !== undefined}::boolean then excluded.authority_mode else memory.agent.authority_mode end,
+          can_send_wake = memory.agent.can_send_wake or (excluded.can_send_wake and not memory.agent.wake_sender_owner_off),
+          registered_by = excluded.registered_by,
+          setup_confirmed_at = coalesce(excluded.setup_confirmed_at, memory.agent.setup_confirmed_at),
           last_seen = now()
-          where memory.agent.registered_by is not distinct from excluded.registered_by
-        returning name, nickname, context, surface, computer, projects, repos, type, agent_type, harness, device_id, strict_projects, (xmax = 0) as created`;
+          where memory.agent.registered_by is not distinct from excluded.registered_by or (memory.agent.registered_by is null and memory.agent.wake_sender_owner_off)
+        returning name, nickname, context, surface, computer, projects, repos, type, agent_type, harness, device_id, strict_projects,
+          auto_wake, wake_triggers, requested_groups, authority_mode, setup_confirmed_at, (xmax = 0) as created`;
     } catch (e) {
       if ((e as { code?: string }).code === "23505" && nickname) {
         throw new Refused(`Nickname ${nickname} is already taken. Pick another nickname.`);
       }
       throw e;
     }
+    if (sendsWakes) await tx`select set_config('memory.decided_by', '', true)`;
     if (!row) throw new Refused(`${name} is already registered by another credential. Pick a name of your own.`);
 
     if (rawSession) {
@@ -876,7 +915,7 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
     }
 
     let persistedForNextSession = false;
-    if (client) {
+    if (client && (!bound || targetSlot)) {
       let locked: BindingRow | undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
         await tx`insert into memory.agent_binding (principal, client, agent, agents, registered_session, slots)
@@ -959,7 +998,9 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
   if (savedComputer) scopeParts.push(`computer ${savedComputer}`);
   if (targetSlot) scopeParts.push(`slot ${targetSlot}`);
   const scopeText = scopeParts.length ? `Scope: ${scopeParts.join("; ")}. ` : "";
-  const persistenceText = persistedForNextSession && targetSlot
+  const persistenceText = bound
+    ? "This token is this agent's own, so every session on it starts as this agent."
+    : persistedForNextSession && targetSlot
     ? "memory remembers this for this token, app and slot, so your next session in this slot starts registered."
     : persistedForNextSession
     ? "memory remembers this for this token and app, so your next session starts registered."
@@ -971,26 +1012,45 @@ async function register({ rawSession, client, slot, slotInvalid, principal, args
     ? "This slot is shared by multiple agents, so future sessions in this slot start unregistered until they call register_agent or each bot uses its own slot."
     : "This connection is shared by multiple agents, so future sessions start unregistered until they call register_agent or use a dedicated slot.";
 
-  return `${agent.created ? "Registered" : "Welcome back,"} ${name}: a ${context} agent on ${surface}. ` +
-    `${scopeText}${persistenceText} Your notes and messages carry your name.`;
+  const asked = await askForGroups({ name, principal, quarantined: Boolean(scope?.quarantined) }, answers.requestedGroups ?? [], description);
+  const touched = Object.keys(answers).length > 0;
+  const setupText = touched
+    ? `Setup: auto_wake ${agent.auto_wake ? `on for ${agent.wake_triggers.length ? agent.wake_triggers.join(", ") : "nothing yet, so send wake_triggers"}` : "off"}; authority ${agent.authority_mode}.` : "";
+  const reminder = !agent.setup_confirmed_at && (agent.created || touched) ? setupReminder(answers) : "";
+  return [`${agent.created ? "Registered" : "Welcome back,"} ${name}: a ${context} agent on ${surface}. ` +
+    `${scopeText}${persistenceText} Your notes and messages carry your name.`, setupText, ...asked, reminder].filter(Boolean).join("\n");
+}
+
+async function askForGroups(who: { name: string; principal: string; quarantined: boolean }, groups: string[], description: string): Promise<string[]> {
+  const said: string[] = [];
+  for (const name of groups) {
+    try {
+      said.push(await access.accessGroup(who, { action: "request_join", name, reason: `Setup of ${who.name}: ${description}`.slice(0, 500) },
+        { registered: true, quarantined: who.quarantined, chat: { can: false, ask: () => {} } }));
+    } catch (e) {
+      if (!(e instanceof Refused)) throw e;
+      said.push(`Access group ${name} wasn't asked for: ${e.message}`);
+    }
+  }
+  return said;
 }
 
 /** The name a registered agent writes and posts under, else a non-colliding sentinel on shared connections or its client name. */
-const nameOf = (c: Pick<Call, "agent" | "client" | "sharedUnregistered">) =>
-  c.agent?.name ?? (c.sharedUnregistered ? SHARED_UNREGISTERED_NAME : service.agentName(c.client));
+const nameOf = (c: Pick<Call, "agent" | "client" | "sharedUnregistered" | "bound">) =>
+  c.agent?.name ?? (c.bound && !c.sharedUnregistered ? c.bound : c.sharedUnregistered ? SHARED_UNREGISTERED_NAME : service.agentName(c.client));
 
 /** The mailboxes an agent reads: its own name, and claude or codex when its client is one of those.
  * An unregistered caller on a shared connection reads no other bot's mailbox. */
-function mailboxes(c: Pick<Call, "agent" | "client" | "sharedUnregistered">): string[] {
+function mailboxes(c: Pick<Call, "agent" | "client" | "sharedUnregistered" | "bound">): string[] {
   if (c.sharedUnregistered) return [];
   const own = service.agentName(c.client);
-  return c.agent ? [c.agent.name, ...(own === "claude" || own === "codex" ? [own] : [])] : [own];
+  return c.agent || c.bound ? [nameOf(c), ...(own === "claude" || own === "codex" ? [own] : [])] : [own];
 }
 
 /** The agent a quest tool acts as (R47). */
 /** The desk: the quest board of a signed-in computer, which acts for the person and is no agent. */
 const DESKS = new Set(["clyde-paseo-board", "clyde-orca-desk"]);
-const atDesk = (c: Call) => DESKS.has(c.client ?? "") && !c.agent && c.physicalDevice;
+const atDesk = (c: Call) => DESKS.has(c.client ?? "") && !c.agent && !c.bound && c.physicalDevice;
 
 const questor = (c: Call): quests.Who => ({
   name: nameOf(c), family: c.sharedUnregistered ? SHARED_UNREGISTERED_NAME : service.agentName(c.client), principal: c.principal, session: c.session,
@@ -1079,6 +1139,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
       ...(asked.readers !== undefined ? { readers: asked.readers } : {}),
     });
     await limits.countBlobs(c.entitlement, r.blobs);
+    await carryAsks(sql, Array.isArray(args.supersedes) ? args.supersedes.map(String) : [], r.id);
     return [`Remembered ${r.id}.`,
       ...(r.trimmed ? [`Body trimmed to ${r.trimmed.chars} characters; the full text is in ${r.trimmed.artifact}.`] : []),
       ...(r.similar ? [nearDupLine(r.similar)] : []),
@@ -1201,11 +1262,25 @@ type SessionInfo = {
   ui: boolean;
 };
 
+async function botSession(session: string | null, principal: string, reqSlot: { slot: string; invalid: boolean }, bound: string): Promise<SessionInfo> {
+  const own = await boundAgent(principal, bound);
+  const [row] = session ? await sql`select c.client, c.ui, c.agent, c.session_context, c.session_projects, c.session_computer, c.session_strict_projects, s.repo as session_repo
+    from memory.mcp_client c left join memory.mcp_session s on s.owner_id = c.owner_id and s.id = c.session_id
+    where c.session_id = ${session} and c.principal = ${principal}` : [];
+  const mine = row && (row.agent === null || row.agent === bound) ? row : null;
+  return {
+    found: Boolean(mine), client: mine?.client ?? null, slot: reqSlot.slot, slotInvalid: reqSlot.invalid,
+    agent: own.state === "registered" ? rowToProfile(own.row, mine?.client ?? null, mine?.agent === bound ? mine : undefined) : null,
+    shared: own.state === "taken", sharedProfiles: [], sessionRepo: mine?.session_repo ?? null, ui: mine?.ui === true,
+  };
+}
+
 /** The client name a session gave at initialize, and the agent it is. A session opened under another credential is no one:
  * its id is not a bearer token. Shared connections never guess when unregistered or stateless, and unregistered callers
  * never impersonate a registered agent name or escape bound-app/stateless/malformed-slot ceilings. A call with no session draws no cards
  * because another chat of the same app does. */
-async function sessionOf(session: string | null, principal: string, reqSlot: { slot: string; invalid: boolean }): Promise<SessionInfo> {
+async function sessionOf(session: string | null, principal: string, reqSlot: { slot: string; invalid: boolean }, bound?: string): Promise<SessionInfo> {
+  if (bound) return await botSession(session, principal, reqSlot, bound);
   if (!session) {
     const live = await principalLiveProfiles(principal);
     if (principal.startsWith("oauth:")) {
@@ -1328,9 +1403,9 @@ const storageOrigin = () => {
 };
 
 /** The agent a card's badge names. */
-const badgeOf = (k: { client: string | null; agent: Profile | null; shared?: boolean }): Badge =>
+const badgeOf = (k: { client: string | null; agent: Profile | null; shared?: boolean }, bound?: string): Badge =>
   k.agent ? { name: k.agent.name, context: k.agent.context, surface: k.agent.surface, registered: true }
-    : { name: k.shared ? SHARED_UNREGISTERED_NAME : service.agentName(k.client), context: null, surface: null, registered: false };
+    : { name: k.shared ? SHARED_UNREGISTERED_NAME : bound ?? service.agentName(k.client), context: null, surface: null, registered: false };
 
 /** A result's card data as its _meta, or null. A card that can't be built leaves the text result as it is. */
 async function card(c: Parameters<typeof cardData>[0]): Promise<{ _meta: Record<string, unknown> } | null> {
@@ -1396,7 +1471,7 @@ export async function cardCall(req: Request, who: Principal, owner: string): Pro
   const name = msg?.params?.name, args = msg?.params?.arguments ?? {};
   if (msg?.method !== "tools/call" || !isAppTool(name)) return null;
   const session = req.headers.get("mcp-session-id"), reqSlot = parseSlot(req.headers.get("x-clyde-slot")), principal = who.device ?? who.role;
-  const known = await asTenant(owner, () => sessionOf(session, principal, reqSlot));
+  const known = await asTenant(owner, () => sessionOf(session, principal, reqSlot, who.boundAgent));
   // A client that draws no cards never heard of these, and the usual way tells it so.
   if (session && !known.found || !(known.ui || requestWantsUi(msg.params, req.headers.get("user-agent")))) return null;
   await limits.burst(who.entitlement);
@@ -1405,7 +1480,7 @@ export async function cardCall(req: Request, who: Principal, owner: string): Pro
   const which = args?.card;
   if (which !== "access" && which !== "cleanup") return say("card must be access or cleanup.", true);
   const scope = await asTenant(owner, () => callerScope({
-    agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client, sharedUnregistered: !known.agent && known.shared, sharedProfiles: known.sharedProfiles,
+    agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client, sharedUnregistered: !known.agent && known.shared, sharedProfiles: known.sharedProfiles, bound: who.boundAgent,
   }));
   // Buttons are for a chat that said at initialize that it draws cards, in that chat. Saying so on one request isn't enough.
   const app = known.found && known.ui ? await approvals.appOf(who, owner, known.client) : null, viewer = { owner, app, scope, badge: badgeOf(known) };
@@ -1439,11 +1514,11 @@ function missed(tool: string, args: Record<string, unknown>, text: string): Look
 async function chatAnswer(msg: RpcMessage, who: Principal, known: SessionInfo | null, session: string | null) {
   const principal = who.device ?? who.role;
   try {
-    const a = await asks.answerInChat({ principal, computer: isComputer(who) && Boolean(known?.found) }, msg.params ?? {},
+    const a = await asks.answerInChat({ principal, boundAgent: who.boundAgent, computer: isComputer(who) && Boolean(known?.found) }, msg.params ?? {},
       async () => await principals(who.owner!) as unknown as Credential[]);
     if (!a.yes) return result(msg.id, { content: [{ type: "text", text: "The person said no." }] });
     if (who.owner) forgetGraph(who.owner);
-    const scope = await callerScope({ agent: known!.agent, sessionRepo: known!.sessionRepo, principal, client: known!.client, sharedUnregistered: !known!.agent && known!.shared, sharedProfiles: known!.sharedProfiles });
+    const scope = await callerScope({ agent: known!.agent, sessionRepo: known!.sessionRepo, principal, client: known!.client, sharedUnregistered: !known!.agent && known!.shared, sharedProfiles: known!.sharedProfiles, bound: who.boundAgent });
     // The note was within every other wall of the agent that asked. Another agent on this computer may have others, and searches for itself.
     const note = scope && canReadId(scope, a.entry) ? await service.getEntry(session!, a.entry, { device: principal, agent: scope.name }, scope).catch((e) => {
       if (e instanceof Refused) return null;
@@ -1469,7 +1544,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
       if (who.denied) throw new limits.Limited(who.denied);
       await limits.burst(who.entitlement);
       if (msg.method === "clyde/opened") return result(id, isComputer(who) ? await asks.openedInChat() : { enabled: false, opened: [], shown: [] });
-      return await chatAnswer(msg, who, at.known ??= session ? await sessionOf(session, who.device ?? who.role, reqSlot) : null, session);
+      return await chatAnswer(msg, who, at.known ??= session ? await sessionOf(session, who.device ?? who.role, reqSlot, who.boundAgent) : null, session);
     }
     case "initialize": {
       const asked = msg.params?.protocolVersion;
@@ -1483,7 +1558,10 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
       // or malformed slots never guess. A client that can't use memory yet (R38) connects, but leaves no session behind.
       if (!who.denied) {
         let bound: Profile | null = null;
-        if (client && !reqSlot.invalid) {
+        if (who.boundAgent) {
+          const own = await boundAgent(principal, who.boundAgent);
+          bound = own.state === "registered" ? rowToProfile(own.row, client) : null;
+        } else if (client && !reqSlot.invalid) {
           const { row, profiles } = await bindingLiveProfiles(principal, client);
           const resolved = resolveSlotBinding(row, new Set(profiles.keys()), reqSlot.slot, false);
           bound = resolved.agent ? profiles.get(resolved.agent) ?? null : null;
@@ -1507,7 +1585,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
     case "tools/list":
       // R67: a client renders cards when it said so at initialize, or says so on this request.
       if (requestWantsUi(msg.params, userAgent)) return result(id, { tools: uiTools(TOOLS) });
-      if (!who.denied) at.known ??= await sessionOf(session, who.device ?? who.role, reqSlot);
+      if (!who.denied) at.known ??= await sessionOf(session, who.device ?? who.role, reqSlot, who.boundAgent);
       return result(id, { tools: at.known?.ui ? uiTools(TOOLS) : TOOLS });
     // R67: the cards. Only a client that renders them is told they exist, but reading one is harmless for anyone.
     case "resources/list":
@@ -1566,7 +1644,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
       let nudge: { type: string; text: string }[] = [];
       let cards = false, badge: Badge | null = null, currentScope: AgentScope = null, question: asks.ChatQuestion | null = null;
       try {
-        const known = at.known ?? await sessionOf(session, principal, reqSlot);
+        const known = at.known ?? await sessionOf(session, principal, reqSlot, who.boundAgent);
         at.known = null;
         const sharedUnregistered = !known.agent && known.shared;
         // Registration is gentle: an unregistered session works, and hears this after every reply until it registers.
@@ -1579,7 +1657,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         // One on a quest it may no longer read isn't renewed, so the agents that may get it back.
         // A call with no session has one of its own (sid), so it renews nothing another chat holds, and neither does an unregistered
         // caller on a shared connection.
-        const caller = { agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client, sharedUnregistered, sharedProfiles: known.sharedProfiles };
+        const caller = { agent: known.agent, sessionRepo: known.sessionRepo, principal, client: known.client, sharedUnregistered, sharedProfiles: known.sharedProfiles, bound: who.boundAgent };
         currentScope = await callerScope(caller);
         leaseHolder = nameOf(caller);
         const renew = async () => {
@@ -1591,7 +1669,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
           }
         };
         cards = known.ui || requestWantsUi(msg.params, userAgent);
-        badge = badgeOf(known);
+        badge = badgeOf(known, who.boundAgent);
         const args = msg.params?.arguments ?? {};
         // A renewal locks the quest until the request ends, so a record write, which waits for the judge, renews once it's through.
         const renewsLater = name === "update_quest" && given(args.record);
@@ -1606,7 +1684,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
           session: sid, rawSession: session, client: known.client, slot: known.slot, slotInvalid: known.slotInvalid, agent: known.agent, sessionRepo: known.sessionRepo,
           principal, physicalDevice: isComputer(who), keepWords: savesWords(who, known.client), args, note: installNote(who), entitlement: who.entitlement,
           scope: currentScope, sharedUnregistered, own: known.found, archive, asksInChat: asksInChat && known.found && isComputer(who), onQuestion: (q) => { question = q; },
-          onRegistered: (p) => { justRegistered = p; },
+          onRegistered: (p) => { justRegistered = p; }, bound: who.boundAgent,
         });
         const text = await (renewsLater ? running.finally(renew) : running);
         // R67: the text is what it always was. A card-rendering client also gets the card's data, in _meta, which the
@@ -1616,7 +1694,7 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
             badge = badgeOf({ client: known.client, agent: justRegistered, shared: false });
             currentScope = await callerScope({ agent: justRegistered, sessionRepo: known.sessionRepo, principal, client: known.client });
           } else {
-            const updated = await sessionOf(session, principal, reqSlot);
+            const updated = await sessionOf(session, principal, reqSlot, who.boundAgent);
             badge = badgeOf(updated);
             currentScope = await callerScope({ agent: updated.agent, sessionRepo: updated.sessionRepo, principal, client: updated.client });
           }
@@ -1672,7 +1750,7 @@ export async function handle(req: Request, who: Principal, archive: cleanup.Arch
   // A session id that isn't this credential's, or was purged, is the 404 that tells an MCP client to initialize again. Served, it
   // would be an unregistered caller that sees less and is never told. Whoever can't use memory yet (R38) has no session stored, and
   // keeps getting its 402. A call with no session id is served as no one (sessionOf).
-  const at: { known: SessionInfo | null } = { known: who.denied || !session ? null : await sessionOf(session, who.device ?? who.role, reqSlot) };
+  const at: { known: SessionInfo | null } = { known: who.denied || !session ? null : await sessionOf(session, who.device ?? who.role, reqSlot, who.boundAgent) };
   if (session && at.known && !at.known.found) {
     return Response.json(error(null, -32001, "Session not found. Send initialize again, then its Mcp-Session-Id with every request."), { status: 404 });
   }

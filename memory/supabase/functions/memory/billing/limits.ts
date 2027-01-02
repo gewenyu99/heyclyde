@@ -401,7 +401,7 @@ export async function takeHookBytes(v: Verdict | undefined, payload: unknown): P
  * computers joining at once are counted one after another. */
 export async function assertAgentSlot(v: Verdict | undefined, name: string, db: Sql = sql) {
   if (!v || v.plan.connected_agents === null) return;
-  const [r] = await db`select count(*)::int as n from memory.device where owner_id = ${v.owner} and revoked_at is null and name <> ${name}`;
+  const [r] = await db`select count(*)::int as n from memory.device where owner_id = ${v.owner} and revoked_at is null and bound_agent_name is null and name <> ${name}`;
   if (r.n >= v.plan.connected_agents) {
     throw new Limited(Response.json({ error: `Clyde: the ${v.plan.name} plan connects at most ${v.plan.connected_agents} computers. To swap one, email support@heyclyde.me with the name of the one to remove.`, cap: "connected_agents" }, { status: 429 }));
   }

@@ -5,6 +5,7 @@
 // applies one or reads through one that is still a proposal.
 import { type Row, type Sql, sql } from "./db.ts";
 import * as asks from "./access-asks.ts";
+import { groupForAudience, linkProposal, recordAsk } from "./note-asks.ts";
 import { AUTHOR_ONLY, GROUP_RE, MAX_TAGS, parseMembers, TAG_RE } from "./core/access.ts";
 import { type CeilingProfile, SHARED_UNREGISTERED_NAME, sharedUnregisteredScope } from "./core/binding.ts";
 import { type AgentScope, canReadEntry } from "./permissions.ts";
@@ -21,6 +22,8 @@ const s = (v: unknown) => typeof v === "string" ? v : "";
 // Control characters but newline and tab, NUL included, which Postgres refuses.
 // deno-lint-ignore no-control-regex
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]+/g;
+const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
+const REJECTED_DAYS = 7;
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 /** The caller as a selector sees it, for the head of a query that then reads `me` (one row: selectors, quarantined) and `mine`
@@ -135,7 +138,8 @@ export async function resolveReaders(db: Sql, raw: unknown, audienceRaw: unknown
     if (!TAG_RE.test(audience)) {
       throw new Refused('readers "ask" needs audience: a short lowercase topic tag (letters, digits and dashes), like evals or reviews.');
     }
-    return { readers: AUTHOR_ONLY, asked: true, audience };
+    const decided = await groupForAudience(db, audience);
+    return decided ? { readers: decided, asked: false, audience } : { readers: AUTHOR_ONLY, asked: true, audience };
   }
   if (!GROUP_RE.test(r) || !(await group(db, r))) {
     throw new Refused(`No access group ${r || JSON.stringify(raw)}. Create it with access_group {action: "propose"}, or pass readers "@author", "ask" or "open".`);
@@ -147,10 +151,18 @@ export async function resolveReaders(db: Sql, raw: unknown, audienceRaw: unknown
 export async function readersNote(db: Sql, r: { readers: string | null; asked: boolean; audience?: string },
   writer: Caller, item: { entry?: string; quest?: number }, scope: AgentScope = null) {
   const lines: string[] = [];
-  if (r.asked) {
-    lines.push(`Ask the person who should read notes about ${r.audience}, and propose a grouping: access_group ` +
-      `{action: "propose", name, members, topic_tags: ["${r.audience}"], reason} gives you the question to put to them. ` +
-      `Only they can confirm it and open ${item.entry ? `entry ${item.entry}` : `quest #${item.quest}`} to it, signed in to their own Clyde account at ${ACCESS_PAGE}`);
+  const named = item.entry ? `entry ${item.entry}` : `quest #${item.quest}`;
+  if (r.asked && r.audience) {
+    const ask = await recordAsk(db, writer, item, r.audience);
+    if (ask.state === "waiting") {
+      lines.push(`Ask the person who should read notes about ${r.audience}. ${cap(named)} waits for their answer in Orca, on the Approvals tab of Clyde's wall, ` +
+        `and signed in at ${ACCESS_PAGE}. ` + (ask.group
+        ? `Approving access group ${ask.group}, which you proposed, opens it to that group.`
+        : `Propose a grouping: access_group {action: "propose", name, members, topic_tags: ["${r.audience}"], reason} gives you the question to put to them. ` +
+          `Only they can confirm it, and that opens ${named} to the group and sets who reads later notes you ask about ${r.audience}.`));
+    } else if (ask.state === "kept") lines.push(`The person was asked about ${named} before and kept it locked.`);
+  } else if (r.audience && r.readers && r.readers !== AUTHOR_ONLY) {
+    lines.push(`The person already decided that access group ${r.readers} reads notes about ${r.audience}, so there is nothing to ask.`);
   }
   lines.push(r.readers === null && item.entry ? await openLine(db, item.entry, scope) : await visibleLine(db, r.readers, writer, r.asked));
   return lines.join("\n");
@@ -213,6 +225,9 @@ async function propose(db: Sql, who: Caller, args: Record<string, unknown>) {
   if (!reason) errs.push("reason is required: why these agents, in a sentence the person will read.");
   if (reason.length > 500) errs.push(`reason is ${reason.length} characters. The most is 500.`);
   if (errs.length) throw new Refused(errs.join("\n"));
+  const [no] = await db`select 1 from memory.access_group where owner_id = memory.owner_default() and created_principal = ${who.principal} and name = ${name}
+    and decided_by = 'proposed' and deleted_at > now() - make_interval(days => ${REJECTED_DAYS}) limit 1`;
+  if (no) throw new Refused(`The person said no to access group ${name}. This computer or app can propose it again ${REJECTED_DAYS} days after that.`);
   // One statement, so two proposals at once can't both take the name. Only the agent that proposed a group, on the credential it
   // used then, changes it, and nobody changes one the person decided. The same proposal again writes nothing.
   const [row] = await db`insert into memory.access_group (name, members, decided_by, topic_tags, reason, created_by, created_principal)
@@ -223,19 +238,23 @@ async function propose(db: Sql, who: Caller, args: Record<string, unknown>) {
         and memory.access_group.created_principal = excluded.created_principal and not ${Boolean(who.anonymous)}::boolean
         and (memory.access_group.members, memory.access_group.topic_tags, memory.access_group.reason)
           is distinct from (excluded.members, excluded.topic_tags, excluded.reason)
-    returning id, revocation_epoch`;
+    returning id, revocation_epoch, (xmax = 0) as created`;
+  let group_id = row ? String(row.id) : "";
   if (!row) {
-    const [same] = who.anonymous ? [] : await db`select 1 from memory.access_group where owner_id = memory.owner_default() and name = ${name}
+    const [same] = who.anonymous ? [] : await db`select id from memory.access_group where owner_id = memory.owner_default() and name = ${name}
       and deleted_at is null and decided_by = 'proposed' and created_by = ${who.name} and created_principal = ${who.principal}
       and members = ${db.json(members)} and topic_tags = ${topics}::text[] and reason = ${reason}`;
     if (!same) throw new Refused(`Access group ${name} is taken: the person decided it, or another agent proposed it. Propose another name.` +
       ((await group(db, name))?.decided_by === "human" ? ' To ask for members to be added to a confirmed group, use action "request_join".' : ""));
+    group_id = String(same.id);
   } else await audit(db, `agent:${who.name}@${who.principal}`, "group", String(row.id), "propose", null,
     { name, members, topic_tags: topics, decided_by: "proposed", revocation_epoch: Number(row.revocation_epoch) }, reason);
+  const waiting = who.anonymous ? 0 : await linkProposal(db, who, group_id, topics, Boolean(row?.created));
   const what = topics.length ? `notes and quests about ${topics.join(", ")}` : "some notes and quests";
   return `Proposed access group ${name}. Nobody reads through it until the person confirms it. Ask them this, word for word:\n\n` +
     `"I'd like ${what} to be readable only by ${name}: ${members.join(", ")}. Your other agents would not be able to read them. ` +
     `Why: ${reason} Yes, or name changes?"\n\n` +
+    (waiting ? `Their yes also opens ${plural(waiting, "item")} you saved with readers "ask" to this group.\n` : "") +
     `Only they can confirm it, signed in to their own Clyde account at ${ACCESS_PAGE}`;
 }
 

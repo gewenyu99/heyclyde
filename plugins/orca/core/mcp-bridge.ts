@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { readOwnToken } from "./bot-token.ts";
 import { type Orca, orcaCli, RUNTIME } from "./cli.ts";
 import { type Home, homeDir, installScripts, openHome, writeWhole } from "./home.ts";
 
@@ -110,7 +111,9 @@ export function normalizeMcpUrl(rawUrl: string): URL {
   return url;
 }
 
-export function hasLocalClydeConfig(configDir: string = process.env.CLYDE_CONFIG_DIR || join(homedir(), ".config/memory")): boolean {
+export const clydeConfigDir = () => process.env.CLYDE_CONFIG_DIR || join(homedir(), ".config/memory");
+
+export function hasLocalClydeConfig(configDir: string = clydeConfigDir()): boolean {
   try {
     return readFileSync(join(configDir, "token"), "utf8").trim().length > 0;
   } catch {
@@ -118,7 +121,7 @@ export function hasLocalClydeConfig(configDir: string = process.env.CLYDE_CONFIG
   }
 }
 
-export function readClydeConfig(configDir: string = process.env.CLYDE_CONFIG_DIR || join(homedir(), ".config/memory")): { url: URL; token: string } {
+export function readClydeConfig(configDir: string = clydeConfigDir(), slot = ""): { url: URL; token: string; own?: string } {
   const read = (file: string) => {
     try {
       return readFileSync(join(configDir, file), "utf8").trim();
@@ -132,7 +135,8 @@ export function readClydeConfig(configDir: string = process.env.CLYDE_CONFIG_DIR
   if (!token) {
     throw new Error("Clyde isn't connected on this computer. Sign in once: https://heyclyde.me/docs");
   }
-  return { url: normalizeMcpUrl(rawUrl), token };
+  const own = readOwnToken(configDir, slot);
+  return { url: normalizeMcpUrl(rawUrl), token: own?.token ?? token, ...(own ? { own: own.name } : {}) };
 }
 
 type RpcMsg = { jsonrpc?: string; id?: string | number | null; method?: string; params?: unknown; result?: unknown; error?: unknown };
@@ -217,9 +221,9 @@ export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
 
   /** Sends one message to Clyde. Its answer, null for an empty one, or the error the app should get. */
   async function send(msg: RpcMsg, isInit: boolean, myEpoch: number): Promise<{ reply: unknown } | { failed: string } | null> {
-    let cfg: { url: URL; token: string };
+    let cfg: { url: URL; token: string; own?: string };
     try {
-      cfg = readClydeConfig(opts.configDir);
+      cfg = readClydeConfig(opts.configDir, slot);
     } catch (e) {
       return { failed: (e as Error).message };
     }
@@ -256,6 +260,7 @@ export function createBridge(opts: BridgeOptions): { done: Promise<void> } {
     }
 
     const rawText = await response.text().catch(() => "");
+    if (response.status === 401 && cfg.own) return { failed: `Clyde no longer takes ${cfg.own}'s own token. Run ./desk bots setup for this bot again to make a new one.` };
     if (!response.ok) {
       let detail = `Clyde answered HTTP ${response.status}.`;
       try {

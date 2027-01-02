@@ -785,7 +785,8 @@ test('a grant the person gave another way stays theirs, before a yes, after one,
   const p = requests(o).at(-1)!
   assert.equal((await answer(o, p.id, 'approve', 1)).status, 200)
   await apply(c, ['ve-lap'])
-  assert.equal((await answer(o, p.id, 'revoke', 2)).status, 200)
+  assert.equal(requests(o).find((r) => r.id === p.id)!.state, 'taken_back', 'what the person gave by hand ends the yes, so there is nothing left of it to take back')
+  assert.equal((await answer(o, p.id, 'revoke', 3)).status, 409)
   assert.ok(await readable(reader, c, 'Third.'))
 })
 

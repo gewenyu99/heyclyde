@@ -640,6 +640,7 @@ async function syncRepoToAgent(
   cwd: string | null,
   gitRemote: string | null = null,
   rawSlot: string | null = null,
+  bound?: string,
 ) {
   let repo = parseGitRemote(gitRemote);
   if (!repo && cwd) {
@@ -653,14 +654,19 @@ async function syncRepoToAgent(
   const familyPrefix = agent === "gemini" || agent === "antigravity" ? `${agent}-%` : "";
   let boundAgent: string | null = null;
   let boundOwner: string | null = null;
-  if (sessionId && sessionId !== "default") {
-    const [bound] = await sql`select c.owner_id, c.agent from memory.mcp_client c
+  if (bound) {
+    const [own] = await sql`select owner_id, name from memory.agent where owner_id = memory.owner_default() and name = ${bound} and registered_by = ${principal}`;
+    if (!own) return;
+    boundAgent = own.name;
+    boundOwner = own.owner_id;
+  } else if (sessionId && sessionId !== "default") {
+    const [pinned] = await sql`select c.owner_id, c.agent from memory.mcp_client c
       where c.owner_id = memory.owner_default() and c.session_id = ${sessionId} and c.agent is not null
         and (${principal}::text is null or c.principal = ${principal})
         and (${slot}::text = '' or c.slot = ${slot})`;
-    if (bound) {
-      boundAgent = bound.agent;
-      boundOwner = bound.owner_id;
+    if (pinned) {
+      boundAgent = pinned.agent;
+      boundOwner = pinned.owner_id;
     } else {
       const [tied] = await sql`select c.owner_id, c.agent from memory.mcp_session s
         join memory.mcp_client c on c.owner_id = s.owner_id and c.session_id = s.id
@@ -768,7 +774,7 @@ async function syncRepoToAgent(
 /** The cleanup tools, whatever the client calls the server. What they are told to take away must not land in the log instead. */
 const CLEANUP_TOOL = /(^|__|[.:/])(amnestics|forget|redact)$/;
 
-export async function hook(event: string, payload: Row, agent: string | null = null, principal: string | null = null, slot: string | null = null) {
+export async function hook(event: string, payload: Row, agent: string | null = null, principal: string | null = null, slot: string | null = null, bound?: string) {
   event = noNul(event);
   if (CLEANUP_TOOL.test(String(payload.tool_name ?? ""))) {
     const { tool_input: _in, tool_response: _out, tool_output: _also, tool_result: _result, ...rest } = payload;
@@ -782,7 +788,7 @@ export async function hook(event: string, payload: Row, agent: string | null = n
   const cwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd.trim() : null;
   const gitRemote = typeof payload.git_remote === "string" && payload.git_remote.trim() ? payload.git_remote.trim() : null;
   if (event === "SessionStart" && (cwd || gitRemote)) {
-    await syncRepoToAgent(sessionId, agent, principal, cwd, gitRemote, slot);
+    await syncRepoToAgent(sessionId, agent, principal, cwd, gitRemote, slot, bound);
   }
   if (event === "PostToolUse" && String(payload.tool_name ?? "").endsWith("recall") && sessionId) {
     const m = RID.exec(JSON.stringify(payload.tool_response ?? ""));
@@ -798,7 +804,7 @@ export async function hook(event: string, payload: Row, agent: string | null = n
       if (tied && (cwd || gitRemote)) {
         await sql`update memory.entry_provenance set cwd = ${cwd}::text, repo = memory.repo_of(${cwd}::text)
           where session = ${tied.id} and cwd is null`;
-        await syncRepoToAgent(tied.id, agent, principal, cwd, gitRemote, slot);
+        await syncRepoToAgent(tied.id, agent, principal, cwd, gitRemote, slot, bound);
       }
     }
   }

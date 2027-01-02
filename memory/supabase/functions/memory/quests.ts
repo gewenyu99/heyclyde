@@ -28,6 +28,7 @@ import {
   questReadable,
   withoutHandoffs,
 } from "./permissions.ts";
+import { boundAgent } from "./bots.ts";
 import { bindingCandidateAgents, parseSlot, resolveSlotBinding, uniqueStrings } from "./core/binding.ts";
 import { fromPile } from "./pile.ts";
 import { onlyYou, startable } from "./pile-rules.ts";
@@ -1110,7 +1111,11 @@ export type RegistrationStatus = {
 };
 
 /** Resolves whether a hook caller (optionally scoped by an opaque per-bot slot) maps unambiguously to one registered agent. */
-export async function registrationStatus(principal: string, agent: string, rawSlot?: string | null): Promise<RegistrationStatus> {
+export async function registrationStatus(principal: string, agent: string, rawSlot?: string | null, bound?: string): Promise<RegistrationStatus> {
+  if (bound) {
+    const own = await boundAgent(principal, bound), scope = rawSlot ? "slot" : "client";
+    return own.state === "registered" ? { registered: true, scope, agent: rowToQuestAgent(own.row, principal, agent) } : { registered: false, scope, agent: null };
+  }
   const parsed = parseSlot(rawSlot);
   if (parsed.invalid) return { registered: false, scope: "slot", agent: null };
   const slot = parsed.slot;
@@ -1197,16 +1202,16 @@ const hookScope = async (name: string, principal: string, agent: QuestAgent): Pr
 /** The board a hook prints, in at most 5 lines: unread messages, acknowledged as they print, then open quests this agent may
  * claim in its context. "start" (SessionStart) shows every open quest under a one-line summary. "prompt" (the hook inbox) shows
  * only quests posted since this computer's agent last saw the board, in the inbox's own format. "" when there is nothing. */
-export async function board(principal: string, agent: string, mode: "start" | "prompt", rawSlot?: string | null): Promise<string> {
+export async function board(principal: string, agent: string, mode: "start" | "prompt", rawSlot?: string | null, bound?: string): Promise<string> {
   const parsed = parseSlot(rawSlot);
   if (parsed.invalid) return "";
   const slot = parsed.slot;
-  const reg = await registrationStatus(principal, agent, slot);
+  const reg = await registrationStatus(principal, agent, slot, bound);
   // On a shared connection or an unregistered non-empty bot slot, never leak another bot's quests, ack its inbox, or advance board_seen.
-  if (reg.scope === "shared" || (slot !== "" && !reg.registered)) return "";
+  if (reg.scope === "shared" || ((slot !== "" || bound) && !reg.registered)) return "";
   const scope = reg.agent;
   const ctx = scope?.context ?? null;
-  const seenKey = slot ? `${agent}:${slot}` : agent;
+  const seenKey = bound ? `bot:${bound}` : slot ? `${agent}:${slot}` : agent;
   await reopenExpired();
   const [seen] = await sql`select last_quest from memory.board_seen where principal = ${principal} and agent = ${seenKey}`;
   const after = mode === "prompt" ? Number(seen?.last_quest ?? 0) : 0;

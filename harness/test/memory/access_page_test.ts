@@ -409,3 +409,25 @@ Deno.test('the page speaks plainly: none of the words the code uses, and no limi
     assert.doesNotMatch(said, /principal|proposed|epoch|policy|device:|oauth:|role:|legacy|quarantine|selector|migration|\brole\b|\bmemory\b|work only|personal only|undefined|null/i)
   }
 })
+
+const noteAsk = (over: Record<string, unknown> = {}) => ({ id: 'k-1', version: 2, kind: 'note', title: 'Ferry times', audience: 'ferries', group_id: null, group: null, group_epoch: null, group_confirmed: false, agent: 'coach', principal: 'box', connected: true, created_at: '2026-12-01T00:00:00Z', ...over })
+Deno.test('a note an agent was unsure about waits with its title, and each answer goes to its own route', async () => {
+  const posts: [string, Record<string, unknown>][] = []
+  const c = clientOver({
+    '/me/access/groups': { groups: [group(), group({ id: 'g-2', name: 'crew', decided_by: 'human' })], note_asks: [noteAsk(), noteAsk({ id: 'k-2', title: 'Answer key', group_id: 'g-1', group: 'evals' }), noteAsk({ id: BAD, title: BAD, audience: BAD, agent: BAD, principal: BAD })], more_note_asks: 2 },
+    '/me/access/principals': { principals: [box()] },
+    '/me/access/audit': { audit: [['readers_ask', 'agent:coach@box'], ['readers_kept', 'owner']].map(([action, actor]) => ({ actor, target_type: 'entry', target_id: 'note-1', action, old_state: null, new_state: {}, reason: null, created_at: '2026-12-01T00:00:00Z' })) },
+  }, posts)
+  await c.load()
+  const html: string = c.html(), text = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
+  assert.match(text, /Waiting for your OK 5 /)
+  assert.match(text, /evals[\s\S]*Opens now Answer key[\s\S]*Who should read this note\? Ferry times Topic ferries/)
+  assert.match(text, /2 more wait/)
+  assert.ok(!html.includes('<img') && !html.includes('<script'))
+  assert.equal((html.match(/data-act="note-yes" data-id="k-2"/g) ?? []).length, 0, 'one that goes with a proposal is answered with it')
+  for (const said of ['coach on box asked who should read note note-1', 'You kept note note-1 locked']) assert.ok(text.includes(said), said)
+  const at = { id: 'k-1', version: '2' }
+  assert.deepEqual(await c.act('note-yes', at, ''), { kind: 'warn', text: 'Choose a group first.', stay: true })
+  await c.act('note-yes', at, 'crew'), await c.act('note-open', at, ''), await c.act('note-no', at, '')
+  assert.deepEqual(posts, [['/me/access/note-asks/k-1/approve', { expected_version: 2, group: 'crew' }], ['/me/access/note-asks/k-1/approve', { expected_version: 2, readers: 'open' }], ['/me/access/note-asks/k-1/reject', { expected_version: 2 }]])
+})

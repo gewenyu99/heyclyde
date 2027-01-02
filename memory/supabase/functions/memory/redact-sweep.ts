@@ -1327,7 +1327,7 @@ const blank = (r: Row, cols: string[]) => Object.fromEntries(cols.filter((c) => 
 /** Rows of the tables that hang on a note, which a restore must skip with it, by the columns that name one. */
 const CHILD: Record<string, string[]> = { entry_blob: ["entry_id"], entry_provenance: ["entry_id"], link: ["src", "dst"], co_use: ["src", "dst"], feedback: ["entry_id"] };
 /** Who may read a note, archived ones too. These rows come before the notes, so what is there yet says nothing. */
-const ACCESS = new Set(["entry_access_policy", "entry_grant", "access_denial"]);
+const ACCESS = new Set(["entry_access_policy", "entry_grant", "access_denial", "access_note_ask"]);
 
 /** Keeps what was erased or scrubbed from coming back with an older backup. Rows go in through filter() a table at a time, and settle() makes
  * the agents' copies once a chunk has landed. An owner with no tombstone is loaded as ever. */

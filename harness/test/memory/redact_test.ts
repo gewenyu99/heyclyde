@@ -298,3 +298,9 @@ Deno.test('the open-source audit reports every form of Google key', async () => 
     await Deno.remove(dir, { recursive: true })
   }
 })
+
+Deno.test('a bot token never reaches storage', () => {
+  const token = `clyde_bot_${'aB3-_'.repeat(8)}xyz`
+  assert.deepEqual(redactText(`the answer was {"token":"${token}"} for the bot`)[0].includes(token), false)
+  assert.equal(redactText(`use ${token} now`)[0], 'use [redacted:clyde-token] now')
+})
