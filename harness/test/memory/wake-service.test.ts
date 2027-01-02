@@ -34,6 +34,7 @@ function computer(system: System, { node = process.execPath, configured = true, 
   mkdirSync(bin)
   const stub = (name: string, body: string) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
   stub('uname', `echo ${system}`)
+  stub('xcode-select', 'exit 0')
   const log = `echo "$(basename "$0") $*" >> '${root}/calls'`
   stub('launchctl', `${log}
 case "$1" in
