@@ -309,7 +309,7 @@ test('admin artifacts: a full quota writes nothing', { skip: SKIP }, async () =>
     const text = `${marker()} ` + words(967)
     const r = await admin('POST', `/entries/${id}/artifacts`, { name: 'q.md', kind: 'document', text })
     assert.equal(r.status, 422, r.text)
-    assert.match(r.text, /blob_quota_bytes/)
+    assert.match(r.text, /this needs 1000 bytes, and memory holds \d+ of the 0 it may/)
     assert.equal(countOf('blob', `sha256 = '${sha256(text)}'`), 0)
     assert.equal(blobsOf(id), 0)
   } finally {

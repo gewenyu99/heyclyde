@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
-import { bearer, idOf, nonce, sha256, upload } from './bed.ts'
+import { bearer, idOf, nonce, sha256, upload, filesSettled } from './bed.ts'
 import { bedOf, COLD, lit, newOwner, secretWord, type Owner } from './cleanup-bed.ts'
 import { waitFor } from '../helpers.ts'
 import { exec, SKIP, sql, startStorageBed, type RealMemory } from './server.ts'
@@ -384,6 +384,7 @@ test('control 5: an erase fails loudly, never resurrects, and never deletes anot
   await remember(wens, { title: `Shared file ${nonce()}`, body: 'Holds the file.', artifacts: [{ name: 'shared.bin', sha256: put.sha }] })
   await upload(async (n, a) => s.send(n, a), shared)
   const holder = await remember(s, { title: `Tower photo set ${nonce()}`, body: 'Holds the file.', artifacts: [{ name: 'shared.bin', sha256: put.sha }] })
+  await filesSettled()
   assert.ok(memory.storage!.objects.has(put.sha) && memory.storage!.objects.has(`${o.id}/${put.sha}`))
 
   ok(await s.send('amnestics', { ids: [C], spans: [word], fields: ['body'], include_chain: false }))

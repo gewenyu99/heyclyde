@@ -37,12 +37,15 @@ Each tier is one row of `memory.plan`, and each limit is a column. A null limit 
 | `open` | false: 402 everywhere |
 | `recalls_month`, `remembers_month` | MCP recall and `POST /recall`; MCP remember and `POST /entries`. Counted in `memory.usage`, reset on the 1st (UTC) |
 | `openai_tokens_month` | Every OpenAI token a request spends, embeds and judges alike, lands on its owner's counter. At the cap, remember is refused and recall serves keyword ranks, degraded, spending nothing. |
-| `blob_bytes_total` | Artifact bytes stored, a running total |
+| `blob_bytes_total` | The most file bytes an account holds, a hard stop on every plan. What is used is the sum of `memory.blob.size`, archive batches left out, plus the uploads `upload_blob` promised room to in the last 2 hours. It is added up under a lock at each write, so nothing drifts and a delete gives its room back at once. |
+| `egress_bytes_month` | File downloads a month through `get_blob` and `GET /blobs`, a hard stop, counted in `memory.usage` under the same name before a link is given out. Exports never count. |
+| `max_file_bytes` | Each file is under this many bytes: 15,000,000. |
+| `allow_binary_blobs` | false: Markdown and text files only. The type, name and kind are checked first, then the bytes: strict UTF-8 with no NUL. |
 | `connected_agents` | Computers claimed with `POST /devices/claim` and not revoked |
 | `burst_calls` / `burst_seconds` | A sliding window shared by every instance, counting MCP `tools/call`, `POST /entries` and `POST /recall`. Hooks are never counted. |
 | `artifacts` | false: remember with artifacts, `get_blob`, `upload_blob` and `GET /blobs` refused |
 | `features` | jsonb, for flags the design adds |
-| `overage` | true (clyde): a limit is what the price includes. Past it, the call goes on and its cost goes to `overage_micro_usd_month`. That cost is invocations at $2/M, OpenAI tokens at the highest price, and storage at $0.0213/GB-month. Only subscribers are billed. An allowlisted owner on clyde gets hard caps. |
+| `overage` | true (clyde): a limit is what the price includes. Past it, the call goes on and its cost goes to `overage_micro_usd_month`. That cost is invocations at $2/M and OpenAI tokens at the highest price. File storage and downloads never go past their limits, so they add no overage. Only subscribers are billed. An allowlisted owner on clyde gets hard caps. |
 | `overage_ceiling_micro_usd_month` | The most overage a month may run up; then 429. Seeded at $20. |
 | `seats` | How many new people the plan takes, ever |
 | `price_micro_usd_month`, `listed`, `margin_floor` | The cost test holds every listed plan to its margin floor |
@@ -54,10 +57,23 @@ A computer asking for wakes (`/wake/*`) never counts either, and writes nothing 
 
 The seeded rows follow memory/CLYDE-DESIGN.md (R50 #55, R59 #64) and migration `20261122010000`:
 
-- **free** has the seats in `plan.seats`, sharing the monthly API pool in `pool_spend_cap_micro_usd_month`. Each account holds up to 25 notes (one that a newer note replaced doesn't count, so a full account can still replace), with 50 recalls, 15 remembers, and 300K tokens a month across 2 computers, no artifacts, no quest board, and no overage.
-- **starter** costs $2.99 a month and includes hard monthly caps: up to 600 stored notes, 600 recalls, 200 remembers, 500 MB of artifacts (`524288000` bytes), 500K OpenAI tokens, and 3 computers, with 20 calls per 10 s, no quest board, and no overage. It is `listed`, with a `margin_floor` of 0.20 (23.4% net margin under `PLANNED`).
-- **clyde** costs $12.99 and includes unlimited stored notes, 2,000 recalls, 500 remembers, 5 GiB of artifacts, 1.5M OpenAI tokens, the quest board, and 10 computers, with 20 calls per 10 s. Past that, overage is billed up to a ceiling of $20 a month. It is `listed`, with a `margin_floor` of 0.75.
-- **owner** has no limits.
+- **free** has the seats in `plan.seats`, sharing the monthly API pool in `pool_spend_cap_micro_usd_month`. Each account holds up to 25 notes (one that a newer note replaced doesn't count, so a full account can still replace), with 50 recalls, 15 remembers, and 300K tokens a month across 2 computers, no stored files, no quest board, and no overage. A refusal says to keep the file in Google Drive, S3 or R2 and save the link.
+- **starter** costs $2.99 a month and includes hard monthly caps: up to 600 stored notes, 600 recalls, 200 remembers, 100 MB of Markdown and text files (`100000000` bytes, each under 15 MB, no binary files), 1 GB of downloads (`1000000000` bytes), 500K OpenAI tokens, and 3 computers, with 20 calls per 10 s, no quest board, and no overage. It is `listed`, with a `margin_floor` of 0.20 (23.4% net margin under `PLANNED`).
+- **clyde** costs $12.99 and includes unlimited stored notes, 2,000 recalls, 500 remembers, 5 GB of any files (`5000000000` bytes, each under 15 MB), 10 GB of downloads (`10000000000` bytes), 1.5M OpenAI tokens, the quest board, and 10 computers, with 20 calls per 10 s. Files and downloads stop at their limits. Past the others, overage is billed up to a ceiling of $20 a month. It is `listed`, with a `margin_floor` of 0.75.
+- **partner** is $0, by invite. It has no monthly limits on notes, recalls or tokens. Files default to 5 GB and downloads to 10 GB a month, and an override raises either for one account.
+- **owner** has no limits but the 15 MB per file.
+
+### One account's own limits
+
+`memory.account_limit_override` has one row per account, and each column that is set wins over its plan's: `blob_bytes_total`, `egress_bytes_month`, `max_file_bytes`, `allow_binary_blobs`, `entries_total`, `recalls_month`, `writes_month`, `ai_tokens_month` and `computers_max`. `unlimited_storage` and `unlimited_egress` lift those two altogether. A null is the plan's own. `effectiveLimits()` in `billing/entitlement.ts` joins the two where the plan is looked up, so every route and the usage report see the same numbers within a minute.
+
+The main owner sets one signed in, with `GET` and `POST /admin/overrides`. Everyone else gets 403. In the SQL editor:
+
+```sql
+select memory.set_account_override('<owner_id>', p_blob_bytes_total => 20000000000, p_reason => 'why');
+```
+
+Each call writes the whole row, so name every limit that should stay raised. A `max_file_bytes` over 15 MB also raises the bucket's own limit, and the project's global limit in the Storage settings has to be at least as high. An override goes with the account when it is deleted.
 
 **Changing the free plan takes two edits:** the `free` row, which the server enforces and quotes in its messages, and `FREE` in `proxy/plan.js`, which every page and llms.txt read. `launch_test.ts` fails when the migrations and the site disagree. The pool's size isn't on the site.
 
@@ -103,13 +119,14 @@ Paddle has no meter here.
 
 Change a tier with SQL or the console: `PUT /api/v1/billing/plans/<id>` with any of the columns. A change takes hold within the cache's minute, with no deploy. The Clyde design (memory/CLYDE-DESIGN.md) sets the real tiers.
 
-**Margin, worst case:** this is one subscriber using every cap, all tokens priced at $0.13 per million, and Supabase Pro's $25 shared by 20 users. `billing/cost.ts` holds the model, and `harness/test/memory/limits.test.ts` checks it against the plan table:
+**Margin:** one subscriber using every cap, all tokens priced at $0.15 per million, and Supabase Pro's $25 shared by 20 users. `billing/cost.ts` holds the model, downloads at $0.09 per GB included, and `limits.test.ts`, `plans.test.ts` and `billing.test.ts` in `harness/test/memory` check it against the plan table. CI holds each listed plan to its floor in the last column, where the 20 users also share the payout fee and what Pro includes: 100 GB of storage and 250 GB of downloads. All 20 at their caps fit in that.
 
-| Plan | Payout fee on 1 subscriber | Payout fee shared by 20 |
-|---|---|---|
-| `starter`: $2.99, 500K tokens and 500 MB included | costs $3.35 | costs $2.29, a **23.4%** margin (floor 0.20 ✓) |
-| `clyde`: $12.99, 1.5M tokens and 5 GiB included | costs $5.34 (≤ $7.00 ✓) | costs $3.20, a **75.4%** margin (floor 0.75 ✓) |
-| $10 with 4M tokens included (R38's first draft) | $5.35 | 67.9%, under 70%, so the design moved off it |
+| Plan | Payout fee on 1 subscriber, nothing of Pro's allowance | 20 users, nothing of Pro's allowance | 20 users sharing Pro's allowance (`PLANNED`) |
+|---|---|---|---|
+| `starter`: $2.99, 500K tokens, 100 MB and 1 GB of downloads | costs $4.52 | costs $2.38, a **20.4%** margin | costs $2.29, a **23.4%** margin (floor 0.20 ✓) |
+| `clyde`: $12.99, 1.5M tokens, 5 GB and 10 GB of downloads | costs $6.26 (≤ $7.00 ✓) | costs $4.12, a **68.3%** margin | costs $3.11, a **76.0%** margin (floor 0.75 ✓) |
+
+**Clyde's worst case is 68.3%, under its 75% floor.** It takes a subscriber who stores all 5 GB and downloads all 10 GB in a month when Pro's allowance is already used up, which counts some of Pro's $25 twice. Downloads are $0.90 of it. Once stored files pass 100 GB or downloads pass 250 GB a month, work out the margin again without the allowance.
 
 Overage carries its own margin of 50%, so it never lowers this one.
 
@@ -191,7 +208,7 @@ update memory.setting set value = 'off' where name = 'owner_only' returning name
 - **Computers with no owner.** A `memory.device` row whose `owner_id` is empty is refused too. Set it before turning this on if the owner still uses one.
 - **What stays.** Nothing of anyone's is deleted. Background jobs, billing webhooks and `/billing/lapse` carry on.
 
-Some things outlast the minute. A signed download link already handed out works until it expires, 10 minutes after it was made. An export already streaming runs to its end. A signed upload link keeps its own time limit, and it can only write.
+Some things outlast the minute. A signed download link already handed out works until it expires, 60 seconds after it was made. An export already streaming runs to its end. A signed upload link keeps its own time limit, and it can only write.
 
 Turn it off, and wait the minute, before going back to a version of the function from before this setting. That version doesn't read it, so everyone would be let in at once.
 

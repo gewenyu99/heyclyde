@@ -13,6 +13,14 @@ export const FREE_LIMITS = `${FREE.notes} stored notes, ${FREE.recalls} recalls 
 /** Every free account draws on one budget (memory.plan's pool_spend_cap_micro_usd_month). Its size isn't public. */
 export const FREE_BUDGET = "Free accounts share one monthly AI budget. If it runs out, saving and recalling stop for all of them until the 1st of the next month (UTC).";
 
+export const STARTER_FILES = "100 MB for Markdown and text files (under 15 MB each, 1 GB/mo downloads)";
+export const CLYDE_FILES = "5 GB for any files: docs, screenshots, logs, and attachments (under 15 MB each, 10 GB/mo downloads)";
+export const BACKUPS_HOLD = "Those backups include your notes, and can include small text files, up to 256 KB. Larger files, and files that aren't text, are in file storage, outside those backups.";
+export const WAKE_SHIPPED = true;
+export const WAKE_UP = WAKE_SHIPPED
+  ? "On macOS and Linux, the optional clyde-wake helper can start an agent you turned it on for when urgent work arrives. Every other agent hears at its next session or prompt."
+  : "";
+
 /** What a page says for each answer of GET /seats, and for no answer. */
 export const SEATS_SAY = {
   open: "Free accounts are open.",

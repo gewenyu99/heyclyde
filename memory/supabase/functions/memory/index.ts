@@ -16,8 +16,10 @@ import { exportPage } from "./export.ts";
 import { learn } from "./learn.ts";
 import * as installs from "./installs.ts";
 import * as mcp from "./mcp.ts";
+import { type Mailboxes, mailboxesOf } from "./message-files.ts";
 import * as me from "./me.ts";
 import * as oauth from "./oauth.ts";
+import * as overrides from "./overrides.ts";
 import * as service from "./service.ts";
 import * as quests from "./quests.ts";
 import { unregisteredScope } from "./access.ts";
@@ -118,6 +120,13 @@ async function hooks(req: Request, event: string, url: URL, who: Principal) {
  * its writes carry. The runtime token is the owner's own service and serves every realm. */
 const httpScope = (who: Principal) => who.boundAgent ? bots.botScope(who.device!, who.boundAgent) : unregisteredScope(sql, "http", who.device ?? who.role, null, who.role === "runtime");
 
+async function httpMailboxes(who: Principal): Promise<Mailboxes> {
+  if (who.role === "runtime") return "every agent's";
+  if (!who.boundAgent) return await mailboxesOf(sql, who.device ?? who.role);
+  const { state } = await bots.boundAgent(who.device!, who.boundAgent);
+  return state === "taken" ? [] : [who.boundAgent];
+}
+
 /** clyde-flow's write, with the runtime token, up to approved. A device token writes as remember does. */
 async function httpRemember(req: Request, who: Principal) {
   const payload = await jsonObject(req, MAX_ENTRY_BODY);
@@ -148,7 +157,6 @@ async function httpRemember(req: Request, who: Principal) {
       hold(write);
       return json({ error: "write temporarily unavailable; retry the same entry" }, 503);
     }
-    await limits.countBlobs(who.entitlement, result.blobs ?? []);
     return json({ id: result.id, blobs: result.blobs, embedded: result.embedded });
   } catch (e) {
     // Nothing is wrong with the note: Storage couldn't be read. The harness sends it again after a 503, and drops it after a 400.
@@ -330,6 +338,7 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
     if (cleanup.isOwnerPath(m, path)) return cleanup.handle(req, path, who.owner);
     return me.handle(req, path, who.owner);
   }
+  if (path === "/admin/overrides") return overrides.handle(req, who);
   if (path.startsWith("/api/v1") || path === "/") {
     return path === "/" ? json({ ok: true }) : admin.handle(req, path, who.role === "research" ? "research" : "admin");
   }
@@ -358,36 +367,40 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
   }
   if (m === "GET" && (match = /^\/blobs\/([^/]+)$/.exec(path))) {
     await limits.assertArtifacts(who.entitlement);
-    const blob = await service.readBlob(match[1], await httpScope(who));
+    const blob = await service.readBlob(match[1], await httpScope(who), await httpMailboxes(who));
     // One answer for a file that isn't there and for one this caller may not read, so nobody can ask which of the two it is.
     if (!blob?.public || !blob.permitted) return json({ error: "no such blob" }, 404);
     if (blob.stored === "storage") {
-      // A link that works for 10 minutes. A restored blob whose file wasn't in the backup is a 404.
       if (!store.storageOn()) return json({ error: service.notInBackup(match[1]) }, 404);
       try {
-        const signed = await store.signDownload(String(blob.sha256));
-        await limits.meterSignedEgress(Number(blob.size ?? 0));
+        const signed = await service.signedFile(blob);
+        const spent = await limits.takeDownload(Number(blob.size ?? 0), true);
+        if (spent) return noDownloads(spent);
         return new Response(null, { status: 302, headers: { location: signed } });
       } catch (e) {
         if (e instanceof store.NotStored) return json({ error: service.notInBackup(match[1]) }, 404);
         throw e;
       }
     }
+    const spent = await limits.takeDownload(Number(blob.size ?? 0), false);
+    if (spent) return noDownloads(spent);
     return new Response(blob.content, { headers: { "content-type": blob.media_type, "x-content-type-options": "nosniff" } });
   }
   if (m === "POST" && path === "/blobs/sweep") {
     // Uploads nobody cited in two hours: the file in incoming/, and the row that says it is expected.
     // Cold-archive cleanup runs asynchronously via waitUntil (unless ?sync=1 is passed by tests) so pg_cron never times out.
-    const files = store.storageOn() ? await store.sweepIncoming() : 0;
+    const files = store.storageOn() ? await store.sweepIncoming() + await store.sweepVerified() : 0;
+    const [{ found }] = store.storageOn() ? await sql`select memory.queue_orphan_objects() as found` : [{ found: null }];
+    if (found?.missing) console.warn(`blobs: ${found.missing} files have a row and no object in Storage.`);
     const rows = await sql`delete from memory.upload where created_at < now() - make_interval(secs => ${store.UPLOAD_TTL_SECONDS}) returning 1`;
     if (url.searchParams.get("sync") === "1") {
       const cold = await sweepAllColdArchives(undefined, { ignoreBackupWindow: true });
-      return json({ swept: files, uploads: rows.length, cold });
+      return json({ swept: files, uploads: rows.length, objects: found, cold });
     }
     if (store.storageOn()) {
       EdgeRuntime.waitUntil(sweepAllColdArchives().catch((e) => console.error("cold archive sweep failed:", e)));
     }
-    return json({ swept: files, uploads: rows.length, cold_started: store.storageOn() });
+    return json({ swept: files, uploads: rows.length, objects: found, cold_started: store.storageOn() });
   }
   if (m === "POST" && path === "/redact/sweep") {
     // Confirmed redacts, masked copies and files to delete (cleanup.ts). ?sync=1 answers with what it did, for the tests.
@@ -405,6 +418,8 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
   }
   return json({ error: "No such endpoint." }, 404);
 }
+
+const noDownloads = (why: string) => json({ error: `Clyde: ${why}`, cap: "egress_bytes_month" }, 429);
 
 // Any origin may call, since every route but /healthz takes a bearer token and nothing rides on cookies. The console
 // runs on another origin.

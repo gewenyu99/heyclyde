@@ -2,7 +2,9 @@
 // evidence and the entry its work produced. A completed quest becomes a history note, so recall answers "what did agents do
 // about X". board() is the at-most-5-line summary the SessionStart hook and the hook inbox print.
 import { OverBudget } from "./budget.ts";
-import { isReserved, SHA_RE } from "./blobs.ts";
+import { isReserved, lockQuota, overMissing, quota, SHA_RE } from "./blobs.ts";
+import { notText, storageFull } from "./billing/files.ts";
+import { fileLimits } from "./billing/limits.ts";
 import { attempt, type Row, type Sql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
 import { maskedCopies, maskLayers } from "./masks.ts";
@@ -11,7 +13,7 @@ import { agentName, claimMessages, INBOX_HEAD, messageLine } from "./service.ts"
 import { sha256 } from "./embed.ts";
 import { BODY_SHORT, trimAtBoundary } from "./core/write-rules.ts";
 import { accessOf, readersNote, resolveReaders, unregisteredScope } from "./access.ts";
-import { activeGroup, covers, noBlob, OPEN, policiesOf, type Policy, policyOf, Refused, remember } from "./write.ts";
+import { activeGroup, covers, isStoredText, noBlob, OPEN, policiesOf, type Policy, policyOf, Refused, remember } from "./write.ts";
 import {
   AGENT_CONTEXTS,
   AGENT_TYPES,
@@ -235,6 +237,8 @@ async function artifacts(errs: string[], raw: unknown, agentScope: AgentScope = 
   for (const r of readable) under.set(r.sha256, [...(under.get(r.sha256) ?? []), policies.get(String(r.id)) ?? OPEN]);
   const held = new Set([...under].filter(([, p]) => covers(p, policy)).map(([sha]) => sha));
   for (const o of out) if (!held.has(o.sha256)) errs.push(`memory holds no artifact ${o.sha256}. Attach the file to a note with remember first.`);
+  const limits = fileLimits();
+  if (!limits.anyFile) for (const o of out) if (held.has(o.sha256) && !await isStoredText(o.sha256)) errs.push(notText(o.name, limits));
   return out;
 }
 
@@ -420,8 +424,11 @@ export async function postQuest(who: Who, args: Record<string, unknown>, onPoste
     if (handing) await handOver(tx, giverOf(who), handing, { id: `quest:${q!.id}`, version: Number(q!.policy_version) }, "post_quest");
     for (const f of files) await tx`insert into memory.quest_blob (quest_id, name, sha256, role) values (${q!.id}, ${f.name}, ${f.sha256}, 'brief')`;
     if (briefName && briefBytes && briefSha) {
+      await lockQuota(tx);
+      const limits = fileLimits(), { used, cap } = await quota(tx, limits);
+      if (limits.total !== null && used + briefBytes.length > cap) throw new Refused(storageFull(briefBytes.length, used, limits));
       await tx`insert into memory.blob (sha256, media_type, size, content, stored)
-        values (${briefSha}, 'text/markdown', ${briefBytes.length}, ${briefBytes}, 'db') on conflict (owner_id, sha256) do nothing`;
+        values (${briefSha}, 'text/markdown', ${briefBytes.length}, ${briefBytes}, 'db') ${overMissing(tx)}`;
       // A batch a quest held would no longer count as one (archive.ts), and its notes would be gone.
       const [kept] = await tx`select media_type from memory.blob where sha256 = ${briefSha}`;
       if (isReserved(kept?.media_type)) throw new Refused(noBlob(briefSha));

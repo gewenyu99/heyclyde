@@ -15,20 +15,17 @@ const num = (name: string, fallback: number) => {
 export const BUCKET = "memory-blobs";
 /** Text up to this size stays in Postgres. */
 export const INLINE_MAX = 256 * 1024;
-/** The most one Storage object may hold, the bucket's file_size_limit. */
-export const MAX_STORED_BYTES = 500 * 1024 * 1024;
-/** The most new Storage bytes one entry may cite, checked on the sizes upload_blob was told. */
-export const MAX_ENTRY_STORED_BYTES = 1024 * 1024 * 1024;
-/** The cap on every blob together, unless the setting blob_quota_bytes says otherwise. */
-export const DEFAULT_QUOTA = 10 * 1024 * 1024 * 1024;
+export const FILE_BYTES_UNDER = 15_000_000;
+export const MAX_ITEM_FILE_BYTES = 50_000_000;
 /** Text this big is read to scan it for secrets. A bigger text file is refused: zip it. */
 export const SCAN_MAX = 16 * 1024 * 1024;
 /** An export carries a Storage blob only up to this size. */
-export const EXPORT_BLOB_MAX = 4 * 1024 * 1024;
+export const EXPORT_BLOB_MAX = 15_000_000;
 /** How long a download link works. */
-export const LINK_SECONDS = 600;
+export const LINK_SECONDS = 60;
 /** An upload that nothing cites is swept after this long. */
 export const UPLOAD_TTL_SECONDS = 7200;
+export const ORPHAN_SECONDS = 86_400;
 /** One device's uploads waiting to be cited. */
 export const MAX_WAITING = 10;
 /** One export carries at most this many bytes of Storage blobs. */
@@ -67,7 +64,23 @@ export function kindOf(mediaType: string, name: string) {
 
 /** True for a media type that holds text: it can be scanned for secrets and paged by get_blob. */
 export function isText(mediaType: string) {
-  return mediaType.startsWith("text/") || /\/(json|xml|yaml|x-yaml|csv|javascript|toml|x-sh|markdown)$|\+(json|xml)$/.test(mediaType);
+  return mediaType.startsWith("text/") || TEXT_MEDIA.test(mediaType);
+}
+const TEXT_MEDIA = /\/(json|x-ndjson|jsonl|xml|yaml|x-yaml|csv|javascript|typescript|toml|sql|x-sh|x-python|markdown)$|\+(json|xml)$/;
+const MEDIA_KINDS = new Set(["image", "video", "audio", "font"]);
+const BINARY_NAME = new RegExp("\\.(" + [
+  "png|jpe?g|gif|webp|avif|heic|heif|bmp|ico|icns|tiff?|psd|svg|mp4|m4v|mov|avi|mkv|webm|mp3|m4a|wav|flac|ogg|opus|aac",
+  "pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|zip|gz|tgz|bz2|xz|zst|7z|rar|tar|jar|war|apk|ipa|dmg|iso|pkg|deb|rpm",
+  "exe|dll|so|dylib|bin|o|a|class|pyc|wasm|woff2?|ttf|otf|eot|sqlite3?|db|parquet|pkl|npy|npz|onnx|safetensors",
+].join("|") + ")$", "i");
+
+export function looksBinary(f: { name?: string | null; kind?: string | null; media_type: string }) {
+  return MEDIA_KINDS.has(f.kind ?? "") || MEDIA_KINDS.has(f.media_type.split("/")[0]) || !isText(f.media_type) || BINARY_NAME.test(f.name ?? "");
+}
+
+export function plainText(bytes: Uint8Array): string | null {
+  const text = utf8(bytes);
+  return text === null || text.includes("\0") ? null : text;
 }
 
 export function utf8(bytes: Uint8Array): string | null {
@@ -97,33 +110,64 @@ export async function keyOf(sha: string, where: "final" | "incoming" = "final", 
   const prefix = owner && owner !== await wen() ? `${owner}/` : "";
   return where === "final" ? `${prefix}${sha}` : `incoming/${prefix}${sha}`;
 }
+export const incomingKey = (owner: string, uploadId: string) => `incoming/${owner}/${uploadId}`;
+export const verifiedKey = (owner: string, uploadId: string) => `verified/${owner}/${uploadId}`;
 
-/** Put a blob's bytes at its key. */
-export async function put(sha: string, mediaType: string, bytes: Uint8Array, owner = currentOwner()) {
-  const r = await call(`/object/${BUCKET}/${await keyOf(sha, "final", owner)}`, {
+export function storageCode(status: number, body: string): number {
+  if (status !== 400) return status;
+  try {
+    return Number(JSON.parse(body)?.statusCode) || status;
+  } catch {
+    return status;
+  }
+}
+
+async function isGone(r: Response): Promise<boolean> {
+  return (r.status === 400 || r.status === 404) && storageCode(r.status, await r.text()) === 404;
+}
+
+async function write(key: string, mediaType: string, bytes: Uint8Array) {
+  const r = await call(`/object/${BUCKET}/${key}`, {
     method: "POST", body: bytes as BodyInit, headers: { "content-type": mediaType, "x-upsert": "true" },
   });
-  if (!r.ok) throw new Error(`Storage refused blob ${sha}: ${r.status} ${(await r.text()).slice(0, 200)}`);
+  const said = await r.text();
+  if (!r.ok) throw new Error(`Storage refused a file: ${r.status} ${said.slice(0, 200)}`);
+}
+
+async function read(key: string): Promise<Uint8Array | null> {
+  const r = await call(`/object/${BUCKET}/${key}`);
+  if (await isGone(r)) return null;
+  if (!r.ok) throw new Error(`Storage couldn't read a file (${r.status}).`);
+  return new Uint8Array(await r.arrayBuffer());
+}
+
+/** Put a blob's bytes at its key. */
+export const put = async (sha: string, mediaType: string, bytes: Uint8Array, owner = currentOwner()) =>
+  write(await keyOf(sha, "final", owner), mediaType, bytes);
+
+export async function stage(owner: string, mediaType: string, bytes: Uint8Array): Promise<string> {
+  const key = verifiedKey(owner, crypto.randomUUID());
+  await write(key, mediaType, bytes);
+  return key;
+}
+
+const stagingOf = async (db: Sql, sha: string, owner: string | null): Promise<string | null> =>
+  (await db`select staging_key from memory.blob where owner_id = ${owner ?? await wen()}::uuid and sha256 = ${sha} and state = 'pending'`)[0]?.staging_key ?? null;
+
+async function whereverItIs<T>(sha: string, owner: string | null, at: (key: string) => Promise<T | null>): Promise<T | null> {
+  const final = await keyOf(sha, "final", owner), found = await at(final);
+  if (found !== null) return found;
+  const staging = await stagingOf(sql, sha, owner);
+  return staging ? await at(staging) ?? await at(final) : null;
 }
 
 /** The bytes at <sha256>. null when the object isn't there (a restore leaves some out). */
-export async function get(sha: string, owner = currentOwner()): Promise<Uint8Array | null> {
-  const r = await call(`/object/${BUCKET}/${await keyOf(sha, "final", owner)}`);
-  if (r.status === 400 || r.status === 404) {
-    await r.body?.cancel();
-    return null;
-  }
-  if (!r.ok) throw new Error(`Storage couldn't read blob ${sha} (${r.status}).`);
-  return new Uint8Array(await r.arrayBuffer());
-}
+export const get = (sha: string, owner = currentOwner()): Promise<Uint8Array | null> => whereverItIs(sha, owner, read);
 
 /** An object's size from its info, without reading it. null when there is no such object. */
 async function size(name: string): Promise<number | null> {
   const r = await call(`/object/info/${BUCKET}/${name}`);
-  if (r.status === 400 || r.status === 404) {
-    await r.body?.cancel();
-    return null;
-  }
+  if (await isGone(r)) return null;
   if (!r.ok) throw new Error(`Storage couldn't read info for ${name} (${r.status}).`);
   const info = await r.json();
   const n = Number(info.size ?? info.metadata?.size);
@@ -134,32 +178,26 @@ async function size(name: string): Promise<number | null> {
 /** A link that downloads the blob for the next `seconds`. Throws NotStored when the object isn't in Storage. */
 export class NotStored extends Error {}
 export async function signDownload(sha: string, seconds = LINK_SECONDS) {
-  const r = await call(`/object/sign/${BUCKET}/${await keyOf(sha)}`, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expiresIn: seconds }),
+  const url = await whereverItIs(sha, currentOwner(), async (key) => {
+    const r = await call(`/object/sign/${BUCKET}/${key}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expiresIn: seconds }),
+    });
+    if (await isGone(r)) return null;
+    if (!r.ok) throw new Error(`Storage couldn't sign blob ${sha} (${r.status}).`);
+    return `${BASE()}${(await r.json()).signedURL}`;
   });
-  if (r.status === 400 || r.status === 404) {
-    await r.body?.cancel();
-    throw new NotStored(sha);
-  }
-  if (!r.ok) throw new Error(`Storage couldn't sign blob ${sha} (${r.status}).`);
-  return `${BASE()}${(await r.json()).signedURL}`;
+  if (!url) throw new NotStored(sha);
+  return url;
 }
 
-/** A URL that takes one PUT of the file, for two hours, at incoming/<sha256>. */
-export async function signUpload(sha: string) {
-  const r = await call(`/object/upload/sign/${BUCKET}/${await keyOf(sha, "incoming")}`, { method: "POST", headers: { "x-upsert": "true" } });
+export async function signUpload(key: string) {
+  const r = await call(`/object/upload/sign/${BUCKET}/${key}`, { method: "POST" });
   if (!r.ok) throw new Error(`Storage couldn't make an upload URL (${r.status}).`);
   const url: string = (await r.json()).url;
   return url.startsWith("http") ? url : `${BASE()}${url}`;
 }
 
-/** Delete one owner's objects at <sha256>, incoming/<sha256> or both. The owner is always named: with none, a key falls back to
- * Wen's flat one, and a sweep would delete Wen's file for another owner's. Throws when Storage doesn't say it is done. An object that
- * was already gone is done. */
-export async function remove(sha: string, owner: string, ...which: ("final" | "incoming")[]) {
-  if (!owner) throw new Error("A Storage delete names its owner.");
-  if (!SHA_RE.test(sha)) throw new Error("A Storage delete names one file by its sha256.");
-  const prefixes = await Promise.all((which.length ? which : ["final", "incoming"] as const).map((w) => keyOf(sha, w, owner)));
+async function removeKeys(prefixes: string[]) {
   const r = await call(`/object/${BUCKET}`, {
     method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ prefixes }),
   });
@@ -170,9 +208,27 @@ export async function remove(sha: string, owner: string, ...which: ("final" | "i
   try {
     done = JSON.parse(body);
   } catch {
-    // Not JSON, so not the list of deleted objects.
+    done = null;
   }
   if (!Array.isArray(done)) throw new Error("Storage didn't confirm a delete.");
+}
+
+export async function removeStaged(owner: string, ...keys: string[]) {
+  const mine = [`incoming/${owner}/`, `verified/${owner}/`];
+  if (!owner || keys.some((k) => !mine.some((p) => k.startsWith(p) && !k.slice(p.length).includes("/")))) {
+    throw new Error("A staged file is deleted from its owner's own folder.");
+  }
+  if (keys.length) await removeKeys(keys);
+}
+
+/** Delete one owner's objects at <sha256>, incoming/<sha256> or both. The owner is always named: with none, a key falls back to
+ * Wen's flat one, and a sweep would delete Wen's file for another owner's. Throws when Storage doesn't say it is done. An object that
+ * was already gone is done. */
+export async function remove(sha: string, owner: string, ...which: ("final" | "incoming")[]) {
+  if (!owner) throw new Error("A Storage delete names its owner.");
+  if (!SHA_RE.test(sha)) throw new Error("A Storage delete names one file by its sha256.");
+  const prefixes = await Promise.all((which.length ? which : ["final", "incoming"] as const).map((w) => keyOf(sha, w, owner)));
+  await removeKeys(prefixes);
 }
 
 /** The owner a write runs for: its request's, or Wen outside one (postgres itself). */
@@ -182,69 +238,133 @@ export async function writerOwner(): Promise<string> {
   return owner;
 }
 
-export type Checked = { sha256: string; media_type: string; size: number; text: string | null };
+export type Upload = { sha256: string; size: number; media_type: string; upload_id: string; legacy?: boolean };
+export type Checked = { sha256: string; media_type: string; size: number; text: string | null; staging: string };
+export type FileRules = { maxFile: number; anyFile: boolean };
 
-/** What an upload at incoming/<sha256> is, once its size and hash check out against what upload_blob was told. null when
- * nothing was uploaded there. A file-level problem (too big, the wrong size, the wrong hash, a secret in its text, text too
- * long to scan) deletes the upload and throws BlobError. The size comes from the object's info, so a wrong size is refused
- * before a byte is read. */
-export async function inspectUpload(sha: string, declared: { size: number; media_type: string }): Promise<Checked | null> {
-  const incoming = await keyOf(sha, "incoming");
-  const found = await size(incoming);
-  if (found === null) return null;
+async function bringIn(from: string, to: string): Promise<"moved" | "there" | "missing"> {
+  const r = await call(`/object/move`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ bucketId: BUCKET, sourceKey: from, destinationKey: to }),
+  });
+  const code = storageCode(r.status, await r.text());
+  if (r.ok) return "moved";
+  if (code !== 404 && code !== 409) throw new Error(`Storage couldn't move a file (${code}).`);
+  if (await size(to) !== null) return "there";
+  if (code === 409) throw new Error("Storage says a file is already there and can't find it.");
+  return "missing";
+}
+
+const isStagingOfAFile = async (owner: string, staging: string) =>
+  (await root`select 1 from memory.blob where owner_id = ${owner}::uuid and staging_key = ${staging}`).length > 0;
+
+export async function inspectUpload(up: Upload, rules: FileRules): Promise<Checked | null> {
+  const owner = await writerOwner(), sha = up.sha256, staging = verifiedKey(owner, up.upload_id);
+  const incoming = up.legacy ? await keyOf(sha, "incoming") : incomingKey(owner, up.upload_id);
+  let movedHere = false;
   const refuse = async (message: string): Promise<never> => {
-    // The refusal stands whether or not the upload could be deleted: the sweep of incoming/ takes what is left.
-    await remove(sha, await writerOwner(), "incoming").catch((e) => console.error("refused upload:", e));
+    const keys = movedHere && !await isStagingOfAFile(owner, staging) ? [incoming, staging] : [incoming];
+    await removeKeys(keys).catch((e) => console.error("refused upload:", e));
     throw new BlobError(message);
   };
-  if (found > MAX_STORED_BYTES) await refuse(`The upload for ${sha} is ${found} bytes. The limit is ${MAX_STORED_BYTES}.`);
-  if (found !== declared.size) {
-    await refuse(`The upload for ${sha} is ${found} bytes, but upload_blob was told ${declared.size}. Upload it again.`);
+  const checkSize = async (found: number) => {
+    if (found >= rules.maxFile) await refuse(`The upload for ${sha} is ${found} bytes. Clyde takes files under ${rules.maxFile}.`);
+    if (found !== up.size) await refuse(`The upload for ${sha} is ${found} bytes, but upload_blob was told ${up.size}. Upload it again.`);
+  };
+  let found = await size(staging);
+  if (found === null) {
+    const sent = await size(incoming);
+    if (sent !== up.size) found = await size(staging);
+    if (found === null && sent === null) return null;
+    if (found === null) await checkSize(sent!);
   }
-  const texty = isText(declared.media_type);
-  if (texty && found > SCAN_MAX) {
-    await refuse(`The upload for ${sha} is ${found} bytes of text, which is too much text to scan for secrets. Zip it first.`);
+  if (found === null) {
+    const how = await bringIn(incoming, staging);
+    if (how === "missing") return null;
+    movedHere = how === "moved";
+    found = await size(staging);
+    if (found === null) return null;
   }
-  const r = await call(`/object/${BUCKET}/${incoming}`);
-  if (r.status === 400 || r.status === 404) {
-    await r.body?.cancel();
-    return null;
+  await checkSize(found);
+  const texty = isText(up.media_type);
+  if ((texty || !rules.anyFile) && found > SCAN_MAX) {
+    await refuse(`The upload for ${sha} is ${found} bytes of text, which is too much text to scan for secrets. Split it first.`);
   }
+  const r = await call(`/object/${BUCKET}/${staging}`);
+  if (await isGone(r)) return null;
   if (!r.ok) throw new Error(`Storage couldn't read the upload for ${sha} (${r.status}).`);
   let hash: string, text: string | null = null;
-  if (texty || found <= SCAN_MAX) {
+  if (found <= SCAN_MAX) {
     const bytes = new Uint8Array(await r.arrayBuffer());
     hash = await sha256(bytes);
     if (hash === sha) {
-      const decoded = utf8(bytes);
-      if (decoded !== null && (texty || !decoded.includes("\0"))) text = decoded;
+      const plain = plainText(bytes);
+      if (plain === null && !rules.anyFile) await refuse(`The file uploaded for ${sha} isn't plain UTF-8 text, so Clyde deleted it. ${TEXT_ONLY}`);
+      text = plain ?? (texty ? utf8(bytes) : null);
     }
   } else {
-    // Streamed through node:crypto, so a 500 MB binary file is never held whole.
     const h = createHash("sha256");
     for await (const chunk of r.body as unknown as AsyncIterable<Uint8Array>) h.update(chunk);
     hash = h.digest("hex");
   }
   if (hash !== sha) await refuse(`The file uploaded for ${sha} has a different sha256, so memory deleted it. Upload the file again.`);
-  return { sha256: sha, media_type: declared.media_type, size: found, text };
+  return { sha256: sha, media_type: up.media_type, size: found, text, staging };
 }
+export const TEXT_ONLY = "This plan stores Markdown and text files only. Put other files in Google Drive, S3 or R2 and save the link.";
 
-/** Move a checked upload to <sha256>. Another write may have moved the same file first, which is fine. */
-export async function claim(sha: string) {
-  const r = await call(`/object/move`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ bucketId: BUCKET, sourceKey: await keyOf(sha, "incoming"), destinationKey: await keyOf(sha) }),
-  });
-  if (!r.ok) {
-    const body = await r.text();
-    if (r.status !== 400 && r.status !== 404 && r.status !== 409) throw new Error(`Storage couldn't move the upload for ${sha} (${r.status}).`);
-    if (r.status !== 409 && !(await size(await keyOf(sha)))) throw new Error(`Storage lost the upload for ${sha}: ${body.slice(0, 100)}`);
+class NeitherCopy extends Error {
+  constructor(sha: string, readonly staging: string) {
+    super(`Storage has neither copy of a new file ${sha}.`);
   }
 }
 
-/** Delete every upload under incoming/ older than UPLOAD_TTL_SECONDS, Wen's and every owner's folder under it. Returns how
- * many. */
-export async function sweepIncoming(prefix = "incoming"): Promise<number> {
+export async function settleFile(owner: string, sha: string) {
+  const staging = await stagingOf(root, sha, owner);
+  if (!staging) return;
+  const how = await bringIn(staging, await keyOf(sha, "final", owner));
+  if (how === "missing") throw new NeitherCopy(sha, staging);
+  const done = await root`update memory.blob set state = 'stored', staging_key = null
+    where owner_id = ${owner}::uuid and sha256 = ${sha} and staging_key = ${staging} returning 1`;
+  if (how === "there") await removeStaged(owner, staging);
+  if (done.length) return;
+  await root`insert into memory.pending_storage_delete (owner_id, sha256) select ${owner}::uuid, ${sha}
+    where not exists (select 1 from memory.blob where owner_id = ${owner}::uuid and sha256 = ${sha})
+      and not exists (select 1 from memory.entry_agent_blob where owner_id = ${owner}::uuid and masked_sha256 = ${sha})
+    on conflict (owner_id, sha256, bucket_which) do nothing`;
+}
+
+async function markMissing(owner: string, sha: string, staging: string) {
+  if (await size(staging) !== null || await size(await keyOf(sha, "final", owner)) !== null) return false;
+  const marked = await root`update memory.blob set state = 'missing', staging_key = null
+    where owner_id = ${owner}::uuid and sha256 = ${sha} and state = 'pending' and staging_key = ${staging} returning 1`;
+  return marked.length > 0;
+}
+
+export async function settleStragglers(until: number): Promise<number> {
+  let failed = 0;
+  for (const r of await root`select owner_id::text as owner, sha256 from memory.blob
+      where state = 'pending' and created_at < now() - interval '1 minute' order by created_at limit 500`) {
+    if (Date.now() > until) break;
+    try {
+      await settleFile(r.owner, r.sha256).catch(async (e) => {
+        if (!(e instanceof NeitherCopy) || !await markMissing(r.owner, r.sha256, e.staging)) throw e;
+        console.warn(`${e.message} It is marked missing until someone sends it again.`);
+      });
+    } catch (e) {
+      failed++;
+      console.error("new file:", (e as Error).message);
+    }
+  }
+  return failed;
+}
+
+export const sweepIncoming = () => sweepFolder("incoming", UPLOAD_TTL_SECONDS, new Set());
+export async function sweepVerified() {
+  const inUse = new Set((await root`select staging_key from memory.blob where state = 'pending'`).map((r) => String(r.staging_key)));
+  return await sweepFolder("verified", ORPHAN_SECONDS, inUse);
+}
+
+async function sweepFolder(prefix: string, seconds: number, inUse: ReadonlySet<string>): Promise<number> {
   let deleted = 0;
   let offset = 0;
   for (let page = 0; page < 10_000; page++) {
@@ -255,10 +375,11 @@ export async function sweepIncoming(prefix = "incoming"): Promise<number> {
     if (!r.ok) throw new Error(`Storage couldn't list ${prefix}/ (${r.status}).`);
     const items: Row[] = await r.json();
     // A folder (an owner's) has no id. Its uploads are swept on their own.
-    if (prefix === "incoming") {
-      for (const f of items.filter((o) => o.name && !o.id && !SHA_RE.test(o.name))) deleted += await sweepIncoming(`incoming/${f.name}`);
+    if (!prefix.includes("/")) {
+      for (const f of items.filter((o) => o.name && !o.id && !SHA_RE.test(o.name))) deleted += await sweepFolder(`${prefix}/${f.name}`, seconds, inUse);
     }
-    const old = items.filter((o) => o.name && Date.now() - Date.parse(o.created_at) > UPLOAD_TTL_SECONDS * 1000).map((o) => `${prefix}/${o.name}`);
+    const old = items.filter((o) => o.name && Date.now() - Date.parse(o.created_at) > seconds * 1000).map((o) => `${prefix}/${o.name}`)
+      .filter((key) => !inUse.has(key));
     let removedHere = 0;
     if (old.length) {
       const del = await call(`/object/${BUCKET}`, {
@@ -276,18 +397,39 @@ export async function sweepIncoming(prefix = "incoming"): Promise<number> {
   return deleted;
 }
 
-/** The cap on every blob together. A setting that isn't a whole number of 0 or more is the default. Read fresh, since the
- * cap must follow the setting the moment it changes. */
-export async function quotaCap(_db: Sql = sql): Promise<number> {
-  // Settings are postgres's to read (R49), whatever connection the caller holds.
+export const overMissing = (db: Sql) => db`on conflict (owner_id, sha256) do update set media_type = excluded.media_type, size = excluded.size,
+  content = excluded.content, stored = excluded.stored, state = excluded.state, staging_key = excluded.staging_key, created_at = now()
+  where memory.blob.state = 'missing'`;
+
+export const downloadLine = (f: Row, url: string) =>
+  `Blob ${f.sha256}: ${f.media_type}, ${f.size} bytes. Download it within ${LINK_SECONDS} seconds: ${url}`;
+export const DOWNLOAD_LINE = /^Blob ([0-9a-f]{64}): ([^,]+), (\d+) bytes\. Download it within \d+ seconds: (https:\/\/\S+)$/;
+
+export type StorageCap = { total: number | null; unlimited: boolean };
+const NO_PLAN_CAP: StorageCap = { total: null, unlimited: false };
+export async function quotaCap(own: StorageCap = NO_PLAN_CAP): Promise<number> {
+  if (own.total !== null) return own.total;
+  if (own.unlimited) return Infinity;
   const [row] = await root`select value from memory.setting where name = 'blob_quota_bytes'`;
   const v = String(row?.value ?? "").trim();
-  return /^\d+$/.test(v) ? Number(v) : DEFAULT_QUOTA;
+  return /^\d+$/.test(v) ? Number(v) : Infinity;
 }
 
-export async function quota(db: Sql = sql) {
-  const [row] = await db`select coalesce(sum(size), 0)::bigint as used from memory.blob`;
-  return { used: Number(row.used), cap: await quotaCap(db) };
+export const lockQuota = (db: Sql) =>
+  db`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext('memory-blob-quota'))`;
+
+export type Reserved = { principal: string; shas: string[] };
+export async function heldBytes(db: Sql = sql, owner: string | null = null, except: Reserved = { principal: "", shas: [] }): Promise<number> {
+  const o = owner ? db`${owner}::uuid` : db`memory.owner_default()`;
+  const [row] = await db`select
+    (select coalesce(sum(size), 0) from memory.blob where owner_id = ${o} and state <> 'missing' and media_type not like ${COLD_ARCHIVE_MEDIA_TYPE + "%"})::bigint
+    + (select coalesce(sum(size), 0) from memory.upload where owner_id = ${o} and created_at > now() - make_interval(secs => ${UPLOAD_TTL_SECONDS})
+        and not (principal = ${except.principal} and sha256 = any(${except.shas}::text[])))::bigint as used`;
+  return Number(row.used);
+}
+
+export async function quota(db: Sql = sql, own?: StorageCap, except?: Reserved) {
+  return { used: await heldBytes(db, null, except), cap: await quotaCap(own) };
 }
 
 async function deleteStoragePrefix(prefix: string): Promise<number> {
@@ -334,5 +476,6 @@ async function deleteStoragePrefix(prefix: string): Promise<number> {
 /** Delete every Storage object held under this non-Wen owner's prefix (`<owner>/`, `incoming/<owner>/`, and legacy `cold/<owner>/`). */
 export async function removeOwner(owner: string): Promise<number> {
   if (!storageOn() || !owner || owner === await wen()) return 0;
-  return await deleteStoragePrefix(owner) + await deleteStoragePrefix(`incoming/${owner}`) + await deleteStoragePrefix(`cold/${owner}`);
+  return await deleteStoragePrefix(owner) + await deleteStoragePrefix(`incoming/${owner}`) + await deleteStoragePrefix(`verified/${owner}`) +
+    await deleteStoragePrefix(`cold/${owner}`);
 }

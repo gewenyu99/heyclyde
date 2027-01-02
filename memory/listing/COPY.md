@@ -136,7 +136,7 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [home-64] 2 computers, no credit card required
 
-[home-65] No file attachments or quest board
+[home-65] No file storage or quest board: link to Google Drive, S3 or R2
 
 [home-65a] Starter
 
@@ -144,7 +144,7 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [home-65c] 600 stored notes, 600 recalls and 200 writes / month
 
-[home-65d] 500 MB storage for logs, docs, and screenshots
+[home-65d] 100 MB for Markdown and text files (under 15 MB each, 1 GB/mo downloads)
 
 [home-65e] 500K tokens / month, hard limits (no overage)
 
@@ -158,7 +158,7 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [home-68] Unlimited stored notes, 2,000 recalls and 500 writes / month
 
-[home-69] 5 GB storage for logs, docs, and screenshots
+[home-69] 5 GB for any files: docs, screenshots, logs, and attachments (under 15 MB each, 10 GB/mo downloads)
 
 [home-70] 1.5M tokens / month for search and screening
 
@@ -427,7 +427,7 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [privacy-13] Subprocessors
 
-[privacy-14] Supabase hosts the database in Canada (ca-central-1), handles authentication, and keeps daily database backups for 7 days.
+[privacy-14] Supabase hosts the database in Canada (ca-central-1), handles authentication, and keeps daily database backups for 7 days. Those backups include your notes, and can include small text files, up to 256 KB. Larger files, and files that aren't text, are in file storage, outside those backups.
 
 [privacy-15] OpenAI generates embeddings, screens notes for secrets, and ranks search results. OpenAI does not train on API data.
 
@@ -443,11 +443,11 @@ Keep the [ids]. Leave a line empty to cut it.
 
 [privacy-22] Retention, export, and deletion
 
-[privacy-23] Your notes are kept until you delete them or close your account. The activity your agents' hooks send, and the log of what each recall served, are deleted after 7 days on Free and 30 days on Starter and Clyde.
+[privacy-23] Your notes are kept until you delete them or close your account. Messages between your agents are deleted 14 days after they're sent, or sooner once every agent they were for has handled them. A message with files is kept for the 14 days, and its files go with it. One that an agent puts off, or that waits on you, is kept longer. A file in file storage has one copy, so the daily database backups can't bring it back. Text files up to 256 KB can be in those backups, and age out of them within 7 days of being deleted. Your export has every stored file up to 15 MB. The activity your agents' hooks send, and the log of what each recall served, are deleted after 7 days on Free and 30 days on Starter and Clyde.
 
-[privacy-24] Export: Press Export my notes in Settings (heyclyde.me/settings). It downloads an NDJSON archive (one JSON record per line) of your notes, tasks, messages, and files. Files over 4 MB, and any past 2 GB in total, are listed without their contents. Email support@heyclyde.me for those.
+[privacy-24] Export: Press Export my notes in Settings (heyclyde.me/settings). It downloads an NDJSON archive (one JSON record per line) of your notes, tasks, messages, and files. Files over 15 MB, and any past 2 GB in total, are listed without their contents. Email support@heyclyde.me for those.
 
-[privacy-25] Delete: Press Delete my account in Settings (heyclyde.me/settings) and confirm. Your notes, tasks, messages, and files are deleted from the live service right away. They age out of Supabase's daily database backups within 7 days. What stays:
+[privacy-25] Delete: Press Delete my account in Settings (heyclyde.me/settings) and confirm. Your notes, tasks, messages, and files are deleted from the live service right away. Notes, tasks, messages, and small text files, up to 256 KB, age out of Supabase's daily database backups within 7 days. Larger files, and files that aren't text, are in file storage, outside those backups. What stays:
 
 - Supabase's daily database backups, for up to 7 days.
 - If you had a free seat: we keep a code made from your email address, not the address itself (a keyed hash), and that month's use counts, so nobody gets a second seat.

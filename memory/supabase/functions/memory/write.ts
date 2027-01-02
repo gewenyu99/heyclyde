@@ -2,7 +2,7 @@
 // enforces on the vault, written in one transaction. The constants copy build.py's, plus run:<id> scopes.
 import { OverBudget } from "./budget.ts";
 import * as store from "./blobs.ts";
-import { type Row, type Sql, sql } from "./db.ts";
+import { afterCommit, root, type Row, type Sql, sql } from "./db.ts";
 import { sha256 } from "./embed.ts";
 import { MIN_QUOTE, squash, verifyEvidence } from "./evidence.ts";
 import { redactText } from "./redact.ts";
@@ -23,6 +23,9 @@ import { forgetGraph } from "./search.ts";
 import { nearDuplicate } from "./neardup.ts";
 import { stage } from "./stages.ts";
 import { archivedAlready } from "./archive.ts";
+import { fileLimits } from "./billing/limits.ts";
+import { memoryFull, notText, storageFull, textOnly, tooBig } from "./billing/files.ts";
+import { heldByMessages, type Mailboxes } from "./message-files.ts";
 import {
   AGENT_NAME,
   AUTHORITY,
@@ -286,7 +289,7 @@ function b64decode(s: string): Uint8Array | null {
 /** Each artifact carries `text`, `base64` for binary content, or the `sha256` of a file sent with upload_blob. Returns the
  * inline ones decoded and hashed, and the cited ones by sha256 alone (resolve() fills in the rest). `kind` is one of KINDS, or
  * memory derives it. Inline text with a secret in it has the secret redacted. */
-async function artifacts(value: unknown, errs: string[]): Promise<Row[]> {
+export async function artifacts(value: unknown, errs: string[]): Promise<Row[]> {
   if (!(Array.isArray(value) && value.every((b) => b && typeof b === "object" && !Array.isArray(b)))) {
     errs.push("artifacts must be a list of {name, kind, text | base64 | sha256}.");
     return [];
@@ -532,12 +535,6 @@ async function insert(db: Sql, e: Row) {
   const s = e.source;
   await db`insert into memory.source (id, kind, title, uri, date) values (${s.id}, ${s.kind}, ${s.title}, ${s.uri}, current_date)
     on conflict (owner_id, id) do nothing`;
-  // Two writers inserting the same new blobs in opposite orders would each wait on the other. One order can't deadlock.
-  for (const b of [...e.blobs].sort((a, b) => a.sha256 < b.sha256 ? -1 : 1)) {
-    if (b.existing) continue;
-    await db`insert into memory.blob (sha256, media_type, size, content, stored)
-      values (${b.sha256}, ${b.media_type}, ${b.size}, ${b.stored === "db" ? b.content : null}, ${b.stored}) on conflict (owner_id, sha256) do nothing`;
-  }
   const inserted = await db`insert into memory.entry (id, pattern, title, body, authority, scope, sensitivity, lang, valid_from,
       source_id, evidence_kind, evidence, evidence_sha256, project, origin, payload_sha256, kind, confidence, chances_left,
       evidence_event, verified, category, context, transferability, project_slug, computer, readers)
@@ -579,7 +576,6 @@ async function insert(db: Sql, e: Row) {
       from (select 1) one left join memory.mcp_session s on s.owner_id = memory.owner_default() and s.id = ${e.prov.session}::text
       on conflict (owner_id, entry_id) do nothing`;
   }
-  for (const b of e.blobs) if (b.uploaded && !b.existing) await store.claim(b.sha256);
   return true;
 }
 
@@ -587,19 +583,21 @@ class Retry extends Error {}
 
 const SHAPE = (b: Row) => ({ name: b.name, sha256: b.sha256, kind: b.kind, size: b.size });
 
-/** The line of the refusal when new blobs would push memory over its cap. */
-const overQuota = (need: number, used: number, cap: number) =>
-  new Refused(`These blobs need ${need} bytes, and memory holds ${used} of its ${cap}. Free some space or raise blob_quota_bytes.`);
+const overQuota = (need: number, used: number, cap: number) => {
+  const limits = fileLimits();
+  return new Refused(limits.total !== null ? storageFull(need, used, limits)
+    : memoryFull(need, used, cap));
+};
 
 /** Settle each artifact cited by sha256. A file sent with upload_blob is checked against what upload_blob was told (size, then
  * hash, then secrets in its text), and a file that fails is deleted. A sha256 with no file waiting is a blob memory already
  * holds, but only one some non-private entry attaches: a private blob can't be cited by hash, since that would tell anyone who
  * guessed the file that memory has it. */
-async function resolveCited(e: Row, principal: string, agentScope: AgentScope = null) {
-  const cited: Row[] = e.blobs.filter((b: Row) => b.cited);
+async function resolveCited(blobs: Row[], principal: string, agentScope: AgentScope, mail: Mailboxes) {
+  const cited: Row[] = blobs.filter((b: Row) => b.cited), limits = fileLimits();
   if (!cited.length) return;
   const shas = cited.map((b) => b.sha256);
-  const waiting = new Map((await sql`select sha256, size, media_type from memory.upload
+  const waiting = new Map((await sql`select sha256, size, media_type, upload_id from memory.upload
     where principal = ${principal} and sha256 = any(${shas}::text[])`).map((r) => [r.sha256 as string, r]));
   const blobRows = await sql`select b.sha256, b.size, b.media_type, b.stored,
       n.id, n.readers, n.sensitivity, n.category, n.context, n.transferability, n.project_slug, n.access_project, n.computer, n.pattern, n.scope
@@ -619,20 +617,28 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
     }
     held.set(r.sha256 as string, prev);
   }
-  // The cap on new bytes counts what upload_blob was told, before any file is read.
-  const declared = cited.reduce((n, b) => n + (held.has(b.sha256) ? 0 : waiting.get(b.sha256)?.size ?? 0), 0);
-  if (declared > store.MAX_ENTRY_STORED_BYTES) {
-    throw new Refused(`These blobs add up to ${declared} bytes. The limit for one entry is ${store.MAX_ENTRY_STORED_BYTES}.`);
+  for (const m of await heldByMessages(sql, shas.filter((sha) => held.has(sha) && !covered.has(sha)), agentScope, mail)) {
+    const row = held.get(m.sha256)!;
+    row.public = true;
+    row.policies.push(policyOf(m.readers, m.readers_group));
   }
+  sumWithin(blobs.map((b) => b.content?.length ?? Number(waiting.get(b.sha256)?.size ?? (held.get(b.sha256)?.public ? held.get(b.sha256)!.size : 0))));
   const drop = (sha: string) => sql`delete from memory.upload where principal = ${principal} and sha256 = ${sha}`;
   for (const b of cited) {
     const up = waiting.get(b.sha256), row = held.get(b.sha256);
     // A batch of the archive, or an upload announced as one: no note can hold it.
     if (store.isReserved(up?.media_type) || store.isReserved(row?.media_type)) throw new Refused(noBlob(b.sha256));
+    const declared = up?.media_type ?? (row?.public ? row.media_type : null);
+    if (declared && !limits.anyFile && store.looksBinary({ ...b, media_type: declared })) throw new Refused(textOnly(b.name, declared, limits));
     let checked: store.Checked | null = null;
     if (up && store.storageOn()) {
+      const legacy = !up.upload_id;
+      if (legacy) {
+        [up.upload_id] = (await sql`update memory.upload set upload_id = gen_random_uuid() where principal = ${principal} and sha256 = ${b.sha256}
+          returning upload_id`).map((r) => r.upload_id);
+      }
       try {
-        checked = await store.inspectUpload(b.sha256, up as { size: number; media_type: string });
+        checked = await store.inspectUpload({ ...up, legacy } as store.Upload, limits);
       } catch (err) {
         if (!(err instanceof store.BlobError)) throw err;
         await drop(b.sha256);
@@ -642,13 +648,13 @@ async function resolveCited(e: Row, principal: string, agentScope: AgentScope = 
     if (checked) {
       const found = checked.text === null ? [] : redactText(checked.text)[1];
       if (found.length) {
-        await discard(b.sha256);
-        await drop(b.sha256);
+        if (await takeUpload(sql, principal, b.sha256)) await discard([checked.staging]);
         throw new Refused(`Blob ${b.name} has secrets or identifiers in it (${[...new Set(found)].join(", ")}), so memory deleted the ` +
           `upload. Take them out and upload it again.`);
       }
-      Object.assign(b, { media_type: checked.media_type, size: checked.size, text: checked.text, uploaded: true, existing: Boolean(row), stored: "storage" });
+      Object.assign(b, { media_type: checked.media_type, size: checked.size, text: checked.text, uploaded: true, staging: checked.staging, existing: Boolean(row), stored: "storage" });
     } else if (row?.public) {
+      if (!limits.anyFile && !await isStoredText(b.sha256)) throw new Refused(notText(b.name, limits));
       Object.assign(b, { media_type: row.media_type, size: row.size, existing: true, stored: row.stored, ...(agentScope ? { policies: row.policies } : {}) });
     } else {
       throw new Refused(noBlob(b.sha256));
@@ -662,10 +668,131 @@ async function blobsOf(id: string) {
   return (await sql`select x.name, x.sha256, x.kind, x.size from ${agentFiles(sql)} x where x.entry_id = ${id} order by x.name`).map(SHAPE);
 }
 
-/** Take an upload that won't be kept out of incoming/. What can't be deleted now, the sweep of incoming/ takes within two hours. */
-const discard = async (sha: string) => {
-  await store.remove(sha, await store.writerOwner(), "incoming").catch((err) => console.error("discarded upload:", err));
+const discard = async (keys: string[]) => {
+  await store.removeStaged(await store.writerOwner(), ...keys).catch((err) => console.error("discarded upload:", err));
 };
+
+const sumWithin = (sizes: number[]) => {
+  const total = sizes.reduce((n, s) => n + s, 0);
+  if (total > store.MAX_ITEM_FILE_BYTES) {
+    throw new Refused(`These files add up to ${total} bytes. One note or message carries at most ${store.MAX_ITEM_FILE_BYTES}. Split them up.`);
+  }
+};
+
+export async function isStoredText(sha: string): Promise<boolean> {
+  const [b] = await sql`select stored, content, size from memory.blob where owner_id = memory.owner_default() and sha256 = ${sha}`;
+  if (!b || Number(b.size) > store.SCAN_MAX) return false;
+  const bytes = b.stored === "db" ? b.content : store.storageOn() ? await store.get(sha) : null;
+  return bytes !== null && store.plainText(bytes) !== null;
+}
+
+export async function readyFiles(files: Row[], principal: string, agentScope: AgentScope, mail: Mailboxes) {
+  if (!files.length) return;
+  const limits = fileLimits();
+  for (const b of files) {
+    if (b.cited) continue;
+    if (b.content.length >= limits.maxFile) throw new Refused(tooBig(b.name, b.content.length, limits));
+    if (limits.anyFile) continue;
+    if (store.looksBinary(b as { media_type: string })) throw new Refused(textOnly(b.name, b.media_type, limits));
+    if (store.plainText(b.content) === null) throw new Refused(notText(b.name, limits));
+  }
+  sumWithin(files.map((b) => b.content?.length ?? 0));
+  await resolveCited(files, principal, agentScope, mail);
+  for (const b of files) {
+    if (b.cited) continue;
+    const text = store.isText(b.media_type) ? store.utf8(b.content) : null;
+    b.size = b.content.length;
+    b.text = text;
+    b.stored = store.storageOn() && (text === null || b.size > store.INLINE_MAX) ? "storage" : "db";
+  }
+}
+
+export class FileWrite {
+  private readonly uploads: Row[];
+  private readonly staged: string[] = [];
+  constructor(private readonly files: Row[], private readonly principal: string) {
+    this.uploads = files.filter((b) => b.uploaded);
+  }
+
+  private async present(db: Sql) {
+    const rows = await db`select sha256, media_type from memory.blob
+      where owner_id = memory.owner_default() and state <> 'missing' and sha256 = any(${this.files.map((b) => b.sha256)}::text[])`;
+    // A batch some note held would no longer count as one (archive.ts), and its notes would be gone.
+    const batch = rows.find((r) => store.isReserved(r.media_type));
+    if (batch) throw new Refused(noBlob(String(batch.sha256)));
+    return new Set(rows.map((r) => r.sha256 as string));
+  }
+
+  private async room(db: Sql) {
+    if (!this.files.length) return;
+    const have = await this.present(db);
+    for (const b of this.files) {
+      const gone = b.existing && !have.has(b.sha256);
+      if (gone && b.cited && !b.uploaded) throw new Refused(noBlob(b.sha256));
+      if (gone && b.stored === "storage" && !b.staging) throw new Clearing();
+      b.existing = have.has(b.sha256);
+    }
+    const fresh = new Map(this.files.filter((b) => !b.existing).map((b) => [b.sha256, Number(b.size)]));
+    const need = [...fresh.values()].reduce((n, size) => n + size, 0);
+    if (!need) return;
+    const { used, cap } = await store.quota(db, fileLimits(), { principal: this.principal, shas: this.uploads.map((b) => b.sha256) });
+    if (used + need > cap) throw overQuota(need, used, cap);
+  }
+
+  async stage() {
+    await this.room(sql);
+    for (const b of this.files) {
+      if (b.cited || b.existing || b.stored !== "storage") continue;
+      b.staging = await store.stage(await store.writerOwner(), b.media_type, b.content);
+      this.staged.push(b.staging);
+    }
+  }
+
+  async save(tx: Sql) {
+    if (!this.files.length) return;
+    await store.lockQuota(tx);
+    await reclaim(tx, this.files.map((b) => b.sha256));
+    await this.room(tx);
+    const fresh = this.files.filter((b) => !b.existing), mine = new Map<string, boolean>();
+    for (const b of fresh) {
+      if (!b.uploaded) continue;
+      if (!mine.has(b.sha256)) mine.set(b.sha256, await takeUpload(tx, this.principal, b.sha256));
+      if (!mine.get(b.sha256)) throw new Refused(noBlob(b.sha256));
+    }
+    if (fresh.length) await unmark(tx, fresh.map((b) => b.sha256));
+    for (const b of fresh) {
+      const staging = b.stored === "storage" ? b.staging : null;
+      await tx`insert into memory.blob (sha256, media_type, size, content, stored, state, staging_key)
+        values (${b.sha256}, ${b.media_type}, ${b.size}, ${b.stored === "db" ? b.content : null}, ${b.stored}, ${staging ? "pending" : "stored"}, ${staging})
+        ${store.overMissing(tx)}`;
+    }
+  }
+
+  async finish() {
+    if (!this.files.some((b) => b.staging)) return;
+    const owner = await store.writerOwner();
+    for (const b of this.uploads) await takeUpload(sql, this.principal, b.sha256);
+    const ours = new Map(this.files.filter((b) => b.staging).map((b) => [b.staging as string, b.sha256 as string]));
+    afterCommit(async () => {
+      for (const [staging, sha] of ours) await settleOrDrop(owner, sha, staging).catch((e) => console.error("new file:", (e as Error).message));
+    });
+  }
+
+  async abandon(withUploads: boolean) {
+    if (this.staged.length) await discard(this.staged);
+    if (!withUploads) return;
+    for (const b of this.uploads) if (await takeUpload(sql, this.principal, b.sha256)) await discard([b.staging]);
+  }
+}
+
+const takeUpload = async (db: Sql, principal: string, sha: string) =>
+  (await db`delete from memory.upload where owner_id = memory.owner_default() and principal = ${principal} and sha256 = ${sha} returning 1`).length > 0;
+
+async function settleOrDrop(owner: string, sha: string, staging: string) {
+  const [row] = await root`select staging_key from memory.blob where owner_id = ${owner}::uuid and sha256 = ${sha}`;
+  if (row?.staging_key === staging) await store.settleFile(owner, sha);
+  else await store.removeStaged(owner, staging);
+}
 
 /** A note the owner forgot or erased can't be sent again. The answer is the one any note memory can't keep gets, so a resend tells
  * nobody that it was ever here. */
@@ -713,6 +840,7 @@ export type Origin = {
   projects?: string[];
   repo?: string | null;
   agentScope?: AgentScope;
+  mailboxes?: Mailboxes;
   /** R42: false when the owner's plan has no artifacts, so a long body is refused rather than moved to one. */
   overflow?: boolean;
   /** R16: false skips the near-duplicate check. */
@@ -806,15 +934,8 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   // The quote check reads the redacted evidence, since the event it cites was stored redacted.
   const { chances, ...start } = await classify(sql, e, caller);
   Object.assign(e, start, { chances });
-  await resolveCited(e, principal, origin?.agentScope ?? null);
-  const uploads: Row[] = e.blobs.filter((b: Row) => b.uploaded);
-  for (const b of e.blobs) {
-    if (b.cited) continue;
-    const text = store.isText(b.media_type) ? store.utf8(b.content) : null;
-    b.size = b.content.length;
-    b.text = text;
-    b.stored = store.storageOn() && (text === null || b.size > store.INLINE_MAX) ? "storage" : "db";
-  }
+  await readyFiles(e.blobs, principal, origin?.agentScope ?? null, origin?.mailboxes ?? []);
+  const files = new FileWrite(e.blobs, principal);
   const titleOnly = e.sensitivity === "private" || e.sensitivity === "confidential";
   let why: string | null;
   try {
@@ -826,42 +947,11 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
   }
   if (why) {
     // A refused note takes its uploads with it.
-    for (const b of uploads) {
-      await discard(b.sha256);
-      await sql`delete from memory.upload where principal = ${principal} and sha256 = ${b.sha256}`;
-    }
+    await files.abandon(true);
     throw new Refused(why[0].toUpperCase() + why.slice(1));
   }
-  // Which blobs are new, before anything goes to Storage or takes a lock, so an obvious refusal writes nothing.
-  const present = async (db: Sql) => {
-    const rows = await db`select sha256, media_type from memory.blob where sha256 = any(${e.blobs.map((b: Row) => b.sha256)}::text[])`;
-    // A batch some note held would no longer count as one (archive.ts), and its notes would be gone.
-    const batch = rows.find((r) => store.isReserved(r.media_type));
-    if (batch) throw new Refused(noBlob(String(batch.sha256)));
-    return new Set(rows.map((r) => r.sha256 as string));
-  };
-  const settle = async (db: Sql) => {
-    if (!e.blobs.length) return;
-    const have = await present(db);
-    for (const b of e.blobs) b.existing = Boolean(b.existing) || have.has(b.sha256);
-    const need = e.blobs.filter((b: Row) => !b.existing).reduce((n: number, b: Row) => n + b.size, 0);
-    if (need) {
-      const { used, cap } = await store.quota(db);
-      if (used + need > cap) throw overQuota(need, used, cap);
-    }
-  };
-  await settle(sql);
-  // Inline bytes bound for Storage go up first. The note commits only if they did.
-  const put: Row[] = e.blobs.filter((b: Row) => !b.cited && !b.existing && b.stored === "storage");
-  const sent: Row[] = [];
   try {
-    const fresh = e.blobs.filter((b: Row) => !b.existing).map((b: Row) => b.sha256);
-    await reclaim(sql, fresh);
-    if (fresh.length) await unmark(sql, fresh);
-    for (const b of put) {
-      await store.put(b.sha256, b.media_type, b.content);
-      sent.push(b);
-    }
+    await files.stage();
     try {
       await stage("write_save", () => sql.begin(async (tx) => {
         if (await landed(tx, e)) return;
@@ -870,11 +960,7 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
         // The note limit's lock comes before the files' one in every save, so two saves can't each wait on the other.
         const full = await origin?.full?.(tx);
         if (full) throw new Refused(full);
-        // One cap for the owner's whole memory: the check and the insert take turns, one owner at a time (R92).
-        if (e.blobs.some((b: Row) => !b.existing)) {
-          await tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext('memory-blob-quota'))`;
-        }
-        await settle(tx);
+        await files.save(tx);
         if (!(await insert(tx, e))) throw new Retry();
       }));
     } catch (err) {
@@ -883,27 +969,13 @@ export async function remember(payload: unknown, caller: string, agentName = "ag
       await landed(sql, e);
     }
   } catch (err) {
-    // Bytes this write put in Storage that no row holds go again. The uploads it cited stay in incoming/ for a retry.
-    for (const b of sent) {
-      if (!(await sql`select 1 from memory.blob where sha256 = ${b.sha256}`).length) {
-        await store.remove(b.sha256, await store.writerOwner(), "final").catch(() => {});
-      }
-    }
-    if ((err as { code?: string }).code === "P0410") {
-      // Erased while this write ran. Nothing of it stays: not the files it sent, nor the uploads it cited.
-      for (const b of uploads) {
-        await discard(b.sha256);
-        await sql`delete from memory.upload where principal = ${principal} and sha256 = ${b.sha256}`;
-      }
-      throw new Refused(UNSAVED);
-    }
+    // Erased while this write ran. Nothing of it stays: not the files it sent, nor the uploads it cited.
+    const erased = (err as { code?: string }).code === "P0410";
+    await files.abandon(erased);
+    if (erased) throw new Refused(UNSAVED);
     throw err;
   }
-  for (const b of uploads) {
-    await sql`delete from memory.upload where principal = ${principal} and sha256 = ${b.sha256}`;
-    // A file memory already held: the copy in incoming/ is not needed.
-    if (b.existing) await discard(b.sha256);
-  }
+  await files.finish();
   if (e.links.length || e.supersedes.length || e.project) forgetGraph();
   // R16: an agent's note that nearly repeats a recent one is named in the reply. A note that already supersedes skips it.
   const similar = await similarTo();

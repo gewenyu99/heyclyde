@@ -11,9 +11,11 @@ import { chargeFor, includedCostMicroUsd, METERED_KINDS, PLANNED, SUPABASE_PRO }
 import { forget, noSeat, type Plan, stopped } from "./billing/entitlement.ts";
 import { checkoutOpen, NOT_FOR_SALE, PROVIDERS } from "./billing/index.ts";
 import { cancelWanted, deleteOwnerAccount, OwnerProtectedError, wantCancel } from "./billing/lapse.ts";
-import { noQuests } from "./billing/limits.ts";
+import { filesHeld, noQuests } from "./billing/limits.ts";
 import { ProviderError } from "./billing/provider.ts";
-import { EXPORT_BLOB_MAX, EXPORT_STORED_TOTAL, get as getBlob, storageOn } from "./blobs.ts";
+import { COLD_ARCHIVE_MEDIA_TYPE, EXPORT_BLOB_MAX, EXPORT_STORED_TOTAL, get as getBlob, SHA_RE, storageOn } from "./blobs.ts";
+import { fileLimitsOf } from "./billing/files.ts";
+import { limitsOf } from "./overrides.ts";
 import { connectedApps } from "./connected-apps.ts";
 import { asTenant, root as rootSql, type Row, sql } from "./db.ts";
 import { screen } from "./judge.ts";
@@ -31,7 +33,7 @@ import { postQuest, reopenExpired } from "./quests.ts";
 import * as wake from "./wake.ts";
 import { Refused } from "./core/write-rules.ts";
 import { redactText } from "./redact.ts";
-import { exportBlob, exportLine, exportRow, exportRules } from "./redact-sweep.ts";
+import { agentsChanged, exportBlob, exportLine, exportRow, exportRules, heldFiles, rebuildFiles, releaseFiles } from "./redact-sweep.ts";
 import { sha256 } from "./embed.ts";
 import { CO_USE_SESSIONS } from "./core/ranking.ts";
 import { forgetGraph } from "./search.ts";
@@ -87,6 +89,46 @@ function includedQuotaFor(plan: Plan, kind: typeof METERED_KINDS[number]): numbe
     case "db_bytes":
       return plan.price_micro_usd_month > 0 ? Math.round(SUPABASE_PRO.db_bytes.included / PLANNED.supabaseUsers) : 0;
   }
+}
+
+const FILES_SHOWN = 100;
+async function fileUse(owner: string) {
+  const v = await entitlementOf(owner), limits = fileLimitsOf(v), { held, downloaded } = await filesHeld(owner);
+  return {
+    plan: v.plan.id, stored_bytes: held, stored_limit: limits.total, downloaded_bytes: downloaded, download_limit: limits.downloads,
+    file_bytes_under: limits.maxFile, text_only: !limits.anyFile, allowed: v.plan.artifacts,
+  };
+}
+
+async function listFiles(owner: string) {
+  const files = await sql`select b.sha256, b.size, b.media_type, b.created_at,
+      (select coalesce(jsonb_agg(jsonb_build_object('id', x.entry_id, 'name', x.name, 'title', e.title) order by x.entry_id, x.name), '[]')
+        from memory.entry_blob x join memory.entry e on e.owner_id = x.owner_id and e.id = x.entry_id where x.owner_id = b.owner_id and x.sha256 = b.sha256) as notes,
+      (select coalesce(jsonb_agg(jsonb_build_object('id', x.quest_id, 'name', x.name) order by x.quest_id, x.name), '[]')
+        from memory.quest_blob x where x.owner_id = b.owner_id and x.sha256 = b.sha256) as quests,
+      (select coalesce(jsonb_agg(jsonb_build_object('id', x.message_id, 'name', x.name, 'expires_at', m.expires_at) order by x.message_id, x.name), '[]')
+        from memory.message_blob x join memory.message m on m.owner_id = x.owner_id and m.id = x.message_id where x.owner_id = b.owner_id and x.sha256 = b.sha256) as messages
+    from memory.blob b where b.owner_id = ${owner}::uuid and not starts_with(b.media_type, ${COLD_ARCHIVE_MEDIA_TYPE})
+    order by b.size desc, b.sha256 limit ${FILES_SHOWN + 1}`;
+  return { ...await fileUse(owner), files: files.slice(0, FILES_SHOWN), more: files.length > FILES_SHOWN };
+}
+
+async function deleteFile(owner: string, sha: string): Promise<Response> {
+  return await sql.begin(async (tx) => {
+    await tx`select pg_advisory_xact_lock(hashtext(${owner}::uuid::text), hashtext(${sha}))`;
+    const [blob] = await tx`select size, media_type from memory.blob where owner_id = ${owner}::uuid and sha256 = ${sha}`;
+    if (!blob || String(blob.media_type).startsWith(COLD_ARCHIVE_MEDIA_TYPE)) return json({ error: "No such file." }, 404);
+    if ((await heldFiles(tx, owner)).has(sha)) return json({ error: "A redact is still working on this file. Try again in a few minutes." }, 409);
+    const notes = await tx`delete from memory.entry_blob where owner_id = ${owner}::uuid and sha256 = ${sha} returning entry_id`;
+    const quests = await tx`delete from memory.quest_blob where owner_id = ${owner}::uuid and sha256 = ${sha} returning quest_id`;
+    const messages = await tx`delete from memory.message_blob where owner_id = ${owner}::uuid and sha256 = ${sha} returning message_id`;
+    await rebuildFiles(tx, owner, [...new Set(notes.map((n) => String(n.entry_id)))], await heldFiles(tx, owner));
+    await releaseFiles(tx, owner, [sha]);
+    await tx`insert into memory.admin_audit (action, target, before, after) values ('file_delete', ${`blob:${sha}`}, null,
+      ${tx.json({ size: Number(blob.size), notes: notes.length, quests: quests.length, messages: messages.length })})`;
+    await agentsChanged(tx, owner);
+    return json({ deleted: sha, freed_bytes: Number(blob.size), notes: notes.length, quests: quests.length, messages: messages.length });
+  }) as Response;
 }
 
 /** Owner-scoped /me endpoints. */
@@ -201,6 +243,14 @@ export async function handle(req: Request, path: string, owner: string): Promise
     });
   }
 
+  if (path === "/me" && req.method === "GET") {
+    const v = await entitlementOf(owner);
+    return json({ plan: v.plan.id, plan_name: v.plan.name, state: v.state, limits: limitsOf(v.plan), files: await fileUse(owner) });
+  }
+  if (path === "/me/files" && req.method === "GET") return json(await listFiles(owner));
+  const file = /^\/me\/files\/([^/]+)$/.exec(path);
+  if (file && req.method === "DELETE") return SHA_RE.test(file[1]) ? await deleteFile(owner, file[1]) : json({ error: "That isn't a file's sha256." }, 400);
+
   // ---------------------------------------------------------------- usage & billing (R60 #65)
   if (path === "/me/usage" && req.method === "GET") {
     const v = await entitlementOf(owner);
@@ -242,6 +292,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       spend_limit_cents: spendLimitCents,
       period,
       meters,
+      files: await fileUse(owner),
     });
   }
 
@@ -1051,9 +1102,9 @@ export async function handle(req: Request, path: string, owner: string): Promise
       "redact_tombstone", "forgotten_entry", "amnestic_mask", "source", "device", "account", "entitlement", "agent", "agent_binding",
       "blob", "entry", "entry_blob", "entry_provenance", "entry_embedding", "link", "co_use",
       "confidence_log", "mcp_session", "mcp_client", "retrieval", "shadow_retrieval", "feedback",
-      "message", "message_delivery", "board_seen", "quest", "quest_note", "quest_blob",
+      "message", "message_delivery", "message_blob", "board_seen", "quest", "quest_note", "quest_blob",
       "quest_transcript_turn", "quest_directive", "quest_side_effect", "quest_event", "observer_cursor", "observer_alert", "wake_host", "wake_endpoint", "wake",
-      "judge_cache", "upload", "event", "burst", "usage", "admin_audit", "access_group",
+      "judge_cache", "upload", "event", "burst", "usage", "account_limit_override", "admin_audit", "access_group",
       "entry_access_policy", "principal_policy", "access_request", "entry_grant", "access_denial", "grant_audit",
       "access_note_ask", "access_audience",
     ] as const;

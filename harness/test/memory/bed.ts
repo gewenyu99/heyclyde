@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
 import { request } from '../../src/request.ts'
+import { waitFor } from '../helpers.ts'
 import { sql, type RealMemory } from './server.ts'
 
 export const sha256 = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
@@ -83,3 +84,5 @@ export async function upload(tool: (n: string, a: Record<string, unknown>) => Pr
 }
 
 export const countOf = (table: string, where: string) => Number(sql(`select count(*)::int as n from memory.${table} where ${where}`)[0].n)
+
+export const filesSettled = () => waitFor(() => countOf('blob', "state = 'pending'") === 0, 15_000, 'new files to reach their own keys')

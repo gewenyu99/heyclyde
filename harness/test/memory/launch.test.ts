@@ -104,9 +104,9 @@ test('each free limit says what to do now', { skip: SKIP }, async () => {
 
   const files = await person()
   for (const [name, args] of [['get_blob', { sha256: 'a'.repeat(64) }], ['upload_blob', { name: 'a.txt', size: 3, sha256: 'a'.repeat(64) }]] as const) {
-    refused(await tool(files, name, args), 402, /Free plan doesn't include files/, name)
+    refused(await tool(files, name, args), 402, /Free plan doesn't store files\. Put the file in Google Drive, S3 or R2/, name)
   }
-  refused(await save(files, { artifacts: [{ name: 'x.txt', kind: 'document', text: 'x' }] }), 402, /Free plan doesn't include files/, 'a note with a file')
+  refused(await save(files, { artifacts: [{ name: 'x.txt', kind: 'document', text: 'x' }] }), 402, /Free plan doesn't store files/, 'a note with a file')
   refused(await request('GET', `${memory.url}/blobs/${'a'.repeat(64)}`, { headers: bearer(files.oauth) }), 402, /files/, 'GET /blobs')
   refused(await tool(files, 'list_quests'), 402, /Free plan doesn't include the quest board.*post_message/, 'quests')
   refused(await request('POST', `${memory.url}/me/quests`, { headers: bearer(files.plain), body: {} }), 402, /doesn't include the quest board/, '/me/quests')

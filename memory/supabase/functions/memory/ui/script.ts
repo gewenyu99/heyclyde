@@ -351,7 +351,7 @@ function artifactView(a, startOpen, onFlip, embedded, onOpenFocus) {
   var url = safeUrl(a.url), img = url && /^image\//.test(a.media_type || ""), open = !!startOpen;
   var file = h("div", { class: "cl-file" + (open ? "" : " is-compact") });
   var info = [a.size ? size(a.size) : a.total ? a.total + (a.total === 1 ? " character" : " characters") : "", a.media_type].filter(Boolean).join(" · ");
-  var dl = url && !img ? h("button", { class: GH + "c-ext", type: "button", "aria-label": "Download " + (a.name || "file"), title: "Download link expires in 10 minutes", onclick: function () { openLink(url); } }, "Download", icon("open")) : null;
+  var dl = url && !img ? h("button", { class: GH + "c-ext", type: "button", "aria-label": "Download " + (a.name || "file"), title: "Download link expires in 60 seconds", onclick: function () { openLink(url); } }, "Download", icon("open")) : null;
   var hasBody = !!(img || (a.text !== null && a.text !== undefined)), bodyWrap = h("div", { hidden: !open });
   var sum = !embedded && hasBody ? h("button", {
     class: "c-sum", type: "button", hidden: open, "aria-expanded": String(open),
@@ -365,7 +365,7 @@ function artifactView(a, startOpen, onFlip, embedded, onOpenFocus) {
   } else if (sum) {
     file.appendChild(sum);
   } else if (dl) {
-    file.appendChild(h("p", { class: "c-say is-muted is-bin-note", text: "No inline preview for this file type. The download link expires in 10 minutes." }));
+    file.appendChild(h("p", { class: "c-say is-muted is-bin-note", text: "No inline preview for this file type. The download link expires in 60 seconds." }));
   }
   if (img) bodyWrap.appendChild(h("div", null, h("img", { class: "c-img", src: url, alt: a.name, loading: "lazy", onload: resized })));
   if (a.text !== null && a.text !== undefined) {

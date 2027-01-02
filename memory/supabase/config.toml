@@ -52,6 +52,5 @@ content_path = "./supabase/templates/magic_link.html"
 subject = "Confirm your email for Clyde"
 content_path = "./supabase/templates/confirmation.html"
 
-# Pro: Storage files up to 500 MB, for memory-blobs (R20).
 [storage]
-file_size_limit = "500MiB"
+file_size_limit = "15MB"

@@ -31,11 +31,12 @@ export const OWNED_TABLES = [
   // Asking for access (20261230010000).
   'access_denial', 'access_group_join_request', 'access_hint', 'access_hint_probe', 'access_request', 'account_access_setting',
   'quest_transcript_turn', 'quest_directive', 'quest_side_effect', 'quest_event', 'observer_cursor', 'observer_alert', 'access_note_ask', 'access_audience',
+  'message_blob', 'blob_release', 'account_limit_override',
 ]
 
 /** Owned tables no export carries: what the server works out again from the others, and requests that are still open. */
 export const NOT_EXPORTED = ['cleanup_request', 'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'owner_cache_epoch',
-  'pending_storage_delete', 'redact_job', 'card_approval_use', 'access_group_join_request', 'access_hint', 'access_hint_probe', 'account_access_setting']
+  'pending_storage_delete', 'redact_job', 'card_approval_use', 'access_group_join_request', 'access_hint', 'access_hint_probe', 'account_access_setting', 'blob_release']
 
 export const VIEWS = ['entry_agent_current', 'entry_agent_live', 'entry_current', 'unanswered_recall', 'entries_overview', 'links_readable', 'recalls_recent', 'events_recent']
 
@@ -108,6 +109,11 @@ begin
     insert into memory.pending_storage_delete (sha256) values (${sha(5)});
     insert into memory.owner_cache_epoch default values on conflict do nothing;
   end if;
+  if to_regclass('memory.message_blob') is not null then
+    insert into memory.message_blob (message_id, name, sha256, kind) values (mid, 'seed.txt', ${sha(1)}, 'document');
+    insert into memory.blob_release (owner_id, sha256) values (me, ${sha(6)});
+    insert into memory.account_limit_override (owner_id, reason) values (me, 'seed');
+  end if;
   if to_regclass('memory.card_approval_use') is not null then
     insert into memory.card_approval_use (jti, kind, expires_at) values (gen_random_uuid(), 'forget_confirm', now() + interval '1 day');
   end if;
@@ -153,7 +159,7 @@ end $seed$;`
 /** Owned tables made after the tenancy migration, which R48's backfill never saw. */
 export const AFTER_TENANCY = ['wake_host', 'wake_endpoint', 'wake', 'access_group', 'entry_access_policy', 'entry_grant', 'principal_policy', 'grant_audit', 'amnestic_mask', 'cleanup_request',
   'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'forgotten_entry', 'owner_cache_epoch', 'pending_storage_delete', 'redact_job', 'redact_tombstone', 'card_approval_use', 'access_denial', 'access_group_join_request', 'access_hint', 'access_hint_probe', 'access_request', 'account_access_setting',
-  'quest_transcript_turn', 'quest_directive', 'quest_side_effect', 'quest_event', 'observer_cursor', 'observer_alert', 'access_note_ask', 'access_audience']
+  'quest_transcript_turn', 'quest_directive', 'quest_side_effect', 'quest_event', 'observer_cursor', 'observer_alert', 'access_note_ask', 'access_audience', 'message_blob', 'blob_release', 'account_limit_override']
 
 /** A statement that counts each owned table's rows: total, null owners, and the rows of owner a and of owner b. */
 export function countsBy(a = '', b = '', withOwner = true, tables = OWNED_TABLES): string {

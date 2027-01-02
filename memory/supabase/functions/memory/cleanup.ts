@@ -37,6 +37,7 @@ import {
   maskLayers,
   maskText,
   MAX_COVERED,
+  messageFileSha,
   nameSha,
   REPLACEMENT,
   settledRecords,
@@ -759,10 +760,10 @@ async function wordsOf(c: Chain, cold: ColdRecord[], known: Files): Promise<{ te
 const PLAIN_NAME = /^(brief(-full)?|history|result|readme|notes)(-\d+)?\.[a-z0-9]+$/i;
 type NameOf = (f: Row) => string;
 /** What a redact does outside its notes: to messages, quests and the files quests hold. The owner is shown it, and confirms it with the notes. */
-type Plan = Affected & { rules: JobRules; files: QuestFile[]; names: Row[]; nameOf: NameOf; kept: Row; unread: string[]; unsearched: number };
+type Plan = Affected & { rules: JobRules; files: QuestFile[]; names: Row[]; unsent: Row[]; nameOf: NameOf; kept: Row; unread: string[]; unsearched: number };
 async function planOf(a: ReturnType<typeof askOf>, c: Chain, cold: ColdRecord[], known: Files): Promise<Plan> {
   const owner = currentOwner()!, ids = chainOf(c);
-  let rules: JobRules, files: QuestFile[], nameOf: NameOf, kept: Row = {}, unread: string[] = [], unsearched = 0;
+  let rules: JobRules, files: QuestFile[], nameOf: NameOf, kept: Row = {}, unread: string[] = [], unsearched = 0, unsent: Row[] = [];
   if (a.mode === "entry") {
     // Before anything is written, since this may ask for files that have to be read first.
     const said = await wordsOf(c, cold, known), held = await filesOf(ids), own = new Set(held.map((f) => String(f.sha256)));
@@ -776,21 +777,26 @@ async function planOf(a: ReturnType<typeof askOf>, c: Chain, cold: ColdRecord[],
     const mine = new Set(names.map((n) => n.toLowerCase()));
     nameOf = (f) => (own.has(f.sha256) && !PLAIN_NAME.test(f.name)) || mine.has(String(f.name).toLowerCase())
       ? REPLACEMENT + (/\.[A-Za-z0-9]{1,8}$/.exec(f.name)?.[0] ?? "") : cleaned(rules, f.name);
-    files = await questFiles(sql, owner, (text) => cleaned(rules, text), { own, kept: new Set(others.map((f) => String(f.sha256))), later: unread.length > 0 });
+    const elsewhere = new Set(others.map((f) => String(f.sha256)));
+    files = await questFiles(sql, owner, (text) => cleaned(rules, text), { own, kept: elsewhere, later: unread.length > 0 });
+    unsent = await sql`select message_id::text as message_id, name, sha256 from memory.message_blob where owner_id = memory.owner_default()
+      and sha256 = any(${[...own].filter((sha) => !elsewhere.has(sha))}::text[]) order by message_blob.message_id, name`;
   } else {
     rules = rulesOf({ mode: a.mode, target_ids_temp: ids, spans_temp: { spans: a.spans } });
     nameOf = (f) => a.fields.includes("artifacts") ? maskText(f.name, a.spans) : f.name;
     files = await questFiles(sql, owner, (text) => maskText(text, a.spans));
   }
-  const names = (await sql`select quest_id::text as quest_id, name, sha256 from memory.quest_blob where owner_id = memory.owner_default() order by quest_blob.quest_id, name`)
-    .filter((f) => nameOf(f) !== f.name);
-  return { ...await affected(sql, owner, rules), rules, files, names, nameOf, kept, unread, unsearched };
+  const gone = new Set(unsent.map((f) => `${f.message_id}:${f.name}`));
+  const names = (await sql`select quest_id::text as quest_id, null as message_id, name, sha256 from memory.quest_blob where owner_id = memory.owner_default()
+      union all select null, message_id::text, name, sha256 from memory.message_blob where owner_id = memory.owner_default() order by 1, 2, 3`)
+    .filter((f) => nameOf(f) !== f.name && !(f.message_id && gone.has(`${f.message_id}:${f.name}`)));
+  return { ...await affected(sql, owner, rules), rules, files, names, nameOf, kept, unread, unsearched, unsent };
 }
 /** The hash the owner confirms: the notes as they are, and what a redact changes beside them. */
 const boundHash = async (a: ReturnType<typeof askOf>, c: Chain, plan: Plan | null) =>
   !plan ? await askHash(a, c) : await sha256(JSON.stringify([
-    await askHash(a, c), plan.messages.map((m) => m.id), plan.quests.map((q) => q.id), plan.files.map((f) => [f.sha256, f.how, f.on]),
-    plan.names.map((f) => [f.quest_id, f.name]), plan.all, plan.unread.length + plan.unsearched,
+    await askHash(a, c), plan.messages.map((m) => m.id), plan.quests.map((q) => q.id), plan.files.map((f) => [f.sha256, f.how, f.on, ...(f.sent.length ? [f.sent] : [])]),
+    plan.names.map((f) => [f.quest_id ?? `message:${f.message_id}`, f.name]), ...(plan.unsent.length ? [plan.unsent.map((f) => [f.message_id, f.name, f.sha256])] : []), plan.all, plan.unread.length + plan.unsearched,
   ]));
 const MAX_SHOWN = 100;
 const QUOTES = "Only a sentence or line that quotes these notes word for word goes, from 16 characters. A shorter or reworded quote stays, and so does a word of theirs " +
@@ -801,17 +807,25 @@ async function shownTo(r: Row, c: Chain, cold: ColdRecord[], known: Files): Prom
   const files = a.kind === "redact" ? await filesOf(ids) : [], plan = a.kind === "redact" ? await planOf(a, c, cold, known) : null;
   let more: Row = {}, beside: Row = {};
   if (plan) {
-    const renamed = new Set(plan.names.map((f) => `${f.quest_id}:${f.name}`)), how = new Map(plan.files.flatMap((f) => f.on.map((q) => [`${q.quest_id}:${q.name}`, f.how])));
+    const renamed = new Set(plan.names.filter((f) => f.quest_id).map((f) => `${f.quest_id}:${f.name}`)), how = new Map(plan.files.flatMap((f) => f.on.map((q) => [`${q.quest_id}:${q.name}`, f.how])));
     const questFilesShown = [...new Set([...how.keys(), ...renamed])].map((key) => {
       const at = key.indexOf(":");
       return { quest_id: key.slice(0, at), name: key.slice(at + 1), change: how.get(key) ?? "name_only", name_changes: renamed.has(key) };
     });
+    const sentFiles = [
+      ...plan.unsent.map((f) => ({ message_id: f.message_id, name: f.name, change: "removed" })),
+      ...plan.files.flatMap((f) => f.sent.map((m) => ({ ...m, change: f.how as string }))),
+    ];
+    for (const f of plan.names) {
+      if (f.message_id && !sentFiles.some((m) => m.message_id === f.message_id && m.name === f.name)) sentFiles.push({ message_id: f.message_id, name: f.name, change: "name_only" });
+    }
     more = {
+      ...(sentFiles.length ? { message_files: sentFiles.length } : {}),
       messages: plan.messages.length, quests: plan.quests.length, quest_files: questFilesShown.length,
       ...(plan.unsearched + plan.unread.length ? { files_not_searched: plan.unsearched + plan.unread.length } : {}),
     };
     beside = {
-      also_changes: { messages: plan.messages.slice(0, MAX_SHOWN), quests: plan.quests.slice(0, MAX_SHOWN), quest_files: questFilesShown, ...(plan.all ? {} : { not_all_searched: true }) },
+      also_changes: { messages: plan.messages.slice(0, MAX_SHOWN), quests: plan.quests.slice(0, MAX_SHOWN), quest_files: questFilesShown, ...(sentFiles.length ? { message_files: sentFiles } : {}), ...(plan.all ? {} : { not_all_searched: true }) },
       ...(a.mode === "entry" ? { quotes: QUOTES } : {}),
     };
   }
@@ -1020,7 +1034,8 @@ const start = (r: Row, hash: string, set: Row) =>
 /** Takes the words out of the names of these notes' files, and of every quest's. Two names that come out the same get a number. */
 async function scrubNames(owner: string, ids: string[], nameOf: NameOf) {
   const rows = await sql`select 'entry' as kind, entry_id as holder, name, sha256 from memory.entry_blob where owner_id = memory.owner_default() and entry_id = any(${ids}::text[])
-    union all select 'quest', quest_id::text, name, sha256 from memory.quest_blob where owner_id = memory.owner_default() order by 1, 2, 3`;
+    union all select 'quest', quest_id::text, name, sha256 from memory.quest_blob where owner_id = memory.owner_default()
+    union all select 'message', message_id::text, name, sha256 from memory.message_blob where owner_id = memory.owner_default() order by 1, 2, 3`;
   const taken = new Set(rows.map((f) => `${f.kind}:${f.holder}:${f.name}`)), was: string[] = [];
   for (const f of rows) {
     const base = nameOf(f);
@@ -1028,11 +1043,12 @@ async function scrubNames(owner: string, ids: string[], nameOf: NameOf) {
     let name = base;
     for (let i = 2; taken.has(`${f.kind}:${f.holder}:${name}`); i++) name = base.replace(/(\.[A-Za-z0-9]{1,8})?$/, `-${i}$1`);
     taken.add(`${f.kind}:${f.holder}:${name}`);
-    was.push(nameSha(f.kind as "entry" | "quest", f.holder, f.name));
+    was.push(nameSha(f.kind as "entry" | "quest" | "message", f.holder, f.name));
     if (f.kind === "entry") {
       await sql`update memory.entry_blob set name = ${name} where owner_id = memory.owner_default() and entry_id = ${f.holder} and name = ${f.name}`;
       await sql`update memory.entry_agent_blob set name = ${name} where owner_id = memory.owner_default() and entry_id = ${f.holder} and name = ${f.name}`;
-    } else await sql`update memory.quest_blob set name = ${name} where owner_id = memory.owner_default() and quest_id = ${f.holder}::bigint and name = ${f.name}`;
+    } else if (f.kind === "message") await sql`update memory.message_blob set name = ${name} where owner_id = memory.owner_default() and message_id = ${f.holder}::bigint and name = ${f.name}`;
+    else await sql`update memory.quest_blob set name = ${name} where owner_id = memory.owner_default() and quest_id = ${f.holder}::bigint and name = ${f.name}`;
   }
   await mark(sql, owner, was);
 }
@@ -1087,6 +1103,8 @@ async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], pla
   const lost = await sql`delete from memory.source s where s.owner_id = memory.owner_default() and s.id = any(${sources}::text[])
     and not exists (select 1 from memory.entry e where e.owner_id = s.owner_id and e.source_id = s.id) returning id, title, uri`;
   await mark(sql, owner, lost.map(sourceSha));
+  for (const f of plan.unsent) await sql`delete from memory.message_blob where owner_id = memory.owner_default() and message_id = ${f.message_id}::bigint and name = ${f.name}`;
+  await mark(sql, owner, plan.unsent.map((f) => messageFileSha(f.sha256)));
   await scrubNames(owner, [], plan.nameOf);
   const quests = await scrubQuestFiles(owner, plan.files), freed = await releaseFiles(sql, owner, shas);
   await tombstoneFiles(sql, owner, freed);
@@ -1212,7 +1230,8 @@ async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], bat
   const held: string[] = [];
   let files = 0, binary = 0;
   for (const f of await sql`select b.sha256, b.media_type, b.size, b.stored, b.content from memory.blob b where b.owner_id = memory.owner_default()
-      and (b.sha256 = any(${wanted}::text[]) or (exists (select 1 from memory.quest_blob q where q.owner_id = b.owner_id and q.sha256 = b.sha256)
+      and (b.sha256 = any(${wanted}::text[]) or ((exists (select 1 from memory.quest_blob q where q.owner_id = b.owner_id and q.sha256 = b.sha256)
+          or exists (select 1 from memory.message_blob m where m.owner_id = b.owner_id and m.sha256 = b.sha256))
         and (b.stored = 'storage' or exists (select 1 from unnest(${spans}::text[]) s where position(convert_to(s, 'UTF8') in b.content) > 0)))) order by b.sha256`) {
     const mine = wanted.includes(f.sha256);
     if (f.stored === "storage") {

@@ -7,7 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
 import { jwt } from './auth.ts'
-import { bearer, idOf, marker, nonce } from './bed.ts'
+import { bearer, idOf, marker, nonce, filesSettled } from './bed.ts'
 import { exec, SKIP, sql, startRealMemory, startSibling, type RealMemory } from './server.ts'
 import { NOT_EXPORTED, OWNED_TABLES, seedEveryTable } from './tenants.ts'
 import { setSetting } from './billing.ts'
@@ -712,6 +712,7 @@ test('delete account', { skip: SKIP }, async () => {
     timeoutMs: 30_000,
   })
   assert.equal(storeNote.status, 200, storeNote.text)
+  await filesSettled()
   assert.equal(sql(`select count(*)::int as n from storage.objects where bucket_id = 'memory-blobs' and name like '${delId}/%'`)[0].n, 2)
 
   const auditsBefore = sql(`select count(*)::int as n from memory.admin_audit where action = 'account_delete' and before is null and after is null`)[0].n
@@ -744,7 +745,7 @@ test('delete account', { skip: SKIP }, async () => {
   // An invite redemption holds the owner's id and email, so it goes too (R65 amended).
   assert.equal(sql(`select count(*)::int as n from memory.invite_redemption where owner_id = '${delId}' or lower(email) = lower('${email}')`)[0].n, 0)
   assert.equal(sql(`select count(*)::int as n from storage.objects where bucket_id = 'memory-blobs' and name like '${delId}/%'`)[0].n, 0)
-  const remainingObjects = [...(memory.storage?.objects.keys() ?? [])].filter((k) => k.startsWith(`${delId}/`) || k.startsWith(`incoming/${delId}/`))
+  const remainingObjects = [...(memory.storage?.objects.keys() ?? [])].filter((k) => k.startsWith(`${delId}/`) || /^(incoming|verified)\//.test(k) && k.includes(delId))
   assert.equal(remainingObjects.length, 0, JSON.stringify(remainingObjects))
   assert.equal(sql(`select count(*)::int as n from auth.users where id = '${delId}'`)[0].n, 0)
   assert.ok(memory.auth.deletedUsers.has(delId))

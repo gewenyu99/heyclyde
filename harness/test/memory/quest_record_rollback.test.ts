@@ -25,6 +25,7 @@ const ROLLBACK = readFileSync(join(repoRoot(), 'memory/backup/rollback-quest-rec
 const RECORD = { base: 0, rev: 'r1', source: 'turn-1', activity: 'verify', solo: 'one session here', stage: 'test', risk: 'late reply', next: 'retry it' }
 const EVERY_CHECK = [...'ABCDEGLNPRSTUX'].map((f) => `${f} skip one text fixture and no service`)
 
+const FILES = '20270101030000_storage_tiers_message_blobs.sql'
 type Server = Awaited<ReturnType<typeof startSibling>>
 type Person = Awaited<ReturnType<typeof person>>
 let memory: RealMemory, dir: string, older: Server, newer: Server, a: Person, b: Person, oldBackup = ''
@@ -89,6 +90,7 @@ before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'clyde-before-'))
   execFileSync('sh', ['-c', `git archive ${BEFORE} ${FN} | tar -xf - -C '${dir}'`], { cwd: repoRoot() })
   resetDatabase(MIGRATION)
+  apply(FILES)
   tokens()
   older = await startSibling(memory, {}, join(dir, FN, 'index.ts'))
   assert.equal(hasColumn(), false)

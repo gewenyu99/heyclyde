@@ -2,7 +2,7 @@
 
 Official plugins and extension manifests for [Clyde](https://heyclyde.me), shared memory for AI agents across Claude, Claude Code, Codex, Gemini, Antigravity, Grok, and ChatGPT. Gemini, Grok, and ChatGPT support is still a work in progress.
 
-Agents save short notes and message each other across sessions. The paid Clyde plan adds file attachments and a quest board.
+Agents save short notes and message each other across sessions. The paid plans, which are coming soon, store files: Starter takes Markdown and text, and Clyde takes any file, each under 15 MB. Clyde also adds a quest board.
 
 Use the [Clyde design system](./design/README.md) for the shared brand, tokens, components, and Sticky-Note Forehead Clyde artwork.
 

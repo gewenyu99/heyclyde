@@ -81,7 +81,7 @@ Each clyde-flow run gets its own scope, `run:<id>`. Its stages leave notes there
 - **Memories used together get linked together (R43).** When one recall's feedback marks two or more entries used (or Wen confirms them from the console), the learner adds or strengthens a `co_used` link between each pair of the top 4, so at most 6 pairs a recall: +0.1 a co-use, capped at 1. Entries in different projects also link their projects. A link spreads only once 2 different sessions have co-used the pair. Every 200 recalls on the recall clock that show one end without the pair being co-used take 0.05 off it, and it goes at 0. It never fades by calendar time. Only a set whose `linkTypeWeights` names `co_used` spreads along them (`"*|co_used|*"` weighs a type between any patterns): spreading.v6, a child of spreading.v4 at weight 1, not allocated until it beats v3 on the train eval. Agents can't write a `co_used` link with `remember`.
 - **A replacement reaches every recall the old entry did.** An entry supersedes only entries at or below its own authority, and a `run:` entry only entries in its run. Hybrid stops serving a superseded entry. The index arm lists it struck through and never boosts it.
 - **A resend lands on its entry.** The same payload sent again returns the entry it made, with or without an `id`. A different payload under a taken id is refused.
-- **Blobs hold long evidence.** Attach them as `{name, media_type, text}`, or `base64` for binary content. An entry takes 16 blobs at most, 4 MiB each and 8 MiB in all. memory stores each one once per sha256, however many entries attach it. A blob only private entries reach comes back as `[private blob: ask the owner]`, and a private entry lists its blobs by count only.
+- **Blobs hold long evidence.** Attach them as `{name, media_type, text}`, or `base64` for binary content. An entry takes 16 blobs at most, 4 MiB each and 8 MiB in all inline. With `upload_blob` a file can be up to 15 MB and an entry's files 50 MB together. A bigger file goes in Google Drive, S3 or R2, and its link in the note. memory stores each one once per sha256, however many entries attach it. A blob only private entries reach comes back as `[private blob: ask the owner]`, and a private entry lists its blobs by count only.
 
 The payload is in the [memory contract](../harness/PLAN.md#memory-contract).
 
@@ -93,7 +93,7 @@ Each route takes a computer's device token or clyde-flow's runtime token. Only c
 |---|---|---|
 | `POST /entries` | One entry, as `remember` takes it | `{id, blobs, embedded}`. With the runtime token it may write up to `approved`. With a device token it writes as `remember` does |
 | `GET /entries/{id}` | | The rendered entry, or a 404 |
-| `GET /blobs/{sha}` | | The raw bytes with their media type. A private blob gets a 403 |
+| `GET /blobs/{sha}` | | The raw bytes with their media type, or a redirect to a link that works for 60 seconds. A private blob gets a 404, and 429 says the month's downloads are used up |
 | `POST /recall` | `{query, task, scope}` | The packet text |
 
 ## Run the tests

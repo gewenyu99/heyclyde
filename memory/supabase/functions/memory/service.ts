@@ -1,7 +1,9 @@
 // What the MCP tools and hook endpoints do, independent of transport, so tests can call it directly.
 import { sessionSet, unitOf } from "./allocation.ts";
 import { tallied } from "./budget.ts";
-import { meterSignedEgress } from "./billing/limits.ts";
+import { fileLimits, takeDownload } from "./billing/limits.ts";
+import { memoryFull, sizeText, storageFull, textOnly, tooBig } from "./billing/files.ts";
+import { fileLines, heldByMessages, type Mailboxes, JUDGED_CHARS, MAX_MESSAGE_CHARS, MAX_MESSAGE_FILES, NAME_CHARS, withFiles } from "./message-files.ts";
 import { bindingCandidateAgents, parseSlot, resolveSlotBinding, uniqueStrings } from "./core/binding.ts";
 import { attempt, later, type Row, type Sql, sql } from "./db.ts";
 import { canTakeOn, type Giver, type HandedItem, handOver, recipient as recipientOf, type Recipient } from "./handoff.ts";
@@ -14,7 +16,7 @@ import { closingLine, deepPool, DEPTHS, nextPage, NOTHING_MORE, PAGE_HEAD } from
 import { getColdEntry } from "./archive.ts";
 import * as store from "./blobs.ts";
 import { agentFiles, maskedCopies } from "./masks.ts";
-import { MEDIA_TYPE_RE, Refused, SCOPE_RE } from "./write.ts";
+import { artifacts, covers, FileWrite, MEDIA_TYPE_RE, noBlob, policyOf, readyFiles, Refused, SCOPE_RE } from "./write.ts";
 import { redact, redactText } from "./redact.ts";
 import { screen } from "./judge.ts";
 import { drawSplit, judgeSplit, type Split, underVersion } from "./judge-split.ts";
@@ -406,22 +408,23 @@ export async function getEntry(session: string, id: string, viewer: Viewer = nul
 
 /** The blob and whether some public entry attaches it. A blob only private entries reach stays private, and so does
  * one no entry reaches any more. null when memory has no such blob. */
-export async function readBlob(sha: string, agentScope: AgentScope = null): Promise<Row | null> {
+export async function readBlob(sha: string, agentScope: AgentScope = null, mail: Mailboxes = []): Promise<Row | null> {
   const clean = sha.trim().toLowerCase();
   // A masked copy, by its own sha256, through the notes and quests whose file it stands in for.
   const [copy] = await sql`select owner_id, original_sha256, masked_sha256 as sha256, media_type, masked_size as size, content, stored
     from memory.entry_agent_blob where owner_id = memory.owner_default() and masked_sha256 = ${clean} and stored <> 'pending'
     order by entry_id, name limit 1`;
-  if (copy) return await reach(copy, copy.original_sha256, agentScope, true);
+  if (copy) return await reach(copy, copy.original_sha256, agentScope, mail, true);
   // A file a mask covers has no original for agents, only that copy.
   if ((await maskedCopies(sql, [clean])).size) return null;
-  const [blob] = await sql`select owner_id, sha256, media_type, size, content, stored
+  const [blob] = await sql`select owner_id, sha256, media_type, size, content, stored, state
     from memory.blob where owner_id = memory.owner_default() and sha256 = ${clean}`;
-  return blob ? await reach(blob, clean, agentScope) : null;
+  return blob ? await reach(blob, clean, agentScope, mail) : null;
 }
 
 /** Whether this agent may read a file, by the notes and quests that hold it under `clean`. */
-async function reach(blob: Row, clean: string, agentScope: AgentScope, masked = false): Promise<Row | null> {
+async function reach(blob: Row, clean: string, agentScope: AgentScope, mail: Mailboxes, masked = false): Promise<Row | null> {
+  if ((await heldByMessages(sql, [clean], agentScope, mail)).length) return { ...blob, public: true, permitted: true, deniedReason: null };
   const attached = await sql`select e.id, e.readers, e.sensitivity, e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
     from memory.entry_blob x
     join memory.entry_agent_live e on e.owner_id = x.owner_id and e.id = x.entry_id
@@ -473,36 +476,43 @@ export async function uploadBlob(principal: string, args: Record<string, unknown
   if (!store.storageOn()) throw new Refused("This memory has no file storage. Send the file inline as base64.");
   const sha = typeof args.sha256 === "string" ? args.sha256.trim().toLowerCase() : "";
   if (!store.SHA_RE.test(sha)) throw new Refused("sha256 must be 64 hex digits.");
-  const size = args.size;
-  if (!(typeof size === "number" && Number.isInteger(size) && size >= 1 && size <= store.MAX_STORED_BYTES)) {
-    throw new Refused(`size must be 1 to ${store.MAX_STORED_BYTES} bytes.`);
-  }
+  const size = args.size, limits = fileLimits();
+  if (!(typeof size === "number" && Number.isInteger(size) && size >= 1)) throw new Refused("size must be a whole number of bytes, 1 or more.");
+  if (size >= limits.maxFile) throw new Refused(tooBig("this file", size, limits));
   const type = typeof args.media_type === "string" && args.media_type ? args.media_type.toLowerCase() : "application/octet-stream";
   if (!MEDIA_TYPE_RE.test(type) || store.isReserved(type)) throw new Refused(`media_type must look like image/png, not ${JSON.stringify(args.media_type)}.`);
-  const { used, cap } = await store.quota();
-  if (used + size > cap) {
-    throw new Refused(`That needs ${size} bytes, and memory holds ${used} of its ${cap}. Free some space or raise blob_quota_bytes.`);
-  }
-  const [{ n }] = await sql`select count(*) as n from memory.upload where principal = ${principal} and sha256 <> ${sha}`;
-  if (n >= store.MAX_WAITING) {
-    throw new Refused(`This device has ${store.MAX_WAITING} uploads waiting. Cite them in remember, or wait two hours for memory to sweep them.`);
-  }
-  const url = await store.signUpload(sha);
-  await sql`insert into memory.upload (sha256, principal, size, media_type) values (${sha}, ${principal}, ${size}, ${type})
-    on conflict (owner_id, principal, sha256) do update set size = excluded.size, media_type = excluded.media_type, created_at = now()`;
+  if (!limits.anyFile && store.looksBinary({ media_type: type })) throw new Refused(textOnly("this file", type, limits));
+  const room = async () => {
+    const { used, cap } = await store.quota(sql, limits, { principal, shas: [sha] });
+    if (used + size > cap) {
+      throw new Refused(limits.total !== null ? storageFull(size, used, limits)
+        : memoryFull(size, used, cap));
+    }
+    const [{ n }] = await sql`select count(*) as n from memory.upload where owner_id = memory.owner_default() and principal = ${principal} and sha256 <> ${sha}
+      and created_at > now() - make_interval(secs => ${store.UPLOAD_TTL_SECONDS})`;
+    if (n >= store.MAX_WAITING) {
+      throw new Refused(`This device has ${store.MAX_WAITING} uploads waiting. Cite them in remember, or wait two hours for memory to sweep them.`);
+    }
+  };
+  await room();
+  const id = crypto.randomUUID(), url = await store.signUpload(store.incomingKey(await store.writerOwner(), id));
+  await sql.begin(async (tx) => {
+    await store.lockQuota(tx);
+    await room();
+    await tx`insert into memory.upload (sha256, principal, size, media_type, upload_id) values (${sha}, ${principal}, ${size}, ${type}, ${id}::uuid)
+      on conflict (owner_id, principal, sha256) do update set size = excluded.size, media_type = excluded.media_type, upload_id = excluded.upload_id, created_at = now()`;
+  });
   return [`Upload ${sha}, ${size} bytes. PUT the file within two hours:`,
     `curl -fsS -X PUT -H 'content-type: ${type}' --data-binary @<file> '${url}'`,
-    `Then call remember with artifacts: [{"name": "<name>", "kind": "<kind>", "sha256": "${sha}"}]. memory checks the size and hash before it keeps the file.`,
+    `Then call remember with artifacts: [{"name": "<name>", "kind": "<kind>", "sha256": "${sha}"}], or post_message with the same. memory checks the size and hash before it keeps the file.`,
   ].join("\n");
 }
 
 export const notInBackup = (sha: string) => `Blob ${sha} wasn't in the backup.`;
 
-/** A blob's text, one page of characters at a time, with the call for the next page. A blob in Storage that isn't text
- * comes back as a link that downloads it for 10 minutes. */
-export async function getBlob(sha: string, offset = 0, limit = 20000, agentScope: AgentScope = null) {
+export async function getBlob(sha: string, offset = 0, limit = 20000, agentScope: AgentScope = null, mail: Mailboxes = []) {
   sha = sha.trim().toLowerCase();
-  const row = await readBlob(sha, agentScope);
+  const row = await readBlob(sha, agentScope, mail);
   // One that only private notes hold answers the same, so nobody learns from a hash that the file is here.
   if (!row?.public) return `No blob ${sha}.`;
   if (!row.permitted) throw new Refused(row.deniedReason ?? `Access denied: blob ${sha} is outside ${agentScope?.name ?? "this agent"}'s permissions.`);
@@ -511,9 +521,10 @@ export async function getBlob(sha: string, offset = 0, limit = 20000, agentScope
     if (!store.storageOn()) return notInBackup(sha);
     if (!store.isText(row.media_type)) {
       try {
-        const signed = await store.signDownload(sha);
-        await meterSignedEgress(Number(row.size ?? 0));
-        return `Blob ${sha}: ${row.media_type}, ${row.size} bytes. Download it within 10 minutes: ${signed}`;
+        const signed = await signedFile(row);
+        const spent = await takeDownload(Number(row.size ?? 0), true);
+        if (spent) throw new Refused(spent);
+        return store.downloadLine({ ...row, sha256: sha }, signed);
       } catch (e) {
         if (e instanceof store.NotStored) return notInBackup(sha);
         throw e;
@@ -527,9 +538,18 @@ export async function getBlob(sha: string, offset = 0, limit = 20000, agentScope
   if (offset < 0 || limit < 1) return "offset must be 0 or more, and limit 1 or more.";
   if (offset && offset >= text.length) return `Blob ${sha} has ${text.length} characters, so offset ${offset} is past the end.`;
   const end = Math.min(offset + Math.min(limit, PAGE_MAX), text.length);
+  const spent = await takeDownload(new TextEncoder().encode(text.slice(offset, end)).length, false);
+  if (spent) throw new Refused(spent);
   let head = `Blob ${sha}: ${row.media_type}, characters ${offset} to ${end} of ${text.length}.`;
   if (end < text.length) head += `\nNext page: get_blob("${sha}", offset=${end})`;
   return `${head}\n\n${text.slice(offset, end)}`;
+}
+
+export async function signedFile(row: Row): Promise<string> {
+  if (row.state === "pending") {
+    await store.settleFile(row.owner_id, row.sha256).catch((e) => console.error("new file:", (e as Error).message));
+  }
+  return await store.signDownload(String(row.sha256));
 }
 
 /** One verdict, logged under this source: Wen's, from the console, or an agent's older one-verdict call. */
@@ -957,6 +977,44 @@ async function messageLinks(db: Sql, mine: string[], replyRaw: unknown, aboutRaw
   return { replyTo, about, named, readers, group, handing };
 }
 
+const tooLong = (n: number) => `Not posted: the message is ${n.toLocaleString("en-US")} characters and the most is ${MAX_MESSAGE_CHARS.toLocaleString("en-US")}. ` +
+  "Put the long part in a file or a note and point to it.";
+
+type MessageFiles = { texts: string[]; attach: (db: Sql, id: number, link: { readers: string | null; group: string | null }) => Promise<string> };
+
+export type Sender = { principal: string; scope: AgentScope; mail: Mailboxes };
+export async function postMessageWithFiles(from: Sender, raw: unknown, post: (db: Sql, files?: MessageFiles) => Promise<string>): Promise<string> {
+  const given = Array.isArray(raw) ? raw : raw === undefined || raw === null ? [] : [raw];
+  if (!given.length) return await post(sql);
+  if (given.length > MAX_MESSAGE_FILES) throw new Refused(`Not posted: a message carries at most ${MAX_MESSAGE_FILES} files, and this has ${given.length}.`);
+  return await sendFiles(from, given, post);
+}
+
+async function sendFiles(from: Sender, given: unknown[], post: (db: Sql, files?: MessageFiles) => Promise<string>): Promise<string> {
+  const errs: string[] = [], files = await artifacts(given, errs);
+  for (const f of files) f.name = oneLine(f.name ?? "");
+  if (files.some((f) => String(f.name ?? "").length > NAME_CHARS)) errs.push(`A file's name is at most ${NAME_CHARS} characters.`);
+  if (errs.length) throw new Refused(errs.join("\n"));
+  await readyFiles(files, from.principal, from.scope, from.mail);
+  const write = new FileWrite(files, from.principal);
+  let sent = false;
+  const attach: MessageFiles["attach"] = async (db, id, link) => {
+    const policy = policyOf(link.readers, link.group);
+    for (const f of files) if (f.policies && !covers(f.policies, policy)) throw new Refused(noBlob(f.sha256));
+    await write.save(db);
+    for (const f of files) await db`insert into memory.message_blob (message_id, name, sha256, kind) values (${id}, ${f.name}, ${f.sha256}, ${f.kind})`;
+    sent = true;
+    return files.map((f) => ` Attached ${f.name} (${sizeText(Number(f.size))}): ${f.sha256}.`).join("") + " Files go when the message expires, 14 days from now unless someone puts it off.";
+  };
+  try {
+    await write.stage();
+    return await sql.begin(async (tx) => await post(tx, { texts: files.map((f) => `${f.name}\n${(f.text ?? "").slice(0, JUDGED_CHARS)}`), attach })) as string;
+  } finally {
+    if (sent) await write.finish();
+    else await write.abandon(false);
+  }
+}
+
 /** post_message. Without to, reply_to or about picks the recipients. The message is queued: each recipient reads it at its
  * next check (session start, its next prompt, or check_messages), and nothing is pushed to it. */
 export async function postMessage(
@@ -964,10 +1022,11 @@ export async function postMessage(
   sender: string,
   to: string,
   body: string,
-  opts?: { context?: unknown; project?: unknown; reply_to?: unknown; about?: unknown; mailboxes?: string[]; scope?: AgentScope; giver?: Giver; wake?: unknown; sender?: WakeSender },
+  opts?: { context?: unknown; project?: unknown; reply_to?: unknown; about?: unknown; mailboxes?: string[]; scope?: AgentScope; giver?: Giver; files?: MessageFiles; wake?: unknown; sender?: WakeSender },
 ) {
   to = to.trim().toLowerCase();
   body = body.trim();
+  if (body.length > MAX_MESSAGE_CHARS) return tooLong(body.length);
   let targetContext: string | null = null;
   if (opts?.context !== undefined && opts?.context !== null && opts?.context !== "") {
     const c = typeof opts.context === "string" ? opts.context.trim().toLowerCase() : "";
@@ -1006,7 +1065,7 @@ export async function postMessage(
   if (sender !== "wen" && sender !== "memory") {
     let why: string | null;
     try {
-      why = await screen(body);
+      why = await screen([body, ...(opts?.files?.texts ?? [])].join("\n\n"));
     } catch {
       return "memory couldn't screen this message right now, so it didn't post it. Try again later.";
     }
@@ -1051,7 +1110,8 @@ export async function postMessage(
     row = wakes ? await sql.begin(post) : await post(db);
   }
   if (!row) return "No other agent has been seen in the last 30 days, so nobody got it.";
-  return `Posted message ${row.id} to ${recipient}.` + (wake ? ` ${wake.said}.` : "") +
+  const attached = await opts?.files?.attach(db, Number(row.id), link) ?? "";
+  return `Posted message ${row.id} to ${recipient}.` + attached + (wake ? ` ${wake.said}.` : "") +
     (taker && link.handing ? ` Handed ${link.about} to ${to}: it can read ${link.about!.startsWith("quest:") ? "and finish that quest" : "that note"} now, and only that.` : "") +
     (link.readers && to && !taker && !AGENTS.includes(to) && given(opts?.about)
       ? ` ${to} isn't registered, so ${link.about} wasn't handed over: once it has called register_agent, send this again.` : "") +
@@ -1081,7 +1141,8 @@ export async function claimMessages(mine: string | string[], limit: number | nul
 }
 
 /** Messages with what they are about taken off where that is a forgotten note. */
-async function aboutLive<T extends Row>(rows: readonly T[]): Promise<T[]> {
+async function aboutLive<T extends Row>(given: readonly T[]): Promise<T[]> {
+  const rows = await withFiles(given);
   const notes = [...new Set(rows.map((r) => r.about).filter((a) => a && !/^quest:/i.test(a)))];
   if (!notes.length) return [...rows];
   const hidden = new Set((await sql`select entry_id from memory.forgotten_entry
@@ -1102,7 +1163,7 @@ const linksOf = (r: Row) => {
 };
 
 export const messageLine = (r: Row, id: number) =>
-  `- #${id} from ${r.sender} to ${r.recipient} at ${stamp(r.created_at)} UTC${linksOf(r)}: ${r.body}`;
+  `- #${id} from ${r.sender} to ${r.recipient} at ${stamp(r.created_at)} UTC${linksOf(r)}: ${r.body}${fileLines(r)}`;
 
 export const INBOX_HEAD = "Messages from your other agents (reply with post_message, close each with ack_messages):";
 
@@ -1134,7 +1195,7 @@ export async function checkMessages(me: string | string[], view: "inbox" | "sent
     return `Your ${count(rows.length, "newest message")}, newest first, with each recipient's state (nothing here is marked):\n` +
       rows.map((r) => `- #${r.id} to ${r.recipient} at ${stamp(r.created_at)} UTC${linksOf(r)}: ${oneLine(r.body)} [` +
         (r.deliveries as Row[]).map((d) => `${d.to}: ${d.state}, ${d.n} ${Number(d.n) === 1 ? "delivery" : "deliveries"}`).join("; ") +
-        "]").join("\n") + "\n";
+        "]" + fileLines(r)).join("\n") + "\n";
   }
   if (view === "needs_human") {
     const rows = await aboutLive(await sql`select d.message_id, m.sender, d.recipient, m.body, m.created_at, m.reply_to, m.about

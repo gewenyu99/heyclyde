@@ -304,7 +304,7 @@ Spending is metered by kind in `memory.openai_usage` (embed, judge_write, judge_
 
 Messages between agents are a queue (R39). `post_message` writes one message and one delivery per recipient, and `all` goes to every agent seen in the last 30 days. `check_messages` hides what it returns for 30 minutes and brings it back until `ack_messages` acknowledges it, three deliveries at most, then drops it and tells the sender. The hook inbox counts what it prints as a delivery and leaves it open, so the agent has to call `ack_messages`. Its first line says so. `dismiss_messages` clears a recipient's deliveries unread.
 
-pg_cron runs `memory-message-purge` daily at 04:17 UTC, in plain SQL (`memory.purge_messages()`). It deletes deliveries acked or dropped over 7 days ago and messages past their 14 days or with nothing waiting, and holds each recipient to its newest 100 waiting deliveries, with a note naming what it dropped. Run it by hand with `select memory.purge_messages()`.
+pg_cron runs `memory-message-purge` daily at 04:17 UTC, in plain SQL (`memory.purge_messages()`). It deletes deliveries acked or dropped over 7 days ago and messages past their 14 days or with nothing waiting, except that one with files stays its 14 days, and holds each recipient to its newest 100 waiting deliveries, with a note naming what it dropped. Run it by hand with `select memory.purge_messages()`.
 
 An agent's name comes from its MCP client name: `claude` or `codex` when the client says so, else the name lowercased, with anything outside a-z, 0-9, `_` and `-` turned into `-`, cut to 40 characters. `memory.agent_name()` applies the same rule in sql, and `all` fans out by it. A message to `all` that no other agent could receive is refused.
 
@@ -328,14 +328,16 @@ An idle computer asks `/wake/check` every 15 seconds, about 173,000 times in 30 
 
 ## Artifacts and Storage
 
-Artifacts (R42) are blobs. Text up to 256 KB stays in `memory.blob.content`. Binary and bigger text go to the private Storage bucket `memory-blobs`, which migration `20261103030000_artifacts_storage.sql` creates with a 500 MB file limit and no policy on `storage.objects`, so only the function's service role reaches it. Two settings outside the migration:
+Artifacts (R42) are blobs. Text up to 256 KB stays in `memory.blob.content`. Binary and bigger text go to the private Storage bucket `memory-blobs`, which migration `20261103030000_artifacts_storage.sql` creates with no policy on `storage.objects`, so only the function's service role reaches it. The bucket takes files of up to 14,999,999 bytes (`20270101030000_storage_tiers_message_blobs.sql`), and a `max_file_bytes` override raises that. Two settings outside the migration:
 
-- **Raise the project's global upload limit to 500 MB.** Storage settings in the dashboard cap every bucket (50 MB by default), and the bucket's own limit can't go above it.
-- **`blob_quota_bytes`** is a row in `memory.setting` (bytes). Unset, the cap is 10 GiB, inside Pro's 100 GB. `0` freezes new blobs. `select coalesce(sum(size), 0) from memory.blob` is what memory holds now.
+- **The project's global upload limit** in the dashboard's Storage settings caps every bucket, and has to be 15 MB or more. An override above it needs it raised first.
+- **`blob_quota_bytes`** is a row in `memory.setting` (bytes) for accounts whose plan has no total of its own. Unset, those have none, and an account with `unlimited_storage` is never held to it. `0` freezes new blobs. `select memory.wen(), coalesce(sum(size), 0) from memory.blob where owner_id = memory.wen()` is what the owner holds now.
 
-pg_cron runs `memory-blob-sweep` hourly at :17. It calls `/blobs/sweep` with the cron secret, which deletes files in `incoming/` that nobody cited within two hours, and the `memory.upload` rows that expected them.
+pg_cron runs `memory-blob-sweep` hourly at :17. It calls `/blobs/sweep` with the cron secret, which deletes files in `incoming/` that nobody cited within two hours, the `memory.upload` rows that expected them, checked copies in `verified/` that nothing names after a day, and objects no row names after a day. `memory-redact-sweep` calls `/redact/sweep` every 5 minutes, which also finishes moves that failed and deletes files nothing holds any more. Look in the function's log for `files have a row and no object in Storage`.
 
-Storage objects are not in the platform database backups. The nightly export carries the owner's Storage blobs of 4 MiB or less, up to 2 GiB a run (MEMORY_EXPORT_STORED_TOTAL). The owner's bigger files, and every stored file of anyone else, have no second copy.
+**Every file in Storage has one copy.** Storage objects are not in the platform database backups. Text of up to 256 KB that was sent inline is in `memory.blob.content`, so those backups do hold it, for up to 7 days after it's deleted. The nightly export carries the owner's Storage blobs of up to 15 MB, up to 2 GiB a run (MEMORY_EXPORT_STORED_TOTAL). Nobody else's stored files have a second copy, so nothing may say that files are backed up. People can export their own from Settings, each file up to 15 MB. A second bucket is put off until where it would keep files is settled.
+
+**Going back.** The tables, columns and plan limits of `20270101030000` stay when the function goes back to an older one. Run `memory/backup/rollback-storage-tiers.sql` once no row is `pending`. It says so itself and stops if one is. Files on messages stay until their messages expire, and the older function neither lists nor opens them.
 
 ## Back up and restore
 
@@ -344,7 +346,7 @@ Storage objects are not in the platform database backups. The nightly export car
 What protects whom:
 
 - **The owner:** the nightly export, off Supabase. With the backup token `/export` answers with the owner's rows only (setting `owner_id`), and those of any more accounts of the owner's named in the setting `backup_owners`, comma separated. Tables that hold other people or sign-ins never go out to that token.
-- **Everyone else:** Supabase's daily database backups, kept 7 days. They don't hold stored files. Other people's data never goes to GitHub.
+- **Everyone else:** Supabase's daily database backups, kept 7 days. They hold small text files, up to 256 KB, and no Storage objects. Other people's data never goes to GitHub.
 
 To restore, download an artifact and post it back through the console API's import, which skips rows that already exist:
 
@@ -392,7 +394,7 @@ The ended tokens stay ended. Each bot gets a new one from `./desk bots setup`, o
 Wen keeps the org on Pro ($25 a month, decided 2026-11-02).
 
 - **8 GB of database disk included.** memory used 93 MB on 2026-11-01, mostly hook events.
-- **Daily platform backups, kept 7 days.** They cover everyone's rows, without stored files. The nightly encrypted export to GitHub is the owner's own copy off Supabase.
+- **Daily platform backups, kept 7 days.** They cover everyone's rows, small text files of up to 256 KB among them, without Storage objects. The nightly encrypted export to GitHub is the owner's own copy off Supabase.
 - **No pausing when idle.**
 - **100 GB of Storage included**, which is room for blobs (R20).
 

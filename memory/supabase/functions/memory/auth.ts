@@ -9,7 +9,7 @@ import { sha256 } from "./embed.ts";
 import { resourceMetadataUrl } from "./oauth.ts";
 import { reportable } from "./version.ts";
 
-export type Kind = "open" | "agent" | "admin" | "backup" | "cron" | "owner" | "webhook";
+export type Kind = "open" | "agent" | "admin" | "backup" | "cron" | "owner" | "webhook" | "main-owner";
 export type Principal = {
   role: "anyone" | "device" | "runtime" | "admin" | "research" | "backup" | "cron" | "owner";
   device?: string;
@@ -48,6 +48,7 @@ export function credentialFor(path: string, token = ""): Kind | null {
   if (path === "/auth/v1/otp" || path === "/auth/v1/token") return "open";
   if (path.startsWith("/oauth/") || path.startsWith("/.well-known/")) return "open";
   if (path === "/devices/claim" || path === "/me" || path.startsWith("/me/")) return "owner";
+  if (path === "/admin/overrides") return "main-owner";
   if (path === "/" || path === "/api/v1" || path.startsWith("/api/v1/")) return "admin";
   if (["/mcp", "/mcp/", "/entries", "/recall"].includes(path)) return "agent";
   if (path === "/blobs/sweep" || path === "/redact/sweep") return "cron";
@@ -170,6 +171,13 @@ async function computerOf(d: Row): Promise<Row | null> {
 }
 
 async function resolve(kind: Kind, token: string, seen: Seen, req?: Request): Promise<Principal | null> {
+  if (kind === "main-owner") {
+    for (const k of ["owner", "agent", "admin", "backup", "cron"] as const) {
+      const who = await resolve(k, token, seen, req);
+      if (who) return who;
+    }
+    return null;
+  }
   const hash = await sha256(token);
   if (kind === "agent") {
     if (same(hash, await setting("runtime_token_sha256"))) return { role: "runtime" };
@@ -427,7 +435,7 @@ export async function authenticate(req: Request, path: string): Promise<Principa
   try {
     who = token ? await resolve(kind, token, seen, req) : null;
   } catch (e) {
-    if (e instanceof Closed && kind === "owner") return json({ error: CLOSED, state: "closed" }, 403);
+    if (e instanceof Closed && (kind === "owner" || kind === "main-owner")) return json({ error: CLOSED, state: "closed" }, 403);
     if (!(e instanceof AuthDown || e instanceof Closed)) throw e;
     if (e instanceof AuthDown) {
       console.error(e.message);
@@ -468,7 +476,7 @@ export async function authenticate(req: Request, path: string): Promise<Principa
       const refused = blocked ? refusal451() : refusal(v, geoOf(req, await viaProxy(req)));
       // Without a plan an owner may still read and delete what's theirs, and redeem the invite that gives them one (R93).
       // Exporting it all and deleting the account work from anywhere.
-      const meAllowed = (path === "/me" && req.method === "DELETE") || (path === "/me/export" && req.method === "GET") ||
+      const meAllowed = path === "/admin/overrides" || (path === "/me" && req.method === "DELETE") || (path === "/me/export" && req.method === "GET") ||
         (refused.status !== 451 && (path === "/me" || path.startsWith("/me/")) &&
           (["GET", "HEAD", "DELETE"].includes(req.method) || (req.method === "POST" && path === "/me/invite/redeem")));
       if (!meAllowed) {

@@ -5,7 +5,7 @@ import * as guard from "./guard.ts";
 import { DOMAIN } from "../auth.ts";
 import { setting, sql } from "../db.ts";
 import { chargeFor, includedCostMicroUsd, METERED_KINDS, type Plan as PlanCost } from "./cost.ts";
-import { geoBlocked, geoOf, refusal451 } from "./entitlement.ts";
+import { effectiveLimits, geoBlocked, geoOf, refusal451 } from "./entitlement.ts";
 import { cancelWanted, runLapseCleanup } from "./lapse.ts";
 import { paddle } from "./paddle.ts";
 import { polar } from "./polar.ts";
@@ -68,18 +68,19 @@ async function report(req: Request) {
   await sql`select memory.sample_usage()`.catch((e) => console.error(e));
 
   const subs = await sql`
-    select e.owner_id, pl.price_micro_usd_month, pl.openai_tokens_month, pl.blob_bytes_total
+    select e.owner_id, pl.price_micro_usd_month, pl.openai_tokens_month, pl.blob_bytes_total, to_jsonb(l) as override
     from memory.entitlement e
     join memory.plan pl on pl.id = e.plan
+    left join memory.account_limit_override l on l.owner_id = e.owner_id
     where e.provider = ${p.name}
       and e.state = 'paid'
       and pl.overage = true
       and (not e.cancel_at_period_end or e.current_period_end is null or e.current_period_end > now())`;
-  const plans = new Map<string, PlanCost>(subs.map((s) => [String(s.owner_id), {
+  const plans = new Map<string, PlanCost>(subs.map((s) => [String(s.owner_id), effectiveLimits({
     price_micro_usd_month: Number(s.price_micro_usd_month ?? 0),
     openai_tokens_month: s.openai_tokens_month === null || s.openai_tokens_month === undefined ? null : Number(s.openai_tokens_month),
     blob_bytes_total: s.blob_bytes_total === null || s.blob_bytes_total === undefined ? null : Number(s.blob_bytes_total),
-  }]));
+  }, s.override)]));
   if (!plans.size) return Response.json({ reported: 0, failed: 0 });
 
   const usageRows = await sql`

@@ -683,7 +683,7 @@ test('R47 tools/list includes Paseo dispatch and the quest tools and the instruc
   assert.deepEqual(required('abandon_quest'), ['id', 'reason'])
   const before: Record<string, string[]> = {
     register_agent: ['name', 'context', 'surface', 'description'], recall: ['query'], recall_more: ['retrieval_id'], get_entry: ['id'],
-    get_blob: ['sha256'], upload_blob: ['sha256', 'size'], remember: ['pattern', 'title', 'body', 'evidence'], feedback: ['retrieval_id'],
+    get_blob: [], upload_blob: ['sha256', 'size'], remember: ['pattern', 'title', 'body', 'evidence'], feedback: ['retrieval_id'],
     post_message: ['body'], check_messages: [], ack_messages: ['ids'], dismiss_messages: [],
   }
   for (const [name, req] of Object.entries(before)) assert.deepEqual(required(name), req, name)

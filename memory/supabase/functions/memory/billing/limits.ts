@@ -11,15 +11,16 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { root, sql, type Sql } from "../db.ts";
 import {
   chargeFor, EGRESS_MICRO_USD_PER_GB, includedCostMicroUsd, INVOCATION_MICRO_USD, METERED_KINDS, OPENAI_PRICES_MICRO_USD_PER_M,
-  STORAGE_MICRO_USD_PER_GB_MONTH, TOKEN_MICRO_USD,
 } from "./cost.ts";
+import { heldBytes } from "../blobs.ts";
 import { type Plan, stopped, type Verdict } from "./entitlement.ts";
+import { downloadsSpent, fileLimitsOf, NO_FILES, storageFull } from "./files.ts";
 
 export type Metered = "recalls_month" | "remembers_month" | "openai_tokens_month" | "blob_bytes_total";
 export const FREE_POOL_OWNER = "00000000-0000-0000-0000-00000000f4ee";
 const MONTHLY = new Set<string>([
   "recalls_month", "remembers_month", "openai_tokens_month", "overage_micro_usd_month", "free_pool_micro_usd_month",
-  "ai", "storage_gb_hours", "egress_bytes", "requests", "db_bytes", "hook_bytes_month",
+  "ai", "storage_gb_hours", "egress_bytes", "egress_bytes_month", "requests", "db_bytes", "hook_bytes_month",
 ]);
 const TOTAL_PERIOD = "1970-01-01";
 
@@ -36,6 +37,9 @@ const current = new AsyncLocalStorage<{ v: Verdict } | null>();
 export function within<T>(v: Verdict | undefined, work: () => Promise<T>): Promise<T> {
   return current.run(v ? { v } : null, work);
 }
+
+export const currentVerdict = (): Verdict | null => current.getStore()?.v ?? null;
+export const fileLimits = () => fileLimitsOf(currentVerdict());
 
 /** The first of next month (UTC), as YYYY-MM-DD. */
 export function nextReset(now = new Date()) {
@@ -63,7 +67,7 @@ const free = (v: Verdict) => !v.plan.price_micro_usd_month && !v.allowlisted;
 const billsOverage = (v: Verdict) => v.plan.overage && !v.allowlisted && v.state === "paid";
 
 /** What ran out, when it comes back, and what still works until then. */
-function spent(plan: string, kind: Metered, cap: number): string {
+function spent(plan: string, kind: Exclude<Metered, "blob_bytes_total">, cap: number): string {
   const most = cap.toLocaleString("en-US"), on = nextReset();
   switch (kind) {
     case "recalls_month":
@@ -73,13 +77,10 @@ function spent(plan: string, kind: Metered, cap: number): string {
     case "openai_tokens_month":
       return `you've used all ${most} AI tokens the ${plan} plan has this month. They start again on ${on}. ` +
         "Until then you can't save notes, and recall still works by matching words.";
-    case "blob_bytes_total":
-      return `your files fill the ${plan} plan's ${Math.floor(cap / 1024 / 1024).toLocaleString("en-US")} MB. Save the note without the file.`;
   }
 }
 
-function over(v: Verdict, kind: Metered, cap: number) {
-  const why = spent(v.plan.name, kind, cap);
+function over(v: Verdict, kind: Metered, cap: number, why = spent(v.plan.name, kind as Exclude<Metered, "blob_bytes_total">, cap)) {
   return new Limited(free(v) ? stopped(why) : Response.json({ error: `Clyde: ${why}`, cap: kind, limit: cap }, { status: 429 }));
 }
 
@@ -295,6 +296,24 @@ export async function meterSignedEgress(bytes: number) {
   await addEgressBytes(v.owner, Math.ceil(bytes));
 }
 
+export async function takeDownload(bytes: number, signed: boolean): Promise<string | null> {
+  const v = currentVerdict(), cap = v?.plan.egress_bytes_month ?? null, n = Math.ceil(bytes);
+  if (v && cap !== null && n > 0) {
+    const rows = n > cap ? [] : await root`insert into memory.usage as u (owner_id, period, kind, amount)
+        values (${v.owner}, ${periodOf("egress_bytes_month")}, 'egress_bytes_month', ${n})
+      on conflict (owner_id, period, kind) do update set amount = u.amount + excluded.amount where u.amount + excluded.amount <= ${cap}
+      returning 1`;
+    if (!rows.length) return downloadsSpent(n, fileLimits(), nextReset());
+  }
+  if (signed) await meterSignedEgress(n);
+  return null;
+}
+
+export async function filesHeld(owner: string) {
+  const [held, downloaded] = await Promise.all([heldBytes(sql, owner), used(owner, "egress_bytes_month")]);
+  return { held, downloaded };
+}
+
 /** The bytes of the artifacts a remember carries inline: text as UTF-8, base64 decoded. A sha256 reference is counted after. */
 export function inlineBytes(payload: Record<string, unknown>) {
   const list = [payload.artifacts, payload.blobs].flatMap((x) => Array.isArray(x) ? x : x ? [x] : []) as Record<string, unknown>[];
@@ -306,7 +325,7 @@ export function inlineBytes(payload: Record<string, unknown>) {
   return n;
 }
 
-const carries = (payload: Record<string, unknown>) =>
+export const carries = (payload: Record<string, unknown>) =>
   [payload.artifacts, payload.blobs].some((x) => Array.isArray(x) ? x.length > 0 : Boolean(x));
 
 /** Before a remember: the plan allows artifacts, its blob storage has room (or overage pays for it), and its tokens aren't
@@ -316,9 +335,8 @@ export async function assertRemember(v: Verdict | undefined, payload: Record<str
   if (carries(payload)) {
     assertArtifacts(v);
     const cap = v.plan.blob_bytes_total;
-    if (cap !== null && !billsOverage(v) && await used(v.owner, "blob_bytes_total") + inlineBytes(payload) > cap) {
-      throw over(v, "blob_bytes_total", cap);
-    }
+    const need = inlineBytes(payload), held = cap === null || !need ? 0 : await heldBytes(sql, v.owner);
+    if (cap !== null && held + need > cap) throw over(v, "blob_bytes_total", cap, storageFull(need, held, fileLimitsOf(v)));
   }
   await assertTokens(v);
 }
@@ -344,17 +362,9 @@ export async function entriesFull(v: Verdict | undefined, payload: Record<string
     "Replace one you no longer need: save again with its id in supersedes.";
 }
 
-/** After a remember: count the bytes of the blobs it stored, and a month of storage for any past the included limit. */
-export async function countBlobs(v: Verdict | undefined, blobs: { size: number }[]) {
-  if (!v || v.plan.blob_bytes_total === null || !blobs.length) return;
-  const bytes = blobs.reduce((n, b) => n + Number(b.size ?? 0), 0);
-  const total = await add(v.owner, "blob_bytes_total", bytes);
-  if (billsOverage(v)) await overage(v, Math.min(bytes, total - v.plan.blob_bytes_total) / 1e9 * STORAGE_MICRO_USD_PER_GB_MONTH);
-}
-
 /** The artifacts flag, for remember with artifacts, get_blob, upload_blob and GET /blobs. */
 export function assertArtifacts(v: Verdict | undefined) {
-  if (v && !v.plan.artifacts) throw new Limited(stopped(`the ${v.plan.name} plan doesn't include files. Put what matters in the note itself.`));
+  if (v && !v.plan.artifacts) throw new Limited(stopped(NO_FILES(v.plan.name)));
 }
 
 /** The quests flag, for the quest board MCP tools. */

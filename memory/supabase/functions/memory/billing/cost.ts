@@ -24,12 +24,13 @@ export type Assumptions = {
   nonUsShare: number;
   /** Disputes per sale per month, at $15 each. */
   disputeRate: number;
+  sharesProAllowance: boolean;
 };
 
 /** R38's cost ceiling: the payout fee on one subscriber, Supabase shared by the 20 planned users. */
-export const CEILING: Assumptions = { payoutSubscribers: 1, supabaseUsers: 20, nonUsShare: 1, disputeRate: 0.01 };
+export const CEILING: Assumptions = { payoutSubscribers: 1, supabaseUsers: 20, nonUsShare: 1, disputeRate: 0.01, sharesProAllowance: false };
 /** The margin check: the 20 planned users share both. */
-export const PLANNED: Assumptions = { payoutSubscribers: 20, supabaseUsers: 20, nonUsShare: 1, disputeRate: 0.01 };
+export const PLANNED: Assumptions = { payoutSubscribers: 20, supabaseUsers: 20, nonUsShare: 1, disputeRate: 0.01, sharesProAllowance: true };
 
 const SUPABASE_PRO_USD = 25;
 
@@ -49,10 +50,16 @@ export const MICRO_USD = 1e6;
 const DISPUTE_USD = 15;
 // Polar: 5% + $0.50 a sale, 1.5% more on non-US cards. A month with a payout costs $2 + 0.25% + $0.25.
 const FEE_RATE = 0.05, FEE_FIXED = 0.5, NON_US_RATE = 0.015, PAYOUT_FIXED = 2.25, PAYOUT_RATE = 0.0025;
-// Storage beyond Supabase Pro's 100 GB, per GB-month. Below it, blobs cost nothing extra.
-const STORAGE_USD_PER_GB = SUPABASE_PRO.storage_bytes.usd_per_unit * 1e9;
 
-export type Plan = { price_micro_usd_month: number; openai_tokens_month: number | null; blob_bytes_total: number | null };
+export type Plan = {
+  price_micro_usd_month: number; openai_tokens_month: number | null; blob_bytes_total: number | null; egress_bytes_month?: number | null;
+};
+
+function billedByPro(metric: "storage_bytes" | "egress_bytes", each: number | null | undefined, a: Assumptions) {
+  if (each === null || each === undefined) return Infinity;
+  const shared = a.sharesProAllowance ? SUPABASE_PRO[metric].included / a.supabaseUsers : 0;
+  return Math.max(0, each - shared) * SUPABASE_PRO[metric].usd_per_unit;
+}
 
 /** Every line of the cost, in USD a month. */
 export function costOf(plan: Plan, a: Assumptions) {
@@ -63,7 +70,8 @@ export function costOf(plan: Plan, a: Assumptions) {
     payout: price ? PAYOUT_FIXED / a.payoutSubscribers + price * PAYOUT_RATE : 0,
     disputes: price ? DISPUTE_USD * a.disputeRate : 0,
     openai: plan.openai_tokens_month === null ? Infinity : (plan.openai_tokens_month / 1e6) * highest,
-    storage: plan.blob_bytes_total === null ? Infinity : (plan.blob_bytes_total / 1e9) * STORAGE_USD_PER_GB,
+    storage: billedByPro("storage_bytes", plan.blob_bytes_total, a),
+    downloads: billedByPro("egress_bytes", plan.egress_bytes_month, a),
     supabase: SUPABASE_PRO_USD / a.supabaseUsers,
   };
   const total = Object.values(lines).reduce((s, n) => s + n, 0);

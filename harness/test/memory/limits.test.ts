@@ -73,7 +73,9 @@ const overageOf = (u: User) => Number(sql(`select amount from memory.usage where
 
 const MONTH = `date_trunc('month', now() at time zone 'utc')::date`
 function seed(u: User, kind: string, amount: number) {
-  const period = kind === 'blob_bytes_total' ? `'1970-01-01'::date` : MONTH
+  if (kind === 'blob_bytes_total') return void sql(`insert into memory.blob (owner_id, sha256, media_type, size, content, stored) select '${u.id}', encode(sha256(('${nonce()}' || i)::bytea), 'hex'),
+    'application/octet-stream', least(2000000000, ${amount} - i * 2000000000::bigint), null, 'storage' from generate_series(0, ceil(${amount} / 2e9)::int - 1) i`)
+  const period = MONTH
   sql(`insert into memory.usage (owner_id, period, kind, amount) values ('${u.id}', ${period}, '${kind}', ${amount})
     on conflict (owner_id, period, kind) do update set amount = excluded.amount`)
 }
@@ -149,6 +151,7 @@ test('paid hard caps: 429 naming the cap and its reset, reads and other users un
     assert.equal(r.status, 429, r.text)
     assert.match(r.text, /blob_bytes_total/)
     assert.match(r.text, /52428800/)
+    assert.match(r.text, /your Hard cap plan has 0 bytes of its 52\.4 MB left\. Delete files you no longer need/)
     await readsStillWork(u)
   })
 })
@@ -169,7 +172,7 @@ test("a plan's limits come from its one plan row", { skip: SKIP }, async () => {
     .map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, Number(v)])))
   assert.equal(rows.length, 1)
   // CLYDE-DESIGN.md's clyde plan (R50 #55, R59 #64).
-  assert.deepEqual(rows[0], { price_micro_usd_month: 12990000, recalls_month: 2000, remembers_month: 500, blob_bytes_total: 5368709120, openai_tokens_month: 1500000 })
+  assert.deepEqual(rows[0], { price_micro_usd_month: 12990000, recalls_month: 2000, remembers_month: 500, blob_bytes_total: 5000000000, openai_tokens_month: 1500000 })
   const u = await paid('hardcap')
   seed(u, 'recalls_month', 5)
   try {
@@ -194,11 +197,11 @@ test('overage: past clyde\'s included limits the call goes on and its cost is me
   const wrote = await remember(u.oauth)
   assert.equal(wrote.status, 200, wrote.text)
   assert.ok(overageOf(u) > before + INVOCATION_MICRO_USD - 1, `${before} -> ${overageOf(u)}`)
-  // Blobs past the included 5 GiB cost a month of storage.
-  seed(u, 'blob_bytes_total', 5_368_709_120)
-  const stored = overageOf(u)
-  assert.equal((await remember(u.oauth, { artifacts: [{ name: 'o.txt', kind: 'document', text: 'o'.repeat(1000) }] })).status, 200)
-  assert.ok(overageOf(u) > stored)
+  seed(u, 'blob_bytes_total', 5_000_000_000)
+  const stored = overageOf(u), full = await remember(u.oauth, { artifacts: [{ name: 'o.txt', kind: 'document', text: 'o'.repeat(1000) }] })
+  assert.equal(full.status, 429, full.text)
+  assert.match(full.text, /blob_bytes_total/)
+  assert.equal(overageOf(u), stored, 'files stop at the plan and are never billed past it')
   // The month's ceiling stops it, naming the ceiling and the reset.
   const ceiling = Number(sql(`select overage_ceiling_micro_usd_month from memory.plan where id = 'clyde'`)[0].overage_ceiling_micro_usd_month)
   seed(u, 'overage_micro_usd_month', ceiling)
@@ -290,7 +293,7 @@ test('free plan: the first 100 accounts, its limits give 402, no artifacts, no q
   assert.match(over.text, /all 50 recalls/)
   const artifact = await remember(u.oauth, { artifacts: [{ name: 'x.txt', kind: 'document', text: 'x' }] })
   assert.equal(artifact.status, 402, artifact.text)
-  assert.match(artifact.text, /doesn't include files/)
+  assert.match(artifact.text, /doesn't store files/)
   assert.equal((await remember(u.oauth)).status, 200)
   const tok = user()
   assert.equal((await rpc(tok.oauth, 'initialize', { protocolVersion: '2025-06-18' })).status, 200)
@@ -348,8 +351,8 @@ test('connected agents: a plan caps the computers one owner claims', { skip: SKI
 })
 
 test('worst-case cost at every limit is <= $7.00, and every listed plan keeps its margin', { skip: SKIP }, async () => {
-  const plans = sql(`select id, price_micro_usd_month, openai_tokens_month, blob_bytes_total, listed, margin_floor from memory.plan`)
-    .map((p) => ({ ...p, price_micro_usd_month: Number(p.price_micro_usd_month), openai_tokens_month: p.openai_tokens_month === null ? null : Number(p.openai_tokens_month), blob_bytes_total: p.blob_bytes_total === null ? null : Number(p.blob_bytes_total) }))
+  const plans = sql(`select id, price_micro_usd_month, openai_tokens_month, blob_bytes_total, egress_bytes_month, listed, margin_floor from memory.plan`)
+    .map((p) => ({ ...p, price_micro_usd_month: Number(p.price_micro_usd_month), openai_tokens_month: p.openai_tokens_month === null ? null : Number(p.openai_tokens_month), blob_bytes_total: p.blob_bytes_total === null ? null : Number(p.blob_bytes_total), egress_bytes_month: p.egress_bytes_month === null ? null : Number(p.egress_bytes_month) }))
   const paidPlan = plans.find((p) => p.id === 'clyde')!
   const ceiling = costOf(paidPlan, CEILING)
   assert.ok(ceiling.total <= 7, `clyde costs ${ceiling.total.toFixed(2)} at every cap: ${JSON.stringify(ceiling.lines)}`)
@@ -357,4 +360,9 @@ test('worst-case cost at every limit is <= $7.00, and every listed plan keeps it
     const c = costOf(p, PLANNED)
     assert.ok(c.margin >= Number(p.margin_floor), `${p.id} keeps ${(c.margin * 100).toFixed(1)}%, under its floor of ${p.margin_floor}`)
   }
+  const alone = { ...PLANNED, sharesProAllowance: false }, worst = costOf(paidPlan, alone)
+  assert.equal(worst.lines.downloads.toFixed(2), '0.90')
+  assert.equal((worst.margin * 100).toFixed(1), '68.3', 'the worst case BILLING.md gives for clyde')
+  assert.ok(costOf(plans.find((p) => p.id === 'starter')!, alone).margin >= 0.2, 'starter keeps its floor even then')
+  assert.ok(costOf({ ...paidPlan, egress_bytes_month: 2e10 }, PLANNED).margin < 0.75, 'a bigger download limit fails the floor')
 })

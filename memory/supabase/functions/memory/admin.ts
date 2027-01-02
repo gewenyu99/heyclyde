@@ -3,6 +3,7 @@
 // strings that don't parse get a 400. Bodies that parse but don't validate get a 422. A body over 1 MiB gets a 413.
 import { allocation, serving, servingArms } from "./allocation.ts";
 import { decodeBase64, encodeBase64 } from "jsr:@std/encoding@1/base64";
+import { memoryFull } from "./billing/files.ts";
 import * as store from "./blobs.ts";
 import { budget, OverBudget } from "./budget.ts";
 import { config } from "./config.ts";
@@ -574,16 +575,16 @@ async function addArtifact(id: string, data: Row) {
     // Off the list of files to delete before anything looks at what is there, or a sweep under way could take the bytes back out.
     await reclaim(tx, [sha]).catch(clearing);
     await unmark(tx, [sha]);
-    const [held] = await tx`select media_type from memory.blob where sha256 = ${sha}`, have = Boolean(held);
+    const [held] = await tx`select media_type, state from memory.blob where sha256 = ${sha}`, have = Boolean(held) && held.state !== "missing";
     if (store.isReserved(held?.media_type)) throw new ApiError(422, "These are the bytes of an archived batch, which no note can hold.");
     if (!have) {
       const { used, cap } = await store.quota(tx);
       if (used + bytes.length > cap) {
-        throw new ApiError(422, `This artifact needs ${bytes.length} bytes, and memory holds ${used} of its ${cap}. Free some space or raise blob_quota_bytes.`);
+        throw new ApiError(422, memoryFull(bytes.length, used, cap));
       }
       if (stored === "storage") await store.put(sha, mediaType, bytes);
       await tx`insert into memory.blob (sha256, media_type, size, content, stored)
-        values (${sha}, ${mediaType}, ${bytes.length}, ${stored === "db" ? bytes : null}, ${stored}) on conflict (owner_id, sha256) do nothing`;
+        values (${sha}, ${mediaType}, ${bytes.length}, ${stored === "db" ? bytes : null}, ${stored}) ${store.overMissing(tx)}`;
     }
     await tx`insert into memory.entry_blob (entry_id, name, sha256, kind) values (${id}, ${name}, ${sha}, ${kind})`;
     // A mask on the note covers a file added later too.
@@ -1010,8 +1011,8 @@ async function deleteSecret(name: string) {
 
 // R38: plans and who holds what. Plans are data; a limit set to null is no limit.
 const PLAN_LIMITS = ["price_micro_usd_month", "recalls_month", "remembers_month", "blob_bytes_total", "openai_tokens_month",
-  "connected_agents", "entries_total", "free_per_paid_n", "pool_spend_cap_micro_usd_month", "burst_calls", "burst_seconds"];
-const PLAN_FLAGS = ["open", "listed", "artifacts", "quests"];
+  "connected_agents", "entries_total", "egress_bytes_month", "max_file_bytes", "free_per_paid_n", "pool_spend_cap_micro_usd_month", "burst_calls", "burst_seconds"];
+const PLAN_FLAGS = ["open", "listed", "artifacts", "quests", "allow_binary_blobs"];
 
 async function plans() {
   return { plans: await sql`select * from memory.plan order by price_micro_usd_month, id` };
@@ -1083,7 +1084,7 @@ const SERIAL = ["forgotten_entry", "event", "feedback", "message", "message_deli
 // Tables a new database already has rows in, which the migrations wrote. While it holds no notes, the backup's rows win over those,
 // or a restored Clyde would run on the plans and settings of the day it was made. The new database keeps its own tokens.
 const SEEDED: Record<string, string> = { plan: "id", setting: "name", allocation: "param_set", allowed_email: "email" };
-const MAX_IMPORT = 8 * 1024 * 1024;
+const MAX_IMPORT = 24 * 1024 * 1024;
 /** Postgres's code for a row that names a parent that isn't there. */
 const MISSING_PARENT = "23503";
 
@@ -1130,7 +1131,10 @@ function bytesOf(content: unknown): Uint8Array | null {
  * is a Storage row with no object, which get_blob answers as "wasn't in the backup". A backup from before Storage has no
  * stored column, and those rows are Postgres rows. */
 async function placeImportedBlob(tx: Sql, r: Row) {
+  const landed = r.content instanceof Uint8Array;
   r.stored = r.stored === "storage" ? "storage" : "db";
+  r.state = !landed && r.state === "missing" ? "missing" : "stored";
+  r.staging_key = null;
   if (r.content instanceof Uint8Array) {
     if (r.stored === "storage" && store.storageOn()) {
       await reclaim(tx, [r.sha256], r.owner_id ?? null).catch(clearing);
@@ -1141,11 +1145,23 @@ async function placeImportedBlob(tx: Sql, r: Row) {
     r.content = null;
     r.stored = "storage";
   }
+  return landed;
+}
+
+const fileKey = (r: Row, main: string) => `${String(r.owner_id ?? main).toLowerCase()}:${r.sha256}`;
+
+function oneLinePerFile(rows: Row[], main: string): Row[] {
+  const kept = new Map<string, Row>();
+  for (const r of rows) {
+    const key = fileKey(r, main), had = kept.get(key);
+    if (!had || (!(had.content instanceof Uint8Array) && r.content instanceof Uint8Array)) kept.set(key, r);
+  }
+  return [...kept.values()].sort((a, b) => String(a.sha256) < String(b.sha256) ? -1 : 1);
 }
 
 /** Writes a table's rows and returns how many landed. Postgres reads each value as its column's own type, so times keep their
  * microseconds. A row whose key is taken is skipped, or replaces what the migrations wrote when `replace` is set. */
-async function importInto(tx: Sql, table: string, rows: Row[], replace: boolean) {
+async function importInto(tx: Sql, table: string, rows: Row[], replace: boolean, landed: string[]) {
   const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))], key = SEEDED[table];
   const list = cols.map((c) => tx`${tx(c)}`).reduce((a, b) => tx`${a}, ${b}`);
   const values = cols.map((c) =>
@@ -1157,7 +1173,7 @@ async function importInto(tx: Sql, table: string, rows: Row[], replace: boolean)
   const taken = replace && key && others.length
     ? tx`on conflict (${tx(key)}) do update set ${others.map((c) => tx`${tx(c)} = excluded.${tx(c)}`).reduce((a, b) => tx`${a}, ${b}`)}
         ${table === "setting" ? tx`where excluded.name not like '%\\_sha256'` : tx``}`
-    : tx`on conflict do nothing`;
+    : table === "blob" ? tx`${store.overMissing(tx)} and excluded.owner_id::text || ':' || excluded.sha256 = any(${landed}::text[])` : tx`on conflict do nothing`;
   // A blob's bytes go in as base64, which isn't how Postgres reads them, so they are left out of the record and decoded beside it.
   if (table === "blob") rows = rows.map((r) => r.content instanceof Uint8Array ? { ...r, content: { base64: encodeBase64(r.content) } } : r);
   return (await tx`insert into ${tx("memory." + table)} (${list}) select ${values}
@@ -1199,10 +1215,7 @@ async function withoutLostWakes(tx: Sql, rows: Row[]): Promise<Row[]> {
  * The export walks a live database table by table, so a row can name one written after its table went out. Such a row can't
  * be kept, and is counted in skipped rather than failing the rest. */
 async function importRows(req: Request) {
-  const size = req.headers.get("content-length");
-  if (size && Number(size) > MAX_IMPORT) throw new ApiError(413, "The body is too large.");
-  const raw = await req.text();
-  if (raw.length > MAX_IMPORT) throw new ApiError(413, "The body is too large.");
+  const raw = await readWithin(req, MAX_IMPORT);
   const groups: [string, Row[]][] = [];
   const legacy: Row[] = [], from = new WeakMap<Row, ExportMark>();
   for (const line of raw.split("\n")) {
@@ -1247,7 +1260,12 @@ async function importRows(req: Request) {
         counts[table] = (counts[table] ?? 0) + await importParamSets(tx, rows);
         continue;
       }
-      if (table === "blob") for (const r of rows.sort((a, b) => String(a.sha256) < String(b.sha256) ? -1 : 1)) await placeImportedBlob(tx, r);
+      const landed: string[] = [];
+      if (table === "blob") {
+        const main = await wen();
+        rows = oneLinePerFile(rows, main);
+        for (const r of rows) if (await placeImportedBlob(tx, r)) landed.push(fileKey(r, main));
+      }
       if (table === "entry_blob") await fillKinds(tx, rows);
       if (table === "agent") rows = await withoutLostWakes(tx, rows);
       if (table === "entry_grant") {
@@ -1257,7 +1275,7 @@ async function importRows(req: Request) {
       }
       for (let i = 0; i < rows.length; i += 500) {
         const chunk = rows.slice(i, i + 500);
-        const write = (some: Row[]) => tx.savepoint((sp) => importInto(sp, table, some, fresh));
+        const write = (some: Row[]) => tx.savepoint((sp) => importInto(sp, table, some, fresh, landed));
         let done = 0;
         try {
           done = await write(chunk);
@@ -1782,6 +1800,18 @@ export async function readJson(req: Request, cap = MAX_BODY) {
   } catch {
     throw new ApiError(400, "The body must be JSON.");
   }
+}
+
+export async function readWithin(req: Request, cap: number): Promise<string> {
+  if (Number(req.headers.get("content-length") ?? 0) > cap) throw new ApiError(413, "The body is too large.");
+  const decoder = new TextDecoder(), parts: string[] = [];
+  let taken = 0;
+  for await (const chunk of req.body ?? []) {
+    taken += chunk.byteLength;
+    if (taken > cap) throw new ApiError(413, "The body is too large.");
+    parts.push(decoder.decode(chunk, { stream: true }));
+  }
+  return parts.join("") + decoder.decode();
 }
 
 async function body(req: Request): Promise<Row> {

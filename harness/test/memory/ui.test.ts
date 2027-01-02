@@ -354,7 +354,7 @@ test('lean card interactions: long body More/Less, safe inline code XSS, collaps
   assert.match(report2.frames['recall-dual'].text, /Matched by words only\s*·\s*Not filtered/, 'dual degraded banner keeps both chips')
   assert.ok(/^3 more notes[\s\S]*Searched for “deploy”/.test(report2.frames['recall-more'].text), 'recall_more uses clean grammar')
   assert.ok(report2.frames['recall-more-empty'].text.includes('Nothing more in Clyde matches that.'), 'empty recall_more states no more matches')
-  assert.ok(report2.frames['art-pdf'].text.includes('expires in 10 minutes') && report2.frames['art-pdf'].buttons.includes('Download') && !report2.frames['art-pdf'].buttons.includes('Expand'), 'binary artifact card shows expiry and omits dead toggle')
+  assert.ok(report2.frames['art-pdf'].text.includes('expires in 60 seconds') && report2.frames['art-pdf'].buttons.includes('Download') && !report2.frames['art-pdf'].buttons.includes('Expand'), 'binary artifact card shows expiry and omits dead toggle')
 })
 
 test('a recall card cuts no line on a phone: no inner scroll, the whole search, and long notes behind More', { skip: NO_CHROME }, () => {

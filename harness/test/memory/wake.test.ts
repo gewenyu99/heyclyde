@@ -28,6 +28,16 @@ after(async () => {
 const NOT_ALLOWED = 'Saved without auto-wake: only the owner and Clyde may trigger automatic wakes'
 const only = <T>(list: T[]): T => (assert.equal(list.length, 1, JSON.stringify(list)), list[0])
 
+test('an urgent message keeps its file and its wake', { skip: SKIP }, async () => {
+  const a = account('file')
+  const engineer = await a.bot('engineer'), clyde = await a.bot('clyde', { sends: true }), host = await a.enroll([engineer])
+  const r = await clyde.chat.tool('post_message', { to: 'engineer', body: 'Read this.', wake: true, artifacts: [{ name: 'log.txt', text: 'The pump stopped.' }] })
+  assert.match(r.text, /^Posted message \d+ to engineer\. Attached log\.txt .*Wake queued for engineer\.$/)
+  const wake = await a.one(host)
+  assert.equal((await a.begin(host, wake)).reason, 'message')
+  assert.match((await engineer.chat.tool('check_messages')).text, /File log\.txt/)
+})
+
 test('1. a quest and its wake commit together or not at all, through a crash before the commit and one after it', { skip: SKIP }, async () => {
   const a = account('crash')
   const engineer = await a.bot('engineer'), host = await a.enroll([engineer])

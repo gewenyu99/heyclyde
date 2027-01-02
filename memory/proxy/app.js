@@ -28,7 +28,7 @@ const APP_ROUTES = [
 ];
 
 // What deleting an account does, said once: Settings asks with these words, and the privacy page and the FAQ (site.js) repeat them.
-export const DELETED_NOW = "Your notes, tasks, messages, and files are deleted from the live service right away. They age out of Supabase's daily database backups within 7 days.";
+export const DELETED_NOW = "Your notes, tasks, messages, and files are deleted from the live service right away. Notes, tasks, messages, and small text files, up to 256 KB, age out of Supabase's daily database backups within 7 days. Larger files, and files that aren't text, are in file storage, outside those backups.";
 /** Every kind of record that outlives an account (billing/lapse.ts, memory.leave_account), or that no account's deletion reaches:
  * Supabase Auth's own tables auth.flow_state (its user_id has no foreign key), auth.oauth_clients, and auth.users for a link
  * nobody opened, or one opened after a close, which has an auth.sessions row too. A new person's Google or GitHub sign-in makes
@@ -53,10 +53,13 @@ export const KEPT_AFTER = [
 export const EXPORT_OR_DELETE = "To take a copy or leave, open Settings (heyclyde.me/settings). Export my notes downloads an NDJSON archive, with one JSON record per line. " +
   `Delete my account asks you to confirm first. ${DELETED_NOW} What stays: ${KEPT_AFTER.join(" ")} ` +
   `To take Clyde off a computer too, run ${UNINSTALL} in its terminal. It removes only what the installer added and restores your apps' own memory settings. If an older installer kept no record of a setting, it goes back to the app's default. ` +
-  "Files over 4 MB, and any past 2 GB in total, are listed in the export without their contents. For those, or if you can't sign in, email support@heyclyde.me from your account email.";
+  "Files over 15 MB, and any past 2 GB in total, are listed in the export without their contents. For those, or if you can't sign in, email support@heyclyde.me from your account email.";
 
 const APP_CSS = `
 .app-wrap{flex:1;padding-block:12px 64px;display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-content:start}
+.file-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.file-row{display:flex;align-items:center;justify-content:space-between;gap:12px;overflow-wrap:anywhere}
+.file-row>button{flex:none}
 .app-nav{display:flex;align-items:center;gap:2px;flex-wrap:wrap}
 .app-nav .cl-nav__item{width:auto;flex:none}
 .app-bar-user{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font:var(--cl-text-small);color:var(--cl-ink-2)}
@@ -2212,9 +2215,10 @@ async function renderSettings() {
       mcpCard('Update an agent profile via MCP', 'Change nickname, type, harness, projects, or repos through register_agent.', 'register_agent', 'Call Clyde register_agent with my current agent name and update its nickname, type, repos, and projects.', false, 'Copy prompt') +
       mcpCard('Inspect or audit saved notes via MCP', 'Ask your agent to search, review, or supersede outdated notes.', 'recall + remember', 'Call Clyde recall to find outdated notes on this project, inspect them with get_entry, and supersede any that changed.', false, 'Copy prompt') +
     '</div>' +
+    '<section class="cl-card app-grid" id="files" aria-busy="true">' + skelCards(1, 3) + '</section>' +
     '<section class="cl-card app-grid acct">' +
       '<h2 class="cl-title-3">Export my notes</h2>' +
-      '<p class="cl-hint">Downloads clyde-export.ndjson, with your notes, tasks, messages, and files. It has one JSON record per line. Files over 4 MB, and any past 2 GB in total, are listed without their contents.</p>' +
+      '<p class="cl-hint">Downloads clyde-export.ndjson, with your notes, tasks, messages, and files. It has one JSON record per line. Files over 15 MB, and any past 2 GB in total, are listed without their contents.</p>' +
       '<div class="app-actions"><button type="button" class="cl-btn" id="btn-export">Export my notes</button></div>' +
       '<div id="export-msg" class="is-hidden"></div>' +
     '</section>' +
@@ -2226,6 +2230,65 @@ async function renderSettings() {
       '<div id="delete-msg" class="is-hidden"></div>' +
     '</section>';
   wireAccount(s);
+  renderFiles('');
+}
+
+function byteText(n) {
+  n = Number(n || 0);
+  var at = n >= 1e9 ? [1e9, 'GB'] : n >= 1e6 ? [1e6, 'MB'] : n >= 1e3 ? [1e3, 'KB'] : [1, 'bytes'];
+  return (Math.floor(n / at[0] * 10) / 10).toLocaleString('en-US') + ' ' + at[1];
+}
+function heldBy(f) {
+  var on = [].concat(
+    (f.notes || []).map(function(n) { return 'the note ' + esc(n.title || n.id); }),
+    (f.quests || []).map(function(q) { return 'quest #' + esc(q.id); }),
+    (f.messages || []).map(function(m) { return 'message #' + esc(m.id) + ', until ' + esc(String(m.expires_at).slice(0, 10)); }));
+  return on.length ? on.slice(0, 3).join(', ') + (on.length > 3 ? ' and ' + (on.length - 3) + ' more' : '') : 'Nothing uses it';
+}
+function fileRow(f) {
+  var name = ((f.notes || [])[0] || (f.messages || [])[0] || (f.quests || [])[0] || {}).name || f.sha256.slice(0, 12);
+  return '<li class="file-row"><div><strong>' + esc(name) + '</strong> <span class="cl-hint">' + esc(byteText(f.size)) + ' · ' + heldBy(f) + '</span></div>' +
+    '<button type="button" class="cl-btn cl-btn--sm" data-file="' + esc(f.sha256) + '" aria-label="Delete ' + esc(name) + '">Delete</button></li>';
+}
+function filesText(d) {
+  var of = function(used, cap) { return byteText(used) + (cap == null || d.plan === 'partner' ? '' : ' of ' + byteText(cap)); };
+  if (!d.allowed && !d.files.length) return 'Your plan stores no files. Keep them in Google Drive, S3 or R2, and have your agent save the link.';
+  return of(d.stored_bytes, d.stored_limit) + ' stored, ' + of(d.downloaded_bytes, d.download_limit) + ' downloaded this month. Each file is under ' + byteText(d.file_bytes_under) +
+    (d.text_only ? ', Markdown and text only' : '') + '. Daily database backups can include small text files, up to 256 KB, and leave out larger files and files that aren\\'t text. Your export has every file up to 15 MB.';
+}
+async function renderFiles(said) {
+  var box = document.getElementById('files');
+  if (!box) return;
+  try {
+    var d = await api('/me/files');
+    setBusyAttr(box, false);
+    box.innerHTML = '<h2 class="cl-title-3" id="files-title" tabindex="-1">Files</h2><p class="cl-hint">' + esc(filesText(d)) + '</p>' +
+      '<p class="cl-hint" role="status" id="files-msg">' + esc(said) + '</p>' +
+      (d.files.length ? '<ul class="file-list">' + d.files.map(fileRow).join('') + '</ul>' : '') +
+      (d.more ? '<p class="cl-hint">Only the largest are listed. Delete some to see more.</p>' : '');
+    box.querySelectorAll('button[data-file]').forEach(function(b) { b.addEventListener('click', function() { askFile(b); }); });
+    if (said) focusOn(document.getElementById('files-title'));
+  } catch (err) {
+    if (isAuthFlowErr(err)) return;
+    renderRetryError(box, err.message, function() { renderFiles(''); });
+  }
+}
+async function askFile(btn) {
+  if (btn.getAttribute('data-sure') !== 'yes') {
+    btn.setAttribute('data-sure', 'yes');
+    btn.classList.add('cl-btn--danger');
+    btn.textContent = 'Delete for good';
+    return;
+  }
+  btn.disabled = true;
+  try {
+    var d = await api('/me/files/' + btn.getAttribute('data-file'), { method: 'DELETE' });
+    await renderFiles('Deleted. ' + byteText(d.freed_bytes) + ' is free again.');
+  } catch (err) {
+    if (isAuthFlowErr(err)) return;
+    btn.disabled = false;
+    document.getElementById('files-msg').textContent = err.message;
+  }
 }
 
 // What a refused answer says: the server's own words, or the status when it sent something else, such as a gateway's page.
@@ -2361,7 +2424,7 @@ function renderDeleted(who) {
   root.innerHTML =
     '<section class="cl-card signin-box" role="status">' +
       '<h2 class="cl-title-2" id="deleted-title" tabindex="-1">Your account is deleted</h2>' +
-      '<p>Your notes, tasks, messages, and files are gone from the live service, and age out of Supabase\\'s daily database backups within 7 days. The agents you connected to it can\\'t use it any more.</p>' +
+      '<p>Your notes, tasks, messages, and files are gone from the live service. What the daily database backups hold of them, which leaves out files over 256 KB and files that aren\\'t text, ages out within 7 days. The agents you connected to it can\\'t use it any more.</p>' +
       '<p>' + (other ? 'This browser is now signed in to a different account, <strong>' + esc(other.email || 'with no address shown') + '</strong>. Nothing in that one changed.' : 'You\\'re signed out of Clyde in this browser.') + '</p>' +
       '<p>If you set up a computer with the deleted account, Clyde\\'s hooks and settings are still on it. To take them off, run this in that computer\\'s terminal. It removes only what the installer added and restores your apps\\' own settings for saving notes. If an older installer kept no record of a setting, it goes back to the app\\'s default.</p>' +
       UNINSTALL_BOX +

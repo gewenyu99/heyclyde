@@ -3,7 +3,7 @@
  * defaults, the 500 character rule, itemChars, and what the docs and source must say.
  */
 import assert from 'node:assert/strict'
-import { EXPORT_STORED_TOTAL, KINDS, kindOf, MAX_STORED_BYTES, STORAGE_TIMEOUT_MS } from '../../../memory/supabase/functions/memory/blobs.ts'
+import { DOWNLOAD_LINE, downloadLine, EXPORT_STORED_TOTAL, KINDS, FILE_BYTES_UNDER, EXPORT_BLOB_MAX, kindOf, looksBinary, MAX_ITEM_FILE_BYTES, plainText, STORAGE_TIMEOUT_MS, storageCode } from '../../../memory/supabase/functions/memory/blobs.ts'
 import { INSTRUCTIONS, TOOLS } from '../../../memory/supabase/functions/memory/mcp.ts'
 import { resolveParams } from '../../../memory/supabase/functions/memory/params.ts'
 import { artifactsLine, renderItem } from '../../../memory/supabase/functions/memory/search.ts'
@@ -31,8 +31,32 @@ Deno.test('Storage requests time out after 120000 ms by default', () => {
   assert.equal(STORAGE_TIMEOUT_MS, 120000)
 })
 
-Deno.test('a file in Storage may be 500 MB', () => {
-  assert.equal(MAX_STORED_BYTES, 524288000)
+Deno.test('a file is under 15 MB, a note holds 50 MB, and the export takes every new file', () => {
+  assert.deepEqual([FILE_BYTES_UNDER, MAX_ITEM_FILE_BYTES, EXPORT_BLOB_MAX], [15_000_000, 50_000_000, 15_000_000])
+})
+
+Deno.test('a Storage 400 is a missing object only when its body says 404', () => {
+  const cases: [number, string, number][] = [[404, '', 404], [404, 'not json', 404], [400, '{"statusCode":"404","error":"not_found"}', 404], [400, '{"statusCode":404}', 404], [400, '{"statusCode":"409","error":"Duplicate"}', 409],
+    [400, '{"statusCode":"403","error":"Unauthorized"}', 403], [400, '{"statusCode":"503"}', 503], [400, '', 400], [400, '<html>404</html>', 400], [400, 'null', 400], [400, '{"message":"404"}', 400], [503, '{"statusCode":"404"}', 503]]
+  for (const [status, body, code] of cases) assert.equal(storageCode(status, body), code, `${status} ${body}`)
+})
+
+Deno.test('the artifact card reads the link get_blob gives', () => {
+  const sha = 'a'.repeat(64), url = 'https://storage.example/object/sign/x?token=y'
+  assert.deepEqual(DOWNLOAD_LINE.exec(downloadLine({ sha256: sha, media_type: 'application/pdf', size: 8192 }, url))?.slice(1), [sha, 'application/pdf', '8192', url])
+})
+
+Deno.test('what a text-only plan takes, by type, kind, name and bytes', () => {
+  const text = ['text/plain', 'text/markdown', 'text/csv', 'text/tab-separated-values', 'text/x-python', 'application/json', 'application/x-ndjson', 'application/jsonl', 'application/yaml', 'application/x-yaml',
+    'application/toml', 'application/xml', 'application/sql', 'application/javascript', 'application/typescript', 'application/x-sh']
+  for (const media_type of text) assert.equal(looksBinary({ name: 'a', media_type }), false, media_type)
+  for (const name of ['a.md', 'b.markdown', 'c.txt', 'd.log', 'e.jsonl', 'f.yml', 'g.toml', 'h.tsv', 'i.sql', 'j.diff', 'k.patch', 'l.rs', 'Makefile', null]) assert.equal(looksBinary({ name, media_type: 'text/plain' }), false, String(name))
+  for (const media_type of ['image/png', 'image/svg+xml', 'video/mp4', 'audio/mpeg', 'font/woff2', 'application/pdf', 'application/zip', 'application/octet-stream', 'application/vnd.ms-excel']) assert.ok(looksBinary({ media_type }), media_type)
+  for (const name of ['a.PNG', 'b.pdf', 'c.tar.gz', 'd.docx', 'e.sqlite3', 'f.svg']) assert.ok(looksBinary({ name, media_type: 'text/plain' }), name)
+  for (const kind of ['image', 'video', 'audio']) assert.ok(looksBinary({ kind, media_type: 'text/plain' }))
+  const bytes = (...b: number[]) => new Uint8Array(b)
+  assert.equal(plainText(new TextEncoder().encode('乌龙茶 90°C')), '乌龙茶 90°C')
+  for (const bad of [bytes(0x89, 0x50, 0x4e, 0x47), bytes(0x61, 0x00), bytes(0xff, 0xfe, 0x61, 0x00), bytes(0xc3), bytes(0xed, 0xa0, 0x80)]) assert.equal(plainText(bad), null)
 })
 
 Deno.test('only blobs.ts talks to Storage', () => {
@@ -47,7 +71,7 @@ Deno.test('only blobs.ts talks to Storage', () => {
 
 Deno.test('the docs name the Storage tools, limits and kinds', () => {
   const api = Deno.readTextFileSync(new URL('API.md', MEMORY)), deploy = Deno.readTextFileSync(new URL('DEPLOY.md', MEMORY))
-  for (const s of ['upload_blob', 'blob_quota_bytes', '10 GiB', '524288000', '1073741824', 'image, video, audio, document, skill, artifact, data, other']) {
+  for (const s of ['upload_blob', 'blob_quota_bytes', '14999999', '50000000', 'image, video, audio, document, skill, artifact, data, other']) {
     assert.ok(api.includes(s), `API.md lacks ${s}`)
   }
   for (const s of ['blob_quota_bytes', 'memory-blob-sweep']) assert.ok(deploy.includes(s), `DEPLOY.md lacks ${s}`)

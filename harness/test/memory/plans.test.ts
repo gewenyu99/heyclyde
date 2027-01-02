@@ -24,6 +24,7 @@ const CLEANUP = '20261229120000_amnestics_forget_redact_v4.sql'
 const SHARED_BINDINGS = '20261228000000_shared_connection_bindings.sql'
 const REQUESTS = '20261230010000_access_requests_and_joins.sql'
 const HANDOFFS = '20261230140000_handoffs.sql'
+const FILES = '20270101030000_storage_tiers_message_blobs.sql'
 const TTL = 1500
 let memory: RealMemory
 let bed: ReturnType<typeof bedFor>
@@ -82,13 +83,15 @@ test('R50: plan rows', { skip: SKIP }, () => {
   assert.equal(Number(free.pool_spend_cap_micro_usd_month), 1_000_000, 'all free accounts share $1 of AI a month')
   assert.deepEqual([Number(starter.price_micro_usd_month), Number(starter.openai_tokens_month), Number(starter.blob_bytes_total), starter.recalls_month,
     starter.remembers_month, starter.overage, Number(starter.margin_floor), starter.entries_total, starter.artifacts, starter.quests, starter.connected_agents],
-    [2990000, 500000, 524288000, 600, 200, false, 0.2, 600, true, false, 3])
+    [2990000, 500000, 100000000, 600, 200, false, 0.2, 600, true, false, 3])
   assert.deepEqual([Number(clyde.price_micro_usd_month), Number(clyde.openai_tokens_month), Number(clyde.blob_bytes_total), clyde.recalls_month,
-    clyde.remembers_month, clyde.overage, Number(clyde.margin_floor), clyde.entries_total], [12990000, 1500000, 5368709120, 2000, 500, true, 0.75, null])
+    clyde.remembers_month, clyde.overage, Number(clyde.margin_floor), clyde.entries_total], [12990000, 1500000, 5000000000, 2000, 500, true, 0.75, null])
   const limits = ['recalls_month', 'remembers_month', 'blob_bytes_total', 'openai_tokens_month', 'connected_agents', 'burst_calls',
     'burst_seconds', 'overage_ceiling_micro_usd_month', 'seats', 'entries_total', 'hook_bytes_month']
   assert.deepEqual(limits.filter((k) => own[k] !== null), [])
-  assert.deepEqual(limits.filter((k) => partner[k] !== null), [])
+  assert.deepEqual(limits.filter((k) => partner[k] !== null), ['blob_bytes_total'])
+  const files = (p: Record<string, any>) => [p.blob_bytes_total, p.egress_bytes_month, p.max_file_bytes].map((n) => n === null ? null : Number(n)).concat(p.allow_binary_blobs)
+  assert.deepEqual([free, starter, clyde, partner, own].map(files), [[0, 0, 15e6, false], [1e8, 1e9, 15e6, false], [5e9, 1e10, 15e6, true], [5e9, 1e10, 15e6, true], [null, null, 15e6, true]])
 })
 
 test('R50: the allowlist and comp move together', { skip: SKIP }, async () => {
@@ -265,6 +268,7 @@ test('R50: allowlisted addresses become comp', { skip: SKIP }, async () => {
   apply(CLEANUP)
   apply(REQUESTS)
   apply(HANDOFFS)
+  apply(FILES)
   for (const o of [a, b]) {
     const s = await bed.mcp(o.token)
     const r = await s.tool('recall', { query: 'anything' })

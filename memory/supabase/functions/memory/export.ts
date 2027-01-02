@@ -36,6 +36,7 @@ export const TABLES: Record<string, [Scope, ...string[]]> = {
   account: ["own", "owner_id"],
   usage: ["own", "owner_id", "period", "kind"],
   burst: ["own", "owner_id"],
+  account_limit_override: ["own", "owner_id"],
   // What was erased, forgotten and masked goes before the first note, so a restore knows it when the notes land.
   redact_tombstone: ["own", "owner_id", "id_sha256", "mode"],
   forgotten_entry: ["own", "id"],
@@ -75,6 +76,7 @@ export const TABLES: Record<string, [Scope, ...string[]]> = {
   feedback: ["own", "id"],
   message: ["own", "id"],
   message_delivery: ["own", "id"],
+  message_blob: ["own", "owner_id", "message_id", "name"],
   quest: ["own", "id"],
   access_note_ask: ["own", "owner_id", "created_at", "id"],
   quest_note: ["own", "id"],
@@ -182,10 +184,6 @@ function page(body: string, rows: number, cut: boolean, next: string | null, mor
   return new Response(body, { headers });
 }
 
-/** One step of the blob table: at most 4 MiB of file bytes. A file in Postgres goes out as base64. One in Storage does too if it
- * is 4 MiB or less and the export is still within MEMORY_EXPORT_STORED_TOTAL bytes of them, counted in sha256 order so each step
- * can tell without remembering the last. Any other Storage file goes out with content null, and so does one whose object is
- * missing, and x-missing-blobs counts them. */
 async function blobStep(who: string[], all: boolean, from: From) {
   const was = await before();
   const plain = (await columnsOf("blob")).filter((c) => c !== "content").map(quote).join(", ");

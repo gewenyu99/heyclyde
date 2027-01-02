@@ -17,8 +17,9 @@ export const idSha = (id: string) => hex(id);
 export const fileSha = (sha: string) => hex(`blob:${sha}`);
 /** A file only quests may not have again: it quoted an erased note, and another note still holds it. */
 export const questFileSha = (sha: string) => hex(`quest_file:${sha}`);
+export const messageFileSha = (sha: string) => hex(`message_file:${sha}`);
 /** A file's name on one note or quest that a redact changed. */
-export const nameSha = (kind: "entry" | "quest", holder: string, name: string) => hex(`name:${kind}:${holder}:${name}`);
+export const nameSha = (kind: "entry" | "quest" | "message", holder: string, name: string) => hex(`name:${kind}:${holder}:${name}`);
 /** A source as it read before a redact took words out of it, or the note it was of. */
 export const sourceSha = (s: Row) => hex(JSON.stringify(["source", s.id, s.title ?? null, s.uri ?? null]));
 /** One owner's tombstones as one hash, so a restore can tell whether a backup had every one of them. */

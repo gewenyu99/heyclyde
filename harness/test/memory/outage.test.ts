@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { request } from '../../src/request.ts'
 import { jwt } from './auth.ts'
-import { bearer, bedFor, nonce, note, sha256 } from './bed.ts'
+import { bearer, bedFor, nonce, note, sha256, filesSettled } from './bed.ts'
 import { setSetting } from './billing.ts'
 import { exec, SKIP, sql, startStorageBed, type RealMemory } from './server.ts'
 
@@ -66,6 +66,7 @@ test("R94: a deletion that can't finish doesn't start", { skip: SKIP }, async ()
   assert.match(kept.text, /^Remembered/, kept.text)
   const files = () => [...memory.storage!.objects.keys()].filter((k) => k.startsWith(`${id}/`)).length
   const accounts = () => Number(sql(`select count(*)::int as n from memory.account where owner_id = '${id}'`)[0].n)
+  await filesSettled()
   assert.equal(files(), 1)
   const remove = () => request('DELETE', `${memory.url}/me`, { headers: bearer(token(id, {})), body: { confirm: `o-${id.slice(0, 8)}@example.com` }, timeoutMs: 30_000 })
   memory.storage!.mode.status = 500

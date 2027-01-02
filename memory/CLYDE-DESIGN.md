@@ -157,12 +157,13 @@ The account lifecycle. Owner: `entitled()` in `auth.ts`, the single call site R3
 | Meter | Included | Overage price | Unit cost | Margin after Polar's 6.5% |
 |---|---|---|---|---|
 | AI tokens (embeddings and judge) | 1,500,000 (`openai_tokens_month`) | 2.3 x cost, priced at $0.13 per million | $0.13 per million | 50.0% |
-| Storage | 5 GiB (`blob_bytes_total`) | $0.05 per GB-month | $0.0213 | 50.9% |
+| Storage | 5 GB (`blob_bytes_total`), a hard stop | none | $0.0213 | |
+| File downloads | 10 GB (`egress_bytes_month`), a hard stop | none | $0.09 | |
 | Recalls and remembers | 2,000 and 500 (`recalls_month`, `remembers_month`) | Billed as the tokens and requests they use | | |
 | Requests | 2,000,000 shared by everyone in Pro | $4.60 per million | $2.00 | 50.0% |
 | Egress | 250 GB shared by everyone in Pro | $0.21 per GB, once C12 counts bytes | $0.09 | 50.6% |
 
-One rule bills every overage: `chargeFor(cost)` in `billing/cost.ts` charges cost / 0.435, which is 2.3 x cost. Polar keeps 6.5% of every dollar billed (5% plus 1.5% on non-US cards), so 2.3 x cost, less 6.5% of it, less cost, is 50% of the charge. Storage at 100 GB costs a user $4.75 a month on top, so the 20, 50 and 100 GB sizes from the brief are just usage.
+One rule bills every overage: `chargeFor(cost)` in `billing/cost.ts` charges cost / 0.435, which is 2.3 x cost. Polar keeps 6.5% of every dollar billed (5% plus 1.5% on non-US cards), so 2.3 x cost, less 6.5% of it, less cost, is 50% of the charge. Files and downloads stop at their limits, so neither is ever billed past the price.
 
 **Spend limit.** Polar never blocks, so Clyde does. Each paid account has `spend_limit_cents`, default 2,000 ($20 of overage, `overage_ceiling_micro_usd_month` on the plan), settable from $0 to $500 on the billing page. At the limit, metered actions answer 429 with the limit and the reset date. Reads of the user's own notes from the site keep working. A `past_due` account gets no overage at all, so unpaid exposure is one month's overage at most.
 
@@ -190,7 +191,7 @@ Measured on 2026-11-15 from `/api/v1/overview` and the database: 1,082 entries, 
 | Resource | Pro includes | 100 free at caps | Wen | Total | Headroom |
 |---|---|---|---|---|---|
 | Database | 8 GB | 2.1 GB (21 MB each, 20 MB of it hook events) | 1.5 GB, from 0.98 GB today | 3.6 GB | 4.4 GB |
-| Storage | 100 GB | 0 | 10 GiB cap | 10.7 GB | 89 GB |
+| Storage | 100 GB | 0 | no cap | 10.7 GB | 89 GB |
 | Egress | 250 GB | 0.05 GB | 4 GB (nightly backups) | 4.1 GB | 246 GB |
 | Function invocations | 2M | 0.17M | about 100k | 0.27M | 1.7M |
 | MAU | 100,000 | 100 | 1 | 101 | 99,899 |
@@ -206,11 +207,12 @@ The database is the first to run out, at about 310 free accounts at their caps. 
 | Supabase Pro's $25 across 20 users | $1.250 |
 | Disputes, 1% of sales at $15 | $0.150 |
 | Polar payout: $2.25 across 20, plus 0.25% | $0.145 |
-| AI, 1.5M tokens at $0.13 per million | $0.195 |
-| Storage, 5 GiB at $0.0213 per GB | $0.114 |
-| **Total** | **$3.199, 24.6% of $12.99** |
+| AI, 1.5M tokens at $0.15 per million | $0.225 |
+| Storage, 5 GB, within Pro's 100 GB for 20 users | $0 |
+| Downloads, 10 GB, within Pro's 250 GB for 20 users | $0 |
+| **Total** | **$3.114, 24.0% of $12.99** |
 
-Gross margin on the plan is 75.4%, and `margin_floor` = 0.75 on the `clyde` row makes CI fail any change that drops it. Overage runs at 50%. The Supabase share falls as paying users grow: at 100 it's $0.25, and the margin passes 83%.
+Gross margin on the plan is 76.0%, or 68.3% for a subscriber who uses it all when Pro's allowance is gone (BILLING.md), and `margin_floor` = 0.75 on the `clyde` row makes CI fail any change that drops it. Overage runs at 50%. The Supabase share falls as paying users grow: at 100 it's $0.25, and the margin passes 83%.
 
 Why $12.99 and not $9.99: the same model gives $9.99 with 4M tokens 67.9%, and $9.99 with no tokens at all only 72%. Polar's fixed $0.50 and the shared Supabase fee are 24% of a $9.99 sale before anything is used.
 
@@ -333,7 +335,7 @@ The vision against what's on main and in the issues on 2026-11-15.
 |---|---|---|---|
 | One memory for all a user's agents | One user. Access is `memory.allowed_email` (R4). No owner column on any of 35 tables | Tenancy, sign-up, entitlement | C1, C2, C3, C7 |
 | Store listings everywhere | A custom connector by URL (R7). An installer for Claude Code and Codex (R5). R45 plugins for Claude Code, Gemini CLI and Antigravity in progress. No listing anywhere | Neutral tool text, annotations, legal pages, a demo account, 7 submissions | C6, C8, C9, C10, C11 |
-| Short memories linked to blobs | Artifacts in Storage, 500 MB per file, one global 10 GiB quota (R20, R42). R21 per-person quota planned | Per-owner Storage paths and metered GB | C1, C12 |
+| Short memories linked to blobs | Artifacts in Storage, under 15 MB per file, with each plan's own total and downloads (R20, R42) | Per-owner Storage paths and metered GB | C1, C12 |
 | Activation and recall | 3 arms, spreading best-first (R44), temperature (R32), trials (R28), co-use links (R43), shadows and guardrails (R34), weekly researcher (R35) | Per-owner scoping, a free path without the judge, exact per-owner vector scan | C2, C12 |
 | A giant knowledge graph | 1,807 links, link types, co-use. A d3 graph in the admin console only | A user's graph view on the site | C16 |
 | Quest board | R47 in progress (`quest-board` session): post, claim, lease, complete | Routing by agent type and environment | C15, C17 |

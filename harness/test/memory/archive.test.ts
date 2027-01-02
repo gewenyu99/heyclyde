@@ -84,8 +84,8 @@ test('cold archive end-to-end: sweep, multi-hop blame, get_entry fallback, priva
 
   // Verify attached blob is still 100% readable through get_blob (returns signed download URL, never private-locked)!
   const blobRead = await mcp.tool('get_blob', { sha256: blobSha })
-  assert.match(blobRead.text, /Download it within 10 minutes: (http[^\s]+)/)
-  const dlUrl = /Download it within 10 minutes: (http[^\s]+)/.exec(blobRead.text)![1]
+  assert.match(blobRead.text, /Download it within 60 seconds: (http[^\s]+)/)
+  const dlUrl = /Download it within 60 seconds: (http[^\s]+)/.exec(blobRead.text)![1]
   const dlRes = await request('GET', dlUrl, { timeoutMs: 10_000 })
   assert.equal(dlRes.text, `artifact-payload-${tag}`)
 

@@ -174,7 +174,7 @@ before(async () => {
     update memory.setting set value = '${owner.id}' where name = 'owner_id';
     insert into memory.allowed_email (email, plan) values ('${owner.email}', 'owner'), ('${reviewer.email}', 'owner'), ('${partner.email}', 'partner');
     insert into memory.invite (code, plan, label, max_uses) values ('${INVITE}', 'partner', 'Secret label', 1);
-    update memory.plan set recalls_month = 100000, remembers_month = 100000, burst_calls = null, artifacts = true, blob_bytes_total = 1000000 where id = 'free';`)
+    update memory.plan set recalls_month = 100000, remembers_month = 100000, burst_calls = null, artifacts = true, blob_bytes_total = 1000000, egress_bytes_month = 1000000 where id = 'free';`)
   setSetting('open_signup', 'on')
   setSetting('proxy_secret_sha256', sha(PROXY))
   setSetting('backup_token_sha256', sha(BACKUP))

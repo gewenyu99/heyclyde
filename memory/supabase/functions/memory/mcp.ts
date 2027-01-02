@@ -27,6 +27,7 @@ import * as service from "./service.ts";
 import { CARD_KEY as CARD, isAppTool, readUiResource, requestWantsUi, UI_EXTENSION, uiResources, uiTools, wantsUi } from "./ui/apps.ts";
 import { type Badge, cardData } from "./ui/data.ts";
 import { forgetGraph } from "./search.ts";
+import { listFiles } from "./file-list.ts";
 import { clientStatus, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
 import {
@@ -214,18 +215,19 @@ export const TOOLS = [
     name: "get_blob",
     ...hints("Read artifact", true),
     description: "Reads an artifact that get_entry lists, as text, one page at a time. The reply says how to get the next page. " +
-      "An image, video, audio file or other non-text artifact comes back as a link that downloads it for 10 minutes.",
+      "An image, video, audio file or other non-text artifact comes back as a link that downloads it for 60 seconds.\n\n" +
+      "list: true, with no sha256, shows how much file storage and how many downloads are used this month, the largest files this agent can read and what holds each, and how to free space.",
     inputSchema: {
-      type: "object", required: ["sha256"],
-      properties: { sha256: str("The blob's sha256"), offset: int("First character, default 0"), limit: int("Characters, default 20000") },
+      type: "object",
+      properties: { sha256: str("The blob's sha256, unless list is true"), list: { type: "boolean", description: "True to list file use and the largest files" }, offset: int("First character, default 0"), limit: int("Characters, default 20000") },
     },
   },
   {
     name: "upload_blob",
     ...hints("Upload file", false, false),
-    description: "Takes a file too big to send inline with remember, up to 500 MB: an image, video, audio, PDF, zip or long " +
-      "text. Give its sha256, its size in bytes and its media type. The reply is a URL to PUT the file to within two hours " +
-      "(curl -X PUT --data-binary @file '<url>'). remember then cites the sha256 as an artifact: artifacts: [{name, kind, " +
+    description: "Takes a file too big to send inline with remember or post_message, under 15 MB: an image, video, audio, PDF, zip or long " +
+      "text. The Starter plan takes Markdown and text files only, and the Free plan takes none. A file of 15 MB or more goes in Google Drive, S3 or R2, and its link in the note. Give its sha256, its size in bytes and its media type. The reply is a URL to PUT the file to within two hours " +
+      "(curl -X PUT --data-binary @file '<url>'). remember or post_message then cites the sha256 as an artifact: artifacts: [{name, kind, " +
       "sha256}]. Clyde checks the hash and size when the file is cited. Text with a secret in it is refused.",
     inputSchema: {
       type: "object", required: ["sha256", "size"],
@@ -329,6 +331,9 @@ export const TOOLS = [
       "about: optional entry id or quest:<n> the message is about. With no to and no reply_to, it goes to the entry's writer, " +
       "or the quest's poster and claimer. With to naming one registered agent, it hands that one note or quest over: that agent can read " +
       "it, and claim and finish the quest, whatever its context, projects, computer or access groups. The person sees each such opening and can take it back.\n" +
+      'artifacts: optional files, at most 4 and 50 MB together, each under 15 MB: [{"name": "spec.md", "kind": "document", "text": "..."}], with text, base64 or sha256 as in remember. ' +
+      "They last as long as the message, 14 days unless it's deferred or waits on the person. Saving one to a note with remember, by its name and sha256, keeps it.\n" +
+      "body: at most 8,000 characters. Longer text goes in a file or a note.\n" +
       "to is needed when neither names someone else. Work another agent should pick up goes on the quest board, with post_quest.\n" +
       "wake: optional. True starts the one agent named in to when it is idle, or after its current turn, if the person turned auto-wake on for it. " +
       "Only the person and Clyde may wake agents: from anyone else the message is saved as usual, and the reply says so.",
@@ -340,6 +345,7 @@ export const TOOLS = [
         about: str("Optional entry id, or quest:<n>"),
         context: str("Optional realm filter when to='all': work, home, hobby, personal or both"),
         project: str("Optional project slug filter when to='all'"),
+        artifacts: { type: "array", items: { type: "object" }, description: "Optional [{name, kind, text | base64 | sha256}], at most 4" },
         wake: { type: "boolean", description: "True to wake the one agent named in to. Default false" },
       },
     },
@@ -1112,7 +1118,8 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
     if (!id) throw new Refused("id is required.");
     return blameEntry(sql, id, c.scope);
   },
-  get_blob: ({ args, scope }) => service.getBlob(s(args.sha256), Number(args.offset ?? 0), Number(args.limit ?? 20000), scope),
+  get_blob: (c) => c.args.list === true ? listFiles(c.scope, mailboxes(c))
+    : service.getBlob(s(c.args.sha256), Number(c.args.offset ?? 0), Number(c.args.limit ?? 20000), c.scope, mailboxes(c)),
   upload_blob: ({ principal, args }) => service.uploadBlob(principal, args),
   remember: async (c) => {
     const { args } = c;
@@ -1138,12 +1145,11 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
     const r = await remember(payload, "agent", me, c.principal, {
       agent: me, context: c.agent?.context ?? null, session: c.session,
       profile: c.agent ? `${c.agent.name}, a ${c.agent.context} agent on ${c.agent.surface}` : null,
-      computer: c.agent?.computer ?? null, projects: c.agent?.projects ?? [], repo: c.sessionRepo, agentScope: c.scope,
+      computer: c.agent?.computer ?? null, projects: c.agent?.projects ?? [], repo: c.sessionRepo, agentScope: c.scope, mailboxes: mailboxes(c),
       overflow: !c.entitlement || c.entitlement.plan.artifacts !== false,
       full: (tx) => limits.entriesFull(c.entitlement, args, tx),
       ...(asked.readers !== undefined ? { readers: asked.readers } : {}),
     });
-    await limits.countBlobs(c.entitlement, r.blobs);
     await carryAsks(sql, Array.isArray(args.supersedes) ? args.supersedes.map(String) : [], r.id);
     return [`Remembered ${r.id}.`,
       ...(r.trimmed ? [`Body trimmed to ${r.trimmed.chars} characters; the full text is in ${r.trimmed.artifact}.`] : []),
@@ -1154,12 +1160,12 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
     ].join("\n");
   },
   feedback: ({ session, args }) => service.agentFeedback(session, args),
-  post_message: (c) => service.postMessage(sql, nameOf(c), s(c.args.to), s(c.args.body), {
+  post_message: (c) => service.postMessageWithFiles({ principal: c.principal, scope: c.scope, mail: mailboxes(c) }, c.args.artifacts, (db, files) => service.postMessage(db, nameOf(c), s(c.args.to), s(c.args.body), {
     context: c.args.context, project: c.args.project, reply_to: c.args.reply_to, about: c.args.about,
     mailboxes: mailboxes(c), scope: c.scope,
-    giver: { name: nameOf(c), principal: c.principal, registered: Boolean(c.agent) && !c.sharedUnregistered },
+    giver: { name: nameOf(c), principal: c.principal, registered: Boolean(c.agent) && !c.sharedUnregistered }, files,
     wake: c.args.wake, sender: { name: nameOf(c), principal: c.principal, bound: c.bound },
-  }),
+  })),
   // mailboxes(c)[0] is nameOf(c), the name sent messages carry.
   check_messages: async (c) =>
     ((await service.checkMessages(mailboxes(c), c.args.needs_human === true ? "needs_human" : c.args.sent === true ? "sent" : "inbox", c.scope)) ||
@@ -1616,7 +1622,8 @@ async function answer(msg: RpcMessage, session: string | null, at: { known: Sess
         if (full) return result(id, { content: [{ type: "text", text: full }], isError: true });
         await limits.charge(who.entitlement, "remembers_month");
       }
-      if (name === "get_blob" || name === "upload_blob") limits.assertArtifacts(who.entitlement);
+      const withFiles = (name === "post_message" || name === "post_quest") && limits.carries(msg.params?.arguments ?? {});
+      if (name === "get_blob" && msg.params?.arguments?.list !== true || name === "upload_blob" || withFiles) limits.assertArtifacts(who.entitlement);
       if (QUEST_TOOLS.has(name)) limits.assertQuests(who.entitlement);
       const sid = session ?? `anon-${crypto.randomUUID()}`;
       // A recall or remember reply ends with a reminder while a recall in this MCP session that delivered something has no

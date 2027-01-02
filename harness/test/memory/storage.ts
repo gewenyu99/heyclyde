@@ -19,7 +19,9 @@ export class FakeStorage {
   objects = new Map<string, StoredObject>()
   requests: Recorded[] = []
   /** status answers every request with it, as an outage would. hang takes the request and never answers. writeDelayMs holds each object write, readDelayMs each read. */
-  mode: { status?: number; hang?: boolean; writeDelayMs?: number; readDelayMs?: number } = {}
+  mode: { status?: number; said?: string; hang?: boolean; writeDelayMs?: number; readDelayMs?: number; movesBeforeFailure?: number; onMove?: (from: string, to: string) => void } = {}
+
+  gate: ((method: string, rest: string) => Promise<void> | null) | null = null
 
   serviceKey: string
   syncDb?: (sqlText: string) => void
@@ -67,9 +69,8 @@ export class FakeStorage {
     return this.requests.slice(from).filter((r) => r.path.includes(part) && (!methods.length || methods.includes(r.method))).length
   }
 
-  /** Names of the objects that are not under incoming/. */
   settled(): string[] {
-    return [...this.objects.keys()].filter((n) => !n.startsWith('incoming/'))
+    return [...this.objects.keys()].filter((n) => !/^(incoming|verified)\//.test(n))
   }
 
   handle = (req: http.IncomingMessage, res: http.ServerResponse, body: Buffer): boolean => {
@@ -78,11 +79,19 @@ export class FakeStorage {
     const method = req.method ?? 'GET'
     this.requests.push({ method, path: url.pathname, headers: req.headers, body })
     if (this.mode.hang) return true
+    const held = this.gate?.(method, decodeURIComponent(url.pathname.slice(BASE.length)))
+    if (!held) return this.answer(req, res, body, url, method)
+    void held.then(() => this.answer(req, res, body, url, method))
+    return true
+  }
+
+  private answer = (req: http.IncomingMessage, res: http.ServerResponse, body: Buffer, url: URL, method: string): boolean => {
     const reply = (status: number, out: unknown, headers: Record<string, string> = {}) => {
       const raw = Buffer.isBuffer(out) ? out : Buffer.from(JSON.stringify(out))
       res.writeHead(status, { 'content-type': Buffer.isBuffer(out) ? (headers['content-type'] ?? 'application/octet-stream') : 'application/json', 'content-length': raw.length, ...headers })
       res.end(raw)
     }
+    if (this.mode.said !== undefined) return reply(this.mode.status ?? 400, Buffer.from(this.mode.said), { 'content-type': 'application/json' }), true
     if (this.mode.status) return reply(this.mode.status, { message: 'fake Storage is down' }), true
     const rest = decodeURIComponent(url.pathname.slice(BASE.length))
     const token = url.searchParams.get('token')
@@ -126,6 +135,8 @@ export class FakeStorage {
     }
     if (method === 'POST' && rest === '/object/move') {
       const { sourceKey, destinationKey } = JSON.parse(body.toString('utf8'))
+      this.mode.onMove?.(sourceKey, destinationKey)
+      if (this.mode.movesBeforeFailure !== undefined && this.mode.movesBeforeFailure-- <= 0) return reply(503, { message: 'fake Storage is down' }), true
       const o = this.objects.get(sourceKey)
       if (!o) return reply(400, { statusCode: '404', error: 'not_found', message: 'Object not found' }), true
       if (this.objects.has(destinationKey)) return reply(409, { error: 'Duplicate' }), true
@@ -142,9 +153,10 @@ export class FakeStorage {
     }
     if (method === 'POST' && rest === `/object/list/${BUCKET}`) {
       const { prefix = '', limit = 100, offset = 0 } = JSON.parse(body.toString('utf8') || '{}')
-      const names = [...this.objects.entries()].filter(([n]) => n.startsWith(prefix ? `${prefix}/` : '') && !n.slice(prefix ? prefix.length + 1 : 0).includes('/'))
-        .slice(offset, offset + limit).map(([n, o]) => ({ name: n.slice(prefix ? prefix.length + 1 : 0), created_at: new Date(o.createdAt).toISOString() }))
-      return reply(200, names), true
+      const at = prefix ? prefix.length + 1 : 0, under = [...this.objects.entries()].filter(([n]) => n.startsWith(prefix ? `${prefix}/` : ''))
+      const folders = [...new Set(under.map(([n]) => n.slice(at)).filter((n) => n.includes('/')).map((n) => n.split('/')[0]))].map((name) => ({ name, id: null, created_at: null }))
+      const files = under.filter(([n]) => !n.slice(at).includes('/')).map(([n, o]) => ({ name: n.slice(at), id: `id-${n}`, created_at: new Date(o.createdAt).toISOString() }))
+      return reply(200, [...folders, ...files].slice(offset, offset + limit)), true
     }
     if (method === 'POST' && (m = new RegExp(`^/object/${BUCKET}/(.+)$`).exec(rest))) return store(m[1], String(req.headers['content-type'] ?? 'application/octet-stream')), true
     if (method === 'GET' && (m = new RegExp(`^/object/${BUCKET}/(.+)$`).exec(rest))) return serve(m[1]), true

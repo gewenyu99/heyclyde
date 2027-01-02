@@ -16,6 +16,8 @@ export type Plan = {
   free_per_paid_n: number | null; free_per_paid_m: number | null; pool_spend_cap_micro_usd_month: number | null;
   /** Bytes of hook events stored a month, past which they're dropped, and the days any log is kept (R90). */
   hook_bytes_month: number | null; log_days: number;
+  egress_bytes_month: number | null; max_file_bytes: number | null; allow_binary_blobs: boolean;
+  unlimited_storage?: boolean;
   features: Record<string, unknown>;
 };
 
@@ -43,7 +45,33 @@ const CLOSED: Plan = {
   id: "none", name: "No", open: false, overage: false, overage_ceiling_micro_usd_month: null, artifacts: false, quests: false, price_micro_usd_month: 0, recalls_month: 0, remembers_month: 0,
   blob_bytes_total: 0, openai_tokens_month: 0, connected_agents: 0, entries_total: 0, burst_calls: 20, burst_seconds: 10,
   free_per_paid_n: null, free_per_paid_m: null, pool_spend_cap_micro_usd_month: null, hook_bytes_month: 0, log_days: 7, features: {},
+  egress_bytes_month: 0, max_file_bytes: null, allow_binary_blobs: false,
 };
+
+export type LimitOverride = {
+  blob_bytes_total: number | null; egress_bytes_month: number | null; max_file_bytes: number | null; allow_binary_blobs: boolean | null;
+  unlimited_storage: boolean; unlimited_egress: boolean; entries_total: number | null; recalls_month: number | null; writes_month: number | null;
+  ai_tokens_month: number | null; computers_max: number | null;
+};
+
+export function effectiveLimits<P extends Partial<Plan>>(plan: P, o: LimitOverride | null | undefined): P {
+  if (!o) return plan;
+  const or = (mine: number | null, its: number | null | undefined) => mine === null || mine === undefined ? its ?? null : Number(mine);
+  return {
+    ...plan,
+    artifacts: plan.artifacts || o.unlimited_storage || Number(o.blob_bytes_total ?? 0) > 0,
+    unlimited_storage: o.unlimited_storage,
+    blob_bytes_total: o.unlimited_storage ? null : or(o.blob_bytes_total, plan.blob_bytes_total),
+    egress_bytes_month: o.unlimited_egress ? null : or(o.egress_bytes_month, plan.egress_bytes_month),
+    max_file_bytes: or(o.max_file_bytes, plan.max_file_bytes),
+    allow_binary_blobs: o.allow_binary_blobs ?? plan.allow_binary_blobs,
+    entries_total: or(o.entries_total, plan.entries_total),
+    recalls_month: or(o.recalls_month, plan.recalls_month),
+    remembers_month: or(o.writes_month, plan.remembers_month),
+    openai_tokens_month: or(o.ai_tokens_month, plan.openai_tokens_month),
+    connected_agents: or(o.computers_max, plan.connected_agents),
+  };
+}
 
 const cache = new Map<string, { at: number; v: Omit<Verdict, "source" | "ms"> }>();
 
@@ -68,7 +96,7 @@ export async function entitled(owner: string): Promise<Verdict> {
       from o
       left join memory.account a on a.owner_id = o.id
       left join memory.entitlement e on e.owner_id = o.id)
-    select who.*, to_jsonb(p) as plan,
+    select who.*, to_jsonb(p) as plan, (select to_jsonb(l) from memory.account_limit_override l where l.owner_id = (select id from o)) as override,
       exists (select 1 from information_schema.columns where table_schema = 'memory' and table_name = 'usage' and column_name = 'cost_micro_usd') as metered
     from who left join memory.plan p
       on p.id = coalesce(who.allow_plan, case when who.paid then who.paid_plan end, case when who.free_slot then 'free' end)`;
@@ -76,11 +104,12 @@ export async function entitled(owner: string): Promise<Verdict> {
   const plan = blockedAccount && !row?.allow_plan
     ? CLOSED
     : row?.plan
-    ? { ...row.plan, quests: row.plan.quests !== false, price_micro_usd_month: Number(row.plan.price_micro_usd_month), blob_bytes_total: num(row.plan.blob_bytes_total),
+    ? effectiveLimits({ ...row.plan, quests: row.plan.quests !== false, price_micro_usd_month: Number(row.plan.price_micro_usd_month), blob_bytes_total: num(row.plan.blob_bytes_total),
       openai_tokens_month: num(row.plan.openai_tokens_month), overage_ceiling_micro_usd_month: num(row.plan.overage_ceiling_micro_usd_month),
       free_per_paid_n: num(row.plan.free_per_paid_n), free_per_paid_m: num(row.plan.free_per_paid_m),
       pool_spend_cap_micro_usd_month: num(row.plan.pool_spend_cap_micro_usd_month),
-      hook_bytes_month: num(row.plan.hook_bytes_month) } as Plan
+      hook_bytes_month: num(row.plan.hook_bytes_month), egress_bytes_month: num(row.plan.egress_bytes_month), max_file_bytes: num(row.plan.max_file_bytes),
+      allow_binary_blobs: row.plan.allow_binary_blobs !== false } as Plan, row.override)
     : CLOSED;
   const v = {
     owner, plan, allowlisted: Boolean(row?.allow_plan), state: row?.state ?? null,

@@ -23,8 +23,9 @@ Use Clyde to save lasting decisions, preferences, and project context with `reme
 - Before replying, save new decisions and results with `remember`. Call it with `pattern` (`projects`, `decisions`, `observations`, `preferences`, `recommendations`, `references`, or `reactions`), `title`, `body`, and `evidence`.
 - Keep `body` under 500 characters. A longer one (max 4,000) is cut at a sentence and its full text kept as the artifact `<id>-detail.md`, unless you pass `long: true`. Put longer specs, logs, or binaries in `artifacts` (`[{name, kind, text | base64 | sha256}]`).
 - When the reply names a similar note from the past week, decide whether the new note replaces it. If it does, remember again with `supersedes: ["<id>"]`.
-- Send `base64` inline up to 4 MiB, or upload larger files (up to 500 MB) with `upload_blob` first and pass the returned `sha256`.
-- Call `get_entry` to read a full note and `get_blob` to page through text artifacts or fetch a 10-minute download link for binaries.
+- Send `base64` inline up to 4 MiB, or upload larger files (under 15 MB) with `upload_blob` first and pass the returned `sha256`. Put a file of 15 MB or more in Google Drive, S3 or R2 and save the link. The Starter plan stores Markdown and text files only, and the Free plan stores none.
+- `post_message` takes up to 4 files the same way. They are deleted with the message, 14 days after it is sent unless it is deferred. To keep one, save it to a note by its `name` and `sha256`. `get_blob` with `list: true` shows what is stored.
+- Call `get_entry` to read a full note and `get_blob` to page through text artifacts or fetch a 60-second download link for binaries.
 
 ## Send messages and quests
 

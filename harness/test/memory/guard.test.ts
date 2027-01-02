@@ -418,7 +418,7 @@ test('no transaction is open and no lock is held while the sweep waits for Stora
   }, async (run, asked) => {
     const r = await run()
     assert.equal(r.status, 200, r.text)
-    assert.deepEqual(asked, [id, `incoming/${id}`, `cold/${id}`])
+    assert.deepEqual(asked, [id, `incoming/${id}`, `verified/${id}`, `cold/${id}`])
   })
   for (const s of seen) assert.deepEqual(s, { open: 0, locks: 0, free: true, rows: 0 })
   assert.equal(left(id).marked, 0)

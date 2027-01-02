@@ -38,6 +38,7 @@ import {
   type FileLayer,
   maskLayers,
   maskText,
+  messageFileSha,
   nameSha,
   put,
   questFileSha,
@@ -51,7 +52,7 @@ import { forgetGraph } from "./search.ts";
 
 /** Job states that still work on something. */
 export const ACTIVE = ["confirmed", "running", "needs_attention"];
-const JOB_LEASE_MINUTES = 10, PASS_MS = 100_000, MAX_ATTEMPTS = 3, LOG_PAGE = 500;
+const JOB_LEASE_MINUTES = 10, PASS_MS = 100_000, RELEASE_MS = 20_000, MAX_ATTEMPTS = 3, LOG_PAGE = 500;
 const UNEXPECTED = "An unexpected error stopped the sweep.";
 /** Minutes a job waits after this many passes in a row that Storage failed: until the next sweep at first, then longer, an hour at most. */
 export const waitAfter = (failed: number) => failed <= 5 ? 0 : Math.min(60, 5 * 2 ** (failed - 5));
@@ -76,12 +77,40 @@ export async function releaseFiles(db: Sql, owner: string, shas: string[]): Prom
     const [row] = await db`delete from memory.blob b where b.owner_id = ${owner}::uuid and b.sha256 = ${sha}
         and not exists (select 1 from memory.entry_blob x where x.owner_id = b.owner_id and x.sha256 = b.sha256)
         and not exists (select 1 from memory.quest_blob x where x.owner_id = b.owner_id and x.sha256 = b.sha256)
-      returning stored`;
+        and not exists (select 1 from memory.message_blob x where x.owner_id = b.owner_id and x.sha256 = b.sha256)
+      returning stored, staging_key`;
     if (!row) continue;
     gone.push(sha);
     if (row.stored === "storage") await enqueue(db, owner, sha);
+    if (row.staging_key) {
+      await db`insert into memory.pending_storage_delete (owner_id, sha256, bucket_which, storage_key) values (${owner}::uuid, ${sha}, 'verified', ${row.staging_key})
+        on conflict (owner_id, sha256, bucket_which) do update set storage_key = excluded.storage_key`;
+    }
   }
   return gone;
+}
+
+const RELEASED_AT_ONCE = 200;
+export async function releaseDropped(until: number): Promise<number> {
+  let freed = 0;
+  for (let after = 0; Date.now() < until;) {
+    const page = await root`select owner_id::text as owner, sha256, array_agg(id::text) as ids, max(id) as last from (
+        select * from memory.blob_release where id > ${after} order by id limit ${RELEASED_AT_ONCE}) r group by 1, 2 order by 1, 2`;
+    if (!page.length) break;
+    for (const r of page) {
+      try {
+        freed += await root.begin(async (tx) => {
+          const gone = await releaseFiles(tx, r.owner, [r.sha256]);
+          await tx`delete from memory.blob_release where id = any(${r.ids}::bigint[])`;
+          return gone.length;
+        });
+      } catch (e) {
+        console.error("released file:", (e as Error).name, (e as { code?: string }).code ?? "");
+      }
+    }
+    after = Math.max(...page.map((r) => Number(r.last)));
+  }
+  return freed;
 }
 
 /** The text of a file, or null when it isn't text. */
@@ -262,8 +291,9 @@ export async function swapFile(db: Sql, owner: string, old: string, file: { sha:
     on conflict (owner_id, sha256) do nothing`;
   if (!questsOnly) await db`update memory.entry_blob set sha256 = ${file.sha} where owner_id = ${owner}::uuid and sha256 = ${old}`;
   await db`update memory.quest_blob set sha256 = ${file.sha} where owner_id = ${owner}::uuid and sha256 = ${old}`;
+  await db`update memory.message_blob set sha256 = ${file.sha} where owner_id = ${owner}::uuid and sha256 = ${old}`;
   const gone = await releaseFiles(db, owner, [old]);
-  if (questsOnly) await mark(db, owner, [questFileSha(old)]);
+  if (questsOnly) await mark(db, owner, [questFileSha(old), messageFileSha(old)]);
   if (!questsOnly || gone.length) await tombstoneFiles(db, owner, [old]);
   return gone.length > 0;
 }
@@ -282,14 +312,15 @@ export async function drain(owner: string, until = Date.now() + PASS_MS): Promis
   let after = 0, failed = 0;
   while (Date.now() < until) {
     const next = await inOwner(owner, async () => {
-      const [item] = await sql`select id, sha256, bucket_which from memory.pending_storage_delete
+      const [item] = await sql`select id, sha256, bucket_which, storage_key from memory.pending_storage_delete
         where owner_id = memory.owner_default() and id > ${after} and (claimed_until is null or claimed_until < now()) order by id limit 1`;
       if (!item) return null;
       await lockFile(sql, owner, item.sha256);
       const [used] = item.bucket_which === "final"
         ? await sql`select 1 from memory.blob where owner_id = memory.owner_default() and sha256 = ${item.sha256}
             union all select 1 from memory.entry_agent_blob where owner_id = memory.owner_default() and masked_sha256 = ${item.sha256} limit 1`
-        : [];
+        : item.bucket_which === "verified"
+        ? await sql`select 1 from memory.blob where owner_id = memory.owner_default() and staging_key = ${item.storage_key}` : [];
       if (used) {
         await sql`delete from memory.pending_storage_delete where id = ${item.id}`;
         return { ...item, used: true };
@@ -305,7 +336,8 @@ export async function drain(owner: string, until = Date.now() + PASS_MS): Promis
     let error: string | null = null;
     try {
       if (!store.storageOn()) throw new Error("This memory has no file storage to delete from.");
-      await store.remove(next.sha256, owner, next.bucket_which);
+      if (next.bucket_which === "verified") await store.removeStaged(owner, next.storage_key);
+      else await store.remove(next.sha256, owner, next.bucket_which);
     } catch (e) {
       error = (e as Error).message.slice(0, 200);
       failed++;
@@ -604,17 +636,21 @@ export async function saidElsewhere(db: Sql, owner: string, job: Row, cold: Row[
 }
 
 /** What a job does to one file that quests hold. */
-export type QuestFile = { sha256: string; on: { quest_id: string; name: string }[]; how: "replaced" | "lines_removed" | "read_later"; text?: string };
+export type QuestFile = { sha256: string; on: { quest_id: string; name: string }[]; sent: { message_id: string; name: string }[]; how: "replaced" | "lines_removed" | "read_later"; text?: string };
 /** What a job does to the files quests hold. Only a file in `own`, the erased notes' own, goes whole. One a note that stays holds too is that
  * note's, and stays. A file in Storage, every one with `later`, and what is over the size gone through at once are left to the sweep. */
 export async function questFiles(db: Sql, owner: string, clean: (text: string) => string,
   opts: { own?: ReadonlySet<string>; kept?: ReadonlySet<string>; later?: boolean } = {}): Promise<QuestFile[]> {
   const out: QuestFile[] = [];
   let left = MAX_SCAN;
-  for (const f of await db`select b.sha256, b.media_type, b.size, b.stored, b.content, q.held from memory.blob b
-      join (select owner_id, sha256, jsonb_agg(jsonb_build_object('quest_id', quest_id::text, 'name', name) order by quest_id, name) as held
-        from memory.quest_blob where owner_id = ${owner}::uuid group by 1, 2) q on q.owner_id = b.owner_id and q.sha256 = b.sha256 order by b.sha256`) {
-    const own = opts.own?.has(f.sha256), at = { sha256: String(f.sha256), on: f.held };
+  for (const f of await db`select b.sha256, b.media_type, b.size, b.stored, b.content, coalesce(q.held, '[]') as held, coalesce(m.sent, '[]') as sent from memory.blob b
+      left join (select owner_id, sha256, jsonb_agg(jsonb_build_object('quest_id', quest_id::text, 'name', name) order by quest_id, name) as held
+        from memory.quest_blob where owner_id = ${owner}::uuid group by 1, 2) q on q.owner_id = b.owner_id and q.sha256 = b.sha256
+      left join (select owner_id, sha256, jsonb_agg(jsonb_build_object('message_id', message_id::text, 'name', name) order by message_id, name) as sent
+        from memory.message_blob where owner_id = ${owner}::uuid group by 1, 2) m on m.owner_id = b.owner_id and m.sha256 = b.sha256
+      where b.owner_id = ${owner}::uuid and (q.sha256 is not null or m.sha256 is not null) order by b.sha256`) {
+    const own = opts.own?.has(f.sha256), at = { sha256: String(f.sha256), on: f.held, sent: own ? [] : f.sent };
+    if (own && !f.held.length) continue;
     if (!own && opts.kept?.has(f.sha256)) continue;
     if (f.stored === "storage" || opts.later || f.size > left) {
       if (maybeText(f)) out.push({ ...at, how: "read_later" });
@@ -1232,6 +1268,8 @@ const expire = async () => {
 export async function sweep(): Promise<Row> {
   const until = Date.now() + PASS_MS, states: Record<string, number> = {};
   await expire();
+  const released = await releaseDropped(Date.now() + RELEASE_MS);
+  const unsettled = store.storageOn() ? await store.settleStragglers(Date.now() + RELEASE_MS) : 0;
   // In no order, so an owner whose work fills a pass can't keep the same others waiting every time.
   const owners = await root`select owner_id::text as owner from (
       select owner_id from memory.redact_job where state in ('confirmed', 'running')
@@ -1258,7 +1296,7 @@ export async function sweep(): Promise<Row> {
       failed++;
     }
   }
-  return { owners: owners.length, jobs: states, failed };
+  return { owners: owners.length, jobs: states, failed: failed + unsettled, released };
 }
 
 // ---------------------------------------------------------------- exports
@@ -1432,10 +1470,11 @@ export class RestoreGuard {
         if (!linked.length) return null;
       }
     }
-    if (table === "entry_blob" || table === "quest_blob") {
+    if (table === "entry_blob" || table === "quest_blob" || table === "message_blob") {
       if (!(await db`select 1 from memory.blob where owner_id = ${owner}::uuid and sha256 = ${r.sha256}`).length) return null;
       if (table === "quest_blob" && marks.entry.has(questFileSha(r.sha256))) return null;
-      const [kind, holder] = table === "quest_blob" ? ["quest" as const, r.quest_id] : ["entry" as const, r.entry_id];
+      if (table === "message_blob" && marks.entry.has(messageFileSha(r.sha256))) return null;
+      const [kind, holder] = table === "quest_blob" ? ["quest" as const, r.quest_id] : table === "message_blob" ? ["message" as const, r.message_id] : ["entry" as const, r.entry_id];
       return marks.entry.has(nameSha(kind, String(holder), r.name)) ? { ...r, name: `${REPLACEMENT}-${r.sha256.slice(0, 8)}` } : r;
     }
     if (table === "qrel" && erased(r.entry_id)) return null;

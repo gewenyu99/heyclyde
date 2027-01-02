@@ -37,6 +37,12 @@ async function open(o: { session?: object | null; search?: string; hash?: string
     addEventListener(ev: string, fn: () => unknown) { this.on[ev] = fn },
     getAttribute: (k: string) => attrs[k] ?? null, setAttribute(k: string, v: string) { attrs[k] = v }, removeAttribute(k: string) { delete attrs[k] },
     classList: { add() {}, remove() {}, toggle: () => false },
+    buttons: [] as any[],
+    querySelectorAll(this: any, q: string) {
+      const name = /^button\[(data-[a-z]+)\]$/.exec(q)?.[1]
+      if (!name) return []
+      return this.buttons = [...String(this.innerHTML).matchAll(new RegExp(`<button[^>]* ${name}="([^"]*)"[^>]*>`, 'g'))].map((m) => el({ [name]: m[1] }))
+    },
   })
   els['app-root'] = el({ 'data-view': 'settings', 'data-id': '' })
   const location = { origin: 'https://heyclyde.me', pathname: '/settings', search: o.search ?? '', hash: o.hash ?? '' }
@@ -65,6 +71,36 @@ async function open(o: { session?: object | null; search?: string; hash?: string
     tap: async (id: string) => { assert.ok(els[id]?.on.click, `#${id} is on the page`); void els[id].on.click(); await settle() },
   }
 }
+
+const FILE = { sha256: 'a'.repeat(64), size: 2_340_000, media_type: 'image/png', created_at: '2027-01-01T00:00:00Z', quests: [],
+  notes: [{ id: 'n1', name: 'shot <1>.png', title: 'Login <bug>' }], messages: [{ id: 7, name: 'shot.png', expires_at: '2027-01-15T10:00:00Z' }] }
+const USE = { plan: 'clyde', stored_bytes: 2_340_000, stored_limit: 5e9, downloaded_bytes: 0, download_limit: 1e10, file_bytes_under: 15e6, text_only: false, allowed: true, files: [FILE], more: false }
+
+Deno.test('Settings lists the biggest files with what holds them, and deletes one only on the second press', async () => {
+  let left = [FILE]
+  const p = await open({ session: ADA, answer: (c) => c.path === '/me/files' ? { data: { ...USE, files: left } }
+    : c.method === 'DELETE' ? (left = [], { data: { deleted: FILE.sha256, freed_bytes: FILE.size } }) : undefined })
+  const shown = () => p.els.files.innerHTML as string
+  assert.match(shown(), /2\.3 MB of 5 GB stored, 0 bytes of 10 GB downloaded this month\. Each file is under 15 MB\. Daily database backups can include small text files, up to 256 KB, and leave out larger files and files that aren&#39;t text/)
+  assert.match(shown(), /shot &lt;1&gt;\.png.*the note Login &lt;bug&gt;, message #7, until 2027-01-15/)
+  const [button] = p.els.files.buttons
+  await button.on.click()
+  await settle()
+  assert.equal(p.sent('DELETE', `/me/files/${FILE.sha256}`).length, 0)
+  assert.equal(button.textContent, 'Delete for good')
+  await button.on.click()
+  await settle()
+  assert.equal(p.sent('DELETE', `/me/files/${FILE.sha256}`).length, 1)
+  assert.match(shown(), /Deleted\. 2\.3 MB is free again\./)
+  assert.ok(!shown().includes('data-file'))
+})
+
+Deno.test('Settings says where files go on a plan without them, and gives a Partner no total', async () => {
+  const on = async (use: object) => (await open({ session: ADA, answer: (c) => c.path === '/me/files' ? { data: { ...USE, files: [], ...use } } : undefined })).els.files.innerHTML as string
+  assert.match(await on({ plan: 'free', allowed: false }), /Your plan stores no files\. Keep them in Google Drive, S3 or R2/)
+  assert.match(await on({ plan: 'partner' }), /<p class="cl-hint">2\.3 MB stored, 0 bytes downloaded this month/)
+  assert.match(await on({ plan: 'starter', text_only: true }), /under 15 MB, Markdown and text only/)
+})
 
 /** The function's answer to an invite someone with a paid plan opens, until they agree. */
 const paidPlan: Answer = (c) => c.path !== '/me/invite/redeem' ? undefined

@@ -2,6 +2,7 @@ import {cardVoteReceipt} from "../feedback.ts";
 // R67: what a card shows, as plain data. Each tool's card is built from the rows its text came from, through the same
 // redaction, so a card never shows what the text hides: a private entry is its title only, a private blob is withheld, and
 // a recall card lists only what that recall delivered to this MCP session. The text result itself is never touched.
+import { DOWNLOAD_LINE } from "../blobs.ts";
 import { type Row, sql } from "../db.ts";
 import { type AgentScope, canReadEntry, entryReadable, questReadable } from "../permissions.ts";
 import { agentFiles } from "../masks.ts";
@@ -106,7 +107,7 @@ async function entryCard(id: string, viewer: Viewer, agentScope: AgentScope = nu
 async function artifactCard(c: CardCall) {
   const sha = String(c.args.sha256 ?? "").trim().toLowerCase();
   const head = /^Blob ([0-9a-f]{64}): ([^,]+), characters (\d+) to (\d+) of (\d+)\./.exec(c.text);
-  const link = /^Blob ([0-9a-f]{64}): ([^,]+), (\d+) bytes\. Download it within 10 minutes: (https:\/\/\S+)$/.exec(c.text);
+  const link = DOWNLOAD_LINE.exec(c.text);
   if (!head && !link) return null;
   const candidates = await sql`select x.name, e.id, e.readers, e.category, e.context, e.transferability, e.project_slug, e.access_project, e.computer, e.pattern, e.scope
     from ${agentFiles(sql)} x join memory.entry_agent_live e on e.owner_id = x.owner_id and e.id = x.entry_id

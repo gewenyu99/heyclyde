@@ -8,7 +8,7 @@ import worker from '../../../memory/proxy/worker.js'
 import { CLYDE_HOOK_SH } from '../../../memory/proxy/hook.js'
 import { UNINSTALL_SH } from '../../../memory/proxy/uninstall.js'
 import { APP_LOGO, appCards, appSteps, DESIGN_URL, homePage, SOON, statePage } from '../../../memory/proxy/pages.js'
-import { FREE_FOR } from '../../../memory/proxy/plan.js'
+import { BACKUPS_HOLD, FREE_FOR, WAKE_SHIPPED } from '../../../memory/proxy/plan.js'
 import { INDEXED as SITE_INDEXED, INDEXNOW_KEY, MOVED } from '../../../memory/proxy/site.js'
 // R79 (like-vincent #84): the guides. Imported loosely, so the rest of this file still runs before guides.js exists.
 type Guide = { path: string; kind: 'woe' | 'howto'; title: string; h1: string; faq: [string, string][] }
@@ -492,6 +492,33 @@ Deno.test('every page wears the doodles', async () => {
 })
 
 const SLOP = /\u2014|\u2013|\b(?:leverage|utilize|seamless|robust|empower|comprehensive|delve|crucial|supercharge)\b|second brain|AI-powered|allows you to|enables you to|in order to/i
+Deno.test('files: each plan says what it stores, nothing says they are backed up, and the wake helper waits for its release', async () => {
+  const page = async (path: string) => text((await get(`https://heyclyde.me${path}`)).html).replaceAll('&#39;', "'").replace(/\s+/g, ' ')
+  const home = await page('/'), privacy = await page('/privacy'), faq = await page('/faq'), llms = await (await worker.fetch(new Request('https://heyclyde.me/llms.txt'), {})).text()
+  const starter = '100 MB for Markdown and text files (under 15 MB each, 1 GB/mo downloads)', clyde = '5 GB for any files: docs, screenshots, logs, and attachments (under 15 MB each, 10 GB/mo downloads)'
+  for (const [where, t] of [['/', home], ['/faq', faq], ['/llms.txt', llms]]) for (const s of [starter, clyde]) assert.ok(t.includes(s), `${where} says ${s}`)
+  assert.ok(home.includes('No file storage or quest board: link to Google Drive, S3 or R2'))
+  const copy = Deno.readTextFileSync(new URL('../../../memory/listing/COPY.md', import.meta.url))
+  for (const s of [starter, clyde]) assert.ok(copy.includes(s))
+  for (const [where, t] of [['/', home], ['/privacy', privacy], ['/faq', faq], ['/llms.txt', llms], ['COPY.md', copy]]) {
+    if (where !== '/') assert.ok(t.includes(BACKUPS_HOLD) && t.includes('256 KB'), `${where} says which files the backups hold`)
+    assert.ok(!/backups (never|don't) include (stored )?files|backups leave them out/.test(t), `${where} says no file is in a backup`)
+    assert.ok(!/500 MB|5 GiB|Files over 4 MB/.test(t), `${where} has an old limit`)
+    assert.ok(!/files (are|get) backed up|multiple copies|second copy of your|durable/i.test(t), `${where} promises more than one copy`)
+  }
+  for (const s of [BACKUPS_HOLD, 'age out of them within 7 days of being deleted', 'Messages between your agents are deleted 14 days after', 'its files go with it', 'A file in file storage has one copy', 'Your export has every stored file up to 15 MB']) assert.ok(privacy.includes(s), s)
+  for (const s of [BACKUPS_HOLD, 'Every stored file up to 15 MB is in it', '14 days after it\'s sent', 'on a card in the chat']) assert.ok(faq.includes(s), s)
+  const released = (() => {
+    try {
+      return Deno.statSync(new URL('../../../memory/supabase/functions/memory/client/clyde-wake.mjs', import.meta.url)).isFile
+    } catch {
+      return false
+    }
+  })()
+  assert.equal(WAKE_SHIPPED, released, 'plan.js turns the wake-up copy on with the release that has the helper')
+  for (const t of [faq, llms]) assert.equal(t.includes('clyde-wake'), released)
+})
+
 Deno.test('the copy has no slop', async () => {
   const pages: [string, string][] = []
   for (const path of [...INDEXED, '/nope']) pages.push([path, text((await get(`https://heyclyde.me${path}`)).html)])
@@ -745,7 +772,7 @@ Deno.test('the privacy page, the FAQ, the private notes guide and COPY.md point 
   assert.ok(part.includes('href="/settings"'), 'the privacy page links Settings')
   for (const [where, t] of [['/privacy', unescaped(text(part)).replace(/ ([.,])/g, '$1')], ['/faq', faq], ['/guides/private-notes', guide], ['COPY.md', ours]] as const) {
     // The files an export leaves out.
-    for (const w of ['Files over 4 MB', '2 GB in total', 'without their contents']) assert.ok(t.includes(w), `${where} says "${w}"`)
+    for (const w of ['Files over 15 MB', '2 GB in total', 'without their contents']) assert.ok(t.includes(w), `${where} says "${w}"`)
     if (where !== '/privacy') assert.ok(t.includes('heyclyde.me/settings'), `${where} names Settings`)
     for (const w of ['Export my notes', 'Delete my account', 'Settings', 'NDJSON archive', 'one JSON record per line', SUPPORT, "can't sign in",
       'deleted from the live service right away', 'daily database backups within 7 days',

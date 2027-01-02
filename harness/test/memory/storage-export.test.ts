@@ -13,6 +13,7 @@ import { repoRoot } from '../../src/config.ts'
 import { request } from '../../src/request.ts'
 import { bearer, bedFor, countOf, nonce, note, sha256, upload } from './bed.ts'
 import { exec, SKIP, sql, startRealMemory, startStorageBed, type RealMemory } from './server.ts'
+import { WEN_ID } from './tenants.ts'
 
 const BACKUP = `backup-${randomBytes(6).toString('hex')}`
 
@@ -33,6 +34,7 @@ async function exported(memory: RealMemory, table: string) {
 async function bedWithBackupToken(env: Record<string, string> = {}) {
   const memory = await startStorageBed(env)
   sql(`insert into memory.setting (name, value) values ('backup_token_sha256', '${sha256(BACKUP)}') on conflict (name) do update set value = excluded.value`)
+  sql(`select memory.set_account_override('${WEN_ID}', p_max_file_bytes => 20000000)`)
   return memory
 }
 
@@ -46,10 +48,10 @@ async function stored(memory: RealMemory, size: number) {
   return { sha, bytes }
 }
 
-test('R20 storage: /export carries Storage blobs up to 4 MiB and leaves bigger ones out', { skip: SKIP }, async () => {
+test('R20 storage: /export carries Storage blobs up to 15 MB, and leaves the bytes of an older bigger one out', { skip: SKIP }, async () => {
   const memory = await bedWithBackupToken()
   try {
-    const small = await stored(memory, 4_194_304), big = await stored(memory, 4_194_305)
+    const small = await stored(memory, 15_000_000), big = await stored(memory, 15_000_001)
     const { rows } = await exported(memory, 'blob')
     const a = rows.find((r) => r.sha256 === small.sha), b = rows.find((r) => r.sha256 === big.sha)
     assert.equal(sha256(Buffer.from(a.content.base64, 'base64')), a.sha256)
@@ -94,7 +96,7 @@ test('R20 storage: a restore puts exported Storage blobs back, and says which on
   let small = '', big = ''
   try {
     const tool = (await bedFor(first).mcp()).tool
-    const a = randomBytes(4_194_304), b = randomBytes(4_194_305)
+    const a = randomBytes(4_194_304), b = randomBytes(15_000_001)
     small = (await upload(tool, a)).sha
     big = (await upload(tool, b)).sha
     const r = await tool('remember', note(`restore ${nonce()}`, { artifacts: [{ name: 'a.bin', sha256: small }, { name: 'b.bin', sha256: big }] }))

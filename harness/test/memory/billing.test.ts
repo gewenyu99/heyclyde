@@ -10,7 +10,7 @@ import {
   chargeFor, costOf, METERED_KINDS, PLANNED, PROVIDER_RATE,
 } from '../../../memory/supabase/functions/memory/billing/cost.ts'
 import { jwt } from './auth.ts'
-import { bearer, nonce, note } from './bed.ts'
+import { bearer, nonce, note, filesSettled } from './bed.ts'
 import { deliver, newPolarSecret, polarSubscription, putSecret, setSetting, signPolar, startFakeProviders } from './billing.ts'
 import { exec, SKIP, sql, startRealMemory, type RealMemory } from './server.ts'
 
@@ -110,8 +110,9 @@ test('every listed plan keeps its margin floor', { skip: SKIP }, () => {
     price_micro_usd_month: number
     openai_tokens_month: number | null
     blob_bytes_total: number | null
+    egress_bytes_month: number | null
   }
-  const load = (): PlanRow[] => sql(`select id, listed, margin_floor, price_micro_usd_month, openai_tokens_month, blob_bytes_total from memory.plan`)
+  const load = (): PlanRow[] => sql(`select id, listed, margin_floor, price_micro_usd_month, openai_tokens_month, blob_bytes_total, egress_bytes_month from memory.plan`)
     .map((p): PlanRow => ({
       id: String(p.id),
       listed: Boolean(p.listed),
@@ -119,6 +120,7 @@ test('every listed plan keeps its margin floor', { skip: SKIP }, () => {
       price_micro_usd_month: Number(p.price_micro_usd_month),
       openai_tokens_month: p.openai_tokens_month === null ? null : Number(p.openai_tokens_month),
       blob_bytes_total: p.blob_bytes_total === null ? null : Number(p.blob_bytes_total),
+      egress_bytes_month: p.egress_bytes_month === null ? null : Number(p.egress_bytes_month),
     }))
   const assertListedKeepFloor = (rows: PlanRow[]) => {
     for (const p of rows.filter((r) => r.listed)) {
@@ -259,6 +261,7 @@ test('blobs live under the owner', { skip: SKIP }, async () => {
   const out = JSON.parse(r.text).result
   assert.ok(!out.isError, r.text)
 
+  await filesSettled()
   const objects = sql(`select name from storage.objects where bucket_id = 'memory-blobs' and name like '%/${sha}'`)
   assert.equal(objects.length, 1, JSON.stringify(objects))
   assert.ok(String(objects[0].name).startsWith(`${a.id}/`), `expected ${a.id}/..., got ${objects[0].name}`)

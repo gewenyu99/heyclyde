@@ -110,7 +110,13 @@ export function cleanupClient(ui) {
         return row(esc(f.name) + ' <small class="cl-hint">quest #' + esc(f.quest_id) + ", " + esc(CHANGE[f.change] || f.change) + (f.name_changes && f.change !== "name_only" ? ", and its name changes" : "") + "</small>");
       }), "files:" + v.id);
     }
-    if (!out) out = '<p class="cl-hint">No message, quest or quest file changes with it.</p>';
+    var sent = also.message_files || [];
+    if (sent.length) {
+      out += '<span class="cl-label">Changes in ' + many(sent.length, "message file") + "</span>" + rows(sent.map(function (f) {
+        return row(esc(f.name) + ' <small class="cl-hint">message #' + esc(f.message_id) + ", " + esc(f.change === "removed" ? "removed from the message" : CHANGE[f.change] || f.change) + "</small>");
+      }), "sent:" + v.id);
+    }
+    if (!out) out = '<p class="cl-hint">No message, quest or file on one changes with it.</p>';
     if (also.not_all_searched) out += '<p class="app-banner app-banner--warn">There was too much text to go through, so more messages or quests may change than are listed.</p>';
     return out;
   }
