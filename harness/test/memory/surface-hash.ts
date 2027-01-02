@@ -17,14 +17,16 @@ export const AGENT_APP_FILES = ['gemini-hook', 'gemini-hooks.json', 'gemini-exte
 /** The hook script, the gate shim, the Clyde rule and Antigravity's hook config (R78), copied from memory/proxy/hook.js. */
 export const HOOK_FILES = ['clyde-hook.sh', 'clyde-gate.sh', 'clyde-rule.md', 'antigravity-hooks.json']
 
-export const CLIENT_SURFACE_FILES = ['claude-settings.json', 'codex-hooks.json', 'install.sh', 'memory-hook', 'signing-pub.pem', ...AGENT_APP_FILES, ...HOOK_FILES]
+export const WAKE_FILES = ['clyde-wake.mjs']
+
+export const CLIENT_SURFACE_FILES = ['claude-settings.json', 'codex-hooks.json', 'install.sh', 'memory-hook', 'signing-pub.pem', ...AGENT_APP_FILES, ...HOOK_FILES, ...WAKE_FILES]
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 
 /** SHA-256 of the client files, read by name. */
-export function clientSurfaceHash(read: (name: string) => string): string {
+export function clientSurfaceHash(read: (name: string) => string, files = CLIENT_SURFACE_FILES): string {
   const client: Record<string, string> = {}
-  for (const name of CLIENT_SURFACE_FILES) client[name] = read(name)
+  for (const name of files) client[name] = read(name)
   return sha256(JSON.stringify({ client }))
 }
 

@@ -1,5 +1,5 @@
 // The wall: bins of notes, the pickup pile, and what's being worked on.
-import { agentFor, startsHere, bare, claimVersion, type Bin, Board, missingFor, moved, newsOf, type Note, type Quest, repoIn, type Stamp, wallOf } from "../core/wall.ts";
+import { agentFor, forClaude, startsHere, bare, claimVersion, type Bin, Board, missingFor, moved, newsOf, type Note, type Quest, repoIn, type Stamp, wallOf } from "../core/wall.ts";
 import { needText } from "../core/need.ts";
 import { type Answer, visible } from "../core/sheet.ts";
 import type { BotsData, WallData } from "../core/views.ts";
@@ -253,7 +253,7 @@ export function showWall(root: HTMLElement): () => void {
     // The chat it had can take it again, with its workspace and its sheet.
     const carry = Boolean(note.launch && !replying.has(note.launch.id) && board.value!.carry.includes(note.launch.id));
     const el = h("div", { class: `s n${isOpen ? " open" : ""}${stamp || away ? " stamped" : ""}`, tabindex: 0, role: "button", "aria-expanded": String(isOpen), "data-id": quest.id },
-      h("div", { class: "from" }, `#${quest.id}`, h("span", null, [(homes(quest.id).length ? homes(quest.id) : quest.project ? [quest.project] : []).map(bare).join(", "), agentFor(quest) === "claude" ? "" : `for ${quest.assignee}`, quest.elsewhere ? `on ${quest.elsewhere}` : ""].filter(Boolean).join(", ")), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
+      h("div", { class: "from" }, `#${quest.id}`, h("span", null, [(homes(quest.id).length ? homes(quest.id) : quest.project ? [quest.project] : []).map(bare).join(", "), forClaude(quest) ? "" : `for ${quest.assignee}`, quest.elsewhere ? `on ${quest.elsewhere}` : ""].filter(Boolean).join(", ")), next ? h("em", null, "NEXT") : note.urgent ? h("em", { class: "red" }, "URGENT") : null),
       h("b", null, quest.title),
       isOpen ? h("div", { class: "more" }, h("strong", null, "Done when "), quest.done_when) : null,
       isOpen && quest.brief ? h("div", { class: "more" }, quest.brief) : null,

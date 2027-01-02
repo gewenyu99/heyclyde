@@ -4,7 +4,7 @@
 /** A quest as list_quests {show: "board"} gives it. */
 export type Quest = {
   id: number; title: string; brief: string; done_when: string; priority: string; state: string; claimed_by: string | null; claim_revision?: string;
-  project: string | null; assignee: string; tags: string[]; pile_rank: number | null; started_at: string | null;
+  project: string | null; assignee: string; assignee_app?: App | null; tags: string[]; pile_rank: number | null; started_at: string | null;
   started_from: string | null; stopped_at: string | null; lease_until: string | null; only_you: boolean; /** The computer it's meant for, when that isn't this one. */ elsewhere?: string | null; created_at: string; updated_at: string;
 };
 
@@ -90,8 +90,10 @@ export type Wall = { bins: Record<Bin, Note[]>; busy: Note[]; finished: Launch[]
 export const binOf = (q: Quest): Bin =>
   q.only_you ? "you" : q.pile_rank !== null ? "pile" : q.priority === "urgent" || q.priority === "high" ? "high" : q.priority === "low" ? "low" : "normal";
 
-/** The agent a quest's chat runs on. The guard works in these two, so a quest for any other agent isn't the desk's to start. */
-export const agentFor = (q: Quest): "claude" | "codex" | null => (/^(any|claude(-.*)?)$/.test(q.assignee) ? "claude" : /^codex(-.*)?$/.test(q.assignee) ? "codex" : null);
+export type App = "claude" | "codex" | "antigravity";
+export const forClaude = (q: Pick<Quest, "assignee">): boolean => /^(any|claude(-.*)?)$/.test(q.assignee);
+export const agentFor = (q: Pick<Quest, "assignee" | "assignee_app">): App | null =>
+  forClaude(q) ? "claude" : /^codex(-.*)?$/.test(q.assignee) ? "codex" : /^antigravity(-.*)?$/.test(q.assignee) ? "antigravity" : q.assignee_app ?? null;
 
 /** Whether the desk on this computer may start it. */
 export const startsHere = (q: Quest): boolean => Boolean(agentFor(q)) && !q.elsewhere;

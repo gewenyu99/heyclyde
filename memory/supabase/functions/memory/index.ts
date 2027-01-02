@@ -24,6 +24,7 @@ import { unregisteredScope } from "./access.ts";
 import * as store from "./blobs.ts";
 import { sweep } from "./redact-sweep.ts";
 import { stage, staged } from "./stages.ts";
+import * as wake from "./wake.ts";
 import { CLIENT_VERSION, clientStatus, fromClydeHook, installerNote, SERVER_VERSION } from "./version.ts";
 import { Refused, remember } from "./write.ts";
 import type { EntryFilter } from "./permissions.ts";
@@ -191,7 +192,7 @@ async function httpRecall(req: Request, who: Principal) {
 // it saved at install, then each file against its line, so only files of one signed release install.
 const CLIENT_FILES = ["install.sh", "memory-hook", "claude-settings.json", "codex-hooks.json", "signing-pub.pem", "gemini-hook",
   "gemini-hooks.json", "gemini-extension.json", "antigravity-mcp.json", "clyde-hook.sh", "clyde-gate.sh", "clyde-rule.md",
-  "antigravity-hooks.json"];
+  "antigravity-hooks.json", "clyde-wake.mjs"];
 const SERVED = new Set([...CLIENT_FILES, "manifest", "manifest.sig"]);
 
 function clientFile(name: string) {
@@ -272,7 +273,7 @@ async function route(req: Request, time: (entry: string) => void): Promise<Respo
         ? await asTenant(tenant.owner, () => serve(asked, url, path, who, archive, cards), { console: tenant.console, timings })
         : await serve(req, url, path, who));
       const res = chat ? await mcp.laterCards(answered, cards, who, chat) : answered;
-      if (!who.denied && who.entitlement?.plan.open && !(path === "/me" && req.method === "DELETE")) {
+      if (!who.denied && who.entitlement?.plan.open && !path.startsWith("/wake/") && !(path === "/me" && req.method === "DELETE")) {
         const declared = res.headers.get("content-length");
         let bytes = declared !== null ? Number(declared) : 0;
         if (declared === null && res.body) bytes = (await res.clone().arrayBuffer()).byteLength;
@@ -394,6 +395,7 @@ async function serve(req: Request, url: URL, path: string, who: Principal, archi
     EdgeRuntime.waitUntil(sweep().catch((e) => console.error("redact sweep failed:", e)));
     return json({ started: true }, 202);
   }
+  if (path.startsWith("/wake/")) return await wake.handle(req, path, url, who);
   if (m === "POST" && path === "/recall") return httpRecall(req, who);
   if (m === "GET" && path === "/export") return exportPage(url, who.role);
   if (m === "POST" && path === "/learn") return json(await learn());

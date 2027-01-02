@@ -778,10 +778,10 @@ test('R47 SessionStart shows the board in at most 5 lines', { skip: SKIP }, asyn
   assert.equal(start.status, 200, start.text)
   const got = lines(start.text)
   assert.ok(got.length >= 1 && got.length <= 5, start.text)
-  assert.match(got[0], /^memory board: 2 unread messages, 6 open quests/)
+  assert.match(got[0], /^memory board: 2 unread messages, 6 open quests.* ack_messages closes a message/)
   assert.ok(!start.text.includes(personal), start.text)
   for (const id of ids) {
-    assert.notEqual(sql(`select acked_at from memory.message_delivery where message_id = ${id}`)[0].acked_at, null, `message ${id} is acknowledged`)
+    assert.deepEqual(sql(`select acked_at, delivered_count from memory.message_delivery where message_id = ${id}`)[0], { acked_at: null, delivered_count: 1 }, `message ${id} is shown and left open`)
   }
   assert.equal((await bed.call('GET', '/messages/claude', hookAuth(hookToken))).text, '')
   sql(`update memory.quest set state = 'abandoned', closed_at = now() where state = 'open'`)

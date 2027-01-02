@@ -50,6 +50,8 @@ Each tier is one row of `memory.plan`, and each limit is a column. A null limit 
 
 On a plan without overage, a paid owner past a cap gets **429**, naming the cap and its reset date, and a free owner gets **402**, saying when the limit resets or what to do instead, such as replacing a note. A message never suggests something the free plan refuses. Reads such as `get_entry`, `get_blob` and `check_messages` never count.
 
+A computer asking for wakes (`/wake/*`) never counts either, and writes nothing to `memory.usage` on any plan. Supabase still counts those calls: see [Wakes](DEPLOY.md#wakes) for what to change before many computers enroll.
+
 The seeded rows follow memory/CLYDE-DESIGN.md (R50 #55, R59 #64) and migration `20261122010000`:
 
 - **free** has the seats in `plan.seats`, sharing the monthly API pool in `pool_spend_cap_micro_usd_month`. Each account holds up to 25 notes (one that a newer note replaced doesn't count, so a full account can still replace), with 50 recalls, 15 remembers, and 300K tokens a month across 2 computers, no artifacts, no quest board, and no overage.

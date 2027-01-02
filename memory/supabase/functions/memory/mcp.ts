@@ -329,7 +329,9 @@ export const TOOLS = [
       "about: optional entry id or quest:<n> the message is about. With no to and no reply_to, it goes to the entry's writer, " +
       "or the quest's poster and claimer. With to naming one registered agent, it hands that one note or quest over: that agent can read " +
       "it, and claim and finish the quest, whatever its context, projects, computer or access groups. The person sees each such opening and can take it back.\n" +
-      "to is needed when neither names someone else. Work another agent should pick up goes on the quest board, with post_quest.",
+      "to is needed when neither names someone else. Work another agent should pick up goes on the quest board, with post_quest.\n" +
+      "wake: optional. True starts the one agent named in to when it is idle, or after its current turn, if the person turned auto-wake on for it. " +
+      "Only the person and Clyde may wake agents: from anyone else the message is saved as usual, and the reply says so.",
     inputSchema: {
       type: "object", required: ["body"],
       properties: {
@@ -338,6 +340,7 @@ export const TOOLS = [
         about: str("Optional entry id, or quest:<n>"),
         context: str("Optional realm filter when to='all': work, home, hobby, personal or both"),
         project: str("Optional project slug filter when to='all'"),
+        wake: { type: "boolean", description: "True to wake the one agent named in to. Default false" },
       },
     },
   },
@@ -391,7 +394,8 @@ export const TOOLS = [
       "tags: up to 8 lowercase words.\n" +
       "priority: urgent, high, normal (default) or low.\n" +
       "context: work, home, hobby, personal or both. Default: the agent's registered context.\n" +
-      "for: who this quest is intended for: any (default), claude, codex, or one agent's name. One registered agent named here can read, claim and finish this quest, whatever its context, projects, computer or access groups.\n" +
+      "for: who this quest is intended for: any (default), claude, codex, or one agent's name. One registered agent named here can read, claim and finish this quest, whatever its context, projects, computer or access groups. " +
+      "An urgent one from the person or Clyde also wakes an agent that has auto-wake on, and the reply says whether it did.\n" +
       "project, computer, agent_type: optional routing tags showing which agent this quest is likely for (all of your agents still see it).\n" +
       "target: optional routing object {types, harness, device_id, device, repo, context}.\n" +
       "artifacts: [{name, sha256}] of files Clyde already holds, like a plan saved with remember. get_entry lists them.\n" +
@@ -1063,6 +1067,7 @@ const questor = (c: Call): quests.Who => ({
   anonymous: Boolean(c.scope?.anonymous),
   scope: c.scope,
   sharedUnregistered: c.sharedUnregistered,
+  bound: c.bound,
 });
 
 /** Who amnestics, forget and redact act for (cleanup.ts). */
@@ -1153,6 +1158,7 @@ const RUN: Record<string, (c: Call) => Promise<string>> = {
     context: c.args.context, project: c.args.project, reply_to: c.args.reply_to, about: c.args.about,
     mailboxes: mailboxes(c), scope: c.scope,
     giver: { name: nameOf(c), principal: c.principal, registered: Boolean(c.agent) && !c.sharedUnregistered },
+    wake: c.args.wake, sender: { name: nameOf(c), principal: c.principal, bound: c.bound },
   }),
   // mailboxes(c)[0] is nameOf(c), the name sent messages carry.
   check_messages: async (c) =>

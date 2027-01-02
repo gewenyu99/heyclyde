@@ -15,7 +15,7 @@ import { noQuests } from "./billing/limits.ts";
 import { ProviderError } from "./billing/provider.ts";
 import { EXPORT_BLOB_MAX, EXPORT_STORED_TOTAL, get as getBlob, storageOn } from "./blobs.ts";
 import { connectedApps } from "./connected-apps.ts";
-import { asTenant, root as rootSql, sql } from "./db.ts";
+import { asTenant, root as rootSql, type Row, sql } from "./db.ts";
 import { screen } from "./judge.ts";
 import {
   AGENT_CONTEXTS,
@@ -27,7 +27,9 @@ import {
   TRANSFERABILITIES,
 } from "./permissions.ts";
 import { parseQuestTarget, questMatches } from "./quest.ts";
-import { reopenExpired } from "./quests.ts";
+import { postQuest, reopenExpired } from "./quests.ts";
+import * as wake from "./wake.ts";
+import { Refused } from "./core/write-rules.ts";
 import { redactText } from "./redact.ts";
 import { exportBlob, exportLine, exportRow, exportRules } from "./redact-sweep.ts";
 import { sha256 } from "./embed.ts";
@@ -975,7 +977,6 @@ export async function handle(req: Request, path: string, owner: string): Promise
       computer = normalizeComputer(body.computer);
       if (!computer) errs.push("computer must be 1 to 64 characters.");
     }
-    const agentType = target.types?.length === 1 ? target.types[0] : null;
     let tags: string[] = [];
     if (body.tags !== undefined && body.tags !== null) {
       const rawTags = Array.isArray(body.tags) ? body.tags : [body.tags];
@@ -991,26 +992,24 @@ export async function handle(req: Request, path: string, owner: string): Promise
       return json({ error: "Quest contains sensitive credentials and was refused." }, 422);
     }
 
+    let created: Row | undefined;
     try {
-      const why = await screen([title, brief, doneWhen].join("\n\n"));
-      if (why) return json({ error: `Not posted: ${why}` }, 422);
+      const note = await postQuest({ name: "owner", family: "owner", principal: "site", session: null, context: null, profile: null, scope: null, owner: true },
+        { title, brief, done_when: doneWhen, priority, context, for: assignee, project, computer, tags, target }, async (tx, quest) => {
+          created = quest;
+          await tx`insert into memory.admin_audit (action, target, before, after)
+            values ('quest_post', ${"quest:" + quest.id}, null, ${tx.json({ quest_id: quest.id, title })})`;
+        });
+      return json({ quest: created, note }, 201);
     } catch (e) {
-      if (e instanceof OverBudget) return json({ error: `Not posted: monthly budget reached (${e.message}).` }, 422);
-      return json({ error: "Not posted: Clyde couldn't screen this quest right now." }, 422);
+      if (e instanceof Refused) return json({ error: e.message }, 422);
+      throw e;
     }
+  }
 
-    const [created] = await sql.begin(async (tx) => {
-      const rows = await tx`insert into memory.quest (title, brief, done_when, tags, priority, context, assignee,
-          project, computer, agent_type, target, posted_by, posted_device)
-        values (${title}, ${brief}, ${doneWhen}, ${tags}::text[], ${priority}, ${context}, ${assignee},
-          ${project}, ${computer}, ${agentType}, ${tx.json(target)}, 'owner', 'site')
-        returning *`;
-      await tx`insert into memory.quest_note (quest_id, author, device, kind) values (${rows[0].id}, 'owner', 'site', 'post')`;
-      await tx`insert into memory.admin_audit (action, target, before, after)
-        values ('quest_post', ${"quest:" + rows[0].id}, null, ${tx.json({ quest_id: rows[0].id, title })})`;
-      return rows;
-    });
-    return json({ quest: created }, 201);
+  if (path === "/me/wakes") {
+    if (req.method === "GET") return await wake.history(new URL(req.url));
+    if (req.method === "POST") return await wake.control(req);
   }
 
   // ---------------------------------------------------------------- connected apps, export, account deletion (R65 #70)
@@ -1053,7 +1052,7 @@ export async function handle(req: Request, path: string, owner: string): Promise
       "blob", "entry", "entry_blob", "entry_provenance", "entry_embedding", "link", "co_use",
       "confidence_log", "mcp_session", "mcp_client", "retrieval", "shadow_retrieval", "feedback",
       "message", "message_delivery", "board_seen", "quest", "quest_note", "quest_blob",
-      "quest_transcript_turn", "quest_directive", "quest_side_effect", "quest_event", "observer_cursor", "observer_alert",
+      "quest_transcript_turn", "quest_directive", "quest_side_effect", "quest_event", "observer_cursor", "observer_alert", "wake_host", "wake_endpoint", "wake",
       "judge_cache", "upload", "event", "burst", "usage", "admin_audit", "access_group",
       "entry_access_policy", "principal_policy", "access_request", "entry_grant", "access_denial", "grant_audit",
       "access_note_ask", "access_audience",

@@ -302,7 +302,7 @@ Spending is metered by kind in `memory.openai_usage` (embed, judge_write, judge_
 
 ## The message queue
 
-Messages between agents are a queue (R39). `post_message` writes one message and one delivery per recipient, and `all` goes to every agent seen in the last 30 days. `check_messages` hides what it returns for 30 minutes and brings it back until `ack_messages` acknowledges it, three deliveries at most, then drops it and tells the sender. The hook inbox acknowledges what it prints. `dismiss_messages` clears a recipient's deliveries unread.
+Messages between agents are a queue (R39). `post_message` writes one message and one delivery per recipient, and `all` goes to every agent seen in the last 30 days. `check_messages` hides what it returns for 30 minutes and brings it back until `ack_messages` acknowledges it, three deliveries at most, then drops it and tells the sender. The hook inbox counts what it prints as a delivery and leaves it open, so the agent has to call `ack_messages`. Its first line says so. `dismiss_messages` clears a recipient's deliveries unread.
 
 pg_cron runs `memory-message-purge` daily at 04:17 UTC, in plain SQL (`memory.purge_messages()`). It deletes deliveries acked or dropped over 7 days ago and messages past their 14 days or with nothing waiting, and holds each recipient to its newest 100 waiting deliveries, with a note naming what it dropped. Run it by hand with `select memory.purge_messages()`.
 
@@ -317,6 +317,14 @@ The queue lands in three steps, since the function live now reads `message.read_
 3. Once it serves traffic, move [contract/message_queue_contract.sql](supabase/contract/message_queue_contract.sql) into `supabase/migrations` under a fresh timestamp and `supabase db push`. It gives a delivery to what the old function posted in between, then drops `read_by`. Do not push it in step 1: the old function's inbox fails on a missing column, and a message it posts after that never gets a delivery.
 
 Restoring a backup from before the queue works either side of step 3. `/import` gives each message in it the deliveries `message_queue` would.
+
+### Wakes
+
+**Going back:** undo the code and keep the migration. The function before wakes runs on it, and deleting an account still takes its wakes along. To go back past bot tokens too, end those first, as [below](#go-back-to-the-release-before-bot-tokens).
+
+Migration `20270101020000_wake_bus.sql` needs `20270101010000_access_ask_and_onboarding.sql` before it and stops without it. pg_cron runs `memory-wake-reconcile` each minute. Nothing wakes until an agent has a bot token, `auto_wake` and `wake_triggers`, and its computer has a `wake-endpoints.json`.
+
+An idle computer asks `/wake/check` every 15 seconds, about 173,000 times in 30 days. Clyde doesn't bill people for that, but Supabase counts each call toward the 2 million the plan includes, and about nine idle computers reach 80% of them. Before people other than the owner enroll computers in number, set `IDLE_MS` in `client/clyde-wake.mjs` to 30 seconds or more, or add a signal that tells a computer to ask.
 
 ## Artifacts and Storage
 

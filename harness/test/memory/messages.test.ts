@@ -182,18 +182,41 @@ test('a deferred message comes back at until and never uses up a delivery', { sk
   assert.notEqual(delivery(id, 'm-defer-b').acked_at, null)
 })
 
-test('the hook acknowledges as it prints, and deferring reopens what it printed', { skip: SKIP }, async () => {
+test('the hook leaves what it prints unacknowledged, and deferring gives that delivery back', { skip: SKIP }, async () => {
   const token = newDevice(`m-hookdefer-${nonce()}`)
   const b = await agent('m-hookdefer-b', token, 'claude-code')
   const a = await agent('m-hookdefer-a')
   const { id } = await post(a, { to: 'm-hookdefer-b' })
   const hook = await bed.call('GET', '/messages/claude', hookAuth(token))
   assert.ok(hook.text.includes(`#${id} `), hook.text)
-  assert.notEqual(delivery(id, 'm-hookdefer-b').acked_at, null)
+  assert.deepEqual([delivery(id, 'm-hookdefer-b').acked_at, delivery(id, 'm-hookdefer-b').delivered_count], [null, 1])
   await b.send('ack_messages', { ids: [id], status: 'deferred' })
   const d = delivery(id, 'm-hookdefer-b')
   assert.equal(d.acked_at, null)
   assert.equal(d.state, 'deferred')
+  assert.equal(d.delivered_count, 0)
+})
+
+test('what the hook printed and nobody acknowledged comes back, and after three times its sender is told', { skip: SKIP }, async () => {
+  const token = newDevice(`m-hooktries-${nonce()}`)
+  const b = await agent('m-hooktries-b', token, 'claude-code')
+  const a = await agent('m-hooktries-a')
+  const { id } = await post(a, { to: 'm-hooktries-b' })
+  const hook = async () => (await bed.call('GET', '/messages/claude', hookAuth(token))).text
+  const waited = () => sql(`update memory.message_delivery set visible_after = now() - interval '1 second' where message_id = ${id}`)
+  for (let n = 1; n <= 3; n++) {
+    assert.ok((await hook()).includes(`#${id} `), `time ${n}`)
+    assert.ok(!(await hook()).includes(`#${id} `), 'hidden for half an hour')
+    waited()
+  }
+  assert.ok(!(await hook()).includes(`#${id} `))
+  assert.notEqual(delivery(id, 'm-hooktries-b').dropped_at, null)
+  assert.match((await a.send('check_messages')).text, new RegExp(`Message #${id} to m-hooktries-b was not acknowledged after 3 deliveries`))
+  const second = await post(a, { to: 'm-hooktries-b' })
+  assert.ok((await hook()).includes(`#${second.id} `))
+  assert.equal((await b.send('ack_messages', { ids: [second.id] })).text, 'Acknowledged 1 message.')
+  waited()
+  assert.equal(await hook(), '')
 })
 
 test('a message set aside for the person is never redelivered, dropped or expired, and the agents it is between list and close it', { skip: SKIP }, async () => {
@@ -288,7 +311,7 @@ test('the hook reads a registered agent\'s own mailbox as well as its family\'s'
   const first = await bed.call('GET', '/messages/claude', hookAuth(token))
   assert.equal(first.status, 200, first.text)
   assert.ok(first.text.includes(body), first.text)
-  assert.notEqual(delivery(id, 'm-own').acked_at, null, 'acknowledged as it printed, as before')
+  assert.equal(delivery(id, 'm-own').acked_at, null, 'shown, and still open until the agent acknowledges it')
   assert.ok(!(await bed.call('GET', '/messages/claude', hookAuth(token))).text.includes(body))
   // A computer with no registered agent reads only the family, as before.
   const bare = newDevice(`m-own-bare-${nonce()}`)

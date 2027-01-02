@@ -24,6 +24,7 @@ import { renderTrialItem, TRIAL_CHANCES } from "./trial.ts";
 import { provenanceLines, type Viewer } from "./provenance.ts";
 import { stage, staged } from "./stages.ts";
 import { classifyPromptShift } from "./nudge.ts";
+import { planWake, queueWake, type WakePlan, type WakeSender } from "./wake.ts";
 import {
   accessDeniedReason,
   AGENT_CONTEXTS,
@@ -963,7 +964,7 @@ export async function postMessage(
   sender: string,
   to: string,
   body: string,
-  opts?: { context?: unknown; project?: unknown; reply_to?: unknown; about?: unknown; mailboxes?: string[]; scope?: AgentScope; giver?: Giver },
+  opts?: { context?: unknown; project?: unknown; reply_to?: unknown; about?: unknown; mailboxes?: string[]; scope?: AgentScope; giver?: Giver; wake?: unknown; sender?: WakeSender },
 ) {
   to = to.trim().toLowerCase();
   body = body.trim();
@@ -1012,6 +1013,10 @@ export async function postMessage(
     if (why) return `Not posted: ${why}`;
   }
   if (taker && link.handing) await handOver(db, opts!.giver!, taker, link.handing, "post_message");
+  const wake: WakePlan | null = opts?.wake !== true || !opts.sender ? null
+    : names.length === 1 ? await planWake(db, opts.sender, { agent: names[0], trigger: "urgent_message" })
+    : { queue: false, said: "Saved without auto-wake: wake works for one registered agent named in to" };
+  const wakes = Boolean(wake?.queue);
   const scopedAll = to === "all" && ((targetContext && targetContext !== "both") || targetProject !== null);
   let row: Row | undefined;
   if (scopedAll) {
@@ -1031,17 +1036,22 @@ export async function postMessage(
     // One statement, so a message never exists without its deliveries. All fans out to registered agents and the claude and
     // codex families seen lately (R47), never an unregistered client name, and never the sender. When that's no one, nothing
     // is posted.
-    [row] = await db`with r as (
-        select a as name from memory.board_agents() a where ${recipient}::text = 'all' and a <> ${sender}::text
-        union select unnest(${names}::text[])),
-      m as (insert into memory.message (sender, recipient, body, reply_to, about, readers, readers_group)
-        select ${sender}::text, ${recipient}::text, ${body}::text, ${link.replyTo}::bigint, ${link.about}::text, ${link.readers}::text, ${link.group}::uuid
-        where exists (select 1 from r) returning id),
-      d as (insert into memory.message_delivery (message_id, recipient) select m.id, r.name from m, r returning 1)
-      select id from m`;
+    const post = async (tx: Sql) => {
+      const [posted] = await tx`with r as (
+          select a as name from memory.board_agents() a where ${recipient}::text = 'all' and a <> ${sender}::text
+          union select unnest(${names}::text[])),
+        m as (insert into memory.message (sender, recipient, body, reply_to, about, readers, readers_group, wake)
+          select ${sender}::text, ${recipient}::text, ${body}::text, ${link.replyTo}::bigint, ${link.about}::text, ${link.readers}::text, ${link.group}::uuid, ${wakes}
+          where exists (select 1 from r) returning id),
+        d as (insert into memory.message_delivery (message_id, recipient) select m.id, r.name from m, r returning 1)
+        select id from m`;
+      if (posted && wake) await queueWake(tx, wake, null);
+      return posted;
+    };
+    row = wakes ? await sql.begin(post) : await post(db);
   }
   if (!row) return "No other agent has been seen in the last 30 days, so nobody got it.";
-  return `Posted message ${row.id} to ${recipient}.` +
+  return `Posted message ${row.id} to ${recipient}.` + (wake ? ` ${wake.said}.` : "") +
     (taker && link.handing ? ` Handed ${link.about} to ${to}: it can read ${link.about!.startsWith("quest:") ? "and finish that quest" : "that note"} now, and only that.` : "") +
     (link.readers && to && !taker && !AGENTS.includes(to) && given(opts?.about)
       ? ` ${to} isn't registered, so ${link.about} wasn't handed over: once it has called register_agent, send this again.` : "") +
@@ -1052,22 +1062,14 @@ const stamp = (d: Date) => d.toISOString().slice(0, 16).replace("T", " ");
 const count = (k: number, one: string) => `${k} ${one}${k === 1 ? "" : "s"}`;
 const oneLine = (t: string) => String(t).replace(/\s+/g, " ").trim();
 
-/** Up to 20 of my waiting deliveries, oldest first, claimed in one statement: each is hidden for 30 minutes and counted
- * as delivered, and with `ack` it's acknowledged on the spot. skip locked keeps two readers at once from claiming the
- * same one. A delivery already out three times without an ack is dropped here first, with a note to its sender. A deferred
- * delivery waits here until its visible_after, and one set aside for the person never comes (its visible_after is infinity).
- * The hook reads through this too, so it names no column the replies migration added: m.* carries reply_to and about once
- * they exist. An ack here sets acked_at only, which is what closes a delivery; state says why an open one waits. A message this
- * agent may not read (access groups) isn't claimed, counted or closed: it waits, in case the owner lets the agent back in. */
-export async function claimMessages(mine: string | string[], ack: boolean, limit: number | null = null, scope: AgentScope = null) {
+export async function claimMessages(mine: string | string[], limit: number | null = null, scope: AgentScope = null) {
   const me = Array.isArray(mine) ? mine : [mine];
   if (!me.length) return [];
   return await sql.begin(async (tx) => {
     for (const name of me) await tx`select memory.drop_exhausted(${name}::text)`;
     return await tx`with picked as (
         update memory.message_delivery d set delivered_count = d.delivered_count + 1,
-          visible_after = now() + make_interval(mins => ${REDELIVER_MINUTES}::int),
-          acked_at = case when ${ack}::boolean then now() end
+          visible_after = now() + make_interval(mins => ${REDELIVER_MINUTES}::int)
         where d.id in (
           select d2.id from memory.message_delivery d2 join memory.message m on m.id = d2.message_id
           where d2.recipient = any(${me}::text[]) and d2.acked_at is null and d2.dropped_at is null and d2.visible_after <= now()
@@ -1102,12 +1104,12 @@ const linksOf = (r: Row) => {
 export const messageLine = (r: Row, id: number) =>
   `- #${id} from ${r.sender} to ${r.recipient} at ${stamp(r.created_at)} UTC${linksOf(r)}: ${r.body}`;
 
-/** The hook inbox: my waiting messages as text, acknowledged as they print, since the agent sees them in its context.
- * Hooks have read this format since before the queue, message ids and all. */
+export const INBOX_HEAD = "Messages from your other agents (reply with post_message, close each with ack_messages):";
+
 export async function readMessages(me: string | string[], scope: AgentScope = null) {
-  const rows = once(await claimMessages(me, true, null, scope));
+  const rows = once(await claimMessages(me, null, scope));
   if (!rows.length) return "";
-  return "Messages from your other agents (reply with post_message):\n" + rows.map((r) => messageLine(r, r.message_id)).join("\n") + "\n";
+  return `${INBOX_HEAD}\n` + rows.map((r) => messageLine(r, r.message_id)).join("\n") + "\n";
 }
 
 /** A delivery's state as a sender sees it. acked_at and dropped_at close a delivery whatever its state says, and a deferral
@@ -1144,7 +1146,7 @@ export async function checkMessages(me: string | string[], view: "inbox" | "sent
     return "Messages only the person can answer. Ask them, answer the sender with post_message, then ack_messages {ids} " +
       "closes each (nothing here is marked):\n" + rows.map((r) => messageLine({ ...r, body: oneLine(r.body) }, r.message_id)).join("\n") + "\n";
   }
-  const rows = once(await claimMessages(mine, false, null, scope));
+  const rows = once(await claimMessages(mine, null, scope));
   if (!rows.length) return "";
   return "Messages from your other agents (reply with post_message):\n" + rows.map((r) => messageLine(r, r.message_id)).join("\n") + "\n" +
     `Call ack_messages with ids [${rows.map((r) => r.message_id).join(", ")}] once you've handled them. A message you don't ` +
@@ -1198,6 +1200,7 @@ async function settle(mine: string | string[], raw: unknown, verb: string, every
           update memory.message m set expires_at = greatest(m.expires_at, d.defer_until + interval '1 day')
           from d where d.defer_until is not null and m.id = d.message_id returning 1)
         select message_id, defer_until from d`;
+  if (done.length) await sql`select memory.settle_inbox_wakes(${me}::text[])`;
   let said = `${verb} ${count(done.length, "message")}`;
   said += status === "deferred" && done.length ? ` until ${stamp(done[0].defer_until)} UTC. They come back to you then.`
     : status === "needs_human" ? ". They won't come back to you: you and their senders list them with check_messages {needs_human: true}, " +

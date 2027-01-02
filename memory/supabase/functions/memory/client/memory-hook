@@ -112,7 +112,7 @@ update() {
   isver "$release" || return 1
   newer "$release" "$VERSION" || return 2
   # Every file must be the one its own name has in the manifest, so files of different releases can't be mixed.
-  for f in memory-hook claude-settings.json codex-hooks.json install.sh signing-pub.pem gemini-hook gemini-hooks.json gemini-extension.json antigravity-mcp.json clyde-hook.sh clyde-gate.sh clyde-rule.md antigravity-hooks.json; do
+  for f in memory-hook claude-settings.json codex-hooks.json install.sh signing-pub.pem gemini-hook gemini-hooks.json gemini-extension.json antigravity-mcp.json clyde-hook.sh clyde-gate.sh clyde-rule.md antigravity-hooks.json clyde-wake.mjs; do
     fetch "$src/install/files/$f" "$tmp/$f" || return 1
     [ "$(awk -v n="$f" '$1 == n' "$tmp/manifest" | wc -l)" -eq 1 ] || return 1
     want=$(awk -v n="$f" '$1 == n { print $2 }' "$tmp/manifest")

@@ -326,3 +326,19 @@ test("a direct bot start cannot send an Only you quest to an agent", async () =>
   assert.equal(d.orca.count("worktree create"), 0);
   assert.equal(d.clyde.calls.some(([tool]) => tool === "start_quest"), false);
 });
+
+test("a quest for Antigravity, or for an agent with auto-wake, starts in its own app and says it has no guard", async () => {
+  const d = desk([quest(1, { assignee: "antigravity" }), quest(2, { assignee: "engineer", assignee_app: "antigravity" }), quest(3, { assignee: "reviewer", assignee_app: "codex" }), quest(4, { assignee: "stranger" })]);
+  for (const id of [1, 2]) {
+    const { state, reason, launch } = await start(d.deps, { from: "desk", id });
+    assert.equal(state, "started");
+    assert.match(reason, /without Clyde's guard/);
+    assert.equal(launch!.unguarded, true);
+  }
+  const launched = d.orca.calls.filter((a) => a[1] === "launch");
+  assert.ok(launched.every((a) => a[a.indexOf("--agent") + 1] === "antigravity" && !a.includes("--model")));
+  assert.match(launched[0][launched[0].indexOf("--prompt") + 1], /No guard checks this chat/);
+  const codex = await start(d.deps, { from: "desk", id: 3 });
+  assert.deepEqual([codex.state, codex.launch!.unguarded], ["started", undefined]);
+  assert.match((await start(d.deps, { from: "desk", id: 4 })).reason, /It's for stranger, and the desk starts only/);
+});

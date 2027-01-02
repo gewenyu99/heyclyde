@@ -17,7 +17,7 @@ import { test } from 'node:test'
 import { repoRoot } from '../../src/config.ts'
 import { tempDir, waitFor } from '../helpers.ts'
 import { type KeyPair, localTls, nextKey, otherKey, sign, trustedKey } from './signing.ts'
-import { CLIENT_SURFACE_FILES, clientSurfaceHash, HOOK_FILES } from './surface-hash.ts'
+import { CLIENT_SURFACE_FILES, clientSurfaceHash, HOOK_FILES, WAKE_FILES } from './surface-hash.ts'
 import { CLIENT_SURFACE_HASHES, CLIENT_VERSION } from '../../../memory/supabase/functions/memory/version.ts'
 
 const CLIENT = join(repoRoot(), 'memory', 'supabase', 'functions', 'memory', 'client')
@@ -27,6 +27,7 @@ const TOKEN = 'device-token-for-the-update-test'
 const read = (name: string) => readFileSync(join(CLIENT, name), 'utf8')
 /** Every file a self-update fetches and verifies. */
 const UPDATE_FILES = CLIENT_SURFACE_FILES
+const BEFORE_WAKES = CLIENT_SURFACE_FILES.filter((f) => !WAKE_FILES.includes(f))
 /** What a memory-hook from before R45 fetched and verified, so what its install.sh --update ran beside. */
 const OLD_UPDATE_FILES = ['memory-hook', 'claude-settings.json', 'codex-hooks.json', 'install.sh', 'signing-pub.pem']
 /** The public MCP URL, which the OAuth clients (Gemini CLI, Antigravity, the Claude Code plugin) are given. */
@@ -1045,9 +1046,9 @@ test('a computer set up by 20261230.4 updates itself to 20261230.5: silent tool 
   const base = 'memory/supabase/functions/memory'
   const released = (f: string) => execFileSync('git', ['-C', repoRoot(), 'show', `${RELEASE_4}:${base}/${f}`], { encoding: 'utf8' })
   mkdirSync(join(old, 'client'))
-  for (const f of UPDATE_FILES) writeFileSync(join(old, 'client', f), released(`client/${f}`))
+  for (const f of BEFORE_WAKES) writeFileSync(join(old, 'client', f), released(`client/${f}`))
   writeFileSync(join(old, 'version.ts'), released('version.ts'))
-  assert.equal(clientSurfaceHash((f) => readFileSync(join(old, 'client', f), 'utf8')), CLIENT_SURFACE_HASHES['20261230.4'], 'these are the released files')
+  assert.equal(clientSurfaceHash((f) => readFileSync(join(old, 'client', f), 'utf8'), BEFORE_WAKES), CLIENT_SURFACE_HASHES['20261230.4'], 'these are the released files')
   assert.equal(read('codex-hooks.json'), released('client/codex-hooks.json'), 'this release does not touch codex-hooks.json')
 
   const fake = await fakeServer('20261230.4')
@@ -1124,6 +1125,52 @@ test('a computer set up by 20261230.4 updates itself to 20261230.5: silent tool 
   } finally {
     await fake.close()
     for (const d of [old, home]) rmSync(d, { recursive: true, force: true })
+  }
+})
+
+const RELEASE_5 = 'c2adb188c2c429dbcf4f1e3c8a4eba42f4198b70'
+test('a computer set up by 20261230.5 updates itself to this release, and the wake service starts only where it was set up', { skip: NO_HISTORY }, async () => {
+  const old = tempDir('clyde-release-5-'), base = 'memory/supabase/functions/memory'
+  const released = (f: string) => execFileSync('git', ['-C', repoRoot(), 'show', `${RELEASE_5}:${base}/${f}`], { encoding: 'utf8' })
+  mkdirSync(join(old, 'client'))
+  for (const f of BEFORE_WAKES) writeFileSync(join(old, 'client', f), released(`client/${f}`))
+  assert.equal(clientSurfaceHash((f) => readFileSync(join(old, 'client', f), 'utf8'), BEFORE_WAKES), CLIENT_SURFACE_HASHES['20261230.5'], 'these are the released files')
+  const bin = join(old, 'bin')
+  mkdirSync(bin)
+  for (const name of ['launchctl', 'systemctl']) {
+    writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "$HOME/service-calls"\ncase "$1" in print) [ -e "$HOME/loaded" ] ;; bootstrap) : > "$HOME/loaded" ;; esac\n`, { mode: 0o755 })
+  }
+  const PATH = `${bin}:${process.env.PATH}`
+  try {
+    await Promise.all([false, true].map(async (wanted) => {
+      const fake = await fakeServer('20261230.5'), home = tempDir('clyde-from-5-'), dir = join(home, '.config/memory')
+      const text = (f: string) => readFileSync(join(dir, f), 'utf8'), version = () => /^VERSION=(.*)$/m.exec(text('memory-hook'))?.[1]
+      try {
+        const first = await runInstall(join(old, 'client', 'install.sh'), [], { home }, { PATH, MEMORY_URL: fake.url, MEMORY_TOKEN: TOKEN, MEMORY_DEVICE: 'from-5', CLYDE_MCP_URL: MCP_URL, LANG: 'C' })
+        assert.equal(first.code, 0, first.stderr)
+        copyFileSync(trustedKey().pub, join(dir, 'signing-pub.pem'))
+        assert.deepEqual([version(), existsSync(join(dir, 'clyde-wake.mjs'))], ['20261230.5', false])
+        const config = JSON.stringify({ endpoints: [{ slot: 'orca-bot-1', adapter: 'spool_only' }] })
+        if (wanted) writeFileSync(join(dir, 'wake-endpoints.json'), config, { mode: 0o600 })
+        fake.version = CLIENT_VERSION
+        const c = { home, dir, hook: join(dir, 'memory-hook'), claude: join(home, '.claude/settings.json'), codex: join(home, '.codex/hooks.json') }
+        const before = [readFileSync(c.claude, 'utf8'), readFileSync(c.codex, 'utf8'), text('token')]
+        assert.equal((await runHook(c, 'Stop', [], c.hook, { PATH })).code, 0)
+        await waitFor(() => version() === CLIENT_VERSION, 30_000, 'the update to land')
+        await waitFor(() => readdirSync(dir).filter((n) => n.startsWith('update.')).length === 0, 10_000, 'the update to clean up')
+        assert.equal(existsSync(join(dir, 'update-failed')), false)
+        assert.equal(text('clyde-wake.mjs'), read('clyde-wake.mjs'))
+        assert.deepEqual([readFileSync(c.claude, 'utf8'), readFileSync(c.codex, 'utf8'), text('token')], before, 'hooks and sign-in are as they were')
+        const calls = existsSync(join(home, 'service-calls')) ? readFileSync(join(home, 'service-calls'), 'utf8') : ''
+        if (!wanted) assert.equal(calls, '')
+        else assert.match(calls, process.platform === 'darwin' ? /launchctl bootstrap gui\/\d+ .*me\.heyclyde\.wake\.plist/ : /systemctl --user enable --now clyde-wake\.service/)
+      } finally {
+        await fake.close()
+        rmSync(home, { recursive: true, force: true })
+      }
+    }))
+  } finally {
+    rmSync(old, { recursive: true, force: true })
   }
 })
 
@@ -1698,12 +1745,12 @@ test("install.sh --update run beside the five files a pre-R45 memory-hook fetche
   copyFileSync(trustedKey().pub, join(set, 'signing-pub.pem'))
   // R78: an old memory-hook leaves the manifest it verified beside install.sh, and the update fetches the files it lacks
   // against that manifest.
-  writeFileSync(join(set, 'manifest'), `version=${NEW}\n${HOOK_FILES.map((f) => `${f} ${sha256(read(f))}`).join('\n')}\n`)
+  writeFileSync(join(set, 'manifest'), `version=${NEW}\n${[...HOOK_FILES, ...WAKE_FILES].map((f) => `${f} ${sha256(read(f))}`).join('\n')}\n`)
   try {
     const ran = await runInstall(join(set, 'install.sh'), ['--update'], c)
     assert.equal(ran.code, 0, ran.stderr)
     assert.equal(versionOf(c), NEW)
-    for (const f of HOOK_FILES) assert.ok(fake.hits.includes(`GET /install/files/${f}`), `${f} was fetched`)
+    for (const f of [...HOOK_FILES, ...WAKE_FILES]) assert.ok(fake.hits.includes(`GET /install/files/${f}`), `${f} was fetched`)
     assert.equal(readFileSync(join(c.dir, 'clyde-hook.sh'), 'utf8'), read('clyde-hook.sh'))
     assert.match(readFileSync(c.claude, 'utf8'), /clyde-hook\.sh claude PreToolUse/)
     assert.equal(existsSync(join(c.home, '.gemini')), false)
@@ -1720,7 +1767,7 @@ test("R78 an update whose added files don't match the manifest it verified insta
   const set = tempDir('memory-fetched-bad-')
   for (const f of OLD_UPDATE_FILES) writeFileSync(join(set, f), f === 'memory-hook' ? read(f).replace('VERSION=@MEMORY_VERSION@', `VERSION=${NEW}`) : read(f))
   copyFileSync(trustedKey().pub, join(set, 'signing-pub.pem'))
-  writeFileSync(join(set, 'manifest'), `version=${NEW}\n${HOOK_FILES.map((f) => `${f} ${'0'.repeat(64)}`).join('\n')}\n`)
+  writeFileSync(join(set, 'manifest'), `version=${NEW}\n${[...HOOK_FILES, ...WAKE_FILES].map((f) => `${f} ${'0'.repeat(64)}`).join('\n')}\n`)
   const before = snapshot(c)
   try {
     const ran = await runInstall(join(set, 'install.sh'), ['--update'], c)

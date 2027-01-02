@@ -7,7 +7,7 @@ import { codexNeeds, guardCodex } from "./codex.ts";
 import type { Home } from "./home.ts";
 import { questPrompt } from "./prompt.ts";
 import { type Checkout, checkouts, homeless, reposOf } from "./repos.ts";
-import { agentFor, type Chats, type Launch, launchOf, type Quest, stampOf, START_MINUTES, startsHere, waitingIds } from "./wall.ts";
+import { agentFor, type App, type Chats, type Launch, launchOf, type Quest, stampOf, START_MINUTES, startsHere, waitingIds } from "./wall.ts";
 import { guardWorkspace } from "./workspace.ts";
 
 export const MIN_FREE_GB = 10, REFUSALS = 3, CODEX_MODEL = "gpt-6.3-astra";
@@ -17,7 +17,7 @@ export type Deps = {
   clyde: Clyde; orca: Orca; home: Home;
   freeGb?: () => number;
   repos?: () => Promise<Checkout[]>;
-  guard?: (workspace: string, agent: "claude" | "codex") => void;
+  guard?: (workspace: string, agent: App) => void;
   /** Why a Codex chat would run without the guard, or null when it has it. */
   codex?: () => Promise<string | null>;
   now?: () => Date;
@@ -162,7 +162,7 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
     if (it?.state === "open" && (!it.started_at || it.stopped_at || now().getTime() - Date.parse(it.started_at) >= START_MINUTES * 60_000)) forget(home, it.id);
     const not = (why: string): Outcome => ({ state: "nothing", reason: `#${it!.id} ${it!.title} didn't start. ${why}.` });
     if (it?.only_you) return not("Only the person can do this quest");
-    if (it && !agentFor(it)) return not(`It's for ${it.assignee}, and the desk can only start Claude and Codex, because its guard doesn't work in other agents yet`);
+    if (it && !agentFor(it)) return not(`It's for ${it.assignee}, and the desk starts only Claude, Codex, Antigravity and agents you turned auto-wake on for`);
     if (it?.elsewhere && it.state === "open" && !ask.here) return not(`It's meant for ${it.elsewhere}`);
     const main = it && (picked?.[it.id] || !it.project) ? reposOf(repos, it, picked)[0] : undefined;
     if (ask.restart) {
@@ -250,10 +250,10 @@ async function startLocked(deps: Deps, ask: Ask): Promise<Outcome> {
   }
 
   // Codex skips a hook the person hasn't trusted. The chat starts anyway, and is told to hold the rule itself.
-  const guarded = agent !== "codex" || (await (deps.codex ?? (() => codexNeeds(home)))()) === null;
+  const guarded = agent === "claude" || agent === "codex" && (await (deps.codex ?? (() => codexNeeds(home)))()) === null;
   if (!guarded) save({ unguarded: true });
   // A quest is a workspace chat, so Orca doesn't inherit the bot's default for it.
-  const model = agent === "codex" ? ["--model", CODEX_MODEL] : ["--model", CLAUDE_MODEL, "--effort", CLAUDE_EFFORT];
+  const model = agent === "antigravity" ? [] : agent === "codex" ? ["--model", CODEX_MODEL] : ["--model", CLAUDE_MODEL, "--effort", CLAUDE_EFFORT];
   const reply = await orca(["agent", "launch", "--agent", agent, ...model, "--surface", "chat", "--worktree", `path:${workspace}`, "--prompt", questPrompt(launch, home.app, guarded)], 60_000);
   if (!reply.ok && reply.sure) return refused(`Orca refused the chat: ${reply.error}`);
   const chat = chatOf(reply) ?? (await readChats(orca)).at(workspace);

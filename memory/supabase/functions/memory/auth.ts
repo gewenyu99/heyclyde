@@ -55,6 +55,7 @@ export function credentialFor(path: string, token = ""): Kind | null {
   if (["/hooks/", "/messages/", "/entries/", "/blobs/"].some((p) => path.startsWith(p))) return "agent";
   if (path === "/export") return "backup";
   if (path === "/embeddings/sync" || path === "/learn") return "cron";
+  if (path.startsWith("/wake/")) return "agent";
   return null;
 }
 
@@ -134,12 +135,17 @@ async function miss(kind: Kind, client: string) {
 }
 
 /** What a request tells the server about the computer's hook (R31). */
-type Seen = { version: string | null; failed: boolean; hook: boolean };
+type Seen = { version: string | null; failed: boolean; hook: boolean; poll?: boolean };
 
 /** Stamps a computer as seen, with what its hook reported, and returns its row. The migration that adds the R31 columns
  * (client_version, client_update_failed, hook_seen) may not have run yet; then Postgres says 42703, and the plain update
  * of before it stands in, so auth never depends on a new column. */
 async function touchDevice(hash: string, seen: Seen) {
+  if (seen.poll) {
+    const [recent] = await sql`select name, hooks, client_version, client_update_failed, hook_seen, owner_id, to_jsonb(device) ->> 'bound_agent_name' as bound, computer
+      from memory.device where token_sha256 = ${hash} and revoked_at is null and last_seen > now() - interval '1 hour'`;
+    if (recent) return recent;
+  }
   try {
     const [d] = await sql`update memory.device set last_seen = now(),
         client_version = coalesce(${seen.version}, client_version),
@@ -415,6 +421,7 @@ export async function authenticate(req: Request, path: string): Promise<Principa
     failed: req.headers.get("x-memory-update-failed") === "1",
     // The routes a hook calls: its events and its inbox.
     hook: /^\/(hooks|messages)\//.test(path),
+    poll: path === "/wake/check",
   };
   let who: Principal | null = null;
   try {

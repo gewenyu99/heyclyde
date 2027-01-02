@@ -54,10 +54,10 @@ case $URL in
   *) MCP_URL=${CLYDE_MCP_URL:-$URL/mcp} ;;
 esac
 DEVICE=${MEMORY_DEVICE:-$(hostname -s 2>/dev/null | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._\n-' '-')}
-FILES="memory-hook claude-settings.json codex-hooks.json signing-pub.pem gemini-hook gemini-hooks.json gemini-extension.json antigravity-mcp.json clyde-hook.sh clyde-gate.sh clyde-rule.md antigravity-hooks.json"
+FILES="memory-hook claude-settings.json codex-hooks.json signing-pub.pem gemini-hook gemini-hooks.json gemini-extension.json antigravity-mcp.json clyde-hook.sh clyde-gate.sh clyde-rule.md antigravity-hooks.json clyde-wake.mjs"
 # The files that releases before 20261117.1 didn't have. A memory-hook that old fetches and verifies only the others, so an
 # update it runs fetches these itself and checks each against the manifest it verified.
-NEWER="clyde-hook.sh clyde-gate.sh clyde-rule.md antigravity-hooks.json"
+NEWER="clyde-hook.sh clyde-gate.sh clyde-rule.md antigravity-hooks.json clyde-wake.mjs"
 
 umask 077
 
@@ -287,7 +287,8 @@ put() {
 
 # clyde-hook.sh, the hook every app runs, and the clyde-gate.sh shim for settings that still name the old gate script.
 put_scripts() {
-  put "$HERE/clyde-hook.sh" "$DIR/clyde-hook.sh" 700 &&
+  cmp -s "$HERE/clyde-wake.mjs" "$DIR/clyde-wake.mjs" 2>/dev/null && WAKE_CHANGED= || WAKE_CHANGED=1
+  put "$HERE/clyde-hook.sh" "$DIR/clyde-hook.sh" 700 && put "$HERE/clyde-wake.mjs" "$DIR/clyde-wake.mjs" 700 &&
     { [ ! -e "$DIR/clyde-gate.sh" ] || put "$HERE/clyde-gate.sh" "$DIR/clyde-gate.sh" 700; }
 }
 
@@ -603,6 +604,76 @@ fetch_newer() {
   done
 }
 
+WAKE_LABEL=me.heyclyde.wake
+case $(uname) in
+  Darwin) WAKE_UNIT=$HOME/Library/LaunchAgents/$WAKE_LABEL.plist ;;
+  *) WAKE_UNIT=$HOME/.config/systemd/user/clyde-wake.service ;;
+esac
+
+put_wake_unit() {
+  python3 -c "$PYLIB"'
+import plistlib, shutil, subprocess
+unit, label, script = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+node = shutil.which("node")
+if not node or not os.path.isabs(node):
+    sys.exit("Node 20 or newer is not on this computer")
+ran = subprocess.run([node, "-p", "process.versions.node"], capture_output=True, text=True, timeout=20)
+major = ran.stdout.strip().split(".")[0]
+if ran.returncode or not major.isdigit() or int(major) < 20:
+    sys.exit("Node 20 or newer is not on this computer")
+path = ":".join(dict.fromkeys(p for p in os.environ.get("PATH", "").split(":") if os.path.isabs(p)))
+if unit.suffix == ".plist":
+    text = plistlib.dumps({
+        "Label": label, "ProgramArguments": [node, script, "--service"], "EnvironmentVariables": {"PATH": path},
+        "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10, "ExitTimeOut": 45, "ProcessType": "Background",
+        "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null",
+    }).decode()
+else:
+    def quoted(word, command=False):
+        word = word.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")
+        return "\"" + (word.replace("$", "$$") if command else word) + "\""
+    text = "\n".join(["[Unit]", "Description=Clyde wake", "", "[Service]",
+        "ExecStart=" + " ".join(quoted(w, True) for w in (node, script, "--service")), "Environment=" + quoted("PATH=" + path),
+        "Restart=always", "RestartSec=10", "TimeoutStopSec=45", "", "[Install]", "WantedBy=default.target", ""])
+print("changed" if write(unit, text) else "unchanged")
+' "$WAKE_UNIT" "$WAKE_LABEL" "$DIR/clyde-wake.mjs"
+}
+
+start_wake() {
+  if [ "$(uname)" = Darwin ]; then
+    domain=gui/$(id -u)
+    if launchctl print "$domain/$WAKE_LABEL" >/dev/null 2>&1; then
+      if [ "$1" = unchanged ]; then
+        [ -z "$WAKE_CHANGED" ] || launchctl kill SIGTERM "$domain/$WAKE_LABEL" >/dev/null 2>&1
+        return
+      fi
+      launchctl bootout "$domain/$WAKE_LABEL" >/dev/null 2>&1 || true
+    fi
+    for _ in $(seq 1 45); do
+      launchctl bootstrap "$domain" "$WAKE_UNIT" >/dev/null 2>&1 && return
+      launchctl print "$domain/$WAKE_LABEL" >/dev/null 2>&1 || return 1
+      sleep 1
+    done
+    return 1
+  fi
+  systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user enable --now clyde-wake.service >/dev/null 2>&1 || return 1
+  if [ "$1" = changed ] || [ -n "$WAKE_CHANGED" ]; then systemctl --user --no-block restart clyde-wake.service >/dev/null 2>&1; fi
+}
+
+wake_service() {
+  [ -s "$DIR/wake-endpoints.json" ] || return 0
+  if [ -n "$UPDATE" ] && [ -s "$WAKE_UNIT" ]; then
+    unit=unchanged
+  else
+    unit=$(put_wake_unit 2>&1) || { echo "Wakes: not running. $unit. The rest of Clyde works without it."; return 0; }
+  fi
+  if start_wake "$unit"; then
+    echo "Wakes: clyde-wake runs in the background for the agents in ~/.config/memory/wake-endpoints.json."
+  else
+    echo "Wakes: clyde-wake is installed, but this computer didn't start it. The rest of Clyde works without it."
+  fi
+}
+
 replaced() { echo "$1: replaced a server named clyde that wasn't Clyde's."; }
 
 # Gemini CLI: the clyde extension, which is all ours (its manifest, with the MCP server Gemini CLI signs in to through OAuth,
@@ -834,6 +905,7 @@ if [ -n "$UPDATE" ]; then
     failed=1
     [ -z "$newpub" ] || rm -f "$newpub"
   fi
+  wake_service >/dev/null 2>&1 || true
   exit "$failed"
 fi
 
@@ -1126,6 +1198,7 @@ else
   echo "Antigravity: not found, skipped."
 fi
 if [ -n "$GEMINI" ] && [ -z "$THEIRS" ] || [ -n "$ANTIGRAVITY" ]; then put_rule ~/.gemini/GEMINI.md || left "~/.gemini/GEMINI.md"; fi
+wake_service
 if [ -n "$LEFT" ]; then
   echo "Done, except $LEFT. Fix the file named above, then $AGAIN"
 elif [ -n "$THEIRS" ]; then

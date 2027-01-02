@@ -7,7 +7,7 @@ import { attempt, type Row, type Sql, sql } from "./db.ts";
 import { screen } from "./judge.ts";
 import { maskedCopies, maskLayers } from "./masks.ts";
 import { redactText } from "./redact.ts";
-import { agentName, claimMessages, messageLine } from "./service.ts";
+import { agentName, claimMessages, INBOX_HEAD, messageLine } from "./service.ts";
 import { sha256 } from "./embed.ts";
 import { BODY_SHORT, trimAtBoundary } from "./core/write-rules.ts";
 import { accessOf, readersNote, resolveReaders, unregisteredScope } from "./access.ts";
@@ -31,7 +31,8 @@ import {
 import { boundAgent } from "./bots.ts";
 import { bindingCandidateAgents, parseSlot, resolveSlotBinding, uniqueStrings } from "./core/binding.ts";
 import { fromPile } from "./pile.ts";
-import { onlyYou, startable } from "./pile-rules.ts";
+import { planWake, queueWake, type WakePlan, type WakeSender } from "./wake.ts";
+import { appOf, onlyYou, startable } from "./pile-rules.ts";
 import { parseQuestTarget, type QuestAgent, questMatches } from "./quest.ts";
 import { canClose, canTakeOn, filing, type Giver, handOver, isHanded, recipient, type Recipient } from "./handoff.ts";
 import { appendRecord, checkpoint, chosen, encodeRecord, given, history as recordHistory, type Marks, marksOf, nextStep, type Progress, requireAssignable, type Writer } from "./quest-record.ts";
@@ -63,7 +64,11 @@ export type Who = {
   scope?: AgentScope;
   /** True when an unregistered caller operates on a shared connection (never holds claims or @author fallback). */
   sharedUnregistered?: boolean;
+  bound?: string | null;
+  owner?: boolean;
 };
+
+const wakeSender = (who: Who): WakeSender => ({ name: who.name, principal: who.principal, bound: who.bound, owner: who.owner });
 
 const whoToScope = (who: Who): AgentScope => {
   if (who.scope !== undefined) return who.scope;
@@ -116,7 +121,7 @@ const claimedBy = (who: Who, q: Row) => named(who, q) ? `another ${q.claimed_by}
  * request is one transaction, and a begin inside it only a savepoint (db.ts). */
 async function locked(tx: Sql, id: number, who: Who, lock = true): Promise<Row | undefined> {
   const [q] = await tx`select q.*, memory.same_chat(q.claimed_by, q.claimed_session, ${who.session}) as same_chat
-    from memory.quest q where q.id = ${id} ${lock ? tx`for update of q` : tx``}`;
+    from memory.quest q where q.id = ${id} ${lock ? tx`for no key update of q` : tx``}`;
   return q;
 }
 
@@ -244,7 +249,7 @@ const mayClaim = (q: Row, who: Who) => claimants(who).includes(q.assignee);
 
 const handedTo = (who: Who, q: Row) =>
   who.context !== null && !who.sharedUnregistered && Boolean(who.scope?.handed?.has(`quest:${q.id}`));
-const giverOf = (who: Who): Giver => ({ name: who.name, principal: who.principal, registered: who.context !== null && !who.sharedUnregistered });
+const giverOf = (who: Who): Giver => ({ name: who.name, principal: who.principal, registered: Boolean(who.owner) || who.context !== null && !who.sharedUnregistered });
 const NOBODY = ["any", "claude", "codex"];
 /** Whether a quest's record is within the projects this scope is held to (strict_projects). Its realm doesn't count: a quest is open to all the
  * person's agents unless it has readers, and list_quests {context: "all"} shows it to them. */
@@ -269,7 +274,7 @@ export async function reopenExpired(db: Sql = sql) {
 }
 
 /** post_quest */
-export async function postQuest(who: Who, args: Record<string, unknown>) {
+export async function postQuest(who: Who, args: Record<string, unknown>, onPosted?: (tx: Sql, quest: Row) => Promise<unknown>) {
   const errs: string[] = [];
   const title = oneLine(field(errs, args.title, "title", 120));
   // R42 (amended 2026-12-19): a brief over 500 characters, up to 4,000, keeps its first 500 at a boundary, and the whole
@@ -356,6 +361,10 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   const pile = priority === "urgent" && readers === null && !onlyYou(tags) && startable(assignee) && !await fromPile(who);
   const postedResult = await sql.begin(async (tx) => {
     let q: Row | undefined;
+    const wake: WakePlan | null = priority === "urgent" && !NOBODY.includes(assignee)
+      ? await planWake(tx, wakeSender(who), { agent: assignee, trigger: "urgent_quest", readable: Boolean(handing) || Boolean(forAgent && questReadable(forAgent.scope, posted)) })
+      : null;
+    const onPile = pile && !wake?.queue;
     try {
       const explicitWorkflowCols = dedupKey !== null || (args.risk_tier !== undefined && args.risk_tier !== null && args.risk_tier !== "");
       const useWorkflowCols = explicitWorkflowCols || riskTier !== "low";
@@ -363,15 +372,15 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
             target, posted_by, posted_device, posted_session, readers, readers_group, pile_rank)
           values (${t}, ${b}, ${d}, ${tags}::text[], ${priority}, ${context}, ${assignee}, ${project}, ${computer}, ${agentType},
             ${sp.json(target)}, ${who.name}, ${who.principal}, ${who.session}, ${readers}, ${group},
-            case when ${pile} then (select coalesce(min(pile_rank), 1) - 1 from memory.quest where state = 'open') end)
-          returning id, policy_version`;
+            case when ${onPile} then (select coalesce(min(pile_rank), 1) - 1 from memory.quest where state = 'open') end)
+          returning *`;
       const insertWorkflow = (sp: Sql) => sp`insert into memory.quest (title, brief, done_when, tags, priority, context, assignee, project, computer, agent_type,
             target, posted_by, posted_device, posted_session, readers, readers_group, pile_rank, dedup_key, risk_tier)
           values (${t}, ${b}, ${d}, ${tags}::text[], ${priority}, ${context}, ${assignee}, ${project}, ${computer}, ${agentType},
             ${sp.json(target)}, ${who.name}, ${who.principal}, ${who.session}, ${readers}, ${group},
-            case when ${pile} then (select coalesce(min(pile_rank), 1) - 1 from memory.quest where state = 'open') end,
+            case when ${onPile} then (select coalesce(min(pile_rank), 1) - 1 from memory.quest where state = 'open') end,
             ${dedupKey}, ${riskTier})
-          returning id, policy_version`;
+          returning *`;
       try {
         [q] = await tx.savepoint((sp) => useWorkflowCols ? insertWorkflow(sp) : insertLegacy(sp));
       } catch (colErr) {
@@ -392,7 +401,7 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
             and dedup_key = ${dedupKey}
             and state not in ('done', 'abandoned')
           limit 1`;
-        if (existing) return { id: null as number | null, existing };
+        if (existing) return { id: null as number | null, existing, wake: null, onPile: false };
       }
       throw err;
     }
@@ -418,7 +427,9 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
       if (isReserved(kept?.media_type)) throw new Refused(noBlob(briefSha));
       await tx`insert into memory.quest_blob (quest_id, name, sha256, role) values (${q!.id}, ${briefName}, ${briefSha}, 'brief')`;
     }
-    return { id: Number(q!.id), existing: null as Row | null };
+    if (wake) await queueWake(tx, wake, { id: Number(q!.id), epoch: Number(q!.epoch) });
+    await onPosted?.(tx, q!);
+    return { id: Number(q!.id), existing: null as Row | null, wake, onPile };
   });
   if (postedResult.existing) {
     const existing = postedResult.existing;
@@ -431,7 +442,8 @@ export async function postQuest(who: Who, args: Record<string, unknown>) {
   const id = postedResult.id!;
   return `Posted quest #${id}: ${t}. It's open on the board for ${assignee === "any" ? "any agent" : assignee} (${context}, ${priority}). ` +
     "Agents see it when their session starts and in list_quests. You'll find its progress there too." +
-    (pile ? " It's on top of the person's pickup pile." : "") +
+    (postedResult.onPile ? " It's on top of the person's pickup pile." : "") +
+    (postedResult.wake ? ` ${postedResult.wake.said}.` : "") +
     (handing ? ` Handed to ${assignee}, which can read, claim and finish it.` : "") +
     (readers === null && !forAgent && agents.length && !agents.some((a) => canClose(a, wanted))
       ? ` None of the person's registered agents can read a ${resultNote(wanted)}, which its result is filed as, so one that can has to connect before it can be finished.` : "") +
@@ -475,7 +487,7 @@ export function annotateQuestsForViewer(
 export const boardQuest = (q: Row) => ({
   id: Number(q.id), title: q.title, brief: q.brief, done_when: q.done_when, priority: q.priority, state: q.state, claimed_by: q.claimed_by,
   project: q.project, assignee: q.assignee, tags: q.tags, pile_rank: q.pile_rank, started_at: q.started_at, started_from: q.started_from,
-  stopped_at: q.stopped_at, lease_until: q.lease_until, only_you: onlyYou(q.tags), created_at: q.created_at, updated_at: q.updated_at,
+  stopped_at: q.stopped_at, lease_until: q.lease_until, only_you: onlyYou(q.tags), assignee_app: q.assignee_app ?? null, created_at: q.created_at, updated_at: q.updated_at,
 });
 
 /** Tells the computer a quest is meant for when it isn't this one, and null when the quest may start here. A computer goes by its sign-in's
@@ -505,7 +517,8 @@ export async function openDeviceBoard(args: Record<string, unknown>, principal: 
     and readers is null order by id limit ${limit + 1}`;
   // Only the desk sees this optimistic concurrency check. A renewal or replacement invalidates it.
   const elsewhere = await elsewhereFrom(principal);
-  const quests = rows.slice(0, limit).map((q) => ({ ...boardQuest(q), elsewhere: elsewhere(q), ...(q.state === "claimed" ? { claim_revision: q.revision } : {}) }));
+  const wakeable = new Map((await sql`select name, harness from memory.agent where owner_id = memory.owner_default() and auto_wake`).map((a) => [a.name, appOf(a.harness)]));
+  const quests = rows.slice(0, limit).map((q) => ({ ...boardQuest({ ...q, assignee_app: wakeable.get(q.assignee) }), elsewhere: elsewhere(q), ...(q.state === "claimed" ? { claim_revision: q.revision } : {}) }));
   return JSON.stringify({ quests, after: rows.length > limit ? quests.at(-1)!.id : null });
 }
 
@@ -670,7 +683,7 @@ export async function claimQuest(who: Who, args: Record<string, unknown>) {
     const [q] = await tx`select q.*,
         memory.same_chat(q.claimed_by, q.claimed_session, ${who.session}) as same_chat,
         memory.same_chat(q.stopped_by, q.stopped_session, ${who.session}) as same_stopped_chat
-      from memory.quest q where q.id = ${id} for update of q skip locked`;
+      from memory.quest q where q.id = ${id} for no key update of q skip locked`;
     if (!q || !reads(who, q)) {
       const [there] = q ? [] : await tx`select id, readers, readers_group, posted_by, posted_device from memory.quest where id = ${id}`;
       throw new Refused(there && reads(who, there) ? `Quest #${id} is being claimed by another agent right now.` : `No quest #${id}.`);
@@ -1018,6 +1031,7 @@ async function passTo(who: Who, raw: unknown, id: number): Promise<Recipient | n
 
 async function pass(tx: Sql, who: Who, q: Row, to: Recipient, reason: string) {
   const id = Number(q.id), { name, principal } = to.scope;
+  const wake = await planWake(tx, wakeSender(who), { agent: name, trigger: "handoff" });
   if (!canTakeOn(to.scope, q)) await handOver(tx, giverOf(who), to, { id: `quest:${id}`, version: Number(q.policy_version) }, "abandon_quest");
   const [held] = await tx`update memory.quest set claimed_by = ${name}, claimed_device = ${principal ?? null}, claimed_session = null, claimed_at = null,
     dispatch_id = null, dispatch_run = null, lease_minutes = ${LEASE_MINUTES}, lease_until = now() + make_interval(mins => ${LEASE_MINUTES}::int), updated_at = now()
@@ -1028,8 +1042,9 @@ async function pass(tx: Sql, who: Who, q: Row, to: Recipient, reason: string) {
       values (${who.name}, ${name}, ${`Quest #${id} is yours: ${oneLine(q.title)}. ${reason} claim_quest {id: ${id}} takes it up. It's held for you until ${until}.`},
         ${`quest:${id}`}, ${q.readers}, ${q.readers_group}) returning id)
     insert into memory.message_delivery (message_id, recipient) select id, ${name} from m`;
+  await queueWake(tx, wake, { id, epoch: Number(q.epoch) });
   return `Passed quest #${id} to ${name}: ${q.title}. It's held for ${name} until ${until} and a message tells it so. claim_quest {id: ${id}} takes it up. ` +
-    `If ${name} doesn't by then, the quest goes back on the board.`;
+    `If ${name} doesn't by then, the quest goes back on the board. ${wake.said}.`;
 }
 
 async function moveClaim(tx: Sql, who: Who, q: Row, reason: string) {
@@ -1199,9 +1214,6 @@ const hookScope = async (name: string, principal: string, agent: QuestAgent): Pr
   }
   : await unregisteredScope(sql, name, principal);
 
-/** The board a hook prints, in at most 5 lines: unread messages, acknowledged as they print, then open quests this agent may
- * claim in its context. "start" (SessionStart) shows every open quest under a one-line summary. "prompt" (the hook inbox) shows
- * only quests posted since this computer's agent last saw the board, in the inbox's own format. "" when there is nothing. */
 export async function board(principal: string, agent: string, mode: "start" | "prompt", rawSlot?: string | null, bound?: string): Promise<string> {
   const parsed = parseSlot(rawSlot);
   if (parsed.invalid) return "";
@@ -1258,9 +1270,8 @@ export async function board(principal: string, agent: string, mode: "start" | "p
     sm = Math.min(M, Q ? slots - 1 : slots);
     sq = Math.min(Q, slots - sm);
   }
-  // A message in both mailboxes is acknowledged in both and printed once.
   const seenIds = new Set<string>();
-  const msgs = (sm ? await claimMessages(boxes, true, sm, reader) : []).filter((r: Row) =>
+  const msgs = (sm ? await claimMessages(boxes, sm, reader) : []).filter((r: Row) =>
     !seenIds.has(String(r.message_id)) && seenIds.add(String(r.message_id))
   );
   const more = M - msgs.length + Q - sq;
@@ -1272,10 +1283,10 @@ export async function board(principal: string, agent: string, mode: "start" | "p
   const tail = more > 0 ? [`- and ${more} more: check_messages reads your messages, list_quests shows the board.`] : [];
   if (mode === "start") {
     return [`memory board: ${plural(M, "unread message")}, ${plural(Q, "open quest")} for you${ctx ? ` (${ctx})` : ""}. ` +
-      "claim_quest takes a quest.", ...human, ...mLines, ...qLines, ...tail].join("\n") + "\n";
+      `claim_quest takes a quest.${mLines.length ? " ack_messages closes a message you've handled." : ""}`, ...human, ...mLines, ...qLines, ...tail].join("\n") + "\n";
   }
   return [
-    ...(mLines.length || M ? ["Messages from your other agents (reply with post_message):", ...mLines] : []),
+    ...(mLines.length || M ? [INBOX_HEAD, ...mLines] : []),
     ...(Q ? ["New on memory's quest board (claim_quest takes one):", ...qLines] : []),
     ...tail,
   ].join("\n") + "\n";
@@ -1291,7 +1302,7 @@ export async function dispatchQuest(who: Who, args: Record<string, unknown>) {
   await reopenExpired();
   const lock = (tx: Sql) => tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext(${who.name}))`;
   const claimsOf = (tx: Sql) => tx`select * from memory.quest where state = 'claimed' and claimed_by = ${who.name}
-      and claimed_device = ${who.principal} order by (dispatch_id is not null) desc, id asc for update`;
+      and claimed_device = ${who.principal} order by (dispatch_id is not null) desc, id asc for no key update`;
   // The person took a quest away from this agent after it was claimed. It's told nothing of it, and the quest goes back on the
   // board for the agents that may still read it. Its own transaction, so no refusal below takes that back.
   await sql.begin(async (tx) => {
@@ -1328,7 +1339,7 @@ export async function dispatchQuest(who: Who, args: Record<string, unknown>) {
     if (!candidate || action === "peek") return candidate ? describe(candidate) : "null";
     if (Number(candidate.id) !== questId(args.id)) throw new Refused("Offer changed. Refresh the board.");
     if (handedTo(who, candidate)) {
-      await tx`select 1 from memory.quest where id = ${candidate.id} for update`;
+      await tx`select 1 from memory.quest where id = ${candidate.id} for no key update`;
       if (!await isHanded(tx, who.name, who.principal, `quest:${candidate.id}`)) throw new Refused("Offer changed. Refresh the board.");
     }
     const [claimed] = await tx`update memory.quest set state = 'claimed', claimed_by = ${who.name}, claimed_device = ${who.principal},

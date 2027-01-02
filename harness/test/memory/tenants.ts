@@ -27,7 +27,7 @@ export const OWNED_TABLES = [
   'amnestic_mask', 'cleanup_request', 'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'forgotten_entry', 'owner_cache_epoch',
   'pending_storage_delete', 'redact_job', 'redact_tombstone',
   // Nonces of the chat card receipts that were used (20261230000000).
-  'card_approval_use',
+  'card_approval_use', 'wake_host', 'wake_endpoint', 'wake',
   // Asking for access (20261230010000).
   'access_denial', 'access_group_join_request', 'access_hint', 'access_hint_probe', 'access_request', 'account_access_setting',
   'quest_transcript_turn', 'quest_directive', 'quest_side_effect', 'quest_event', 'observer_cursor', 'observer_alert', 'access_note_ask', 'access_audience',
@@ -141,11 +141,17 @@ begin
     insert into memory.observer_alert (observer_id, quest_id, realm, event_seq, severity, code, detail)
       values ('obs-seed', qid, 'personal', 1, 'info', 'SEED_ALERT', 'seed alert');
   end if;
+  if to_regclass('memory.wake') is not null then
+    insert into memory.wake_host (host_id, principal, token_sha256) values (rid, 'seed-device', ${sha(8)});
+    insert into memory.wake_endpoint (agent_name, host_id) values ('seed-agent', rid);
+    insert into memory.wake (agent_name, subject, quest_id, quest_epoch, reason, requested_as, requested_by, requested_principal)
+      values ('seed-agent', 'quest:' || qid, qid, 1, 'urgent_quest', 'owner', 'owner', 'site');
+  end if;
 end $seed$;`
 }
 
 /** Owned tables made after the tenancy migration, which R48's backfill never saw. */
-export const AFTER_TENANCY = ['access_group', 'entry_access_policy', 'entry_grant', 'principal_policy', 'grant_audit', 'amnestic_mask', 'cleanup_request',
+export const AFTER_TENANCY = ['wake_host', 'wake_endpoint', 'wake', 'access_group', 'entry_access_policy', 'entry_grant', 'principal_policy', 'grant_audit', 'amnestic_mask', 'cleanup_request',
   'cold_redact_overlay', 'entry_agent_blob', 'entry_agent_view', 'forgotten_entry', 'owner_cache_epoch', 'pending_storage_delete', 'redact_job', 'redact_tombstone', 'card_approval_use', 'access_denial', 'access_group_join_request', 'access_hint', 'access_hint_probe', 'access_request', 'account_access_setting',
   'quest_transcript_turn', 'quest_directive', 'quest_side_effect', 'quest_event', 'observer_cursor', 'observer_alert', 'access_note_ask', 'access_audience']
 

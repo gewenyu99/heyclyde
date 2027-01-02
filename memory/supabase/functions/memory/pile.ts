@@ -3,7 +3,7 @@
 import { type Row, type Sql, sql } from "./db.ts";
 import { normalizeProjectSlug } from "./permissions.ts";
 import { boardQuest, elsewhereFrom, PRIORITIES, questId, reads, reopenExpired, type Who } from "./quests.ts";
-import { ONLY_YOU_TAGS, onlyYou, startable } from "./pile-rules.ts";
+import { appOf, ONLY_YOU_TAGS, onlyYou, startable } from "./pile-rules.ts";
 import { Refused } from "./write.ts";
 
 /** Picked-up quests that may work at once, and that may wait on the person at once. A waiting one frees its place. */
@@ -17,6 +17,12 @@ export type Mover = { desk: boolean; who: Who };
 /** Started, and its chat hasn't claimed it yet but still may. */
 const starting = (q: Row) => q.state === "open" && q.started_at && !q.stopped_at && Date.now() - new Date(q.started_at).getTime() < START_MINUTES * 60_000;
 const reply = (q: Row | null, extra: Record<string, unknown> = {}) => JSON.stringify({ quest: q && boardQuest(q), ...extra });
+
+export async function wakeableApp(name: string, db: Sql = sql): Promise<string | null> {
+  const [a] = await db`select harness from memory.agent where owner_id = memory.owner_default() and name = ${name} and auto_wake`;
+  return appOf(a?.harness);
+}
+const withApp = async (tx: Sql, q: Row): Promise<Row> => ({ ...q, assignee_app: await wakeableApp(q.assignee, tx) });
 
 /** One owner's pile changes one at a time, so its order and its places are always counted on settled rows. */
 const lockPile = (tx: Sql) => tx`select pg_advisory_xact_lock(hashtext(memory.owner_default()::text), hashtext('pile'))`;
@@ -33,7 +39,7 @@ export async function fromPile(who: Who, db: Sql = sql): Promise<boolean> {
 }
 
 async function row(tx: Sql, id: number, { desk, who }: Mover): Promise<Row> {
-  const [q] = await tx`select *, xmin::text as revision from memory.quest where id = ${id} for update`;
+  const [q] = await tx`select *, xmin::text as revision from memory.quest where id = ${id} for no key update`;
   // The desk is a computer's token, not the owner's sign-in, so a restricted quest is no quest to it.
   if (!q || (desk ? q.readers !== null : !reads(who, q))) throw new Refused(`No quest #${id}.`);
   return q;
@@ -91,7 +97,7 @@ export async function moveQuest(mover: Mover, args: Record<string, unknown>) {
     if (starting(q)) throw new Refused(`Quest #${id} is starting now.`);
     if (q.readers !== null) throw new Refused(`Quest #${id} is for some agents only, so the pile doesn't start it. One of them can claim it.`);
     if (onlyYou(q.tags)) throw new Refused(`Quest #${id} is tagged ${q.tags.find((t: string) => ONLY_YOU_TAGS.includes(t))}: only the person can do it.`);
-    if (!startable(q.assignee)) throw new Refused(`Quest #${id} is for ${q.assignee}, which the pile doesn't start.`);
+    if (!startable(q.assignee, await wakeableApp(q.assignee, tx) !== null)) throw new Refused(`Quest #${id} is for ${q.assignee}, which the pile doesn't start.`);
     const others = (await tx`select id from memory.quest where state = 'open' and pile_rank is not null and id <> ${id} order by pile_rank, id`)
       .map((r) => Number(r.id));
     const at = before === null ? others.length : others.indexOf(before);
@@ -111,7 +117,7 @@ async function next(tx: Sql, waiting: number[], skip: number[], elsewhere: (q: R
     and (state = 'claimed' or (state = 'open' and stopped_at is null and started_at > now() - make_interval(mins => ${START_MINUTES}::int)))`).map((r) => Number(r.id));
   const idle = live.filter((id) => waiting.includes(id)).length;
   const pile = await tx`select * from memory.quest where state = 'open' and pile_rank is not null and readers is null
-    order by pile_rank, id for update`;
+    order by pile_rank, id for no key update`;
   if (!pile.length) return "empty";
   if (live.length - idle >= PLACES || idle >= WAITING) return "full";
   return pile.find((q) => q.project && !skip.includes(Number(q.id)) && !elsewhere(q)) ?? "needs_repo";
@@ -130,7 +136,7 @@ export async function startQuest(mover: Mover, args: Record<string, unknown>) {
     const q = from === "pile" ? await next(tx, ids(args.waiting), ids(args.skip), elsewhere) : await row(tx, questId(args.id), mover);
     if (typeof q === "string") return reply(null, { reason: q });
     if (q.state === "done" || q.state === "abandoned") throw new Refused(`Quest #${q.id} is ${q.state}.`);
-    if (q.state === "claimed" || starting(q)) return reply(q, { again: true });
+    if (q.state === "claimed" || starting(q)) return reply(await withApp(tx, q), { again: true });
     // The person may start it here anyway, and a chat that already runs here may carry on. Carrying on isn't a new start by hand.
     if (elsewhere(q) && args.here !== true && args.carry !== true) return reply(null, { reason: "elsewhere" });
     if (!q.project && !project) return reply(null, { reason: "needs_repo" });
@@ -162,7 +168,7 @@ async function reserve(tx: Sql, mover: Mover, q: Row, from: "desk" | "pile", pro
   const [started] = await tx`update memory.quest set pile_rank = null, started_at = greatest(date_trunc('milliseconds', now()), started_at + interval '1 millisecond'), started_from = ${from}, stopped_at = null,
     project = coalesce(${project}, project), updated_at = now() where id = ${q.id} returning *`;
   await log(tx, Number(q.id), mover, "start", from === "pile" ? "From the pickup pile." : "Accepted by the person.");
-  return reply(started, { again: false });
+  return reply(await withApp(tx, started), { again: false });
 }
 
 /** The host refused to start the chat, so nothing ran: the quest goes back on top of the pile, or stays on the wall. */

@@ -100,6 +100,24 @@ test('a quest for Codex goes in the pile, by itself when urgent, and the desk ca
   assert.equal(JSON.parse((await d.send('start_quest', { from: 'pile' })).text).quest.id, urgent)
 })
 
+test('a quest for Antigravity goes in by itself, and one for an agent with auto-wake only when the person puts it there', { skip: SKIP }, async () => {
+  const poster = await chat('pile-gravity'), d = await desk()
+  const gravity = await post(poster, { priority: 'urgent', for: 'antigravity' })
+  assert.deepEqual(pile(), [gravity])
+  const bot = await open('antigravity-client')
+  assert.equal((await bot.send('register_agent', { name: 'pile-bot', context: 'work', surface: 'test', description: 'A bot.' })).error, false)
+  const named = await post(poster, { priority: 'urgent', for: 'pile-bot' })
+  assert.equal((await d.send('move_quest', { id: named, to: 'pile' })).error, true, 'without auto-wake it waits for its agent')
+  sql(`update memory.agent set auto_wake = true where name = 'pile-bot' returning name`)
+  const later = await post(poster, { priority: 'urgent', for: 'pile-bot' })
+  assert.deepEqual(pile(), [gravity], 'another agent\'s word never starts it')
+  assert.equal(json(await d.send('move_quest', { id: later, to: 'pile', before: gravity })).quest.id, later)
+  const board = JSON.parse((await d.send('list_quests', { show: 'board', limit: 50 })).text).quests
+  assert.equal(board.find((q: any) => q.id === later).assignee_app, 'antigravity')
+  assert.equal(board.find((q: any) => q.id === gravity).assignee_app, null)
+  assert.equal((await start(d)).quest.assignee_app, 'antigravity')
+})
+
 // Dragging had nowhere to go: no call could change a posted quest. The order must be the one the person made.
 test('moving a quest sets its bin or its place in the pile, and leaves the others alone', { skip: SKIP }, async () => {
   const poster = await chat('pile-post3'), d = await desk()

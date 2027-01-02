@@ -852,7 +852,7 @@ test('queue: an expired message is never delivered', { skip: SKIP }, async () =>
 })
 
 // R39 (#43): the hook inbox acknowledges exactly what it returns, and prints what it always has.
-test('queue: the hook inbox acknowledges what it prints, in the format hooks already read', { skip: SKIP }, async () => {
+test('queue: the hook inbox prints each message once and leaves it for the agent to acknowledge', { skip: SKIP }, async () => {
   const sender = await mcpSession(memory.token, 'queue8-sender')
   const reader = await mcpSession(memory.token, 'queue8-reader')
   const body = `Hook, take note ${randomUUID()}.`
@@ -862,9 +862,9 @@ test('queue: the hook inbox acknowledges what it prints, in the format hooks alr
   const first = await call('GET', '/messages/queue8-reader', hookAuth())
   assert.equal(first.status, 200, first.text)
   assert.equal(first.text,
-    `Messages from your other agents (reply with post_message):\n- #${messageId} from queue8-sender to queue8-reader at ${at} UTC: ${body}\n`)
+    `Messages from your other agents (reply with post_message, close each with ack_messages):\n- #${messageId} from queue8-sender to queue8-reader at ${at} UTC: ${body}\n`)
   const row = sql(`select acked_at, delivered_count from memory.message_delivery where message_id = ${messageId}`)[0]
-  assert.notEqual(row.acked_at, null, 'what it printed is acknowledged')
+  assert.equal(row.acked_at, null, 'what it printed is not acknowledged for the agent')
   assert.equal(row.delivered_count, 1)
   assert.equal((await call('GET', '/messages/queue8-reader', hookAuth())).text, '')
   assert.equal(await reader('check_messages', {}), 'No new messages.')
@@ -963,7 +963,7 @@ test('queue: the hook inbox and check_messages share one id space, and an id clo
   const hook = await call('GET', '/messages/queue12-reader', hookAuth())
   assert.deepEqual(messageIds(hook.text), [b], hook.text)
   const reader = await mcpSession(memory.token, 'queue12-reader')
-  assert.match(await reader('ack_messages', { ids: [b] }), /^Acknowledged 0 messages\.$/, 'b was acknowledged when the hook printed it')
+  assert.match(await reader('ack_messages', { ids: [b] }), /^Acknowledged 1 message\.$/, 'the id the hook printed closes b')
   assert.equal(delivery(a).acked_at, null, 'acking the id the hook printed leaves the other message waiting')
   assert.match(await reader('dismiss_messages', { ids: [b] }), /^Dismissed 0 messages\.$/)
   assert.equal(delivery(a).acked_at, null)

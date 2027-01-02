@@ -1,6 +1,6 @@
 # Clyde for Orca
 
-Your Clyde quests hang on a wall in an Orca tab. Drag one onto the pickup pile, or start it yourself, and Orca opens a Claude or Codex chat on it in a workspace of its own. The agent shows its work on a sheet, and you answer by clicking.
+Your Clyde quests hang on a wall in an Orca tab. Drag one onto the pickup pile, or start it yourself, and Orca opens a Claude, Codex or Antigravity chat on it in a workspace of its own. A quest for an agent you turned auto-wake on for opens in that agent's own app. Clyde's guard works in Claude and Codex, so an Antigravity chat starts without it and the wall says so. The agent shows its work on a sheet, and you answer by clicking.
 
 Orca starts and runs every agent. Clyde keeps the quests.
 
