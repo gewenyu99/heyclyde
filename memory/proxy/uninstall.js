@@ -30,7 +30,7 @@ python3 -IB -c 'import json' >/dev/null 2>&1 </dev/null || die "This needs pytho
 # -I: nothing in the folder this runs from, or in PYTHONPATH, is loaded. -B: Python leaves no cache of its own behind. exec: the
 # shell becomes Python, so a closed terminal or a kill reaches the one process that holds the lock.
 exec python3 -IB - <<'PY'
-import errno, fcntl, json, os, re, signal, stat, sys, tempfile, time
+import errno, fcntl, json, os, re, signal, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HOME = Path(os.environ["HOME"])
@@ -643,11 +643,13 @@ def rules():
 # Every name that install.sh, memory-hook and clyde-hook.sh write in ~/.config/memory, and that earlier releases did. The scripts
 # go first. install-prior.json goes last, so a run cut short can still put the settings back.
 FILES = ("memory-hook", "clyde-hook.sh", "clyde-gate.sh", "clyde-guard.sh", "gemini-hook", "token", "url", "computer", "device",
-    "device-id", "hooks", "claude-mode", "codex-retrust", "signing-pub.pem", "update-failed", "update.log")
-HALF = re.compile(r"\\.(?:memory-hook|signing-pub|clyde-hook\\.sh|clyde-gate\\.sh|install-prior)\\.\\w{6}|\\.(?:install-prior\\.json|clyde-hook\\.sh)\\.\\w{8}")
+    "device-id", "hooks", "claude-mode", "codex-retrust", "signing-pub.pem", "update-failed", "update.log",
+    "clyde-wake.mjs", "wake-host.json", "clyde-wake.log", "clyde-wake.log.1")
+HALF = re.compile(r"\\.(?:memory-hook|signing-pub|clyde-hook\\.sh|clyde-gate\\.sh|clyde-wake\\.mjs|install-prior)\\.\\w{6}|wake-host\\.json\\.[0-9a-f-]{36}|\\.(?:install-prior\\.json|clyde-hook\\.sh)\\.\\w{8}")
 FETCHED = ("manifest", "manifest.sig", "manifest.b64", "install.sh", "memory-hook", "claude-settings.json", "codex-hooks.json",
     "signing-pub.pem", "gemini-hook", "gemini-hooks.json", "gemini-extension.json", "antigravity-mcp.json", "clyde-hook.sh",
-    "clyde-gate.sh", "clyde-rule.md", "antigravity-hooks.json")
+    "clyde-gate.sh", "clyde-rule.md", "antigravity-hooks.json", "clyde-wake.mjs")
+SPOOL = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\\.jsonl(?:\\.1)?")
 STATE = re.compile(r"\\.?(?:[0-9a-f]{24}|registered-.+|paseo-.+|subagents|signed-out)\\.(?:json|registered)(?:\\.\\w{8})?")
 
 def remove(path):
@@ -711,6 +713,28 @@ def quiet_hook():
         told.append(f"{show(path)} stays as it is, since {', '.join(map(show, stuck))} may still run it.")
     return True
 
+def quietly(*command):
+    try:
+        return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+def wake_service():
+    label, script = "me.heyclyde.wake", str(DIR / "clyde-wake.mjs")
+    agent, unit = HOME / f"Library/LaunchAgents/{label}.plist", HOME / ".config/systemd/user/clyde-wake.service"
+    for path, stop in ((agent, ("launchctl", "bootout", f"gui/{os.getuid()}/{label}")), (unit, ("systemctl", "--user", "disable", "--now", unit.name))):
+        try:
+            if script.replace("%", "%%" if path == unit else "%") not in path.read_text(encoding="utf-8"):
+                continue
+        except (OSError, ValueError):
+            continue
+        quietly(*stop)
+        if remove(path):
+            done.append(f"{show(path)}: stopped and removed Clyde's wake service")
+        if path == unit:
+            remove(unit.parent / "default.target.wants" / unit.name)
+            quietly("systemctl", "--user", "daemon-reload")
+
 def own_files(keep_prior):
     token = os.path.lexists(DIR / "token")
     gone = 0
@@ -729,6 +753,7 @@ def own_files(keep_prior):
         elif re.fullmatch(r"update\\.\\w{6}", name) and os.path.lexists(DIR / name / "manifest"):
             gone += empty(DIR / name, FETCHED.__contains__)
     gone += empty(DIR / "hook-state", STATE.fullmatch)
+    gone += empty(DIR / "wakes", SPOOL.fullmatch)
     # Where clyde-hook.sh keeps that state when it can't write in ~/.config/memory.
     temp, uid = Path(tempfile.gettempdir()), os.getuid()
     try:
@@ -764,6 +789,7 @@ def main():
         gemini()
         antigravity()
         rules()
+        wake_service()
         if again:
             keep_only(again)
             told.append(f"{show(DIR / 'install-prior.json')} stays, since it says what your memory settings were before Clyde. The next run needs it.")
