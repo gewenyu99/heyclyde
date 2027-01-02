@@ -16,23 +16,19 @@ import { reaction } from "./judge.ts";
 import { paramSet } from "./params.ts";
 import { forgetGraph } from "./search.ts";
 import {
-  CAP,
   type CardVote,
   CO_USE,
   coPairs,
   coUsed,
   DORMANT,
   faded,
-  LINK_CAP,
   LINK_DOWN,
   LINK_FLOOR,
-  LINK_UP,
   MISS_EASE,
   MISS_FREE,
   type Outcome,
   OUTCOME_WHY as WHY,
   outcomesOf,
-  REINFORCE,
   step,
   STEPS,
   type Steps,
@@ -51,18 +47,18 @@ async function setConfidence(db: Sql, id: string, next: (c: number) => number, r
     values (${"entry:" + id}, ${e.confidence}, ${after}, ${reason}, ${rid})`;
 }
 
-async function moveLinks(db: Sql, among: string[], touching: string | null, up: boolean, rid: string) {
+async function moveLinks(db: Sql, among: string[], touching: string, rid: string) {
   if (among.length < 2) return;
   const links = await db`select src, dst, type, weight from memory.link
     where src = any(${among}::text[]) and dst = any(${among}::text[]) and type not in ('part_of', 'co_used')
-      and (${touching}::text is null or src = ${touching} or dst = ${touching})`;
+      and (src = ${touching} or dst = ${touching})`;
   for (const l of links) {
     const w = l.weight ?? 1;
-    const after = up ? Math.min(LINK_CAP, w + LINK_UP) : Math.max(LINK_FLOOR, w * LINK_DOWN);
+    const after = Math.max(LINK_FLOOR, w * LINK_DOWN);
     if (Math.abs(after - w) < 1e-6) continue;
     await db`update memory.link set weight = ${after} where src = ${l.src} and dst = ${l.dst} and type = ${l.type}`;
     await db`insert into memory.confidence_log (target, before, after, reason, retrieval_id)
-      values (${`link:${l.src}|${l.type}|${l.dst}`}, ${w}, ${after}, ${up ? "walked in a helpful recall" : "behind pushback"}, ${rid})`;
+      values (${`link:${l.src}|${l.type}|${l.dst}`}, ${w}, ${after}, 'behind pushback', ${rid})`;
   }
 }
 
@@ -236,13 +232,8 @@ async function learnOwner(limit: number): Promise<Done> {
       }
       if (delivered.length) await tx`update memory.entry set miss_streak = 0 where id = any(${delivered}::text[])`;
       if (read?.pushback) {
-        if (blamed && delivered.includes(blamed)) await moveLinks(tx, delivered, blamed, false, r.id);
-      } else if (read) {
+        if (blamed && delivered.includes(blamed)) await moveLinks(tx, delivered, blamed, r.id);
         // A dormant entry recall_more showed is not revived for being shown, only by an outcome below.
-        for (const id of delivered) {
-          await setConfidence(tx, id, (c) => c < sizes.dormant ? c : Math.min(CAP, c + REINFORCE), "served, no pushback", r.id);
-        }
-        await moveLinks(tx, delivered, null, true, r.id);
       }
       for (const [id, outcome] of outcomes) {
         const trial = onTrial.includes(id);

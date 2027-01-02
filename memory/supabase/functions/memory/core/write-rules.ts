@@ -1,4 +1,5 @@
 // Shared entry/blob constants, canonical payload hashing, ID generation, and validation helpers.
+import { redactText } from "./redact.ts";
 import type { Row } from "./ranking.ts";
 
 export const AUTHORITY = new Set(["approved", "observed", "draft"]);
@@ -123,8 +124,8 @@ export function digestPayload(payload: Row): Promise<string> {
 }
 
 export function makeId(payload: Row, d: string): string {
-  const head = slug(`${payload.scope ?? ""} ${payload.title ?? ""}`);
-  return head ? `${head}-${d.slice(0, 8)}` : d.slice(0, 8);
+  const parts = [payload.scope, payload.title].map((v) => redactText(String(v ?? ""))[0].replace(/\[redacted:[^\]]*\]/gi, " "));
+  return `${slug(parts.join(" ")) || "note"}-${d.slice(0, 8)}`;
 }
 
 export function* unstorable(value: unknown, path = ""): Generator<string> {

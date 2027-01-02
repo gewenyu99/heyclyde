@@ -10,7 +10,7 @@ type Reply = { status?: number; body?: unknown } | 'drops'
 /** What each provider answers the three questions with, yes to all of them. */
 function yes(gemini: boolean, body: any): unknown {
   if (gemini) {
-    return { answers: Object.fromEntries(Object.keys(body.questions).map((k) => [k, body.questions[k].type === 'choice' ? { choice: '0' } : { noul: k.startsWith('i') && /\d/.test(k) || k === 'pushback' ? 0.9 : 0.1 }])),
+    return { answers: Object.fromEntries(Object.keys(body.questions).map((k) => [k, body.questions[k].type === 'choice' ? { choice: '1' } : { noul: k.startsWith('i') && /\d/.test(k) || k === 'pushback' ? 0.9 : 0.1 }])),
       usage: { total_input_tokens: 10 } }
   }
   return { answers: body.questions.map((q: any) => q.type === 'choice' ? { name: q.name, type: 'choice', choice: q.choices[1].value }

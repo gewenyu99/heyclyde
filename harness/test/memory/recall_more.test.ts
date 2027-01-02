@@ -822,3 +822,18 @@ test('R29: the docs name recall_more, recall\'s depth and parent_id', () => {
   assert.equal(lines(readme, /never moves weights/), 0)
   assert.ok(lines(api, /parent_id/) >= 1)
 })
+
+test('a neutral next prompt never rewards negative feedback or silence', { skip: SKIP }, async () => {
+  const w = word(), ids = settled(w, 3), s = await on('hybrid')
+  sql(`insert into memory.link (src, dst, type, weight) values ('${ids[0]}', '${ids[1]}', 'relates', 1)`)
+  const r = await recall(s, w)
+  const before = ids.map(conf)
+  const entries = ['wrong', 'irrelevant'].map((verdict, i) => ({ verdict, entry_id: ids[i] }))
+  assert.match((await s.tool('feedback', { retrieval_id: r.id, entries })).text, /^Logged\./)
+  await prompt(`neutral-${w}`, r.id, 'Thanks, carry on.')
+  await learnNow()
+  assert.equal(retrieval(r.id).reaction.pushback, false)
+  assert.ok(conf(ids[0]) < before[0] && conf(ids[1]) < before[1])
+  assert.ok(conf(ids[2]) <= before[2])
+  assert.equal(sql(`select weight from memory.link where src = '${ids[0]}' and dst = '${ids[1]}' and type = 'relates'`)[0].weight, 1)
+})

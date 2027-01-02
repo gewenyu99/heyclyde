@@ -203,7 +203,7 @@ Deno.test('gemini relevance: sends RELEVANT_CRITERIA on each noul question, pres
   })
 })
 
-Deno.test('gemini reaction: keeps PUSHBACK without criteria and maps choice "0".."N-1" / "none" / unknown cleanly', async () => {
+Deno.test('gemini reaction: keeps PUSHBACK without criteria and maps choice "1".."N" / "none" / unknown cleanly', async () => {
   await withEnv({ MEMORY_GEMINI_KEY: undefined, MEMORY_GEMINI_URL: 'https://gemini.test/v1beta' }, async () => {
     const { metered, deps } = fakeDeps('gem-key-3')
     const items = [
@@ -214,7 +214,7 @@ Deno.test('gemini reaction: keeps PUSHBACK without criteria and maps choice "0".
       Response.json({
         answers: {
           pushback: { type: 'noul', noul: 0.91 },
-          cause: { type: 'choice', choice: '1' },
+          cause: { type: 'choice', choice: '2' },
         },
         usage: { total_tokens: 180 },
       }),
@@ -224,13 +224,14 @@ Deno.test('gemini reaction: keeps PUSHBACK without criteria and maps choice "0".
       assert.equal(calls[0].body.questions.pushback.type, 'noul')
       assert.equal(calls[0].body.questions.pushback.criteria, undefined)
       assert.match(calls[0].body.questions.pushback.instructions, /The text is the latest message Wen sent/)
+      assert.doesNotMatch(JSON.stringify(calls[0].body), /entry-a|entry-b/)
       assert.equal(calls[0].body.questions.cause.type, 'choice')
-      assert.deepEqual(Object.keys(calls[0].body.questions.cause.criteria).sort(), ['0', '1', 'none'])
+      assert.deepEqual(Object.keys(calls[0].body.questions.cause.criteria).sort(), ['1', '2', 'none'])
       assert.deepEqual(metered, [{ kind: 'judge_recall', tokens: 180, model: 'gemini-decision-1' }])
     })
 
     // "0" -> first item, "none" -> null, unknown/out-of-range -> null
-    for (const [choice, want] of [['0', 'entry-a'], ['none', null], ['9', null], ['bogus', null]] as const) {
+    for (const [choice, want] of [['1', 'entry-a'], ['0', null], ['none', null], ['9', null], ['bogus', null]] as const) {
       await withMockFetch(() =>
         Response.json({
           answers: {
@@ -270,7 +271,7 @@ Deno.test('openai fallback: when gemini_key is absent, falls back to openai() wi
       return Response.json({
         answers: [
           { type: 'predicate', name: 'pushback', probability: 0.82 },
-          { type: 'choice', name: 'cause', choice: 'entry-a' },
+          { type: 'choice', name: 'cause', choice: '1' },
         ],
         usage: { input_tokens: 77 },
       })
@@ -282,6 +283,7 @@ Deno.test('openai fallback: when gemini_key is absent, falls back to openai() wi
       })
       assert.deepEqual(await reaction('Nope', [{ id: 'entry-a', text: 'item' }], deps), { pushback: true, p: 0.82, cause: 'entry-a' })
       assert.equal(calls.length, 3)
+      assert.doesNotMatch(JSON.stringify(calls[2].body), /entry-a/)
       for (const c of calls) {
         assert.equal(c.url, 'https://openai.test/v1/decisions')
         assert.equal(c.headers.authorization, 'Bearer fake')
@@ -321,4 +323,27 @@ Deno.test('billing/cost.ts and R8 #11 + shadow cache source invariants', async (
   assert.match(adminSrc, /"secret\.delete"/)
   assert.match(hookSrc, /KEY_ID="066d1492-d58e-4c01-8cb1-70c8088a0a74"/)
   assert.ok(!hookSrc.includes('CLOUDSDK_METRICS_REQUEST_ATTRIBUTION'))
+})
+
+Deno.test('screen rejects malformed OpenAI predicates', async () => {
+  await withEnv({ MEMORY_GEMINI_KEY: undefined, MEMORY_OPENAI_URL: 'https://openai.test/v1' }, async () => {
+    const { deps } = fakeDeps('')
+    const [a, b, c] = ['injection', 'malicious', 'sensitive_pii'].map(name => ({ type: 'predicate', name, probability: 0 }))
+    for (const answers of [[{}, {}, {}], [a, a, c], [a, b, { ...c, name: 'other' }], [a, b, { ...c, probability: 2 }]]) {
+      await withMockFetch(() => Response.json({ answers }), async () => {
+        await assert.rejects(() => screen('Clean text', deps), /questions/)
+      })
+    }
+  })
+})
+
+Deno.test('OpenAI refusal is a screening verdict', async () => {
+  await withEnv({ MEMORY_GEMINI_KEY: undefined, MEMORY_OPENAI_URL: 'https://openai.test/v1' }, async () => {
+    const { deps } = fakeDeps('')
+    const answers = ['injection', 'malicious', 'sensitive_pii'].map(name =>
+      name === 'injection' ? { type: 'refusal', name } : { type: 'predicate', name, probability: 0 })
+    await withMockFetch(() => Response.json({ answers }), async () => {
+      assert.match(String(await screen('Example', deps)), /steer the assistants/)
+    })
+  })
 })

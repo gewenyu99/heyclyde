@@ -204,7 +204,10 @@ export async function validate(
     ...(Array.isArray(p.blobs) ? p.blobs : p.blobs === undefined ? [] : [p.blobs])], errs);
 
   e.digest = await digest(raw);
-  e.id = explicitId && !agent ? p.id : makeId(raw, e.digest);
+  if (e.title) e.title = redactText(e.title)[0];
+  if (typeof e.scope === "string") e.scope = redactText(e.scope)[0];
+  e.id = explicitId && !agent ? p.id : makeId({ title: e.title, scope: p.scope == null ? undefined : e.scope }, e.digest);
+  if (typeof e.scope === "string") e.scope = e.scope.replace(/\[redacted:[^\]]*\]/g, "redacted");
   if (!(typeof e.id === "string" && ID_RE.test(e.id))) {
     errs.push("id must be letters, digits, '.', '_' and '-', starting with a letter or digit.");
   }
@@ -502,7 +505,7 @@ export async function classify(db: Sql, e: Row, caller: string) {
     // Redaction markers prove nothing, so a quote that is mostly markers can't verify.
     const bare = squash(e.evidence.replace(/\[redacted:[^\]]*\]/g, ""));
     const verdict = bare.length < MIN_QUOTE ? null : await verifyEvidence(db, e.evidence_event, e.evidence);
-    verified = Boolean(verdict?.ok && (claimed !== "wen" || verdict.event.event === "UserPromptSubmit"));
+    verified = Boolean(verdict?.ok && verdict.event.event === (claimed === "wen" ? "UserPromptSubmit" : "PostToolUse"));
     if (!verified) kind = "observation";
   }
   return { kind, verified, ...START[kind] };

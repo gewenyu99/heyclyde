@@ -182,7 +182,8 @@ test('a mask is listed with its words and undone from the page', { skip: SKIP },
   const [, first] = /data-act="revert" data-id="([^"]+)"/.exec(p.html())!
   assert.equal((await p.act('revert', { id: first }))!.kind, 'ok')
   assert.match(await a.ok('get_entry', { id }), /ropes on every boat \[redacted\]/)
-  assert.equal((await p.act('revert', { id: first }))!.text, 'That is gone. This is what is there now.')
+  assert.equal((await p.act('revert', { id: first }))!.kind, 'ok')
+  assert.match(await a.ok('get_entry', { id }), /ropes on every boat \[redacted\]/)
   assert.equal((await p.press(`Revert what is hidden in ${title}`)).kind, 'ok')
   assert.match(await a.ok('get_entry', { id }), /on every boat at dawn/)
   assert.match(p.text(), /Hidden words Agents read .*None\./)

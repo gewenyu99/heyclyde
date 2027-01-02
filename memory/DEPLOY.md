@@ -349,6 +349,8 @@ python memory/backup/restore.py memory.ndjson.gz.enc --to <address of the memory
 
 The nightly copy leaves embeddings out. The next sync rebuilds them, for about $0.03.
 
+After a restore, recheck agent masks on Storage text files that shrank before backup because rebuilding `entry_agent_blob` from the restored bytes reapplies the 35% limit at the smaller file size and can expose masked text.
+
 With the admin token, `/export` carries every row of every table, for a restore drill by hand into an empty database. That file holds everyone's data, so keep it on your own computer, never on GitHub, and delete it after. A sign-in in progress goes out without its secrets. The project's own access tokens, the Auth users and the Vault secrets aren't restored: a new project has its own. `harness/test/memory/restore.test.ts` runs the whole drill on a local database.
 
 Each step of an export is at most 2,000 rows and about 2 MiB of JSON, or 4 MiB of files (one bigger file goes alone). On a local 1 GB database the slowest took 0.2 seconds.

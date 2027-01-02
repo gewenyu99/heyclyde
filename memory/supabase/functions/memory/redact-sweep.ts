@@ -34,6 +34,8 @@ import {
   joined,
   ledgerSha,
   maskHits,
+  admittedLayers,
+  type FileLayer,
   maskLayers,
   maskText,
   nameSha,
@@ -91,6 +93,17 @@ const BINARY = /^(image|video|audio|font)\/|^application\/(pdf|zip|gzip|x-tar|x-
 /** Whether a Storage file may hold text, by what its row says. Its bytes have the last word. */
 export const maybeText = (f: Row) => (store.isText(f.media_type) || !BINARY.test(f.media_type)) && Number(f.size) <= store.SCAN_MAX;
 
+function fileLayers(db: Sql, alias: "x" | "v") {
+  return db`(select coalesce(jsonb_agg(jsonb_build_object('ids', l.ids, 'spans', l.spans, 'all', l.own, 'by', l.by)
+    order by l.created_at, l.own, l.by), '[]') from (
+      select m.created_at, m.applied_by = 'owner' as own, split_part(m.applied_by, '|', 1) as by,
+        array_agg(distinct m.id order by m.id) as ids, jsonb_agg(distinct s.v order by s.v) as spans
+      from memory.amnestic_mask m cross join lateral jsonb_array_elements_text(m.spans) s(v)
+      where m.owner_id = ${db(alias)}.owner_id and m.entry_id = ${db(alias)}.entry_id
+        and m.reverted_at is null and 'artifacts' = any(m.fields)
+      group by 1, 2, 3) l)`;
+}
+
 /** Makes the masked copies of these live notes' files again from the active masks. Text in Postgres is masked at once. A file in Storage is
  * marked "pending", which keeps it from agents until buildPending has its copy. `hold` keeps files a redact still has to scrub from
  * them too. Says how many files no mask can reach. */
@@ -98,7 +111,7 @@ export async function rebuildFiles(db: Sql, owner: string, ids: string[], hold: 
   const out = { pending: 0, binary: 0 };
   if (!ids.length) return out;
   const files = await db`select x.entry_id, x.name, x.sha256, b.media_type, b.size, b.stored, b.content,
-      memory.active_masks(x.owner_id, x.entry_id, 'artifacts') as layers, v.stored as was, v.masked_sha256 as was_sha
+      ${fileLayers(db, "x")} as layers, v.admitted_masks, v.stored as was, v.original_sha256 as original, v.masked_sha256 as was_sha
     from memory.entry_blob x join memory.blob b on b.owner_id = x.owner_id and b.sha256 = x.sha256
     left join memory.entry_agent_blob v on v.owner_id = x.owner_id and v.entry_id = x.entry_id and v.name = x.name
     where x.owner_id = ${owner}::uuid and x.entry_id = any(${ids}::text[]) order by x.entry_id, x.name`;
@@ -122,14 +135,17 @@ export async function rebuildFiles(db: Sql, owner: string, ids: string[], hold: 
       else out.binary++;
     }
     if (copy?.stored === "pending") out.pending++;
-    if (f.was && f.was !== "db" && f.was_sha) await enqueue(db, owner, f.was_sha);
+    if (f.was && f.was !== "db" && f.was_sha && f.was_sha !== copy?.sha) await enqueue(db, owner, f.was_sha);
     if (!copy) {
       if (f.was) await db`delete from memory.entry_agent_blob where owner_id = ${owner}::uuid and entry_id = ${f.entry_id} and name = ${f.name}`;
       continue;
     }
-    await db`insert into memory.entry_agent_blob (owner_id, entry_id, name, original_sha256, masked_sha256, masked_size, media_type, stored, content)
-      values (${owner}::uuid, ${f.entry_id}, ${f.name}, ${f.sha256}, ${copy.sha}, ${copy.content?.byteLength ?? null}, ${f.media_type}, ${copy.stored}, ${copy.content})
-      on conflict (owner_id, entry_id, name) do update set original_sha256 = excluded.original_sha256, masked_sha256 = excluded.masked_sha256,
+    const active = new Set<string>(f.layers.flatMap((l: FileLayer) => l.all ? [] : l.ids));
+    const admitted = copy.stored === "pending" && f.original === f.sha256
+      ? f.admitted_masks.filter((id: string) => active.has(id)) : [];
+    await db`insert into memory.entry_agent_blob (owner_id, entry_id, name, original_sha256, masked_sha256, masked_size, media_type, stored, content, admitted_masks)
+      values (${owner}::uuid, ${f.entry_id}, ${f.name}, ${f.sha256}, ${copy.sha}, ${copy.content?.byteLength ?? null}, ${f.media_type}, ${copy.stored}, ${copy.content}, ${admitted}::uuid[])
+      on conflict (owner_id, entry_id, name) do update set admitted_masks = excluded.admitted_masks, original_sha256 = excluded.original_sha256, masked_sha256 = excluded.masked_sha256,
         masked_size = excluded.masked_size, media_type = excluded.media_type, stored = excluded.stored, content = excluded.content, updated_at = now()`;
   }
   const orphans = await db`delete from memory.entry_agent_blob v where v.owner_id = ${owner}::uuid and v.entry_id = any(${ids}::text[])
@@ -152,8 +168,8 @@ export async function buildPending(owner: string, until = Date.now() + PASS_MS):
   let made = 0;
   const waiting = await inOwner(owner, async () => {
     const held = await heldFiles(sql, owner);
-    return (await sql`select v.entry_id, v.name, v.original_sha256, v.masked_sha256, b.media_type, b.stored, b.content,
-        memory.active_masks(v.owner_id, v.entry_id, 'artifacts') as layers
+    return (await sql`select v.entry_id, v.name, v.original_sha256, v.admitted_masks, b.media_type, b.stored, b.content,
+        ${fileLayers(sql, "v")} as layers
       from memory.entry_agent_blob v join memory.blob b on b.owner_id = v.owner_id and b.sha256 = v.original_sha256
       where v.owner_id = memory.owner_default() and v.stored = 'pending' order by v.updated_at limit 200`).filter((r) => !held.has(r.original_sha256));
   });
@@ -163,14 +179,17 @@ export async function buildPending(owner: string, until = Date.now() + PASS_MS):
       const bytes = f.stored === "storage" ? store.storageOn() ? await store.get(f.original_sha256, owner) : null : f.content as Uint8Array;
       if (!bytes) continue;
       // What a file in Storage says wasn't known when it was masked, so agents' limit on how much of it they may hide is kept here.
-      const text = textOf(bytes), masked = text === null ? null : maskLayers(text, f.layers, f.stored === "storage");
+      const text = textOf(bytes);
+      const admission = text !== null && f.stored === "storage"
+        ? admittedLayers(text, f.layers, f.admitted_masks) : { layers: f.layers, ids: [] };
+      const masked = text === null ? null : maskLayers(text, admission.layers);
       const same = masked === text;
       const copy = same ? null : new TextEncoder().encode(masked!), sha = copy ? await sha256(copy) : null;
-      const large = Boolean(copy && copy.byteLength > store.INLINE_MAX);
+      const large = Boolean(copy && (copy.byteLength > store.INLINE_MAX || f.stored === "storage"));
       const mine = (db: Sql) =>
         db`select masked_sha256 from memory.entry_agent_blob v where owner_id = memory.owner_default() and entry_id = ${f.entry_id} and name = ${f.name}
           and stored = 'pending' and original_sha256 = ${f.original_sha256}
-          and memory.active_masks(v.owner_id, v.entry_id, 'artifacts') = ${db.json(f.layers)} for update`;
+          and ${fileLayers(db, "v")} = ${db.json(f.layers)} for update`;
       // The row names the copy before it is written, so the drain knows the object is in use.
       const ready = await inOwner(owner, async () => {
         if (sha) await lockFile(sql, owner, sha);
@@ -184,7 +203,7 @@ export async function buildPending(owner: string, until = Date.now() + PASS_MS):
         }
         if (row.masked_sha256 && row.masked_sha256 !== sha) await enqueue(sql, owner, row.masked_sha256);
         if (same) await sql`delete from memory.entry_agent_blob where owner_id = memory.owner_default() and entry_id = ${f.entry_id} and name = ${f.name}`;
-        else await sql`update memory.entry_agent_blob set masked_sha256 = ${sha}, masked_size = ${copy!.byteLength}
+        else await sql`update memory.entry_agent_blob set admitted_masks = ${admission.ids}::uuid[], masked_sha256 = ${sha}, masked_size = ${copy!.byteLength}
             ${large ? sql`` : sql`, stored = 'db', content = ${copy}`}
           where owner_id = memory.owner_default() and entry_id = ${f.entry_id} and name = ${f.name}`;
         return true;
@@ -925,6 +944,32 @@ async function readErased(job: Row): Promise<Fault[]> {
   return faults;
 }
 
+type PreparedMask = { entry: string; name: string; layers: FileLayer[]; ids: string[]; sha: string; size: number };
+
+async function prepareMasks(owner: string, original: string, mediaType: string, text: string, next: string, claims: Map<string, string>) {
+  const files = await inOwner(owner, () => sql`select x.entry_id, x.name, v.admitted_masks,
+    ${fileLayers(sql, "x")} as layers
+    from memory.entry_blob x left join memory.entry_agent_blob v on v.owner_id = x.owner_id
+      and v.entry_id = x.entry_id and v.name = x.name and v.original_sha256 = x.sha256
+    where x.owner_id = memory.owner_default() and x.sha256 = ${original}`);
+  const copies: PreparedMask[] = [];
+  for (const f of files) {
+    if (!f.layers.length) continue;
+    const admission = admittedLayers(text, f.layers, f.admitted_masks ?? []);
+    const masked = maskLayers(next, admission.layers);
+    if (masked === next) continue;
+    const bytes = new TextEncoder().encode(masked), sha = await sha256(bytes);
+    if (!claims.has(sha)) {
+      const claim = await announce(owner, sha);
+      if (!claim) throw new LostFile();
+      claims.set(sha, claim);
+      await store.put(sha, mediaType, bytes, owner);
+    }
+    copies.push({ entry: f.entry_id, name: f.name, layers: f.layers, ids: admission.ids, sha, size: bytes.byteLength });
+  }
+  return copies;
+}
+
 /** Scrubs the files a job left for after the confirm, one at a time. One that Storage won't give keeps waiting, hidden, and stops no other. */
 async function scrubFiles(job: Row, until: number): Promise<{ done: boolean; faults: Fault[] }> {
   const owner: string = job.owner_id, ids: string[] = job.target_ids_temp ?? [], entry = job.mode === "entry", faults: Fault[] = [];
@@ -950,7 +995,7 @@ async function scrubFiles(job: Row, until: number): Promise<{ done: boolean; fau
     let file: Parameters<typeof swapFile>[3] | null = null, claim: string | null = null;
     if (next !== null && next !== text) {
       const out = new TextEncoder().encode(next);
-      file = { sha: await sha256(out), bytes: out, stored: out.byteLength > store.INLINE_MAX && row.stored === "storage" ? "storage" : "db" };
+      file = { sha: await sha256(out), bytes: out, stored: row.stored === "storage" && (!entry || out.byteLength > store.INLINE_MAX) ? "storage" : "db" };
       if (file.stored === "storage") {
         claim = await announce(owner, file.sha);
         if (!claim) {
@@ -967,6 +1012,19 @@ async function scrubFiles(job: Row, until: number): Promise<{ done: boolean; fau
         }
       }
     }
+    const claims = new Map<string, string>();
+    let copies: PreparedMask[] = [];
+    if (!entry && file?.stored === "storage" && text !== null && next !== null) {
+      try {
+        copies = await prepareMasks(owner, sha, row.media_type, text, next, claims);
+      } catch (e) {
+        if (claim) await abandon(owner, file.sha, claim);
+        for (const [digest, token] of claims) await abandon(owner, digest, token);
+        if (!(e instanceof LostFile)) faults.push({ sha256: sha, fault: "storage" });
+        done = false;
+        continue;
+      }
+    }
     const left = (job.candidate_blob_shas_temp as string[]).filter((s) => s !== sha);
     const lost = await inOwner(owner, async () => {
       if (file && claim) await settled(sql, file.sha, claim);
@@ -976,8 +1034,18 @@ async function scrubFiles(job: Row, until: number): Promise<{ done: boolean; fau
       if (!changed.length) throw new LostLease();
       const holding = await sql`select distinct entry_id from memory.entry_blob where owner_id = memory.owner_default() and sha256 = ${file?.sha ?? sha}`;
       await rebuildFiles(sql, owner, [...new Set([...ids, ...holding.map((h) => String(h.entry_id))])], await heldFiles(sql, owner));
+      for (const [digest, token] of claims) await settled(sql, digest, token);
+      for (const copy of copies) {
+        const updated = await sql`update memory.entry_agent_blob v set stored = 'storage', content = null,
+          admitted_masks = ${copy.ids}::uuid[], masked_sha256 = ${copy.sha}, masked_size = ${copy.size}, updated_at = now()
+          where owner_id = memory.owner_default() and entry_id = ${copy.entry} and name = ${copy.name}
+            and original_sha256 = ${file!.sha} and ${fileLayers(sql, "v")} = ${sql.json(copy.layers)}
+          returning 1`;
+        if (!updated.length) throw new LostFile();
+      }
       return false;
     }).catch(async (e) => {
+      for (const [digest, token] of claims) await abandon(owner, digest, token);
       if (file && claim) await abandon(owner, file.sha, claim);
       if (e instanceof LostFile) return true;
       throw e;

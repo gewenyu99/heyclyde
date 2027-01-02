@@ -66,7 +66,7 @@ function answer(path: string, body: any, gemini: boolean, fixedTokens?: number, 
       const answers: Record<string, unknown> = {}
       for (const [name, q] of Object.entries(body.questions as Record<string, { type: string; criteria?: Record<string, string> }>)) {
         if (q.type === 'choice') {
-          answers[name] = { type: 'choice', choice: pushback && q.criteria && '0' in q.criteria ? '0' : 'none' }
+          answers[name] = { type: 'choice', choice: pushback && q.criteria && '1' in q.criteria ? '1' : 'none' }
         } else {
           const yes = (/^i\d+$/.test(name) && !irrelevant.has(name.slice(1))) || (refuse && name === 'injection') || (pushback && name === 'pushback')
           answers[name] = { type: 'noul', noul: yes ? 0.9 : 0.01, confidence: 0.9 }

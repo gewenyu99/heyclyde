@@ -9,14 +9,15 @@
  * 7. TOCTOU concurrent edit / revival skip under FOR UPDATE lock
  * 8. Multi-hop supersedes chain resolution + transitive blame across cold & live entries + resurrection prevention
  */
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import {
+  rawColdRecords,
   archivedAlready,
   archiveReason,
   ArchiveUnreadable,
   batchIndex,
   blameEntry,
-  COLD_ARCHIVE_MEDIA_TYPE,
   type ColdBlobBackend,
   type ColdRecord,
   getColdEntry,
@@ -42,7 +43,7 @@ function mockBackend(corruptGet = false): { backend: ColdBlobBackend; stored: Ma
         stored.set(`${owner}/${sha}`, bytes)
       },
       getBlob: async (sha, owner) => {
-        if (corruptGet) return new Uint8Array([1, 2])
+        if (corruptGet) return new Uint8Array(stored.get(`${owner}/${sha}`)!.length)
         return stored.get(`${owner}/${sha}`) ?? null
       },
     },
@@ -169,7 +170,7 @@ Deno.test('2 & 5. Lossless private/confidential storage, read-time redaction, an
   const fakeDb: any = (strings: TemplateStringsArray) => {
     const q = strings.join(' ')
     if (q.includes('from memory.blob')) {
-      return Promise.resolve([{ owner_id: 'owner-1', sha256: 'a'.repeat(64), stored: 'db', content: bytes }])
+      return Promise.resolve([{ owner_id: 'owner-1', sha256: createHash('sha256').update(bytes).digest('hex'), stored: 'db', content: bytes }])
     }
     // Nothing is masked, forgotten or redacted here (masks.ts). A database that doesn't answer this fails the read.
     if (q.includes('memory.amnestic_mask')) return Promise.resolve([{ forgotten: [], erased: [], masks: [], overlay: [] }])
@@ -196,7 +197,7 @@ Deno.test('2 & 5. Lossless private/confidential storage, read-time redaction, an
   const privHead = makeColdRecord({ id: 'priv-head', title: 'Public head', context: 'general', transferability: 'general' })
   const bytes2 = new TextEncoder().encode(mergeNdjson(null, [privSup, privHead]))
   const fakeDb2: any = (strings: TemplateStringsArray) =>
-    Promise.resolve(strings.join(' ').includes('from memory.blob') ? [{ owner_id: 'owner-1', sha256: 'b'.repeat(64), stored: 'db', content: bytes2 }]
+    Promise.resolve(strings.join(' ').includes('from memory.blob') ? [{ owner_id: 'owner-1', sha256: createHash('sha256').update(bytes2).digest('hex'), stored: 'db', content: bytes2 }]
       : strings.join(' ').includes('memory.amnestic_mask') ? [{ forgotten: [], erased: [], masks: [], overlay: [] }] : [])
   const blameOut = await blameEntry(fakeDb2, 'priv-head', null)
   assert.ok(blameOut.includes('priv-old: Private supplier contract'))
@@ -229,7 +230,7 @@ Deno.test('4, 8, 9, 10, 12. archiveReason protects <24h, blobs, quests, qrel, un
   assert.equal(archiveReason({ authority: 'draft', scope: 'global', confidence: 0.4, miss_streak: 5, active_links: 1, created_at: old }, now), null)
 })
 
-Deno.test('6 & 7. Storage verification failure aborts before DB transaction, and TOCTOU concurrent revival/edit skips delete', async () => {
+Deno.test('equal-length corruption aborts before the archive transaction', async () => {
   const old = '2026-10-01T00:00:00Z'
   const candidate = {
     id: 'cand-1',
@@ -265,7 +266,10 @@ Deno.test('6 & 7. Storage verification failure aborts before DB transaction, and
   const { backend: badBackend } = mockBackend(true)
   await assert.rejects(() => sweepOwnerColdArchive('owner-1', dbCorrupt, badBackend), /verification failed/)
   assert.equal(txRan, false, 'Postgres transaction must never run when Storage verification fails')
+})
 
+Deno.test('a changed candidate prevents cataloging a mixed snapshot', async () => {
+  const candidate = { id: 'cand-1', title: 'Original title', body: 'Original body', authority: 'draft', confidence: 0.1, created_at: '2026-10-01' }
   // Case B: Concurrent revival (confidence bumped to 0.60 before FOR UPDATE lock) skips deleting cand-1!
   const deletedBatches: string[][] = []
   let blobMediaType = ''
@@ -304,10 +308,10 @@ Deno.test('6 & 7. Storage verification failure aborts before DB transaction, and
   )
   const { backend: okBackend, stored } = mockBackend(false)
   const res = await sweepOwnerColdArchive('owner-1', dbToctou, okBackend)
-  assert.equal(blobMediaType, COLD_ARCHIVE_MEDIA_TYPE)
+  assert.equal(blobMediaType, '')
   assert.equal(stored.size, 1)
-  assert.equal(res.archived, 1)
-  assert.deepEqual(deletedBatches, [['cand-2']], 'Concurrently revived cand-1 must NOT be deleted!')
+  assert.equal(res.archived, 0)
+  assert.deepEqual(deletedBatches, [], 'Concurrently revived cand-1 must NOT be deleted!')
 })
 
 Deno.test('9. Multi-hop supersedes chain resolves head and bridges transitive blame', () => {
@@ -385,4 +389,33 @@ Deno.test('archivedAlready never waits for Storage, and asks for each unread bat
   assert.equal(new Set(asked).size, 25)
   for (let i = 0; i < 2; i++) await assert.rejects(() => archivedAlready(db, 'x', backend), ArchiveUnreadable)
   assert.equal(asked.length, 25)
+})
+
+Deno.test('cold reads report malformed or missing batches', async () => {
+  const { backend, stored } = mockBackend()
+  const bytes = new TextEncoder().encode('{"id":"valid"}\n{bad}\n')
+  const sha = createHash('sha256').update(bytes).digest('hex')
+  const db = async () => [{ owner_id: 'broken', sha256: sha, stored: 'storage' }]
+  await assert.rejects(() => rawColdRecords(db as any, backend), ArchiveUnreadable)
+  stored.set('broken/' + sha, new Uint8Array(bytes.length))
+  await assert.rejects(() => rawColdRecords(db as any, backend), ArchiveUnreadable)
+  stored.set('broken/' + sha, bytes)
+  await assert.rejects(() => rawColdRecords(db as any, backend), ArchiveUnreadable)
+})
+
+Deno.test('cold lookup accepts 200 characters and rejects 201', async () => {
+  let reads = 0
+  const db = async () => { reads++; return [] }
+  await getColdEntry(db as any, 'a'.repeat(201))
+  assert.equal(reads, 0)
+  await getColdEntry(db as any, 'a'.repeat(200))
+  assert.ok(reads > 0)
+})
+
+Deno.test('a verified empty archive restored during erasure is readable', async () => {
+  const content = new Uint8Array(), sha256 = createHash('sha256').update(content).digest('hex')
+  const batch = { content, sha256, size: 0, stored: 'db', created_at: new Date() }
+  assert.deepEqual(await readBatch('empty', batch), { batch, records: [] })
+  assert.deepEqual(await rawColdRecords((async () => [batch]) as any), [])
+  assert.equal('fault' in await readBatch('empty', { ...batch, sha256: '0'.repeat(64) }), true)
 })

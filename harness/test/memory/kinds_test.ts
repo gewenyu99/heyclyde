@@ -71,3 +71,18 @@ Deno.test('get_entry shows kind and confidence on its own line, after the patter
   assert.equal(text[2], 'kind plan · confidence 0.50')
   assert.equal(renderEntry(row({ verified: false }), []).split('\n')[2], 'kind wen · confidence 0.70 · unverified')
 })
+
+Deno.test('generated names exclude secrets in title and scope', async () => {
+  const { validate, makeId } = await import('../../../memory/supabase/functions/memory/write.ts')
+  const e = await validate({ pattern: 'decisions', title: 'Demo token=orchardbanana', scope: 'repo:ghp_' + 'z'.repeat(26),
+    body: 'x'.repeat(501), evidence_kind: 'summary', evidence: 'Dry run' }, 'agent')
+  assert.doesNotMatch([e.id, e.title, e.scope, e.blobs[0].name].join(' '), /orchardbanana|zzzz/)
+  assert.doesNotMatch(e.id, /redacted/)
+  assert.equal(makeId({ title: '[redacted:secret]' }, '123456789'), 'note-12345678')
+})
+
+Deno.test('a prompt cannot verify a fact', async () => {
+  const { classify } = await import('../../../memory/supabase/functions/memory/write.ts')
+  const db = async () => [{ event: 'UserPromptSubmit', payload: { prompt: DIG } }]
+  assert.equal((await classify(db as any, { kind: 'fact', evidence: DIG, evidence_event: '1' }, 'agent')).kind, 'observation')
+})

@@ -49,6 +49,18 @@ export function maskHits(text: string, spans: readonly string[], hidden: readonl
   return joined(clear(found, hidden));
 }
 
+export function survivingMasks(spans: string[], words: string[], texts: string[], unread: boolean, transform: (span: string) => string[]): string[] {
+  const next = new Set<string>();
+  for (const span of spans) {
+    for (const candidate of [span, ...transform(span)]) {
+      const inRead = texts.some((text) => text.includes(candidate) ||
+        (text.endsWith("…") && maskHits(text.slice(-candidate.length), [candidate]).length > 0));
+      if (inRead || (unread && !words.some((word) => candidate.includes(word)))) next.add(candidate);
+    }
+  }
+  return [...next];
+}
+
 export const joined = (found: readonly Range[]): Range[] => {
   const out: Range[] = [];
   for (const [from, to] of [...found].sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
@@ -86,7 +98,7 @@ export const maskText = (text: string, spans: readonly string[]): string => put(
 /** The most of one field, or of one file, that agents' masks may take it to. */
 export const MAX_COVERED = 0.35;
 /** What one call masked. `all` is the owner's, `by` the sign-in it came from. memory.active_masks gives a note's, oldest first. */
-export type Layer = { spans: string[]; all: boolean; by?: string };
+export type Layer = { spans: string[]; all: boolean; by?: string; admitted?: boolean };
 const size = (hits: readonly Range[]) => hits.reduce((n, [from, to]) => n + to - from, 0);
 
 /** What these masks hide, oldest first. An agent's mask only takes what the ones before it left to see: matched against the raw text, a
@@ -95,7 +107,7 @@ const size = (hits: readonly Range[]) => hits.reduce((n, [from, to]) => n + to -
  *
  * `part` is how much the last layer takes: of what its sign-in could read, the share it hides now and hid before. What anyone else hid counts
  * for nothing in it, since a limit that moved with the length of a hidden word would give that length away. */
-function hiddenBy(text: string, layers: readonly Layer[], capped = false): { hits: Range[]; part: number } {
+function hiddenBy(text: string, layers: readonly Layer[], capped = false, accepted?: Set<Layer>): { hits: Range[]; part: number } {
   let hits: Range[] = [], part = 0;
   const hid = new Map<string, number>();
   for (const l of layers) {
@@ -104,12 +116,25 @@ function hiddenBy(text: string, layers: readonly Layer[], capped = false): { hit
     if (!more.length) continue;
     const next = joined([...hits, ...more]), by = l.all ? "owner" : `agent:${l.by ?? ""}`, before = hid.get(by) ?? 0, mine = before + size(next) - size(hits);
     part = mine / (text.length - size(hits) + before);
-    if (capped && !l.all && part > MAX_COVERED) continue;
+    if (capped && !l.admitted && !l.all && part > MAX_COVERED) continue;
+    accepted?.add(l);
     hits = next;
     hid.set(by, mine);
   }
   return { hits, part };
 }
+export type FileLayer = Layer & { ids: string[] };
+
+export function admittedLayers(text: string, layers: FileLayer[], previous: string[]) {
+  const known = new Set(previous);
+  const agents = layers.filter((l) => !l.all).map((l) => ({ ...l, admitted: l.ids.every((id) => known.has(id)) }));
+  const accepted = new Set<Layer>();
+  hiddenBy(text, agents, true, accepted);
+  const ids = agents.filter((l) => accepted.has(l) || l.admitted).flatMap((l) => l.ids);
+  const active = new Set(ids);
+  return { ids, layers: layers.filter((l) => l.all || l.ids.every((id) => active.has(id))) };
+}
+
 export const maskLayers = (text: string, layers: readonly Layer[], capped = false): string => put(text, hiddenBy(text, layers, capped).hits);
 const layersOr = <T>(v: T, layers: readonly Layer[]): T => typeof v === "string" && layers.length ? maskLayers(v, layers) as T : v;
 

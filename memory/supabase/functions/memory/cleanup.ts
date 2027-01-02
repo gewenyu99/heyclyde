@@ -33,6 +33,7 @@ import {
   lockNotes,
   lockRows,
   maskHits,
+  survivingMasks,
   maskLayers,
   maskText,
   MAX_COVERED,
@@ -650,12 +651,17 @@ const ownMask = (owner: string, b: Row) =>
 
 const revert = (owner: string, id: string) =>
   asTenant(owner, async () => {
-    const [found] = await sql`select entry_id from memory.amnestic_mask where owner_id = memory.owner_default() and id = ${id} and reverted_at is null`;
-    if (!found) throw new Problem(404, "No such mask, or it was undone already.");
+    const [found] = await sql`select entry_id, reverted_at from memory.amnestic_mask where owner_id = memory.owner_default() and id = ${id}`;
+    if (!found) throw new Problem(404, "No such mask.");
+    if (found.reverted_at) return { reverted: id };
     await sql`select 1 from memory.entry where owner_id = memory.owner_default() and id = ${found.entry_id} for update`;
     await lockNotes(sql, [found.entry_id]);
     if (await busy(sql, [found.entry_id])) throw new Refused(BUSY);
-    await sql`update memory.amnestic_mask set reverted_at = now(), reverted_by = 'owner' where id = ${id} and owner_id = memory.owner_default()`;
+    await sql`update memory.amnestic_mask m set reverted_at = now(), reverted_by = 'owner'
+      from memory.amnestic_mask target where target.owner_id = memory.owner_default() and target.id = ${id}
+        and m.owner_id = target.owner_id and m.entry_id = target.entry_id and m.created_at = target.created_at
+        and m.applied_by = target.applied_by and m.fields = target.fields
+        and m.reason_code is not distinct from target.reason_code and m.reverted_at is null`;
     await remask(owner, [found.entry_id]);
     await audit("amnestics_revert", `mask:${id}`, {});
     return { reverted: id };
@@ -980,7 +986,7 @@ async function confirm(owner: string, id: string, expected: unknown): Promise<Ro
       await lockNotes(sql, ids);
       if (await busy(sql, ids, id)) throw new Refused(BUSY);
       if (a.kind === "forget") return await forgetNow(owner, r, c);
-      return a.mode === "entry" ? await eraseNow(owner, r, c, cold, plan!, expected) : await scrubNow(owner, r, c, cold, key ? key.split(",") : [], a.spans, a.fields, expected);
+      return a.mode === "entry" ? await eraseNow(owner, r, c, cold, plan!, expected) : await scrubNow(owner, r, c, cold, key ? key.split(",") : [], a.spans, a.fields, expected, files);
     });
   } catch (e) {
     if ((e as { code?: string }).code === "23505") throw new Refused(BUSY);
@@ -1023,8 +1029,10 @@ async function scrubNames(owner: string, ids: string[], nameOf: NameOf) {
     for (let i = 2; taken.has(`${f.kind}:${f.holder}:${name}`); i++) name = base.replace(/(\.[A-Za-z0-9]{1,8})?$/, `-${i}$1`);
     taken.add(`${f.kind}:${f.holder}:${name}`);
     was.push(nameSha(f.kind as "entry" | "quest", f.holder, f.name));
-    if (f.kind === "entry") await sql`update memory.entry_blob set name = ${name} where owner_id = memory.owner_default() and entry_id = ${f.holder} and name = ${f.name}`;
-    else await sql`update memory.quest_blob set name = ${name} where owner_id = memory.owner_default() and quest_id = ${f.holder}::bigint and name = ${f.name}`;
+    if (f.kind === "entry") {
+      await sql`update memory.entry_blob set name = ${name} where owner_id = memory.owner_default() and entry_id = ${f.holder} and name = ${f.name}`;
+      await sql`update memory.entry_agent_blob set name = ${name} where owner_id = memory.owner_default() and entry_id = ${f.holder} and name = ${f.name}`;
+    } else await sql`update memory.quest_blob set name = ${name} where owner_id = memory.owner_default() and quest_id = ${f.holder}::bigint and name = ${f.name}`;
   }
   await mark(sql, owner, was);
 }
@@ -1101,26 +1109,48 @@ async function eraseNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], pla
 /** What is left of a mask's string once the redacted words are out of it: the pieces around them, and nothing where the string is itself part
  * of a redacted word or runs into one. */
 export function residue(span: string, words: string[]): string[] {
-  if (words.some((w) => w.includes(span))) return [];
+  return maskPieces(span, words, false);
+}
+
+function maskPieces(span: string, words: string[], anchorShort: boolean): string[] {
+  const contained = words.some((w) => w.includes(span));
+  if (!anchorShort && contained) return [];
   let from = 0, to = span.length;
   for (const w of words) {
     // A few letters in common are chance, and cutting them off would show agents the end of a masked word.
-    const least = CJK.test(w) ? 2 : 4;
+    if (anchorShort && span.includes(w)) continue;
+    const least = anchorShort ? 1 : CJK.test(w) ? 2 : 4;
     for (let k = Math.min(w.length, span.length) - 1; k >= least; k--) if (span.startsWith(w.slice(-k))) { from = Math.max(from, k); break; }
     for (let k = Math.min(w.length, span.length) - 1; k >= least; k--) if (span.endsWith(w.slice(0, k))) { to = Math.min(to, span.length - k); break; }
   }
-  const inner = from < to ? span.slice(from, to) : "", out: string[] = [];
-  let at = 0;
-  for (const [a, b] of [...maskHits(inner, words), [inner.length, inner.length] as [number, number]]) {
-    out.push(inner.slice(at, a).trim());
-    at = b;
+  const out = new Set<string>();
+  function collect(start: number, end: number) {
+    const inner = span.slice(start, end);
+    let at = 0;
+    for (const [a, b] of [...maskHits(inner, words), [inner.length, inner.length] as [number, number]]) {
+      const raw = inner.slice(at, a), trimmed = raw.trim();
+      const short = [...trimmed].length < (CJK.test(trimmed) ? 2 : 4);
+      const left = at === 0 && start > 0, right = a === inner.length && end < span.length;
+      if (anchorShort && trimmed && (short || left || right || at > 0 || a < inner.length)) {
+        const prefix = at > 0 || left ? REPLACEMENT : "";
+        const suffix = a < inner.length || right ? REPLACEMENT : "";
+        out.add((prefix + raw + suffix).trim());
+      } else if (!short) out.add(trimmed);
+      at = b;
+    }
   }
-  return out.filter((s) => [...s].length >= (CJK.test(s) ? 2 : 4));
+  if (anchorShort) {
+    if (!contained) collect(0, span.length);
+    if (from) collect(from, span.length);
+    if (to < span.length) collect(0, to);
+    if (from && to < span.length && from < to) collect(from, to);
+  } else collect(from, to);
+  return [...out];
 }
 
 /** mode spans, the part agents see at once: the words go from live rows, text files in Postgres, masks and what cold notes read as. The sweep
  * does Storage files, cold batches and logs. */
-async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], batches: string[], spans: string[], fields: MaskField[], hash: string): Promise<Row> {
+async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], batches: string[], spans: string[], fields: MaskField[], hash: string, known: Files): Promise<Row> {
   const ids = chainOf(c), touched = new Set(ids);
   const scrubEntry = (row: Row, on: readonly string[]) => {
     const out: Row = {};
@@ -1203,11 +1233,57 @@ async function scrubNow(owner: string, r: Row, c: Chain, cold: ColdRecord[], bat
   }
 
   // The masks on these notes quote what they hide, undone ones too.
-  for (const m of await sql`select id, spans, reverted_at from memory.amnestic_mask where owner_id = memory.owner_default() and entry_id = any(${[...touched]}::text[])`) {
-    const next = [...new Set((m.spans as string[]).flatMap((s) => residue(s, spans)))];
+  const masks = await sql`select id, entry_id, spans, reverted_at from memory.amnestic_mask where owner_id = memory.owner_default() and entry_id = any(${[...touched]}::text[])`;
+  const texts: string[] = [];
+  let unread = false;
+  if (masks.some((m) => !m.reverted_at)) {
+    const collect = (row: Row) => {
+      for (const key of TEXT_FIELDS) if (typeof row[key] === "string") texts.push(row[key]);
+    };
+    const related = [...new Set([...touched, ...memberIds])];
+    for (const row of await sql`select title, body, evidence, project_slug from memory.entry
+      where owner_id = memory.owner_default() and id = any(${related}::text[])`) collect(row);
+    for (const rec of cold) if (touched.has(rec.id) || (rec.project && touched.has(rec.project))) collect({ ...rec, ...scrubEntry(rec, on(rec)) });
+    const attachments = await filesOf(related);
+    const need: string[] = [], inline: string[] = [];
+    let left = MAX_TEXT;
+    for (const file of attachments) {
+      texts.push(file.name);
+      if (file.stored === "storage" && !maybeText(file)) continue;
+      left -= Number(file.size);
+      if (left < 0) unread = true;
+      else if (file.stored === "db") inline.push(file.sha256);
+      else if (!known.has(file.sha256)) need.push(file.sha256);
+      else {
+        const text = known.get(file.sha256);
+        if (text == null) unread = true;
+        else texts.push(held.includes(file.sha256) ? maskText(text, spans) : text);
+      }
+    }
+    if (need.length) throw new NeedFiles([...new Set(need)]);
+    if (inline.length) {
+      for (const file of await sql`select content from memory.blob where owner_id = memory.owner_default() and sha256 = any(${inline}::text[])`) {
+        texts.push(textOf(file.content) ?? "");
+      }
+    }
+  }
+  for (const m of masks) {
+    if (m.reverted_at && !m.spans.some((s: string) =>
+      spans.some((word) => s.includes(word) || word.includes(s)) || JSON.stringify(residue(s, spans)) !== JSON.stringify([s])
+    )) continue;
+    const next = m.reverted_at ? [] : survivingMasks(m.spans, spans, texts, unread, (s) => maskPieces(s, spans, true));
     if (JSON.stringify(next) === JSON.stringify(m.spans)) continue;
-    if (!next.length || m.reverted_at) await sql`delete from memory.amnestic_mask where id = ${m.id} and owner_id = memory.owner_default()`;
-    else await sql`update memory.amnestic_mask set spans = ${sql.json(next.slice(0, MAX_SPANS))} where id = ${m.id} and owner_id = memory.owner_default()`;
+    if (!next.length) await sql`delete from memory.amnestic_mask where id = ${m.id} and owner_id = memory.owner_default()`;
+    else {
+      await sql`update memory.amnestic_mask set spans = ${sql.json(next.slice(0, MAX_SPANS))} where id = ${m.id} and owner_id = memory.owner_default()`;
+      for (let i = MAX_SPANS; i < next.length; i += MAX_SPANS) {
+        const [chunk] = await sql`insert into memory.amnestic_mask (entry_id, fields, spans, applied_by, reason_code, created_at)
+          select entry_id, fields, ${sql.json(next.slice(i, i + MAX_SPANS))}, applied_by, reason_code, created_at
+          from memory.amnestic_mask where owner_id = memory.owner_default() and id = ${m.id} returning id`;
+        await sql`update memory.entry_agent_blob set admitted_masks = array_append(admitted_masks, ${chunk.id}::uuid)
+          where owner_id = memory.owner_default() and entry_id = ${m.entry_id} and ${m.id}::uuid = any(admitted_masks)`;
+      }
+    }
   }
 
   // What is left of them has been gone over, which tells them from an old backup's (RestoreGuard).

@@ -40,7 +40,7 @@ const COLD_READS = 10, COLD_CACHE_BYTES = 16 * 1024 * 1024;
 // The Supabase runtime's global for work that outlives the response.
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
 
-const ENTRY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+const ENTRY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/;
 
 export type ArchiveReason = "superseded" | "dormant" | "stale_run" | "miss_streak_orphan";
 
@@ -88,6 +88,7 @@ export type ColdRecord = {
   readers_group?: string | null;
   confidence: number;
   miss_streak: number;
+  revision?: string;
   payload_sha256: string | null;
   created_at: string;
   archived_at: string;
@@ -278,6 +279,7 @@ function toLosslessColdRecord(
     readers: r.readers ? String(r.readers) : null,
     confidence: Number(r.confidence ?? 0),
     miss_streak: Number(r.miss_streak ?? 0),
+    revision: r.revision,
     payload_sha256: r.payload_sha256 ? String(r.payload_sha256) : null,
     created_at: toIso(r.created_at),
     archived_at: nowIso,
@@ -312,6 +314,33 @@ const batchRows = (db: Sql, owner: string | null = null) => db`b.owner_id = ${ow
 
 /** A batch of the archive is listed and can't be read now, so nobody knows which notes are in it. Trying again later can work. */
 export class ArchiveUnreadable extends Refused {}
+
+function incomplete() {
+  return new ArchiveUnreadable("The archive is incomplete because a batch could not be read or verified. Try again later.");
+}
+
+function strictRecords(bytes: Uint8Array): ColdRecord[] {
+  if (!bytes.length) return [];
+  const lines = new TextDecoder("utf-8", { fatal: true }).decode(bytes).split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  if (!lines.length) throw incomplete();
+  const ids = new Set<string>();
+  return lines.map((line) => {
+    const record = JSON.parse(line);
+    if (typeof record?.id !== "string" || !record.id || ids.has(record.id)) throw incomplete();
+    ids.add(record.id);
+    return record;
+  });
+}
+
+async function checkedRecords(bytes: Uint8Array | null, digest: string): Promise<ColdRecord[]> {
+  try {
+    if (bytes && await sha256(bytes) === digest) return strictRecords(bytes);
+  } catch {
+    throw incomplete();
+  }
+  throw incomplete();
+}
 
 /** The ids in each batch, by `owner:sha256`, at most `max` ids in all. Over that, other owners' batches go, oldest first. The
  * owner whose batch came last keeps every one of theirs, whatever the count: a write needs all of its owner's batches at once, so
@@ -358,16 +387,13 @@ const idsOf = (records: ColdRecord[]) => records.map((r) => String(r.id));
 
 /** A batch from Storage, or null when there is no such file or it isn't the one that was put there. Its name is the hash of its
  * bytes: a file that came cut short or changed would hide the notes it lost, and they'd look as if they were never archived. */
-async function fetchBatch(b: Wanted, backend: ColdBlobBackend): Promise<ColdRecord[] | null> {
+async function fetchBatch(b: Wanted, backend: ColdBlobBackend): Promise<ColdRecord[]> {
   // The strict reader (readBatch) held it to the same hash.
   const kept = coldCache.get(b.key) ?? strictCache.get(b.key);
   if (kept) return kept.records;
-  const bytes = backend.storageOn() ? await backend.getBlob(b.sha, b.owner) : null;
-  if (!bytes || await sha256(bytes) !== b.sha) {
-    console.error(`Cold archive batch ${b.sha}: ${bytes ? `the ${bytes.byteLength} bytes Storage gave don't match its hash` : "no such file"}.`);
-    return null;
-  }
-  const records = parseNdjson(new TextDecoder().decode(bytes));
+  const bytes = backend.storageOn() ? await backend.getBlob(b.sha, b.owner).catch(() => null) : null;
+  if (!bytes) throw incomplete();
+  const records = await checkedRecords(bytes, b.sha);
   keepBatch(b.key, records, bytes.byteLength);
   return records;
 }
@@ -382,7 +408,6 @@ async function fetchAll(batches: Wanted[], backend: ColdBlobBackend): Promise<vo
     const read = new Promise<void>((resolve) => queue.push(async () => {
       try {
         const records = await fetchBatch(b, backend);
-        if (!records) throw new Error("missing or damaged");
         batchIds.keep(b.key, idsOf(records));
         failed.delete(b.key);
       } catch (e) {
@@ -440,7 +465,7 @@ export async function archivedAlready(db: Sql, id: string, backend: ColdBlobBack
     const contents = await db`select sha256, content from memory.blob
       where owner_id = memory.owner_default() and sha256 = any(${inline.map((b) => b.sha)}::text[])`;
     for (const r of contents) {
-      if (r.content instanceof Uint8Array) batchIds.keep(inline.find((b) => b.sha === r.sha256)!.key, idsOf(parseNdjson(new TextDecoder().decode(r.content))));
+      if (r.content instanceof Uint8Array) batchIds.keep(inline.find((b) => b.sha === r.sha256)!.key, idsOf(await checkedRecords(r.content, String(r.sha256))));
     }
   }
   const lost = batches.filter((b) => !batchIds.has(b.key));
@@ -516,25 +541,23 @@ export async function rawColdRecords(db: Sql, backend: ColdBlobBackend = default
     else if (b.stored === "storage") missing.push(i);
     else inline.push(i);
   });
-  const read = (i: number, bytes: Uint8Array) => {
-    batches[i] = parseNdjson(new TextDecoder().decode(bytes));
-    keepBatch(`${blobs[i].owner_id}:${blobs[i].sha256}`, batches[i], bytes.byteLength);
-  };
   if (inline.length) {
     const rows = await db`select sha256, content from memory.blob
       where owner_id = memory.owner_default() and sha256 = any(${inline.map((i) => String(blobs[i].sha256))}::text[])`;
     const bySha = new Map(rows.map((r) => [String(r.sha256), r.content]));
     for (const i of inline) {
       const content = bySha.get(String(blobs[i].sha256));
-      if (content instanceof Uint8Array) read(i, content);
+      if (!(content instanceof Uint8Array)) throw incomplete();
+      batches[i] = await checkedRecords(content, String(blobs[i].sha256));
+      keepBatch(`${blobs[i].owner_id}:${blobs[i].sha256}`, batches[i], content.byteLength);
     }
   }
-  if (missing.length && backend.storageOn()) {
+  if (missing.length) {
     const queue = [...missing];
     await Promise.all(Array.from({ length: Math.min(COLD_READS, queue.length) }, async () => {
       for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
         const owner = String(blobs[i].owner_id), sha = String(blobs[i].sha256);
-        batches[i] = await fetchBatch({ key: `${owner}:${sha}`, owner, sha }, backend) ?? [];
+        batches[i] = await fetchBatch({ key: `${owner}:${sha}`, owner, sha }, backend);
       }
     }));
   }
@@ -560,7 +583,7 @@ export async function sweepOwnerColdArchive(
 
   // Phase 1: Snapshot candidates inside a fast read transaction, then release the DB connection before Storage I/O.
   const snap = await runPhase(async (rdb) => {
-    const candidates = await rdb`select e.*,
+    const candidates = await rdb`select e.*, e.xmin::text as revision,
         false as has_blobs, false as in_qrel, false as in_quest, false as in_unlearned,
         sup.src as superseded_by,
         exists (select 1 from memory.link ls where ls.owner_id = e.owner_id and ls.src = e.id and ls.type = 'supersedes') as supersedes_other,
@@ -662,92 +685,109 @@ export async function sweepOwnerColdArchive(
 
   // Phase 2: Write immutable batch bytes to Supabase Storage OUTSIDE any DB transaction and verify read-back.
   const useStorage = backend.storageOn();
-  if (useStorage) {
-    await backend.putBlob(digest, COLD_ARCHIVE_MEDIA_TYPE, bytes, owner);
-    const verify = await backend.getBlob(digest, owner);
-    if (!verify || verify.byteLength !== bytes.byteLength) {
+  let deletedIds: string[] = [];
+  try {
+    if (useStorage) {
+      await backend.putBlob(digest, COLD_ARCHIVE_MEDIA_TYPE, bytes, owner);
+    }
+    try {
+      const verified = await checkedRecords(useStorage ? await backend.getBlob(digest, owner) : bytes, digest);
+      const expected = new Map(qualified.map(({ row }) => [String(row.id), row.revision]));
+      if (verified.length !== qualified.length || verified.some((r) => !expected.has(r.id) || expected.get(r.id) !== r.revision)) throw incomplete();
+    } catch {
       throw new Error(`Cold archive verification failed for batch ${digest}. Aborting delete.`);
     }
-  }
 
-  // Phase 3: Re-open fast write transaction, record memory.blob, lock rows FOR UPDATE to prevent TOCTOU clobbering,
-  // bridge supersedes links so ancestors never resurrect, and delete only unchanged rows.
-  const snapById = new Map(qualified.map((q) => [String(q.row.id), q]));
-  const deletedIds = await runPhase((wdb) =>
-    wdb.begin(async (tx) => {
-      const [hasEntries] = await tx`select 1 from memory.entry limit 1`;
-      if (!hasEntries) return [] as string[];
+    // Phase 3: Re-open fast write transaction, record memory.blob, lock rows FOR UPDATE to prevent TOCTOU clobbering,
+    // bridge supersedes links so ancestors never resurrect, and delete only unchanged rows.
+    const snapById = new Map(qualified.map((q) => [String(q.row.id), q]));
+    deletedIds = await runPhase((wdb) =>
+      wdb.begin(async (tx) => {
+        const locked = await tx`select e.xmin::text as revision, e.id, e.origin, e.pattern, e.authority, e.confidence, e.miss_streak, e.scope,
+            e.created_at, e.payload_sha256, e.title, e.body, e.evidence, e.project_slug,
+            exists (select 1 from memory.entry_blob xb where xb.owner_id = e.owner_id and xb.entry_id = e.id) as has_blobs,
+            exists (select 1 from memory.quest q where q.owner_id = e.owner_id and (q.result_entry = e.id or q.history_entry = e.id)) as in_quest,
+            (e.id = any(${protectedIds}::text[])) as in_qrel,
+            exists (
+              select 1 from memory.retrieval r
+              where r.owner_id = e.owner_id and r.learned_at is null
+                and (r.delivered ? e.id or r.candidates ? e.id or r.on_trial ? e.id)
+            ) as in_unlearned,
+            (
+              select l.src from memory.link l
+              where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes'
+              limit 1
+            ) as superseded_by,
+            exists (select 1 from memory.link ls where ls.owner_id = e.owner_id and ls.src = e.id and ls.type = 'supersedes') as supersedes_other,
+            (select count(*)::int from memory.link l
+              where l.owner_id = e.owner_id and l.type not in ('supersedes', 'part_of') and (l.src = e.id or l.dst = e.id)) as active_links
+          from memory.entry e
+          where e.id = any(${pickedIds}::text[])
+          for update of e`;
 
-      const locked = await tx`select e.id, e.origin, e.pattern, e.authority, e.confidence, e.miss_streak, e.scope,
-          e.created_at, e.payload_sha256, e.title, e.body, e.evidence, e.project_slug,
-          exists (select 1 from memory.entry_blob xb where xb.owner_id = e.owner_id and xb.entry_id = e.id) as has_blobs,
-          exists (select 1 from memory.quest q where q.owner_id = e.owner_id and (q.result_entry = e.id or q.history_entry = e.id)) as in_quest,
-          (e.id = any(${protectedIds}::text[])) as in_qrel,
-          exists (
-            select 1 from memory.retrieval r
-            where r.owner_id = e.owner_id and r.learned_at is null
-              and (r.delivered ? e.id or r.candidates ? e.id or r.on_trial ? e.id)
-          ) as in_unlearned,
-          (
-            select l.src from memory.link l
-            where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes'
-            limit 1
-          ) as superseded_by,
-          exists (select 1 from memory.link ls where ls.owner_id = e.owner_id and ls.src = e.id and ls.type = 'supersedes') as supersedes_other,
-          (select count(*)::int from memory.link l
-            where l.owner_id = e.owner_id and l.type not in ('supersedes', 'part_of') and (l.src = e.id or l.dst = e.id)) as active_links
-        from memory.entry e
-        where e.id = any(${pickedIds}::text[])
-        for update of e`;
-
-      // A redact confirmed since the snapshot took words, or the whole note, out of what this batch still holds. Then the batch goes unused, and
-      // its file with it. The next sweep archives what is left.
-      const now = new Map(locked.map((l) => [String(l.id), contentShaOf(l)]));
-      const marked = new Set((await tx`select id_sha256 from memory.redact_tombstone
-        where owner_id = memory.owner_default() and id_sha256 = any(${pickedIds.map(idSha)}::text[])`).map((r) => String(r.id_sha256)));
-      if (qualified.some((q) => marked.has(idSha(String(q.row.id))) && now.get(String(q.row.id)) !== contentShaOf(q.row))) {
-        if (useStorage) {
-          await tx`insert into memory.pending_storage_delete (sha256) values (${digest}) on conflict (owner_id, sha256, bucket_which) do nothing`;
+        // A redact confirmed since the snapshot took words, or the whole note, out of what this batch still holds. Then the batch goes unused, and
+        // its file with it. The next sweep archives what is left.
+        const now = new Map(locked.map((l) => [String(l.id), contentShaOf(l)]));
+        const marked = new Set((await tx`select id_sha256 from memory.redact_tombstone
+          where owner_id = memory.owner_default() and id_sha256 = any(${pickedIds.map(idSha)}::text[])`).map((r) => String(r.id_sha256)));
+        if (qualified.some((q) => marked.has(idSha(String(q.row.id))) && now.get(String(q.row.id)) !== contentShaOf(q.row))) {
+          return [] as string[];
         }
-        return [] as string[];
-      }
-      await tx`insert into memory.blob (sha256, media_type, size, content, stored)
-        values (${digest}, ${COLD_ARCHIVE_MEDIA_TYPE}, ${bytes.byteLength}, ${useStorage ? null : bytes}, ${useStorage ? "storage" : "db"})
-        on conflict (owner_id, sha256) do nothing`;
+        const safe = new Set<string>();
+        for (const live of locked) {
+          const id = String(live.id);
+          const s = snapById.get(id);
+          if (!s || live.revision !== s.row.revision || contentShaOf(live) !== contentShaOf(s.row)) continue;
+          if ((live.payload_sha256 ?? null) !== (s.row.payload_sha256 ?? null)) continue;
+          if (archiveReason(live, nowMs) !== s.reason) continue;
+          safe.add(id);
+        }
+        const safeIds = [...safe];
+        if (safeIds.length !== pickedIds.length) {
+          return [] as string[];
+        }
+        for (const q of qualified) byReason[q.reason]++;
+        await tx`insert into memory.blob (sha256, media_type, size, content, stored)
+          values (${digest}, ${COLD_ARCHIVE_MEDIA_TYPE}, ${bytes.byteLength}, ${useStorage ? null : bytes}, ${useStorage ? "storage" : "db"})
+          on conflict (owner_id, sha256) do nothing`;
 
-      const safeIds: string[] = [];
-      for (const live of locked) {
-        const id = String(live.id);
-        const s = snapById.get(id);
-        if (!s) continue;
-        if (String(live.title ?? "") !== String(s.row.title ?? "")) continue;
-        if (String(live.body ?? "") !== String(s.row.body ?? "")) continue;
-        if ((live.payload_sha256 ?? null) !== (s.row.payload_sha256 ?? null)) continue;
-        const stillReason = archiveReason(live, nowMs);
-        if (!stillReason) continue;
-        safeIds.push(id);
-        byReason[stillReason]++;
-      }
-      if (!safeIds.length) return [] as string[];
+        const predecessors = (await tx`select distinct dst from memory.link where owner_id = memory.owner_default()
+          and type = 'supersedes' and src = any(${safeIds}::text[]) and not (dst = any(${safeIds}::text[]))`).map((r) => r.dst);
 
-      // Bridge C -> A before deleting B so no superseded predecessor A ever resurrects as active!
-      await tx`insert into memory.link (src, dst, type, weight)
-        select distinct up.src, down.dst, 'supersedes', 1.0
-        from memory.link down
-        join memory.link up on up.owner_id = down.owner_id and up.dst = down.src and up.type = 'supersedes'
-        where down.src = any(${safeIds}::text[])
-          and down.type = 'supersedes'
-          and up.src <> down.dst
-          and not (up.src = any(${safeIds}::text[]))
-        on conflict (owner_id, src, dst, type) do nothing`;
+        // Bridge C -> A before deleting B so no superseded predecessor A ever resurrects as active!
+        await tx`with recursive bridge(src, dst) as (
+            select src, dst from memory.link where owner_id = memory.owner_default() and type = 'supersedes'
+              and not (src = any(${safeIds}::text[])) and dst = any(${safeIds}::text[])
+            union
+            select b.src, l.dst from bridge b join memory.link l on l.src = b.dst
+            where l.owner_id = memory.owner_default() and l.type = 'supersedes' and b.dst = any(${safeIds}::text[])
+          )
+          insert into memory.link (src, dst, type, weight)
+          select src, dst, 'supersedes', 1.0 from bridge where src <> dst and not (dst = any(${safeIds}::text[]))
+          on conflict (owner_id, src, dst, type) do nothing`;
 
-      await tx`delete from memory.co_use where src = any(${safeIds}::text[]) or dst = any(${safeIds}::text[])`;
-      await tx`delete from memory.link where src = any(${safeIds}::text[]) or dst = any(${safeIds}::text[])`;
-      await tx`update memory.entry set project = null where project = any(${safeIds}::text[]) and not (id = any(${safeIds}::text[]))`;
-      await tx`delete from memory.entry where id = any(${safeIds}::text[])`;
-      return safeIds;
-    })
-  );
+        await tx`delete from memory.co_use where src = any(${safeIds}::text[]) or dst = any(${safeIds}::text[])`;
+        await tx`delete from memory.link where src = any(${safeIds}::text[]) or dst = any(${safeIds}::text[])`;
+        await tx`update memory.entry set project = null where project = any(${safeIds}::text[]) and not (id = any(${safeIds}::text[]))`;
+        await tx`delete from memory.entry where id = any(${safeIds}::text[])`;
+        const revived = await tx`select e.id from memory.entry e where e.owner_id = memory.owner_default()
+          and e.id = any(${predecessors}::text[]) and not exists (
+            select 1 from memory.link l where l.owner_id = e.owner_id and l.dst = e.id and l.type = 'supersedes'
+          ) limit 1`;
+        if (revived.length) throw new Error("Archive changed surviving heads");
+        return safeIds;
+      })
+    );
+  } finally {
+    if (useStorage && !deletedIds.length) {
+      await runPhase(async (db) => {
+        await db`insert into memory.pending_storage_delete (owner_id, sha256)
+          select ${owner}::uuid, ${digest} where not exists (
+            select 1 from memory.blob where owner_id = ${owner}::uuid and sha256 = ${digest}
+          ) on conflict (owner_id, sha256, bucket_which) do nothing`;
+      });
+    }
+  }
 
   if (deletedIds.length) forgetGraph(owner);
   return { archived: deletedIds.length, byReason };
@@ -973,14 +1013,9 @@ export async function readBatch(owner: string, batch: Batch, opts: { kept?: bool
   }
   if (!bytes) return { batch, fault: "missing" };
   if (await sha256(bytes) !== batch.sha256) return { batch, fault: "corrupt" };
-  const records: ColdRecord[] = [];
+  let records: ColdRecord[];
   try {
-    for (const line of new TextDecoder("utf-8", { fatal: true }).decode(bytes).split("\n")) {
-      if (!line.trim()) continue;
-      const r = JSON.parse(line);
-      if (!r || typeof r !== "object" || typeof r.id !== "string") return { batch, fault: "malformed" };
-      records.push(r);
-    }
+    records = strictRecords(bytes);
   } catch {
     return { batch, fault: "malformed" };
   }

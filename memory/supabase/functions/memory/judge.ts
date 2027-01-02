@@ -186,9 +186,9 @@ function geminiSafetyBlock(status: number, rawText: string): string | null {
   return null;
 }
 
-function parseGeminiCauseIndex(choice: unknown, itemCount: number): number {
+function causeIndex(choice: unknown, itemCount: number): number {
   if (typeof choice !== "string" || choice === "none" || !/^\d+$/.test(choice)) return -1;
-  const idx = Number(choice);
+  const idx = Number(choice) - 1;
   return Number.isInteger(idx) && idx >= 0 && idx < itemCount ? idx : -1;
 }
 
@@ -226,12 +226,20 @@ async function screenWith(backend: Backend, text: string, deps?: JudgeDeps): Pro
       else throw new Error("the judge answered only part of the questions");
     }
   } else {
-    const answers = body.answers ?? [];
-    for (const a of answers) {
-      if (a.type === "refusal") flagged.push(a.name);
-      else if (typeof a.probability === "number" && a.probability >= 0.5) flagged.push(a.name);
+    const pending = new Set(QUESTIONS.map((q) => q.name));
+    const invalid = () => new Error("the judge answered only part of the questions or returned invalid predicates");
+    if (!Array.isArray(body.answers)) throw invalid();
+    for (const a of body.answers) {
+      if (!pending.delete(a?.name)) throw invalid();
+      if (a.type === "refusal") {
+        flagged.push(a.name);
+        continue;
+      }
+      if (a.type !== "predicate" || !Number.isFinite(a.probability) ||
+        a.probability < 0 || a.probability > 1) throw invalid();
+      if (a.probability >= 0.5) flagged.push(a.name);
     }
-    if (answers.length !== QUESTIONS.length) throw new Error("the judge answered only part of the questions");
+    if (pending.size) throw invalid();
   }
   return flagged.length ? `memory won't store this because ${flagged.map((n) => REASONS[n] ?? n).join(", and ")}.` : null;
 }
@@ -306,7 +314,7 @@ export async function reaction(prompt: string, items: { id: string; text: string
 
 async function reactionWith(backend: Backend, prompt: string, items: { id: string; text: string }[], deps?: JudgeDeps) {
   const input = `Wen's message:\n${prompt.slice(0, 4000)}` + (items.length
-    ? "\n\nMemory items delivered to the assistant just before:\n" + items.map((it, i) => `[${i + 1}] ${it.id}: ${it.text.slice(0, 500)}`).join("\n")
+    ? "\n\nMemory items delivered to the assistant just before:\n" + items.map((it, i) => `[${i + 1}] ${it.text.slice(0, 500)}`).join("\n")
     : "");
   const questions = backend.provider === "gemini"
     ? {
@@ -317,7 +325,7 @@ async function reactionWith(backend: Backend, prompt: string, items: { id: strin
                 type: "choice",
                 instructions: CAUSE,
                 criteria: {
-                  ...Object.fromEntries(items.map((it, i) => [String(i), `[${i + 1}] ${it.id}: ${it.text.slice(0, 300)}`])),
+                  ...Object.fromEntries(items.map((it, i) => [String(i + 1), `[${i + 1}] ${it.text.slice(0, 300)}`])),
                   none: "No delivered memory item caused the pushback.",
                 },
               },
@@ -327,7 +335,7 @@ async function reactionWith(backend: Backend, prompt: string, items: { id: strin
     : [
         { type: "predicate", name: "pushback", instructions: PUSHBACK },
         ...(items.length
-          ? [{ type: "choice", name: "cause", instructions: CAUSE, choices: [{ value: "none" }, ...items.map((it) => ({ value: it.id }))] }]
+          ? [{ type: "choice", name: "cause", instructions: CAUSE, choices: [{ value: "none" }, ...items.map((_, i) => ({ value: String(i + 1) }))] }]
           : []),
       ];
   const body = await postDecisions(backend, { input, questions }, 5000);
@@ -336,12 +344,13 @@ async function reactionWith(backend: Backend, prompt: string, items: { id: strin
     const answers = asMap(body.answers);
     const p = answers.pushback?.noul;
     if (typeof p !== "number") throw new Error("the judge gave no pushback answer");
-    const idx = parseGeminiCauseIndex(answers.cause?.choice, items.length);
+    const idx = causeIndex(answers.cause?.choice, items.length);
     return { pushback: p >= 0.5, p, cause: idx >= 0 ? items[idx].id : null };
   }
   const byName = new Map((body.answers ?? []).map((a: Record<string, any>) => [a.name, a]));
   const p = (byName.get("pushback") as Record<string, any> | undefined)?.probability;
   if (typeof p !== "number") throw new Error("the judge gave no pushback answer");
   const choice = (byName.get("cause") as Record<string, any> | undefined)?.choice;
-  return { pushback: p >= 0.5, p, cause: choice && choice !== "none" ? String(choice) : null };
+  const idx = causeIndex(choice, items.length);
+  return { pushback: p >= 0.5, p, cause: idx >= 0 ? items[idx].id : null };
 }
